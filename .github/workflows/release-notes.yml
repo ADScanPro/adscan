@@ -23,6 +23,10 @@ concurrency:
 
 jobs:
   set-notes:
+    # Only version releases (vX.Y.Z) have a CHANGELOG section. Other releases,
+    # such as the audit wordlist (audit-wordlist-YYYY.MM), keep the body they
+    # were published with.
+    if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
