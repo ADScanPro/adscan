@@ -400,7 +400,7 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
         @("NOTICE.txt", "kaonashi14m_delta.NOTICE.txt"),
         @("LICENSE-GPL-3.0.txt", "kaonashi14m_delta.LICENSE-GPL-3.0.txt"))) {
         $src = Join-Path $RepoRoot ("licenses\kaonashi\" + $pair[0])
-        if (-not (Test-Path $src)) { Fail "missing $src: the Kaonashi delta must not ship without its licence." }
+        if (-not (Test-Path $src)) { Fail "missing ${src}: the Kaonashi delta must not ship without its licence." }
         Copy-Item -Force $src (Join-Path $WordlistsDir $pair[1])
     }
 
