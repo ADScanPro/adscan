@@ -16,6 +16,8 @@ from adscan_core.pal.platform import is_windows
 from adscan_internal import print_info_debug, print_warning, print_warning_debug
 from adscan_internal.rich_output import mark_sensitive
 from adscan_internal.services.base_service import BaseService
+from adscan_internal.services.cracking.john_hex_wordlist import build_hex_sidecar
+from adscan_internal.services.cracking.kerberos_hash_shapes import asrep_aes_to_john
 
 
 CommandExecutor = Callable[..., subprocess.CompletedProcess[str] | None]
@@ -25,6 +27,12 @@ CommandExecutor = Callable[..., subprocess.CompletedProcess[str] | None]
 #: that outlives its own limit is still bounded, and so it must sit ABOVE the cap
 #: rather than racing it (a kill mid-write would lose the recovered plaintexts).
 _MAX_RUN_TIME_TIMEOUT_HEADROOM_SECONDS = 60
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _discard_line(_line: str) -> None:
+    """Per-line sink that puts a stoppable John pass on the streaming path."""
+    return None
 
 
 def _shell_quote(arg: str) -> str:
@@ -48,6 +56,19 @@ def _shell_quote(arg: str) -> str:
         return shlex.quote(str(arg))
 
 
+class _MergedRun:
+    """Two John runs read as one: stdout joined, return code the worse of the two."""
+
+    def __init__(self, first: object, second: object) -> None:
+        self.stdout = "\n".join(
+            str(getattr(run, "stdout", "") or "") for run in (first, second)
+        )
+        self.returncode = max(
+            int(getattr(first, "returncode", 0) or 0),
+            int(getattr(second, "returncode", 0) or 0),
+        )
+
+
 @dataclass(frozen=True)
 class JohnArtifactCrackingResult:
     """Outcome of one John cracking attempt."""
@@ -56,6 +77,11 @@ class JohnArtifactCrackingResult:
     cracked_secret: str | None
     converter_succeeded: bool
     john_succeeded: bool
+
+
+#: Fields John's ``--show`` prints after a NetNTLM password: the domain and the
+#: three challenge/response fields of the input line.
+_NETNTLM_SHOW_TRAILING_FIELDS = 4
 
 
 class JohnArtifactCrackingService(BaseService):
@@ -241,9 +267,15 @@ class JohnArtifactCrackingService(BaseService):
             unique_crack_session_name,
         )
 
+        from adscan_internal.services.cracking.potfile import john_pot_path  # noqa: PLC0415
+
+        # The pot beside the hash file, inside the workspace (John's default is
+        # its own run directory or ~/.john, which no workspace delete reaches);
+        # the --show read names the same one.
         command = (
             f"{_shell_quote(self._john_path)} "
             f"--session={_shell_quote(unique_crack_session_name('adscan-john'))} "
+            f"--pot={_shell_quote(john_pot_path(hash_file))} "
             f"--wordlist={_shell_quote(wordlist_path)} "
             f"{_shell_quote(hash_file)}"
         )
@@ -263,6 +295,16 @@ class JohnArtifactCrackingService(BaseService):
                 converter_succeeded=True,
                 john_succeeded=False,
             )
+        hex_wordlist = build_hex_sidecar(wordlist_path)
+        if hex_wordlist:
+            self._command_executor(
+                command.replace(
+                    f"--wordlist={_shell_quote(wordlist_path)}",
+                    f"--wordlist={_shell_quote(hex_wordlist)}",
+                ),
+                timeout=timeout,
+                use_clean_env=True,
+            )
         cracked_secret = self._show_cracked_secret(hash_file=hash_file, timeout=timeout)
         return JohnArtifactCrackingResult(
             hash_file=hash_file,
@@ -280,7 +322,12 @@ class JohnArtifactCrackingService(BaseService):
         """Return the cracked secret from ``john --show`` output when present."""
         if not self._command_executor:
             return None
-        command = f"{_shell_quote(self._john_path)} --show {_shell_quote(hash_file)}"
+        from adscan_internal.services.cracking.potfile import john_pot_path  # noqa: PLC0415
+
+        command = (
+            f"{_shell_quote(self._john_path)} --pot={_shell_quote(john_pot_path(hash_file))} "
+            f"--show {_shell_quote(hash_file)}"
+        )
         completed = self._command_executor(
             command,
             timeout=timeout,
@@ -328,17 +375,26 @@ class JohnArtifactCrackingService(BaseService):
         return True
 
     # John token-format markers. A hashcat-shaped roast file prefixes each line
-    # with a ``<login>:`` field and then the ``$krb5*$`` token; John cannot load
-    # that prefixed line, so for these formats the leading field is stripped down
-    # to the bare token (which itself embeds ``user@REALM``).
+    # with a ``<login>:`` field and then the ``$krb5*$`` token. The two formats
+    # need opposite shapes, measured on the jumbo build ADscan ships:
+    # * krb5asrep cannot load the prefixed line ("No password hashes loaded"), so
+    #   the line is reduced to the bare token, and ``--show`` echoes that token
+    #   (``$krb5asrep$23$user@REALM:password``).
+    # * krb5tgs loads either shape, but from a bare token it reports the login as
+    #   ``?`` (``--show`` prints ``?:password``), which maps the password to no
+    #   account. So its line keeps (or gains) the ``<login>:`` prefix and
+    #   ``--show`` prints ``login:password``.
+    # * krb5tgs-sha1 (AES Kerberoast) is handled like krb5tgs: ``login:<token>``.
     _TOKEN_FORMAT_MARKERS: dict[str, str] = {
         "krb5asrep": "$krb5asrep$",
         "krb5tgs": "$krb5tgs$",
+        "krb5tgs-sha1": "$krb5tgs$",
     }
+    _LOGIN_PREFIXED_TOKEN_FORMATS: frozenset[str] = frozenset({"krb5tgs", "krb5tgs-sha1"})
     # NetNTLM formats are already John-native (``user::domain:...``) — passed
     # through verbatim. ``nt`` is a bare 32-hex hash with an optional ``login:``
     # prefix to strip.
-    _NETNTLM_FORMATS: frozenset[str] = frozenset({"netntlmv1", "netntlmv2"})
+    _NETNTLM_FORMATS: frozenset[str] = frozenset({"netntlm", "netntlmv1", "netntlmv2"})
 
     def crack_hashes_file(
         self,
@@ -350,6 +406,7 @@ class JohnArtifactCrackingService(BaseService):
         john_config: str | None = None,
         timeout: int = 300,
         max_run_time: int | None = None,
+        abort_check: Callable[[], bool] | None = None,
         _hash_file_reader: Callable[[str], str] | None = None,
     ) -> dict[str, str]:
         """Crack a multi-principal roast/NetNTLM hash file with John (CPU).
@@ -386,6 +443,14 @@ class JohnArtifactCrackingService(BaseService):
                 emits no flag and leaves the pass uncapped. When set, the
                 subprocess timeout is raised above it so it never races the
                 graceful stop.
+            abort_check: A cooperative stop for the CRACK pass (normally the
+                caller's scan-control step). When set, the pass runs on the
+                executor's streaming path, launched in its own process group so
+                the terminal's Ctrl+C does not reach John, and is stopped
+                gracefully as soon as the predicate returns ``True``. The
+                ``--show`` read below still runs and returns everything John
+                wrote to the pinned pot before the stop. ``None`` (the default)
+                leaves the call byte-identical.
             _hash_file_reader: Test seam to inject the capture-file reader.
 
         Returns:
@@ -472,9 +537,34 @@ class JohnArtifactCrackingService(BaseService):
             f"format={normalized_format} hash_file={marked_hash} "
             f"wordlist={marked_wordlist}"
         )
-        crack_completed = self._command_executor(
-            crack_command, timeout=crack_timeout, use_clean_env=True
-        )
+        crack_kwargs: dict[str, object] = {
+            "timeout": crack_timeout,
+            "use_clean_env": True,
+        }
+        if abort_check is not None:
+            # Streaming (forced by ``on_line``) is what carries the cooperative
+            # stop and the terminal isolation; the crack's output is read whole
+            # afterwards, so the per-line sink discards each line.
+            crack_kwargs["on_line"] = _discard_line
+            crack_kwargs["abort_check"] = abort_check
+        crack_completed = self._command_executor(crack_command, **crack_kwargs)
+        # John tries a hashcat ``$HEX[...]`` line literally, so those candidates
+        # (non-ASCII passwords) would be lost: run the decoded sidecar as a second
+        # pass against the same pot (already-cracked hashes are skipped).
+        hex_wordlist = build_hex_sidecar(wordlist_path)
+        if hex_wordlist and not (abort_check is not None and abort_check()):
+            hex_command = crack_command.replace(
+                f"--wordlist={_shell_quote(wordlist_path)}",
+                f"--wordlist={_shell_quote(hex_wordlist)}",
+            ).replace(
+                session_fragment,
+                f"--session={_shell_quote(unique_crack_session_name('adscan-john'))} ",
+            )
+            hex_completed = self._command_executor(hex_command, **crack_kwargs)
+            if crack_completed is not None and hex_completed is not None:
+                crack_completed = _MergedRun(crack_completed, hex_completed)
+            elif crack_completed is None:
+                crack_completed = hex_completed
         show_command = (
             f"{_shell_quote(self._john_path)} --format={_shell_quote(normalized_format)} "
             f"--pot={quoted_pot} "
@@ -549,8 +639,12 @@ class JohnArtifactCrackingService(BaseService):
         line_re = re.compile(r"^(?P<secret>.+?)\s+\((?P<source>.+)\)\s*$")
         pairs: dict[str, str] = {}
         for raw in str(stdout_text or "").splitlines():
-            normalized = str(raw or "").strip()
+            normalized = _ANSI_RE.sub("", str(raw or "")).strip()
             if not normalized or normalized.startswith("#"):
+                continue
+            # John's own banner ("Loaded N password hashes ... (NT [MD4 ...])")
+            # also ends in a parenthesis; it is not a recovered secret.
+            if normalized.startswith(("Loaded ", "Using default", "Warning")):
                 continue
             match = line_re.match(normalized)
             if not match:
@@ -559,10 +653,14 @@ class JohnArtifactCrackingService(BaseService):
             source = match.group("source").strip()
             if not secret or not source:
                 continue
-            if is_token_format:
+            if is_token_format and source.startswith(
+                cls._TOKEN_FORMAT_MARKERS[normalized_format]
+            ):
                 user = cls._username_from_token(source, normalized_format)
             else:
                 user = source
+            if user == "?":
+                continue
             if user and secret:
                 pairs[user] = secret
         return pairs
@@ -608,13 +706,18 @@ class JohnArtifactCrackingService(BaseService):
     def to_john_input_lines(cls, lines: list[str], *, john_format: str) -> list[str]:
         """Convert hashcat-shaped capture lines to John's native input per format.
 
-        - ``krb5asrep`` / ``krb5tgs``: strip everything up to and including the
-          first ``$krb5asrep$`` / ``$krb5tgs$`` marker, leaving the bare token.
-          Lines without the marker are dropped (John could not load them anyway).
-        - ``netntlmv1`` / ``netntlmv2``: passed through unchanged (already native
+        - ``krb5asrep``: strip everything before the first ``$krb5asrep$``
+          marker, leaving the bare token (RC4). An AES AS-REP is rewritten into
+          John's own shape with a ``login:`` prefix
+          (:func:`kerberos_hash_shapes.asrep_aes_to_john`). ``krb5tgs``: ``login:<token>``, keeping
+          the line's own login or taking it from the token, so ``--show`` keys the
+          password by account (see ``_TOKEN_FORMAT_MARKERS``). Lines without the
+          marker are dropped (John could not load them anyway).
+        - ``netntlm`` / ``netntlmv2``: passed through unchanged (already native
           ``user::domain:...``).
-        - ``nt``: strip a leading ``login:`` prefix so John gets the bare 32-hex
-          hash; keep an already-bare hash as-is.
+        - ``nt``: keep ``login:<32-hex>`` as it is (John loads it and ``--show``
+          reports ``login:password``, so each cracked hash maps back to its own
+          account); keep a bare hash as-is.
         - anything else: passed through unchanged.
         """
         normalized_format = str(john_format or "").strip().lower()
@@ -628,20 +731,40 @@ class JohnArtifactCrackingService(BaseService):
                 idx = line.find(marker)
                 if idx < 0:
                     continue
-                converted.append(line[idx:])
+                if normalized_format == "krb5asrep":
+                    # An AES AS-REP has its own John shape; ``login:`` keeps the
+                    # account on ``--show`` (measured on the jumbo build).
+                    aes_line = asrep_aes_to_john(line)
+                    if aes_line is not None:
+                        converted.append(aes_line)
+                        continue
+                token = line[idx:]
+                if normalized_format in cls._LOGIN_PREFIXED_TOKEN_FORMATS:
+                    login = line[:idx].rstrip(":").strip() or cls._username_from_token(
+                        token, normalized_format
+                    )
+                    converted.append(f"{login}:{token}" if login else token)
+                else:
+                    converted.append(token)
             elif normalized_format == "nt":
-                converted.append(cls._strip_login_prefix_for_nt(line))
+                converted.append(cls._nt_input_line(line))
             else:
                 converted.append(line)
         return converted
 
     @staticmethod
-    def _strip_login_prefix_for_nt(line: str) -> str:
-        """Return the bare 32-hex NT hash, stripping a leading ``login:`` prefix."""
+    def _nt_input_line(line: str) -> str:
+        """Return the John NT input for one capture line, keeping its login.
+
+        ``login:<32-hex>`` is passed through so John's ``--show`` keys the result by
+        that login; a line with extra fields ahead of the hash is reduced to
+        ``login:<32-hex>`` (the first field and the last).
+        """
         if ":" in line:
+            login = line.split(":", 1)[0].strip()
             candidate = line.rsplit(":", 1)[-1].strip()
             if re.fullmatch(r"[0-9a-fA-F]{32}", candidate):
-                return candidate
+                return f"{login}:{candidate}" if login else candidate
         return line
 
     @classmethod
@@ -658,8 +781,11 @@ class JohnArtifactCrackingService(BaseService):
           ``$krb5asrep$23$missandei@ESSOS.LOCAL:fr3edom``. The token itself
           contains colons, so the password is the field AFTER the final ``:`` and
           the username is the ``user`` in the ``user@REALM`` embedded in the token.
-        - NetNTLM / ``nt`` and everything else: native ``login:password`` — the
-          username is the first ``:``-separated field.
+        - NetNTLM: ``login:password`` followed by the four remaining fields of
+          the NetNTLM line (domain and the challenge/response values), which are
+          not part of the password. Measured on the jumbo build ADscan ships.
+        - ``nt`` and everything else: native ``login:password`` — the username is
+          the first ``:``-separated field.
 
         Summary lines (``N password hashes cracked, M left``), comments, and the
         ``No password hashes loaded`` banner are skipped.
@@ -670,6 +796,7 @@ class JohnArtifactCrackingService(BaseService):
         )
         normalized_format = str(john_format or "").strip().lower()
         is_token_format = normalized_format in cls._TOKEN_FORMAT_MARKERS
+        is_netntlm = normalized_format in cls._NETNTLM_FORMATS
         pairs: dict[str, str] = {}
         for line in str(stdout_text or "").splitlines():
             normalized = str(line or "").strip()
@@ -681,7 +808,9 @@ class JohnArtifactCrackingService(BaseService):
                 continue
             if ":" not in normalized:
                 continue
-            if is_token_format:
+            if is_token_format and normalized.startswith(
+                cls._TOKEN_FORMAT_MARKERS[normalized_format]
+            ):
                 token, secret = normalized.rsplit(":", 1)
                 user = cls._username_from_token(token, normalized_format)
                 secret = secret.strip()
@@ -689,6 +818,15 @@ class JohnArtifactCrackingService(BaseService):
                     pairs[user] = secret
                 continue
             user, secret = normalized.split(":", 1)
+            if user.strip() == "?":
+                # A login John could not determine maps to no account.
+                continue
+            if is_netntlm and secret.count(":") >= _NETNTLM_SHOW_TRAILING_FIELDS:
+                # ``--show`` echoes the rest of the NetNTLM line after the password
+                # (``login:password:DOMAIN:<lm|challenge>:<nt|proof>:<challenge|blob>``),
+                # always four fields, so the password is everything before them and
+                # may itself contain a colon.
+                secret = secret.rsplit(":", _NETNTLM_SHOW_TRAILING_FIELDS)[0]
             user = user.strip()
             secret = secret.strip()
             if user and secret:
@@ -710,6 +848,10 @@ class JohnArtifactCrackingService(BaseService):
         tgs_match = re.search(r"\*([^$*]+)\$", body)
         if john_format == "krb5tgs" and tgs_match:
             return tgs_match.group(1).strip()
+        # krb5tgs-sha1 shape (AES): 17$<user>$<REALM>$<checksum>$<edata>.
+        if john_format == "krb5tgs-sha1":
+            fields = body.split("$")
+            return fields[1].strip() if len(fields) > 2 else ""
         # krb5asrep shape: 23$<user>@<REALM> — the user is the label before '@'.
         at_idx = body.find("@")
         if at_idx > 0:

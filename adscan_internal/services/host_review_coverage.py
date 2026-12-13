@@ -302,18 +302,33 @@ def run_post_auth_bounded(
     """
     from adscan_internal.services.resource_coverage_recorder import (  # noqa: PLC0415
         clear_stage_coverage,
+        phase_for_stage,
         record_stage_coverage,
+        stage_stop_recorder,
+    )
+
+    # A memory stop of the post-authentication work is an assessment-integrity
+    # gap (R35): its own scan-phase id makes ``adscan ci`` exit 3 and names the
+    # stop in ``coverage.json``. A routine listing cap (the file review's own
+    # stage) carries no phase, so it stays exit 0.
+    phase_id = phase_for_stage(profile.post_auth_stage)
+    mark_stop = (
+        stage_stop_recorder(
+            shell,
+            domain,
+            phase_id=phase_id,
+            detail=f"The review after sign-in on {host} stopped within the available memory.",
+        )
+        if phase_id
+        else None
     )
 
     def _record(block: dict[str, Any]) -> None:
-        # Not yet marked on a scan phase, so ``adscan ci`` does not exit 3 for
-        # this stop (15.0.1): the work runs under whichever phase launched it,
-        # and the exit status reads only the integrity phase ids
-        # (``scan_progress.ASSESSMENT_INTEGRITY_PHASE_IDS``). It needs an id of
-        # its own there and in ``coverage.json``; the access sweep's phase
-        # would misstate what stopped.
         _set_host_stopped(state_dir, host, True)
-        record_stage_coverage(shell, domain, block)
+        if mark_stop is not None:
+            mark_stop(block)
+        else:
+            record_stage_coverage(shell, domain, block)
 
     with memory_bounded(
         profile.post_auth_stage, unit=POST_AUTH_UNIT, record=_record

@@ -154,21 +154,25 @@ def _build_finding_specs() -> dict[str, ObservationSpec]:
         "unauthorized_external_tenant_replication credential_in_ldap_attribute "
         "ldap_user_description_password_leak user_description_credential_leak "
         "krbtgt_password_age trust_sid_filtering_disabled "
-        "trust_tgt_delegation_enabled",
+        "trust_tgt_delegation_enabled password_known_not_rotated",
         _auto(_DIR, Vantage.AUTH, "object"),
     )
+    # Graded from the HTTP/* service principal names the collector reads from
+    # the directory (one domain-level finding listing the accounts).
+    put("http_spn_relay_surface", _auto(_DIR, Vantage.AUTH))
     # Certificate services: collected, derived on the graph, and only
     # interpretable when the CA detection itself was conclusive.
     put(
         "adcs_esc1 adcs_esc2 adcs_esc3 adcs_esc4 adcs_esc5 adcs_esc6 adcs_esc7 "
         "adcs_esc8 adcs_esc9 adcs_esc10 adcs_esc11 adcs_esc12 adcs_esc13 adcs_esc14 "
-        "adcs_esc15 adcs_esc16 adcs_esc17 adcs_orphaned_ca_ntauth",
+        "adcs_esc15 adcs_esc16 adcs_esc17 adcs_orphaned_ca_ntauth adcs_orphaned_ca "
+        "adcs_unpublished_template_write_acl",
         _auto(_ADCS_GRAPH, Vantage.AUTH, "object"),
     )
     # Other graph-derived exposure: collected, then derived on the graph.
     put(
         "dcsync excessive_cross_tier_rights tier0_access_exposure "
-        "tier0_highvalue_sprawl mssql_bulk_operations_overprivilege",
+        "tier0_highvalue_sprawl mssql_bulk_operations_overprivilege gpo_latent_control",
         _auto(_GRAPH, Vantage.AUTH, "object"),
     )
     # Domain-wide controls that only an authenticated read can observe. These are
@@ -190,16 +194,18 @@ def _build_finding_specs() -> dict[str, ObservationSpec]:
     put("ldaps_unavailable", _auto((C_ANALYSIS, C_POSTURE_LDAPS), Vantage.UNAUTH))
     # Domain-wide posture probes an unauthenticated vantage can observe too.
     put(
-        "ntlmv1_enabled ldap_anonymous smb_relay_targets smb_null_domain "
-        "reversible_encryption_enabled http_spn_relay_surface",
+        "ntlmv1_enabled ldap_anonymous smb_null_domain reversible_encryption_enabled",
         _auto((C_ANALYSIS,), Vantage.UNAUTH),
     )
     # Read per host by the host sweep (SMB negotiate, the local registry): the
     # finding lists the hosts it was read on, so its absence means "fixed" only
     # when the sweep examined every host (``domain_collection.hosts``) and, for
     # the instrumented families, read the source on each of them.
+    # ``smb_relay_targets`` is the list of hosts the sweep's SMB negotiate saw
+    # without signing (``cli/smb.run_smb_relay_targets`` reads it from the
+    # collected host nodes), the same per-host read as ``smb_signing_disabled``.
     put(
-        "smb_signing_disabled smbv1_enabled smb_v1_enabled "
+        "smb_signing_disabled smb_relay_targets smbv1_enabled smb_v1_enabled "
         "ntlm_min_session_security_weak weak_lm_compatibility_level "
         "lm_hash_storage_enabled wdigest_enabled lsa_protection_disabled "
         "lsass_custom_ssp_allowed",
@@ -210,9 +216,15 @@ def _build_finding_specs() -> dict[str, ObservationSpec]:
     # Host-level exposure verified by the every-host CVE / coercion pass.
     put(
         "ms17-010 mseven printnightmare petitpotam dfscoerce "
-        "printerbug certighost webdav raise_child_forest_root",
+        "printerbug certighost webdav",
         _auto(_HOST_CVE, Vantage.AUTH, "host"),
     )
+    # Derived from a trust between two domains: the item exists only while the
+    # run reads BOTH sides, so its absence after a run that left the other
+    # domain out of scope (or could not read it) says nothing. Child-to-forest-
+    # root escalation is also inherent to a forest (``remediability``): no
+    # configuration change removes it, so absence is never a fix.
+    put("raise_child_forest_root", _never("domain"))
     # Credential-harvest findings observed by their own hunting phase.
     put("gpp_autologin gpp_passwords", _auto((C_QUICK_WINS,), Vantage.AUTH, "object"))
     put("smb_guest_shares smb_share_secrets", _auto((C_SHARES,), Vantage.AUTH, "host"))
@@ -222,6 +234,9 @@ def _build_finding_specs() -> dict[str, ObservationSpec]:
         "da_sessions ntlmv1_relay_rbcd ntlmv1_relay_shadowcreds",
         _never("object"),
     )
+    # Proven by a capture on the network segment: a run that captured nothing
+    # (poisoning off, nobody broadcast) says nothing about whether it is fixed.
+    put("llmnr_nbtns_poisoning", _never("domain"))
     return specs
 
 
@@ -239,13 +254,21 @@ def _build_step_specs() -> dict[str, ObservationSpec]:
         "addkeycredentiallink writeaccountrestrictions writespn "
         "writelogonscript privilegedgroupcontrol backupoperatorescalation "
         "printoperatorabuse dnsadminabuse allowedtodelegate allowedtoact "
-        "unconstraineddelegation crossorgtgtdelegation readgmsapassword "
+        "unconstraineddelegation readgmsapassword "
         "readlapspassword synclapspassword hasshadowcredentials "
-        "computerpre2k kerberoasting asreproasting timeroasting dcsync getchanges "
-        "getchangesall getchangesinfilteredset raisechild spnjack "
-        "managerodcprp preparerodccredentialcaching",
+        "computerpre2k kerberoasting asreproasting dcsync getchanges "
+        "getchangesall getchangesinfilteredset spnjack "
+        "managerodcprp preparerodccredentialcaching gplink gpoimmediatetask",
         _auto(_DIR, Vantage.AUTH, "object"),
     )
+    # Cross-domain escalation edges are coupled at read time from BOTH domains
+    # (``attack_graph_core.couple_raise_child_edges`` /
+    # ``couple_cross_org_tgt_delegation_edges``): a run that kept the other
+    # domain out of scope drops the edge without anything having changed, so
+    # absence never closes them. The trust setting behind the cross-forest one
+    # is its own finding (``trust_tgt_delegation_enabled``), read from this
+    # domain's trust object, and closes normally.
+    put("raisechild crossorgtgtdelegation", _never("object"))
     # Certificate-services edges: also need a conclusive CA detection.
     put(
         "adcsesc1 adcsesc2 adcsesc3 adcsesc4 adcsesc5 adcsesc6 adcsesc7 adcsesc8 "
@@ -282,7 +305,7 @@ def _build_step_specs() -> dict[str, ObservationSpec]:
         "domainpassreusesource localadminpassreuse localcredreusesource "
         "localcredtodomainreuse dumpdpapi dumplsa dumplsass dumpsam "
         "extractrodckrbtgtsecret forgerodcgoldenticket kerberoskeylist "
-        "crackntlmv1 poisoncapturentlmv2crack ntlmv1relayrbcd "
+        "crackntlmv1 poisoncapturentlmv2crack timeroasting ntlmv1relayrbcd "
         "ntlmv1relayshadowcreds mssql_ntlmv2_theft mssql_openrowset_bulk_read "
         "mssql_seimpersonate_escalation mssql_token_theft_escalation "
         "mssql_trustworthy_db_escalation xp_cmdshell",

@@ -1675,6 +1675,23 @@ async def request_certificate_native(
             return CertRequestResult(
                 success=False, error=scope_refusal, not_executed_reason=scope_refusal
             )
+        # A certificate naming the client's cleanup account (as the enroller, the
+        # SAN UPN or the on-behalf-of target) is acting as it: refused before the
+        # CA is contacted.
+        from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+            acting_identity_refusal,
+        )
+
+        identity_refusal = acting_identity_refusal(
+            config.target_domain or config.domain,
+            config.username,
+            config.upn,
+            config.on_behalf_of,
+        )
+        if identity_refusal is not None:
+            return CertRequestResult(
+                success=False, error=identity_refusal, not_executed_reason=identity_refusal
+            )
         config = await _resolve_impersonation_sid(config)
         # Reversible by construction (§ 5.1): the right to REVOKE this certificate
         # on this CA is established BEFORE it is requested, never discovered after.

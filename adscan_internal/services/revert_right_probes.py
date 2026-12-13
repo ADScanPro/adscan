@@ -409,7 +409,6 @@ def ca_facts(shell: Any, target: ProbeTarget, account: ProbeAccount) -> dict[str
     if candidate is None:
         facts["errors"]["account"] = "no usable credential for the account"
         return facts
-    from adscan_internal.models.domain import resolve_dc_ip  # noqa: PLC0415
     from adscan_internal.services.adcs.certificate_revocation import (  # noqa: PLC0415
         smb_config_for_candidate,
     )
@@ -417,16 +416,18 @@ def ca_facts(shell: Any, target: ProbeTarget, account: ProbeAccount) -> dict[str
     from adscan_internal.services.domain_posture import get_posture  # noqa: PLC0415
 
     domains_data = getattr(shell, "domains_data", {}) or {}
-    domain_data = domains_data.get(target.domain) or {}
     try:
         posture = get_posture(domains_data, domain=target.domain)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         posture = None
+    # The account signs in at its own domain's KDC and follows the referral to
+    # the CA host's domain (``target.domain``), never one realm for both.
     smb_config = smb_config_for_candidate(
         candidate,
         ca_host=target.ca_host,
-        dc_ip=resolve_dc_ip(domain_data) if domain_data else None,
+        ca_domain=target.domain,
+        domains_data=domains_data,
         posture=posture,
     )
     if smb_config is None:

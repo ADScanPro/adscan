@@ -1,0 +1,133 @@
+"""Italian. Data only.
+
+Labels: parola d'ordine and parola d'accesso (Wiktionary 'password'), with
+either apostrophe; nome utente (Wiktionary 'username'). Italian administrators
+mostly write the English "password", which the English vocabulary covers.
+Deliberately absent: parola chiave, which is also "keyword" (the content
+scanner rule still reads it in files, where it sits next to a value).
+"""
+
+from __future__ import annotations
+
+from adscan_core.directory_locale.locales import _sources
+from adscan_core.directory_locale.model import (
+    DirectoryLocale,
+    LanguageEvidence,
+    account,
+    password,
+)
+from adscan_core.directory_locale.scripts import LATIN
+from adscan_core.password_locales.data.it import PACK
+
+LOCALE = DirectoryLocale(
+    code="it",
+    english_name="Italian",
+    scripts=(LATIN,),
+    labels=(
+        password("parola d'ordine"),
+        password("parola d’ordine"),
+        password("parola d'accesso"),
+        password("parola d’accesso"),
+        account("nome utente"),
+    ),
+    legacy_encodings=("cp1252", "latin_1"),
+    scanner_rule="IT Parola Chiave Inline",
+    password_pack=PACK,
+    evidence=LanguageEvidence(
+        function_words=(
+            "della",
+            "delle",
+            "degli",
+            "dei",
+            "il",
+            "per",
+            "utente",
+            "utenti",
+            "gruppo",
+            "gruppi",
+            "risorse",
+            "umane",
+            "vendite",
+            "contabilita",
+            "amministrazione",
+            "direzione",
+            "ufficio",
+            "responsabile",
+            "acquisti",
+            "magazzino",
+            "qualita",
+            "produzione",
+            "manutenzione",
+            "stagista",
+            "esterno",
+            "disabilitato",
+            "stampante",
+            "condivisa",
+            "sicurezza",
+            "servizio",
+            "servizi",
+        ),
+        given_names=(
+            "giuseppe",
+            "giovanni",
+            "antonio",
+            "mario",
+            "luigi",
+            "francesco",
+            "angelo",
+            "vincenzo",
+            "pietro",
+            "salvatore",
+            "alessandro",
+            "lorenzo",
+            "matteo",
+            "giulia",
+            "francesca",
+            "chiara",
+            "federica",
+            "valentina",
+            "alessandra",
+            "elena",
+            "paola",
+            "silvia",
+            "simona",
+            "roberta",
+        ),
+        surnames=(
+            "rossi",
+            "russo",
+            "ferrari",
+            "esposito",
+            "bianchi",
+            "romano",
+            "colombo",
+            "ricci",
+            "marino",
+            "greco",
+            "gallo",
+            "conti",
+            "mancini",
+            "costa",
+            "giordano",
+            "rizzo",
+            "lombardi",
+            "moretti",
+            "barbieri",
+            "fontana",
+            "santoro",
+            "mariani",
+            "rinaldi",
+            "caruso",
+            "ferrara",
+            "galli",
+            "leone",
+            "longo",
+            "gentile",
+        ),
+    ),
+    sources=(
+        _sources.WIKTIONARY_PASSWORD,
+        _sources.WIKTIONARY_USERNAME,
+        _sources.SCANNER_RULES,
+    ),
+)

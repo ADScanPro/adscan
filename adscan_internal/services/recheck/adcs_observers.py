@@ -32,6 +32,17 @@ reads those resources again and decides each recorded edge:
   not returned, the CA security descriptor or registry needs rights this
   account lacks, the web endpoint timed out). That is never "fixed".
 
+**A CA's reach is read the way the scan reads it.** The scan decides, per CA,
+whether it is decommissioned (host name does not resolve AND no computer object
+owns it), answering or silent, and grades from that: a decommissioned CA
+publishes nothing, and a template none of its live CAs answered for is a data
+gap, neither confirmed nor cleared. The re-check reads the same two things (the
+web and enrollment-port probe of each CA this domain owns, and the computer
+object of a silent host) and asks the same functions (``ca_reach_by_id``,
+``adcs_ca_orphan.ca_host_is_orphaned``). So a template only a decommissioned CA
+published is fixed (the operator is told), while a vulnerable template whose CAs
+did not answer is "not re-checked", never still present and never fixed.
+
 **A family is decided only when everything it is graded from was read.** The
 detectors emit nothing for a value they were not given, so "the detector found
 nothing" proves absence only when the read behind it happened. Whether the scan
@@ -47,8 +58,8 @@ group), so a present step is reported by its ledger item id, not its object:
 one group losing enroll closes its own step while another group's stays open.
 An object is examined only when every recorded step on it was decided.
 
-Families with no observer: ESC10 (the domain-controller certificate binding
-read is not wired in the scan either, so the scan never raises it), ESC12 (a
+Families with no observer: ESC10 (decided from a registry read on every
+domain controller, which the read-only recheck does not repeat), ESC12 (a
 CA-host secret read that needs a proven CA-host administrator, recorded by its
 own instrumented check), ESC14 (a write right on a user object, not a template
 or CA setting) and ESC16/ESC17 (no detector).
@@ -185,6 +196,18 @@ class PkiState:
     oid_links_resolved: bool
     published_labels: set[str]
     edges: list[Any]
+    #: Every template name any CA lists, decommissioned or not (for the operator line).
+    listed_labels: set[str] = field(default_factory=set)
+    #: Per-CA reach by upper-cased object id (the scan's ``ca_reach_by_id``); empty until read.
+    reach: dict[str, str] = field(default_factory=dict)
+    #: CAs whose decommissioned-or-not decision could not be made from what was read.
+    reach_undecided: frozenset[str] = frozenset()
+    #: Upper-cased ids of published templates whose live CAs did not all answer.
+    gap_templates: frozenset[str] = frozenset()
+    oid_links: Any = None
+    domain: str = ""
+    #: Whether the CAs' reach was read (the web and enrollment-port probes ran).
+    reach_read: bool = False
 
 
 @dataclass
@@ -253,7 +276,105 @@ def build_pki_state(result: Any, *, oid_links: Any, unread_acl: Iterable[str], d
         oid_links_resolved=bool(getattr(oid_links, "resolved", False)),
         published_labels=published_template_labels(cas),
         edges=detected.all_edges(),
+        listed_labels=published_template_labels(cas),
+        oid_links=oid_links,
+        domain=domain,
     )
+
+
+def derive_ca_reach(
+    pki: PkiState,
+    probes: Mapping[str, Any],
+    owners_of: Callable[[str], Optional[set[str]]],
+) -> tuple[dict[str, str], frozenset[str]]:
+    """Each CA's reach by the scan's own rule, and the CAs it could not decide.
+
+    ``probes`` are the web and enrollment-port reads (``ADCSCollector.read_ca_reach``).
+    ``owners_of(host)`` returns the computer names that own a silent CA host, or
+    ``None`` when the directory could not be read. The decision is the scan's
+    (:func:`adcs_collector.ca_reach_by_id`); a CA whose probe never ran, or whose
+    silent host could not be checked against the computer objects, is UNDECIDED:
+    it is never called decommissioned and never counted as read.
+    """
+    from adscan_internal.services.collector.adcs_collector import (  # noqa: PLC0415
+        ca_reach_by_id,
+    )
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_NOT_CONTACTED,
+        CA_REACH_ORPHANED,
+    )
+
+    cas = [n for n in pki.nodes.values() if n.kind == "EnterpriseCA"]
+    by_id = {str(k).upper(): v for k, v in probes.items()}
+    owners: set[str] = set()
+    undecided: set[str] = set()
+    for ca in cas:
+        oid = str(ca.object_id).upper()
+        probe = by_id.get(oid)
+        web = getattr(probe, "web", None)
+        if probe is None or getattr(probe, "enrollment_reach", "") == CA_REACH_NOT_CONTACTED:
+            if probe is None:
+                undecided.add(oid)
+            continue  # not this domain's CA: its own domain decides it
+        if web is None:
+            undecided.add(oid)
+        elif web.could_not_verify:
+            found = owners_of(str(ca.properties.get("dns_hostname") or ""))
+            if found is None:
+                undecided.add(oid)
+            else:
+                owners |= found
+    reach = ca_reach_by_id(
+        pki.result, cas, {ca.object_id: by_id[str(ca.object_id).upper()] for ca in cas if str(ca.object_id).upper() in by_id},
+        extra_computer_hostnames=owners,
+    )
+    for ca in cas:
+        if str(ca.object_id).upper() in undecided and reach.get(ca.object_id) == CA_REACH_ORPHANED:
+            reach.pop(ca.object_id)
+    return {str(k).upper(): v for k, v in reach.items()}, frozenset(undecided)
+
+
+def apply_ca_reach(pki: PkiState, reach: Mapping[str, str], undecided: Iterable[str] = ()) -> PkiState:
+    """Re-grade the directory with the CAs' reach, as the scan does (a decommissioned CA publishes nothing).
+
+    Updates ``pki`` in place and returns it: its published templates, its
+    detections and the templates left without an answering CA.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        STATE_DATA_GAP,
+        template_publication_state,
+    )
+    from adscan_internal.services.collector.adcs_collector import (  # noqa: PLC0415
+        detect_collected_escalations,
+        publishing_cas_for_template,
+        published_template_labels,
+        template_is_published,
+    )
+
+    by_collector_id = {str(n.object_id).upper(): n.object_id for n in pki.nodes.values() if n.kind == "EnterpriseCA"}
+    collector_reach = {by_collector_id[k]: v for k, v in reach.items() if k in by_collector_id}
+    cas = [n for n in pki.nodes.values() if n.kind == "EnterpriseCA"]
+    pki.reach = {str(k).upper(): v for k, v in reach.items()}
+    pki.reach_read = True
+    pki.reach_undecided = frozenset(str(u).upper() for u in undecided)
+    pki.published_labels = published_template_labels(cas, reach=collector_reach)
+    pki.edges = detect_collected_escalations(
+        pki.result,
+        domain=pki.domain,
+        oid_links=pki.oid_links,
+        ca_probes={},
+        domain_binding=None,
+        reach_by_ca=collector_reach,
+    ).all_edges()
+    gap: set[str] = set()
+    for template in (n for n in pki.nodes.values() if n.kind == "CertTemplate"):
+        if not template_is_published(template, pki.published_labels):
+            continue
+        entries = publishing_cas_for_template(template, cas, collector_reach)
+        if entries is not None and template_publication_state(entries) == STATE_DATA_GAP:
+            gap.add(str(template.object_id).upper())
+    pki.gap_templates = frozenset(gap)
+    return pki
 
 
 def build_ca_host_state(pki: PkiState, probes: Mapping[str, Any], *, domain: str, oid_links: Any) -> CaHostState:
@@ -262,8 +383,18 @@ def build_ca_host_state(pki: PkiState, probes: Mapping[str, Any], *, domain: str
         detect_collected_escalations,
     )
 
+    # The re-check collects no Computer objects, so the scan's own reach rule is fed
+    # the reach it derived from the directory (``apply_ca_reach``), not recomputed
+    # from a result that cannot show who owns a silent CA host.
+    by_id = {str(n.object_id).upper(): n.object_id for n in pki.nodes.values() if n.kind == "EnterpriseCA"}
+    reach = {by_id[k]: v for k, v in pki.reach.items() if k in by_id} if pki.reach_read else None
     detected = detect_collected_escalations(
-        pki.result, domain=domain, oid_links=oid_links, ca_probes=probes, domain_binding=None
+        pki.result,
+        domain=domain,
+        oid_links=oid_links,
+        ca_probes=probes,
+        domain_binding=None,
+        reach_by_ca=reach,
     )
     return CaHostState(probes=dict(probes), edges=detected.all_edges())
 
@@ -326,8 +457,19 @@ def resource_disposition(check: AdcsCheck, pki: PkiState, resource_oid: str) -> 
         and check.relation != "ADCSESC4"
         and not template_is_published(node, pki.published_labels)
     ):
+        if template_is_published(node, pki.listed_labels):
+            return "ca_decommissioned"
         return "unpublished"
     return "reconfigured"
+
+
+def _template_has_no_answering_ca(check: AdcsCheck, pki: PkiState, resource_oid: str) -> bool:
+    """Whether a published template's live CAs all failed to answer (the scan's data gap)."""
+    return (
+        check.basis in {BASIS_TEMPLATE, BASIS_TEMPLATE_WRITER}
+        and check.relation != "ADCSESC4"
+        and resource_oid in pki.gap_templates
+    )
 
 
 def _resource_unknown(
@@ -504,6 +646,9 @@ def decide_recorded_edge(
     for oid in resources:
         holders = fresh.get(oid, set())
         if holders and (writer or recorded.source_sid in holders):
+            if _template_has_no_answering_ca(check, pki, oid):
+                unknown = True  # the scan calls this a data gap: neither present nor fixed
+                continue
             return STATE_PRESENT, []
         if _resource_unknown(check, pki, ca_hosts, oid, recorded.source_sid):
             unknown = True
@@ -561,7 +706,9 @@ def grade_adcs_check(
                 if (target, source) in known:
                     continue
                 status = principal_status(source)
-                if status == "qualifying":
+                if status == "qualifying" and _template_has_no_answering_ca(check, pki, target):
+                    finding_unknown = True
+                elif status == "qualifying":
                     finding_present = True
                 elif status == "unknown":
                     finding_unknown = True
@@ -658,11 +805,36 @@ def _ca_host_read(ctx: Any, pki: PkiState) -> Optional[CaHostState]:
     return state
 
 
+def _reach_read(ctx: Any, pki: PkiState) -> None:
+    """Read each owned CA's reach once per domain and re-grade ``pki`` with it."""
+    if ctx.cache.get("adcs_reach_read"):
+        return
+    ctx.cache["adcs_reach_read"] = True
+    from adscan_internal.services.adcs_ca_orphan import owning_computer_hostnames  # noqa: PLC0415
+
+    collector, _oid_links, _domain = ctx.cache.get("adcs_collector", (None, None, ""))
+    cas = [n for n in pki.nodes.values() if n.kind == "EnterpriseCA"]
+    if collector is None or not cas or getattr(ctx, "shell", None) is None:
+        return
+    probes = collector.read_ca_reach(cas)
+    if not probes:
+        return
+    conn = ctx.conn
+    domain_dn = str(getattr(conn, "domain_dn", "") or "")
+
+    def owners_of(host: str) -> Optional[set[str]]:
+        return owning_computer_hostnames(conn, domain_dn, host) if domain_dn else None
+
+    reach, undecided = derive_ca_reach(pki, probes, owners_of)
+    apply_ca_reach(pki, reach, undecided)
+
+
 def observe_adcs_check(check: AdcsCheck, ctx: Any) -> ReadOutcome:
     """Re-read and grade one AD CS family for ``ctx``'s domain (read-only)."""
     pki, reason = _pki_read(ctx)
     if pki is None:
         return ReadOutcome(check.check_id, ctx.domain_id, CheckStatus.FAILED, None, {}, reason)
+    _reach_read(ctx, pki)
     graph = load_recorded_graph(ctx)
     if graph is None:
         return ReadOutcome(
@@ -684,6 +856,7 @@ def observe_adcs_check(check: AdcsCheck, ctx: Any) -> ReadOutcome:
 _DISPOSITION_TEXT = {
     "deleted": "no longer exists in the directory",
     "unpublished": "is no longer published by any certification authority",
+    "ca_decommissioned": "is published only by a decommissioned certification authority, so nobody can request it",
     "reconfigured": "no longer meets the condition",
 }
 
@@ -700,6 +873,44 @@ def _report_resolved(check: AdcsCheck, resolved: Sequence[tuple[str, str]]) -> N
         )
 
 
+CHECK_ORPHANED_CA = "adcs.orphaned_ca"
+FINDING_ORPHANED_CA = "adcs_orphaned_ca"
+REASON_CA_REACH_NOT_READ = "ca_reach_not_read"
+
+
+def grade_orphaned_ca(domain_id: str, pki: PkiState) -> ReadOutcome:
+    """``adcs_orphaned_ca``: a CA object left in the directory whose host is gone.
+
+    Decided by the scan's own rule (name does not resolve AND no computer owns
+    the host). Present while any CA is decommissioned; fixed when none is
+    (its object removed, or its host back); not re-checked while a CA of this
+    domain could not be decided (its probe did not run, or its host could not
+    be checked against the computer objects).
+    """
+    from adscan_core.reporting.adcs_finding_state import CA_REACH_ORPHANED  # noqa: PLC0415
+
+    cas = [n for n in pki.nodes.values() if n.kind == "EnterpriseCA"]
+    if cas and not pki.reach_read:
+        return ReadOutcome(CHECK_ORPHANED_CA, domain_id, CheckStatus.FAILED, None, {}, REASON_CA_REACH_NOT_READ)
+    orphaned = any(pki.reach.get(str(ca.object_id).upper()) == CA_REACH_ORPHANED for ca in cas)
+    present = {FINDING_ORPHANED_CA: frozenset({domain_id})} if orphaned else {}
+    if pki.reach_undecided:
+        decided = frozenset(str(ca.object_id).upper() for ca in cas) - pki.reach_undecided
+        return ReadOutcome(
+            CHECK_ORPHANED_CA, domain_id, CheckStatus.PARTIAL, decided, present, REASON_CA_REACH_NOT_READ
+        )
+    return ReadOutcome(CHECK_ORPHANED_CA, domain_id, CheckStatus.RAN, None, present)
+
+
+def observe_orphaned_ca(ctx: Any, _objects: Optional[frozenset[str]]) -> ReadOutcome:
+    """Re-read each CA's reach and grade ``adcs_orphaned_ca`` (read-only)."""
+    pki, reason = _pki_read(ctx)
+    if pki is None:
+        return ReadOutcome(CHECK_ORPHANED_CA, ctx.domain_id, CheckStatus.FAILED, None, {}, reason)
+    _reach_read(ctx, pki)
+    return grade_orphaned_ca(ctx.domain_id, pki)
+
+
 def _observer_for(check: AdcsCheck) -> Callable[[Any, Optional[frozenset[str]]], ReadOutcome]:
     def observe(ctx: Any, _objects: Optional[frozenset[str]]) -> ReadOutcome:
         return observe_adcs_check(check, ctx)
@@ -710,7 +921,8 @@ def _observer_for(check: AdcsCheck) -> Callable[[Any, Optional[frozenset[str]]],
 
 
 ADCS_OBSERVERS: Mapping[str, Callable[[Any, Optional[frozenset[str]]], ReadOutcome]] = {
-    check_id: _observer_for(check) for check_id, check in ADCS_CHECKS.items()
+    **{check_id: _observer_for(check) for check_id, check in ADCS_CHECKS.items()},
+    CHECK_ORPHANED_CA: observe_orphaned_ca,
 }
 
 #: The scan's own read and grading seam each AD CS observer reuses
@@ -726,6 +938,11 @@ ADCS_SCAN_GRADERS: Mapping[str, tuple[str, ...]] = {
         ),
     )
     for check_id, check in ADCS_CHECKS.items()
+} | {
+    CHECK_ORPHANED_CA: (
+        "adscan_internal.services.collector.adcs_collector:ADCSCollector",
+        "adscan_internal.services.collector.adcs_collector:ca_reach_by_id",
+    ),
 }
 
 
@@ -739,7 +956,10 @@ __all__ = (
     "PkiState",
     "RecordedEscEdge",
     "build_ca_host_state",
+    "apply_ca_reach",
     "build_pki_state",
+    "derive_ca_reach",
+    "grade_orphaned_ca",
     "decide_recorded_edge",
     "family_basis_unread",
     "grade_adcs_check",

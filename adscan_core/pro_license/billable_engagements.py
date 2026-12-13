@@ -19,6 +19,17 @@ rule that turns records into engagements is the one agreed with partners:
    :func:`resolve_retest_window_days`. Each opening scan records the window in
    force when it ran, and that window governs its engagement: a licence renewed
    with a different window does not change an engagement already sold.
+4. WHEN a full scan counts is its COUNT POINT (founder decision 2026-11-23).
+   ``admission`` (a trial, an offline engagement licence, and every line written
+   before the field existed): the scan counts from the moment assessment of the
+   domain began (``assessed_at``). ``collection`` (paid PRO and partner/OEM,
+   :data:`adscan_core.pro_license.model.COLLECTION_COUNT_EDITIONS`): the scan
+   counts only once the run completed the directory collection of the domain
+   (``collected_at``). A scan that failed or was interrupted before that counts
+   for nothing: it neither opens an engagement nor is a retest of one, and the
+   window of the engagement it would have opened starts at the first scan that
+   did collect. A run killed AFTER its collection still counts: the collection
+   instant is recorded (and reported) the moment it happens, not at scan end.
 
 Pure: no I/O and no clock. The engine (local register) and the licence server
 (reconciliation) both count through :func:`count_engagements`, so the two can
@@ -38,9 +49,42 @@ RUN_KIND_FULL_SCAN = "full_scan"
 RUN_KIND_RECHECK = "recheck"
 RUN_KINDS = frozenset({RUN_KIND_FULL_SCAN, RUN_KIND_RECHECK})
 
+#: When a full scan counts (rule 4). Absent on a stored line or a server event
+#: means :data:`COUNT_AT_ADMISSION`, the rule every engine before this change followed.
+COUNT_AT_ADMISSION = "admission"
+COUNT_AT_COLLECTION = "collection"
+COUNT_POINTS = frozenset({COUNT_AT_ADMISSION, COUNT_AT_COLLECTION})
+#: The request and line field that carries it.
+COUNT_POINT_KEY = "count_point"
+
 #: Retest window when the licence does not set one. A contractual default, not
-#: a guess: the licence (and the licence server's grant) overrides it.
+#: a guess: the licence (and the licence server's grant) overrides it. This is
+#: the fallback for partner/OEM and every edition without its own default below.
 DEFAULT_RETEST_WINDOW_DAYS = 90
+#: The paid PRO assessment window (founder decision 2026-11-23): a paid PRO
+#: licence that sets no explicit window gets 14 days, not the 90-day partner/OEM
+#: fallback. A grant's own ``retest_window_days`` still overrides it, and an
+#: engagement already opened keeps the window it stamped (rule 3), so this is
+#: never retroactive.
+PAID_PRO_RETEST_WINDOW_DAYS = 14
+#: Edition -> default retest window when the licence sets none. Keyed by the
+#: edition STRING to avoid importing the model (which imports this module); the
+#: string must match :data:`adscan_core.pro_license.model.EDITION_PAID`.
+_RETEST_WINDOW_DEFAULT_BY_EDITION = {"pro": PAID_PRO_RETEST_WINDOW_DAYS}
+
+
+def default_retest_window_days(edition: Any) -> int:
+    """The default retest window for ``edition`` when the licence sets none.
+
+    Paid PRO (``"pro"``) defaults to :data:`PAID_PRO_RETEST_WINDOW_DAYS` (14);
+    every other edition, and an unknown or absent edition, falls back to
+    :data:`DEFAULT_RETEST_WINDOW_DAYS` (90, partner/OEM).
+    """
+    if isinstance(edition, str):
+        return _RETEST_WINDOW_DEFAULT_BY_EDITION.get(edition, DEFAULT_RETEST_WINDOW_DAYS)
+    return DEFAULT_RETEST_WINDOW_DAYS
+
+
 #: Upper bound on a licence's window, so a malformed value cannot make every
 #: later scan of a domain free.
 MAX_RETEST_WINDOW_DAYS = 730
@@ -79,10 +123,12 @@ def resolve_retest_window_days(source: Any) -> int:
         return DEFAULT_RETEST_WINDOW_DAYS
     if isinstance(source, Mapping):
         value = source.get(RETEST_WINDOW_KEY)
+        edition = source.get("edition")
     else:
         value = getattr(source, RETEST_WINDOW_KEY, None)
+        edition = getattr(source, "edition", None)
     if value is None:
-        return DEFAULT_RETEST_WINDOW_DAYS
+        return default_retest_window_days(edition)
     return validate_retest_window_days(value)
 
 
@@ -124,6 +170,10 @@ class AssessmentRecord:
         domain_sizes: The counts of each domain of this code the run assessed
             (:func:`adscan_core.pro_license.run_size.normalize_domain_sizes`),
             or ``None`` when the run recorded none.
+        count_point: :data:`COUNT_AT_ADMISSION` or :data:`COUNT_AT_COLLECTION` (rule 4).
+        collected_at: When the run completed the directory collection of the
+            domain (UTC); ``None`` until it does. Read only under
+            :data:`COUNT_AT_COLLECTION`.
     """
 
     domain_code: str
@@ -135,10 +185,16 @@ class AssessmentRecord:
     window_days: int | None = None
     run_status: str = ""
     domain_sizes: tuple[Mapping[str, int | None], ...] | None = None
+    count_point: str = COUNT_AT_ADMISSION
+    collected_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.run_kind not in RUN_KINDS:
             raise ValueError(f"'{self.run_kind}' is not a run kind ({', '.join(sorted(RUN_KINDS))}).")
+        if self.count_point not in COUNT_POINTS:
+            raise ValueError(f"'{self.count_point}' is not a count point ({', '.join(sorted(COUNT_POINTS))}).")
+        if self.collected_at is not None:
+            object.__setattr__(self, "collected_at", _utc(self.collected_at))
         if not self.domain_code:
             raise ValueError("An assessment record needs a domain code.")
         object.__setattr__(self, "assessed_at", _utc(self.assessed_at))
@@ -152,6 +208,18 @@ class AssessmentRecord:
     def is_recheck(self) -> bool:
         return self.run_kind == RUN_KIND_RECHECK
 
+    @property
+    def counted_at(self) -> datetime | None:
+        """The instant this line counts from (rule 4); ``None`` when it does not count.
+
+        A full scan under :data:`COUNT_AT_COLLECTION` that never completed its
+        collection does not count at all. A recheck keeps its own date (it is
+        attached to an engagement, never counted as one).
+        """
+        if self.is_recheck or self.count_point == COUNT_AT_ADMISSION:
+            return self.assessed_at
+        return self.collected_at
+
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
             "domain_code": self.domain_code,
@@ -162,6 +230,8 @@ class AssessmentRecord:
             "band": self.band or None,
             "run_status": self.run_status or None,
             "domain_sizes": [dict(size) for size in self.domain_sizes] if self.domain_sizes is not None else None,
+            COUNT_POINT_KEY: self.count_point,
+            "collected_at": format_instant(self.collected_at) if self.collected_at is not None else None,
         }
         if self.window_days is not None:
             data["retest_window_days"] = self.window_days
@@ -193,6 +263,8 @@ class AssessmentRecord:
                 window_days=window if window is not None else None,
                 run_status=str(data.get("run_status") or ""),
                 domain_sizes=normalize_domain_sizes(data.get("domain_sizes")),
+                count_point=str(data.get(COUNT_POINT_KEY) or COUNT_AT_ADMISSION),
+                collected_at=_parse_instant(data.get("collected_at")),
             )
         except ValueError:
             return None
@@ -232,13 +304,13 @@ class BillableEngagement:
 
 
 def _sort_key(record: AssessmentRecord) -> tuple[datetime, str]:
-    return record.assessed_at, record.run_id
+    return record.counted_at or record.assessed_at, record.run_id
 
 
 def count_engagements(
     records: Iterable[AssessmentRecord], *, default_window_days: int = DEFAULT_RETEST_WINDOW_DAYS
 ) -> list[BillableEngagement]:
-    """Group assessment records into billable engagements (rules 1-3).
+    """Group assessment records into billable engagements (rules 1-4).
 
     Args:
         records: Every known record, any order, any codes.
@@ -248,7 +320,9 @@ def count_engagements(
         Engagements ordered by opening time, then code.
     """
     validate_retest_window_days(default_window_days)
-    ordered = sorted(records, key=_sort_key)
+    # Rule 4: a full scan that never reached its count point is not part of any
+    # engagement (neither an opening scan nor a retest).
+    ordered = sorted((r for r in records if r.counted_at is not None), key=_sort_key)
     opened: dict[str, list[dict[str, Any]]] = {}
     by_run: dict[tuple[str, str], dict[str, Any]] = {}
     for record in ordered:
@@ -256,13 +330,14 @@ def count_engagements(
             continue
         chain = opened.setdefault(record.domain_code, [])
         current = chain[-1] if chain else None
-        if current is not None and current["engagement"].covers(record.assessed_at):
+        counted_at = record.counted_at or record.assessed_at
+        if current is not None and current["engagement"].covers(counted_at):
             current["retests"].append(record.run_id)
         else:
             window = record.window_days if record.window_days is not None else default_window_days
             current = {
                 "engagement": BillableEngagement(
-                    record.domain_code, record.assessed_at, record.run_id, window, band=record.band
+                    record.domain_code, counted_at, record.run_id, window, band=record.band
                 ),
                 "retests": [],
                 "rechecks": [],
@@ -310,16 +385,18 @@ def opens_new_engagement(
 ) -> bool:
     """Does ``record`` open a new billable engagement, given the ``prior`` records?
 
-    A recheck never does. A full scan does unless an engagement of its code,
-    opened by an EARLIER prior record, still covers its date. ``window_days``
+    A recheck never does, nor a full scan that has not reached its count point
+    (rule 4). A full scan does unless an engagement of its code, opened by an
+    EARLIER prior record, still covers its count instant. ``window_days``
     is the window this record would open with (the licence in force); the
     windows of earlier engagements are the ones their opening scans recorded.
     """
-    if record.is_recheck:
+    counted_at = record.counted_at
+    if record.is_recheck or counted_at is None:
         return False
     earlier = [p for p in prior if p.domain_code == record.domain_code and _sort_key(p) < _sort_key(record)]
     engagements = count_engagements(earlier, default_window_days=window_days)
-    return not any(e.covers(record.assessed_at) for e in engagements)
+    return not any(e.covers(counted_at) for e in engagements)
 
 
 def engagement_summary(
@@ -338,7 +415,13 @@ def engagement_summary(
 __all__ = [
     "AssessmentRecord",
     "BillableEngagement",
+    "COUNT_AT_ADMISSION",
+    "COUNT_AT_COLLECTION",
+    "COUNT_POINTS",
+    "COUNT_POINT_KEY",
     "DEFAULT_RETEST_WINDOW_DAYS",
+    "PAID_PRO_RETEST_WINDOW_DAYS",
+    "default_retest_window_days",
     "MAX_RETEST_WINDOW_DAYS",
     "RETEST_WINDOW_KEY",
     "RUN_KINDS",

@@ -1,0 +1,5266 @@
+{
+ "schema": "adscan.territory_snapshot/1",
+ "generated": "2026-11-18",
+ "sources": [
+  {
+   "name": "Unicode CLDR supplementalData.xml (territoryInfo, codeMappings)",
+   "version": "release-47",
+   "url": "https://raw.githubusercontent.com/unicode-org/cldr/release-47/common/supplemental/supplementalData.xml",
+   "license": "Unicode License v3 (https://www.unicode.org/license.txt)"
+  },
+  {
+   "name": "Unicode CLDR telephoneCodeData.xml",
+   "version": "release-32",
+   "url": "https://raw.githubusercontent.com/unicode-org/cldr/release-32/common/supplemental/telephoneCodeData.xml",
+   "license": "Unicode License v3 (https://www.unicode.org/license.txt)"
+  },
+  {
+   "name": "Unicode CLDR postalCodeData.xml",
+   "version": "release-27",
+   "url": "https://raw.githubusercontent.com/unicode-org/cldr/release-27/common/supplemental/postalCodeData.xml",
+   "license": "Unicode License v3 (https://www.unicode.org/license.txt)"
+  },
+  {
+   "name": "IANA time zone database (zone1970.tab, zone.tab, iso3166.tab)",
+   "version": "build host /usr/share/zoneinfo",
+   "url": "https://www.iana.org/time-zones",
+   "license": "Public domain"
+  }
+ ],
+ "working_language_statuses": [
+  "de_facto_official",
+  "official",
+  "official_regional"
+ ],
+ "territories": {
+  "AD": {
+   "name": "Andorra",
+   "languages": [
+    [
+     "ca",
+     51.0
+    ]
+   ],
+   "numeric": 20,
+   "calling_codes": [
+    "376"
+   ],
+   "postal_regex": "AD\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AE": {
+   "name": "United Arab Emirates",
+   "languages": [
+    [
+     "ar",
+     78.0
+    ]
+   ],
+   "numeric": 784,
+   "calling_codes": [
+    "971"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AF": {
+   "name": "Afghanistan",
+   "languages": [
+    [
+     "fa",
+     50.0
+    ],
+    [
+     "ps",
+     43.0
+    ],
+    [
+     "uz_Arab",
+     4.7
+    ],
+    [
+     "tk",
+     1.7
+    ]
+   ],
+   "numeric": 4,
+   "calling_codes": [
+    "93"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AG": {
+   "name": "Antigua & Barbuda",
+   "languages": [
+    [
+     "en",
+     86.0
+    ]
+   ],
+   "numeric": 28,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "AI": {
+   "name": "Anguilla",
+   "languages": [
+    [
+     "en",
+     95.0
+    ]
+   ],
+   "numeric": 660,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "AL": {
+   "name": "Albania",
+   "languages": [
+    [
+     "sq",
+     100.0
+    ]
+   ],
+   "numeric": 8,
+   "calling_codes": [
+    "355"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AM": {
+   "name": "Armenia",
+   "languages": [
+    [
+     "hy",
+     98.0
+    ]
+   ],
+   "numeric": 51,
+   "calling_codes": [
+    "374"
+   ],
+   "postal_regex": "(37)?\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AO": {
+   "name": "Angola",
+   "languages": [
+    [
+     "pt",
+     67.0
+    ]
+   ],
+   "numeric": 24,
+   "calling_codes": [
+    "244"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "AQ": {
+   "name": "Antarctica",
+   "languages": [],
+   "numeric": 10,
+   "calling_codes": [
+    "672"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "AR": {
+   "name": "Argentina",
+   "languages": [
+    [
+     "es",
+     100.0
+    ]
+   ],
+   "numeric": 32,
+   "calling_codes": [
+    "54"
+   ],
+   "postal_regex": "([A-HJ-NP-Z])?\\d{4}([A-Z]{3})?",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "AS": {
+   "name": "Samoa (American)",
+   "languages": [
+    [
+     "sm",
+     99.0
+    ],
+    [
+     "en",
+     97.0
+    ]
+   ],
+   "numeric": 16,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "96799",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "AT": {
+   "name": "Austria",
+   "languages": [
+    [
+     "de",
+     97.0
+    ],
+    [
+     "hr",
+     1.2
+    ],
+    [
+     "sl",
+     0.37
+    ],
+    [
+     "hu",
+     0.26
+    ]
+   ],
+   "numeric": 40,
+   "calling_codes": [
+    "43"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AU": {
+   "name": "Australia",
+   "languages": [
+    [
+     "en",
+     96.0
+    ]
+   ],
+   "numeric": 36,
+   "calling_codes": [
+    "61"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "AW": {
+   "name": "Aruba",
+   "languages": [
+    [
+     "nl",
+     97.0
+    ],
+    [
+     "pap",
+     61.0
+    ]
+   ],
+   "numeric": 533,
+   "calling_codes": [
+    "297"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "AX": {
+   "name": "Åland Islands",
+   "languages": [
+    [
+     "sv",
+     99.0
+    ]
+   ],
+   "numeric": 248,
+   "calling_codes": [
+    "358"
+   ],
+   "postal_regex": "22\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "AZ": {
+   "name": "Azerbaijan",
+   "languages": [
+    [
+     "az",
+     89.0
+    ],
+    [
+     "az_Cyrl",
+     9.9
+    ]
+   ],
+   "numeric": 31,
+   "calling_codes": [
+    "994"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BA": {
+   "name": "Bosnia & Herzegovina",
+   "languages": [
+    [
+     "bs",
+     99.0
+    ],
+    [
+     "bs_Cyrl",
+     99.0
+    ],
+    [
+     "hr",
+     12.0
+    ],
+    [
+     "sr",
+     10.0
+    ],
+    [
+     "sr_Latn",
+     10.0
+    ]
+   ],
+   "numeric": 70,
+   "calling_codes": [
+    "387"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BB": {
+   "name": "Barbados",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 52,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "(BB\\d{5})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BD": {
+   "name": "Bangladesh",
+   "languages": [
+    [
+     "bn",
+     98.0
+    ]
+   ],
+   "numeric": 50,
+   "calling_codes": [
+    "880"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BE": {
+   "name": "Belgium",
+   "languages": [
+    [
+     "nl",
+     55.0
+    ],
+    [
+     "fr",
+     38.0
+    ],
+    [
+     "de",
+     22.0
+    ]
+   ],
+   "numeric": 56,
+   "calling_codes": [
+    "32"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BF": {
+   "name": "Burkina Faso",
+   "languages": [
+    [
+     "fr",
+     25.0
+    ]
+   ],
+   "numeric": 854,
+   "calling_codes": [
+    "226"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BG": {
+   "name": "Bulgaria",
+   "languages": [
+    [
+     "bg",
+     100.0
+    ]
+   ],
+   "numeric": 100,
+   "calling_codes": [
+    "359"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BH": {
+   "name": "Bahrain",
+   "languages": [
+    [
+     "ar",
+     87.0
+    ]
+   ],
+   "numeric": 48,
+   "calling_codes": [
+    "973"
+   ],
+   "postal_regex": "((1[0-2]|[2-9])\\d{2})?",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BI": {
+   "name": "Burundi",
+   "languages": [
+    [
+     "rn",
+     63.0
+    ],
+    [
+     "fr",
+     59.0
+    ],
+    [
+     "en",
+     0.046
+    ]
+   ],
+   "numeric": 108,
+   "calling_codes": [
+    "257"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "BJ": {
+   "name": "Benin",
+   "languages": [
+    [
+     "fr",
+     34.0
+    ]
+   ],
+   "numeric": 204,
+   "calling_codes": [
+    "229"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BL": {
+   "name": "St Barthelemy",
+   "languages": [
+    [
+     "fr",
+     85.0
+    ]
+   ],
+   "numeric": 652,
+   "calling_codes": [
+    "590"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BM": {
+   "name": "Bermuda",
+   "languages": [
+    [
+     "en",
+     92.0
+    ]
+   ],
+   "numeric": 60,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "[A-Z]{2}[ ]?[A-Z0-9]{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BN": {
+   "name": "Brunei",
+   "languages": [
+    [
+     "ms",
+     93.0
+    ],
+    [
+     "ms_Arab",
+     5.0
+    ]
+   ],
+   "numeric": 96,
+   "calling_codes": [
+    "673"
+   ],
+   "postal_regex": "[A-Z]{2}[ ]?\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BO": {
+   "name": "Bolivia",
+   "languages": [
+    [
+     "es",
+     61.0
+    ],
+    [
+     "qu",
+     32.0
+    ],
+    [
+     "ay",
+     20.0
+    ]
+   ],
+   "numeric": 68,
+   "calling_codes": [
+    "591"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "BQ": {
+   "name": "Caribbean NL",
+   "languages": [
+    [
+     "nl",
+     8.0
+    ]
+   ],
+   "numeric": 535,
+   "calling_codes": [
+    "599"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "BR": {
+   "name": "Brazil",
+   "languages": [
+    [
+     "pt",
+     91.0
+    ],
+    [
+     "vec",
+     0.24
+    ]
+   ],
+   "numeric": 76,
+   "calling_codes": [
+    "55"
+   ],
+   "postal_regex": "\\d{5}[\\-]?\\d{3}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "BS": {
+   "name": "Bahamas",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 44,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BT": {
+   "name": "Bhutan",
+   "languages": [
+    [
+     "dz",
+     47.0
+    ]
+   ],
+   "numeric": 64,
+   "calling_codes": [
+    "975"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BV": {
+   "name": "Bouvet Island",
+   "languages": [],
+   "numeric": 74
+  },
+  "BW": {
+   "name": "Botswana",
+   "languages": [
+    [
+     "en",
+     81.0
+    ],
+    [
+     "tn",
+     62.0
+    ]
+   ],
+   "numeric": 72,
+   "calling_codes": [
+    "267"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "BY": {
+   "name": "Belarus",
+   "languages": [
+    [
+     "be",
+     100.0
+    ],
+    [
+     "ru",
+     12.0
+    ]
+   ],
+   "numeric": 112,
+   "calling_codes": [
+    "375"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "BZ": {
+   "name": "Belize",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 84,
+   "calling_codes": [
+    "501"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CA": {
+   "name": "Canada",
+   "languages": [
+    [
+     "en",
+     87.0
+    ],
+    [
+     "fr",
+     29.0
+    ],
+    [
+     "iu",
+     0.11
+    ],
+    [
+     "iu_Latn",
+     0.11
+    ],
+    [
+     "crk",
+     0.033
+    ],
+    [
+     "chp",
+     0.032
+    ],
+    [
+     "den",
+     0.006
+    ],
+    [
+     "dgr",
+     0.0055
+    ],
+    [
+     "gwi",
+     0.0008
+    ]
+   ],
+   "numeric": 124,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "[ABCEGHJKLMNPRSTVXY]\\d[ABCEGHJ-NPRSTV-Z][ ]?\\d[ABCEGHJ-NPRSTV-Z]\\d",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "CC": {
+   "name": "Cocos (Keeling) Islands",
+   "languages": [
+    [
+     "en",
+     17.0
+    ]
+   ],
+   "numeric": 166,
+   "calling_codes": [
+    "61"
+   ],
+   "postal_regex": "6799",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CD": {
+   "name": "Congo (Dem. Rep.)",
+   "languages": [
+    [
+     "fr",
+     51.0
+    ],
+    [
+     "sw",
+     50.0
+    ],
+    [
+     "lua",
+     9.6
+    ],
+    [
+     "ln",
+     3.1
+    ],
+    [
+     "kg",
+     1.5
+    ]
+   ],
+   "numeric": 180,
+   "calling_codes": [
+    "243"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "CF": {
+   "name": "Central African Rep.",
+   "languages": [
+    [
+     "sg",
+     49.0
+    ],
+    [
+     "fr",
+     29.0
+    ]
+   ],
+   "numeric": 140,
+   "calling_codes": [
+    "236"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CG": {
+   "name": "Congo (Rep.)",
+   "languages": [
+    [
+     "fr",
+     61.0
+    ]
+   ],
+   "numeric": 178,
+   "calling_codes": [
+    "242"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CH": {
+   "name": "Switzerland",
+   "languages": [
+    [
+     "de",
+     76.0
+    ],
+    [
+     "gsw",
+     66.0
+    ],
+    [
+     "fr",
+     39.0
+    ],
+    [
+     "it",
+     15.0
+    ],
+    [
+     "rm",
+     0.5
+    ]
+   ],
+   "numeric": 756,
+   "calling_codes": [
+    "41"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "CI": {
+   "name": "Côte d’Ivoire",
+   "languages": [
+    [
+     "fr",
+     34.0
+    ]
+   ],
+   "numeric": 384,
+   "calling_codes": [
+    "225"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CK": {
+   "name": "Cook Islands",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 184,
+   "calling_codes": [
+    "682"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "CL": {
+   "name": "Chile",
+   "languages": [
+    [
+     "es",
+     98.0
+    ]
+   ],
+   "numeric": 152,
+   "calling_codes": [
+    "56"
+   ],
+   "postal_regex": "\\d{7}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "CM": {
+   "name": "Cameroon",
+   "languages": [
+    [
+     "fr",
+     68.0
+    ],
+    [
+     "en",
+     38.0
+    ]
+   ],
+   "numeric": 120,
+   "calling_codes": [
+    "237"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CN": {
+   "name": "China",
+   "languages": [
+    [
+     "zh",
+     90.0
+    ],
+    [
+     "ug",
+     0.55
+    ],
+    [
+     "za",
+     0.31
+    ],
+    [
+     "mn_Mong",
+     0.26
+    ],
+    [
+     "bo",
+     0.2
+    ],
+    [
+     "ko",
+     0.15
+    ]
+   ],
+   "numeric": 156,
+   "calling_codes": [
+    "86"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "CO": {
+   "name": "Colombia",
+   "languages": [
+    [
+     "es",
+     93.0
+    ]
+   ],
+   "numeric": 170,
+   "calling_codes": [
+    "57"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CR": {
+   "name": "Costa Rica",
+   "languages": [
+    [
+     "es",
+     95.0
+    ]
+   ],
+   "numeric": 188,
+   "calling_codes": [
+    "506"
+   ],
+   "postal_regex": "\\d{4,5}|\\d{3}-\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CU": {
+   "name": "Cuba",
+   "languages": [
+    [
+     "es",
+     100.0
+    ]
+   ],
+   "numeric": 192,
+   "calling_codes": [
+    "53"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CV": {
+   "name": "Cape Verde",
+   "languages": [
+    [
+     "pt",
+     76.0
+    ]
+   ],
+   "numeric": 132,
+   "calling_codes": [
+    "238"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CW": {
+   "name": "Curaçao",
+   "languages": [
+    [
+     "pap",
+     81.0
+    ],
+    [
+     "nl",
+     8.0
+    ]
+   ],
+   "numeric": 531,
+   "calling_codes": [
+    "599"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CX": {
+   "name": "Christmas Island",
+   "languages": [
+    [
+     "en",
+     83.0
+    ]
+   ],
+   "numeric": 162,
+   "calling_codes": [
+    "61"
+   ],
+   "postal_regex": "6798",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "CY": {
+   "name": "Cyprus",
+   "languages": [
+    [
+     "el",
+     95.0
+    ],
+    [
+     "tr",
+     23.0
+    ]
+   ],
+   "numeric": 196,
+   "calling_codes": [
+    "357"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "CZ": {
+   "name": "Czech Republic",
+   "languages": [
+    [
+     "cs",
+     98.0
+    ]
+   ],
+   "numeric": 203,
+   "calling_codes": [
+    "420"
+   ],
+   "postal_regex": "\\d{3}[ ]?\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "DE": {
+   "name": "Germany",
+   "languages": [
+    [
+     "de",
+     91.0
+    ],
+    [
+     "frr",
+     0.012
+    ]
+   ],
+   "numeric": 276,
+   "calling_codes": [
+    "49"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "DJ": {
+   "name": "Djibouti",
+   "languages": [
+    [
+     "fr",
+     50.0
+    ],
+    [
+     "ar",
+     7.3
+    ]
+   ],
+   "numeric": 262,
+   "calling_codes": [
+    "253"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "DK": {
+   "name": "Denmark",
+   "languages": [
+    [
+     "da",
+     93.0
+    ],
+    [
+     "de",
+     47.0
+    ],
+    [
+     "kl",
+     0.12
+    ]
+   ],
+   "numeric": 208,
+   "calling_codes": [
+    "45"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "DM": {
+   "name": "Dominica",
+   "languages": [
+    [
+     "en",
+     94.0
+    ]
+   ],
+   "numeric": 212,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "DO": {
+   "name": "Dominican Republic",
+   "languages": [
+    [
+     "es",
+     78.0
+    ]
+   ],
+   "numeric": 214,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "DZ": {
+   "name": "Algeria",
+   "languages": [
+    [
+     "ar",
+     74.0
+    ],
+    [
+     "fr",
+     33.0
+    ]
+   ],
+   "numeric": 12,
+   "calling_codes": [
+    "213"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "EC": {
+   "name": "Ecuador",
+   "languages": [
+    [
+     "es",
+     96.0
+    ],
+    [
+     "qu",
+     17.0
+    ]
+   ],
+   "numeric": 218,
+   "calling_codes": [
+    "593"
+   ],
+   "postal_regex": "([A-Z]\\d{4}[A-Z]|(?:[A-Z]{2})?\\d{6})?",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "EE": {
+   "name": "Estonia",
+   "languages": [
+    [
+     "et",
+     71.0
+    ]
+   ],
+   "numeric": 233,
+   "calling_codes": [
+    "372"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "EG": {
+   "name": "Egypt",
+   "languages": [
+    [
+     "ar",
+     94.0
+    ]
+   ],
+   "numeric": 818,
+   "calling_codes": [
+    "20"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "EH": {
+   "name": "Western Sahara",
+   "languages": [
+    [
+     "ar",
+     100.0
+    ]
+   ],
+   "numeric": 732,
+   "calling_codes": [
+    "212"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "ER": {
+   "name": "Eritrea",
+   "languages": [
+    [
+     "ti",
+     60.0
+    ],
+    [
+     "en",
+     59.0
+    ],
+    [
+     "ar",
+     4.9
+    ]
+   ],
+   "numeric": 232,
+   "calling_codes": [
+    "291"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "ES": {
+   "name": "Spain",
+   "languages": [
+    [
+     "es",
+     99.0
+    ],
+    [
+     "ca",
+     17.0
+    ],
+    [
+     "gl",
+     7.0
+    ],
+    [
+     "eu",
+     2.0
+    ],
+    [
+     "ast",
+     1.3
+    ],
+    [
+     "oc",
+     0.01
+    ]
+   ],
+   "numeric": 724,
+   "calling_codes": [
+    "34"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "ET": {
+   "name": "Ethiopia",
+   "languages": [
+    [
+     "am",
+     33.0
+    ]
+   ],
+   "numeric": 231,
+   "calling_codes": [
+    "251"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "FI": {
+   "name": "Finland",
+   "languages": [
+    [
+     "fi",
+     94.0
+    ],
+    [
+     "sv",
+     44.0
+    ],
+    [
+     "sms",
+     0.011
+    ]
+   ],
+   "numeric": 246,
+   "calling_codes": [
+    "358"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "FJ": {
+   "name": "Fiji",
+   "languages": [
+    [
+     "en",
+     94.0
+    ],
+    [
+     "hif",
+     41.0
+    ],
+    [
+     "fj",
+     39.0
+    ]
+   ],
+   "numeric": 242,
+   "calling_codes": [
+    "679"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "FK": {
+   "name": "Falkland Islands",
+   "languages": [
+    [
+     "en",
+     77.0
+    ]
+   ],
+   "numeric": 238,
+   "calling_codes": [
+    "500"
+   ],
+   "postal_regex": "FIQQ 1ZZ",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "FM": {
+   "name": "Micronesia",
+   "languages": [
+    [
+     "en",
+     57.0
+    ]
+   ],
+   "numeric": 583,
+   "calling_codes": [
+    "691"
+   ],
+   "postal_regex": "(9694[1-4])([ \\-]\\d{4})?",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "FO": {
+   "name": "Faroe Islands",
+   "languages": [
+    [
+     "fo",
+     95.0
+    ]
+   ],
+   "numeric": 234,
+   "calling_codes": [
+    "298"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "FR": {
+   "name": "France",
+   "languages": [
+    [
+     "fr",
+     97.0
+    ]
+   ],
+   "numeric": 250,
+   "calling_codes": [
+    "33"
+   ],
+   "postal_regex": "\\d{2}[ ]?\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GA": {
+   "name": "Gabon",
+   "languages": [
+    [
+     "fr",
+     63.0
+    ]
+   ],
+   "numeric": 266,
+   "calling_codes": [
+    "241"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GB": {
+   "name": "Britain (UK)",
+   "languages": [
+    [
+     "en",
+     98.0
+    ],
+    [
+     "cy",
+     1.3
+    ],
+    [
+     "ga",
+     0.15
+    ],
+    [
+     "gd",
+     0.11
+    ]
+   ],
+   "numeric": 826,
+   "calling_codes": [
+    "44"
+   ],
+   "postal_regex": "GIR[ ]?0AA|((AB|AL|B|BA|BB|BD|BH|BL|BN|BR|BS|BT|CA|CB|CF|CH|CM|CO|CR|CT|CV|CW|DA|DD|DE|DG|DH|DL|DN|DT|DY|E|EC|EH|EN|EX|FK|FY|G|GL|GY|GU|HA|HD|HG|HP|HR|HS|HU|HX|IG|IM|IP|IV|JE|KA|KT|KW|KY|L|LA|LD|LE|LL|LN|LS|LU|M|ME|MK|ML|N|NE|NG|NN|NP|NR|NW|OL|OX|PA|PE|PH|PL|PO|PR|RG|RH|RM|S|SA|SE|SG|SK|SL|SM|SN|SO|SP|SR|SS|ST|SW|SY|TA|TD|TF|TN|TQ|TR|TS|TW|UB|W|WA|WC|WD|WF|WN|WR|WS|WV|YO|ZE)(\\d[\\dA-Z]?[ ]?\\d[ABD-HJLN-UW-Z]{2}))|BFPO[ ]?\\d{1,4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GD": {
+   "name": "Grenada",
+   "languages": [
+    [
+     "en",
+     96.0
+    ]
+   ],
+   "numeric": 308,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GE": {
+   "name": "Georgia",
+   "languages": [
+    [
+     "ka",
+     86.0
+    ],
+    [
+     "ab",
+     2.2
+    ],
+    [
+     "os",
+     2.2
+    ]
+   ],
+   "numeric": 268,
+   "calling_codes": [
+    "995"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GF": {
+   "name": "French Guiana",
+   "languages": [
+    [
+     "fr",
+     62.0
+    ]
+   ],
+   "numeric": 254,
+   "calling_codes": [
+    "594"
+   ],
+   "postal_regex": "9[78]3\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GG": {
+   "name": "Guernsey",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 831,
+   "calling_codes": [
+    "44"
+   ],
+   "postal_regex": "GY\\d[\\dA-Z]?[ ]?\\d[ABD-HJLN-UW-Z]{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GH": {
+   "name": "Ghana",
+   "languages": [
+    [
+     "ak",
+     39.0
+    ],
+    [
+     "en",
+     21.0
+    ],
+    [
+     "ee",
+     11.0
+    ],
+    [
+     "gaa",
+     2.8
+    ]
+   ],
+   "numeric": 288,
+   "calling_codes": [
+    "233"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GI": {
+   "name": "Gibraltar",
+   "languages": [
+    [
+     "en",
+     80.0
+    ]
+   ],
+   "numeric": 292,
+   "calling_codes": [
+    "350"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GL": {
+   "name": "Greenland",
+   "languages": [
+    [
+     "kl",
+     84.0
+    ]
+   ],
+   "numeric": 304,
+   "calling_codes": [
+    "299"
+   ],
+   "postal_regex": "39\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GM": {
+   "name": "Gambia",
+   "languages": [
+    [
+     "en",
+     40.0
+    ]
+   ],
+   "numeric": 270,
+   "calling_codes": [
+    "220"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GN": {
+   "name": "Guinea",
+   "languages": [
+    [
+     "fr",
+     27.0
+    ]
+   ],
+   "numeric": 324,
+   "calling_codes": [
+    "224"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GP": {
+   "name": "Guadeloupe",
+   "languages": [
+    [
+     "fr",
+     84.0
+    ]
+   ],
+   "numeric": 312,
+   "calling_codes": [
+    "590"
+   ],
+   "postal_regex": "9[78][01]\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GQ": {
+   "name": "Equatorial Guinea",
+   "languages": [
+    [
+     "es",
+     87.0
+    ],
+    [
+     "fr",
+     29.0
+    ],
+    [
+     "pt",
+     0.0001
+    ]
+   ],
+   "numeric": 226,
+   "calling_codes": [
+    "240"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GR": {
+   "name": "Greece",
+   "languages": [
+    [
+     "el",
+     99.0
+    ]
+   ],
+   "numeric": 300,
+   "calling_codes": [
+    "30"
+   ],
+   "postal_regex": "\\d{3}[ ]?\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "GS": {
+   "name": "South Georgia & the South Sandwich Islands",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 239,
+   "calling_codes": [
+    "500"
+   ],
+   "postal_regex": "SIQQ 1ZZ",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "GT": {
+   "name": "Guatemala",
+   "languages": [
+    [
+     "es",
+     93.0
+    ],
+    [
+     "quc",
+     7.0
+    ]
+   ],
+   "numeric": 320,
+   "calling_codes": [
+    "502"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GU": {
+   "name": "Guam",
+   "languages": [
+    [
+     "en",
+     91.0
+    ],
+    [
+     "ch",
+     22.0
+    ]
+   ],
+   "numeric": 316,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "969[123]\\d([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GW": {
+   "name": "Guinea-Bissau",
+   "languages": [
+    [
+     "pt",
+     100.0
+    ]
+   ],
+   "numeric": 624,
+   "calling_codes": [
+    "245"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "GY": {
+   "name": "Guyana",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 328,
+   "calling_codes": [
+    "592"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "HK": {
+   "name": "Hong Kong",
+   "languages": [
+    [
+     "zh_Hant",
+     95.0
+    ],
+    [
+     "en",
+     51.0
+    ]
+   ],
+   "numeric": 344,
+   "calling_codes": [
+    "852"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "HM": {
+   "name": "Heard Island & McDonald Islands",
+   "languages": [],
+   "numeric": 334,
+   "postal_regex": "\\d{4}"
+  },
+  "HN": {
+   "name": "Honduras",
+   "languages": [
+    [
+     "es",
+     78.0
+    ]
+   ],
+   "numeric": 340,
+   "calling_codes": [
+    "504"
+   ],
+   "postal_regex": "(?:\\d{5})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "HR": {
+   "name": "Croatia",
+   "languages": [
+    [
+     "hr",
+     99.0
+    ],
+    [
+     "it",
+     1.6
+    ],
+    [
+     "vec",
+     0.7
+    ]
+   ],
+   "numeric": 191,
+   "calling_codes": [
+    "385"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "HT": {
+   "name": "Haiti",
+   "languages": [
+    [
+     "ht",
+     81.0
+    ],
+    [
+     "fr",
+     42.0
+    ]
+   ],
+   "numeric": 332,
+   "calling_codes": [
+    "509"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "HU": {
+   "name": "Hungary",
+   "languages": [
+    [
+     "hu",
+     100.0
+    ]
+   ],
+   "numeric": 348,
+   "calling_codes": [
+    "36"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "ID": {
+   "name": "Indonesia",
+   "languages": [
+    [
+     "id",
+     64.0
+    ]
+   ],
+   "numeric": 360,
+   "calling_codes": [
+    "62"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "IE": {
+   "name": "Ireland",
+   "languages": [
+    [
+     "en",
+     98.0
+    ],
+    [
+     "ga",
+     22.0
+    ]
+   ],
+   "numeric": 372,
+   "calling_codes": [
+    "353"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "IL": {
+   "name": "Israel",
+   "languages": [
+    [
+     "he",
+     100.0
+    ],
+    [
+     "ar",
+     20.0
+    ]
+   ],
+   "numeric": 376,
+   "calling_codes": [
+    "972"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "IM": {
+   "name": "Isle of Man",
+   "languages": [
+    [
+     "en",
+     100.0
+    ],
+    [
+     "gv",
+     1.8
+    ]
+   ],
+   "numeric": 833,
+   "calling_codes": [
+    "44"
+   ],
+   "postal_regex": "IM\\d[\\dA-Z]?[ ]?\\d[ABD-HJLN-UW-Z]{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "IN": {
+   "name": "India",
+   "languages": [
+    [
+     "hi",
+     41.0
+    ],
+    [
+     "en",
+     19.0
+    ],
+    [
+     "bn",
+     8.1
+    ],
+    [
+     "te",
+     7.2
+    ],
+    [
+     "mr",
+     7.0
+    ],
+    [
+     "ta",
+     5.9
+    ],
+    [
+     "ur",
+     5.0
+    ],
+    [
+     "gu",
+     4.5
+    ],
+    [
+     "kn",
+     3.7
+    ],
+    [
+     "ml",
+     3.2
+    ],
+    [
+     "or",
+     3.2
+    ],
+    [
+     "pa",
+     2.8
+    ],
+    [
+     "as",
+     1.3
+    ],
+    [
+     "mai",
+     1.2
+    ],
+    [
+     "ne",
+     0.56
+    ],
+    [
+     "sat",
+     0.55
+    ],
+    [
+     "ks",
+     0.41
+    ],
+    [
+     "kok",
+     0.32
+    ],
+    [
+     "sd",
+     0.26
+    ],
+    [
+     "sd_Deva",
+     0.14
+    ],
+    [
+     "kha",
+     0.08
+    ],
+    [
+     "sa",
+     0.0012
+    ]
+   ],
+   "numeric": 356,
+   "calling_codes": [
+    "91"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "IO": {
+   "name": "British Indian Ocean Territory",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 86,
+   "calling_codes": [
+    "246"
+   ],
+   "postal_regex": "BBND 1ZZ",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "IQ": {
+   "name": "Iraq",
+   "languages": [
+    [
+     "ar",
+     68.0
+    ],
+    [
+     "ckb",
+     20.0
+    ],
+    [
+     "az_Arab",
+     1.8
+    ]
+   ],
+   "numeric": 368,
+   "calling_codes": [
+    "964"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "IR": {
+   "name": "Iran",
+   "languages": [
+    [
+     "fa",
+     75.0
+    ]
+   ],
+   "numeric": 364,
+   "calling_codes": [
+    "98"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "IS": {
+   "name": "Iceland",
+   "languages": [
+    [
+     "is",
+     100.0
+    ]
+   ],
+   "numeric": 352,
+   "calling_codes": [
+    "354"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "IT": {
+   "name": "Italy",
+   "languages": [
+    [
+     "it",
+     95.0
+    ],
+    [
+     "fr",
+     20.0
+    ],
+    [
+     "vec",
+     1.3
+    ]
+   ],
+   "numeric": 380,
+   "calling_codes": [
+    "39"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "JE": {
+   "name": "Jersey",
+   "languages": [
+    [
+     "en",
+     95.0
+    ]
+   ],
+   "numeric": 832,
+   "calling_codes": [
+    "44"
+   ],
+   "postal_regex": "JE\\d[\\dA-Z]?[ ]?\\d[ABD-HJLN-UW-Z]{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "JM": {
+   "name": "Jamaica",
+   "languages": [
+    [
+     "en",
+     98.0
+    ]
+   ],
+   "numeric": 388,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "JO": {
+   "name": "Jordan",
+   "languages": [
+    [
+     "ar",
+     100.0
+    ]
+   ],
+   "numeric": 400,
+   "calling_codes": [
+    "962"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "JP": {
+   "name": "Japan",
+   "languages": [
+    [
+     "ja",
+     95.0
+    ]
+   ],
+   "numeric": 392,
+   "calling_codes": [
+    "81"
+   ],
+   "postal_regex": "\\d{3}-\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "KE": {
+   "name": "Kenya",
+   "languages": [
+    [
+     "sw",
+     66.0
+    ],
+    [
+     "en",
+     19.0
+    ]
+   ],
+   "numeric": 404,
+   "calling_codes": [
+    "254"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "KG": {
+   "name": "Kyrgyzstan",
+   "languages": [
+    [
+     "ky",
+     48.0
+    ],
+    [
+     "ru",
+     36.0
+    ]
+   ],
+   "numeric": 417,
+   "calling_codes": [
+    "996"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "KH": {
+   "name": "Cambodia",
+   "languages": [
+    [
+     "km",
+     89.0
+    ]
+   ],
+   "numeric": 116,
+   "calling_codes": [
+    "855"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "KI": {
+   "name": "Kiribati",
+   "languages": [
+    [
+     "en",
+     100.0
+    ],
+    [
+     "gil",
+     60.0
+    ]
+   ],
+   "numeric": 296,
+   "calling_codes": [
+    "686"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "KM": {
+   "name": "Comoros",
+   "languages": [
+    [
+     "ar",
+     66.0
+    ],
+    [
+     "zdj",
+     37.0
+    ],
+    [
+     "wni",
+     34.0
+    ],
+    [
+     "fr",
+     26.0
+    ]
+   ],
+   "numeric": 174,
+   "calling_codes": [
+    "269"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "KN": {
+   "name": "St Kitts & Nevis",
+   "languages": [
+    [
+     "en",
+     98.0
+    ]
+   ],
+   "numeric": 659,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "KP": {
+   "name": "Korea (North)",
+   "languages": [
+    [
+     "ko",
+     88.0
+    ]
+   ],
+   "numeric": 408,
+   "calling_codes": [
+    "850"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "KR": {
+   "name": "Korea (South)",
+   "languages": [
+    [
+     "ko",
+     100.0
+    ]
+   ],
+   "numeric": 410,
+   "calling_codes": [
+    "82"
+   ],
+   "postal_regex": "\\d{3}[\\-]\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "KW": {
+   "name": "Kuwait",
+   "languages": [
+    [
+     "ar",
+     100.0
+    ]
+   ],
+   "numeric": 414,
+   "calling_codes": [
+    "965"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "KY": {
+   "name": "Cayman Islands",
+   "languages": [
+    [
+     "en",
+     98.0
+    ]
+   ],
+   "numeric": 136,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "KZ": {
+   "name": "Kazakhstan",
+   "languages": [
+    [
+     "ru",
+     72.0
+    ],
+    [
+     "kk",
+     64.0
+    ]
+   ],
+   "numeric": 398,
+   "calling_codes": [
+    "7"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LA": {
+   "name": "Laos",
+   "languages": [
+    [
+     "lo",
+     69.0
+    ]
+   ],
+   "numeric": 418,
+   "calling_codes": [
+    "856"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "LB": {
+   "name": "Lebanon",
+   "languages": [
+    [
+     "ar",
+     86.0
+    ]
+   ],
+   "numeric": 422,
+   "calling_codes": [
+    "961"
+   ],
+   "postal_regex": "(\\d{4}([ ]?\\d{4})?)?",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LC": {
+   "name": "St Lucia",
+   "languages": [
+    [
+     "en",
+     90.0
+    ]
+   ],
+   "numeric": 662,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "LI": {
+   "name": "Liechtenstein",
+   "languages": [
+    [
+     "de",
+     100.0
+    ],
+    [
+     "gsw",
+     85.0
+    ]
+   ],
+   "numeric": 438,
+   "calling_codes": [
+    "423"
+   ],
+   "postal_regex": "(948[5-9])|(949[0-7])",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LK": {
+   "name": "Sri Lanka",
+   "languages": [
+    [
+     "si",
+     68.0
+    ],
+    [
+     "ta",
+     15.0
+    ]
+   ],
+   "numeric": 144,
+   "calling_codes": [
+    "94"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "LR": {
+   "name": "Liberia",
+   "languages": [
+    [
+     "en",
+     83.0
+    ]
+   ],
+   "numeric": 430,
+   "calling_codes": [
+    "231"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "LS": {
+   "name": "Lesotho",
+   "languages": [
+    [
+     "st",
+     98.0
+    ],
+    [
+     "en",
+     27.0
+    ]
+   ],
+   "numeric": 426,
+   "calling_codes": [
+    "266"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "LT": {
+   "name": "Lithuania",
+   "languages": [
+    [
+     "lt",
+     86.0
+    ]
+   ],
+   "numeric": 440,
+   "calling_codes": [
+    "370"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LU": {
+   "name": "Luxembourg",
+   "languages": [
+    [
+     "fr",
+     92.0
+    ],
+    [
+     "lb",
+     67.0
+    ],
+    [
+     "de",
+     63.0
+    ]
+   ],
+   "numeric": 442,
+   "calling_codes": [
+    "352"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LV": {
+   "name": "Latvia",
+   "languages": [
+    [
+     "lv",
+     61.0
+    ]
+   ],
+   "numeric": 428,
+   "calling_codes": [
+    "371"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "LY": {
+   "name": "Libya",
+   "languages": [
+    [
+     "ar",
+     74.0
+    ]
+   ],
+   "numeric": 434,
+   "calling_codes": [
+    "218"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MA": {
+   "name": "Morocco",
+   "languages": [
+    [
+     "ar",
+     62.0
+    ],
+    [
+     "fr",
+     36.0
+    ],
+    [
+     "tzm",
+     9.8
+    ]
+   ],
+   "numeric": 504,
+   "calling_codes": [
+    "212"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MC": {
+   "name": "Monaco",
+   "languages": [
+    [
+     "fr",
+     97.0
+    ]
+   ],
+   "numeric": 492,
+   "calling_codes": [
+    "377"
+   ],
+   "postal_regex": "980\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MD": {
+   "name": "Moldova",
+   "languages": [
+    [
+     "ro",
+     63.0
+    ]
+   ],
+   "numeric": 498,
+   "calling_codes": [
+    "373"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "ME": {
+   "name": "Montenegro",
+   "languages": [
+    [
+     "sr_Latn",
+     100.0
+    ]
+   ],
+   "numeric": 499,
+   "calling_codes": [
+    "382"
+   ],
+   "postal_regex": "8\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MF": {
+   "name": "St Martin (French)",
+   "languages": [
+    [
+     "fr",
+     84.0
+    ]
+   ],
+   "numeric": 663,
+   "calling_codes": [
+    "590"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MG": {
+   "name": "Madagascar",
+   "languages": [
+    [
+     "mg",
+     90.0
+    ],
+    [
+     "fr",
+     27.0
+    ],
+    [
+     "en",
+     18.0
+    ]
+   ],
+   "numeric": 450,
+   "calling_codes": [
+    "261"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "MH": {
+   "name": "Marshall Islands",
+   "languages": [
+    [
+     "en",
+     93.0
+    ],
+    [
+     "mh",
+     73.0
+    ]
+   ],
+   "numeric": 584,
+   "calling_codes": [
+    "692"
+   ],
+   "postal_regex": "969[67]\\d([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MK": {
+   "name": "North Macedonia",
+   "languages": [
+    [
+     "mk",
+     67.0
+    ],
+    [
+     "sq",
+     25.0
+    ]
+   ],
+   "numeric": 807,
+   "calling_codes": [
+    "389"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "ML": {
+   "name": "Mali",
+   "languages": [
+    [
+     "fr",
+     17.0
+    ]
+   ],
+   "numeric": 466,
+   "calling_codes": [
+    "223"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MM": {
+   "name": "Myanmar (Burma)",
+   "languages": [
+    [
+     "my",
+     64.0
+    ]
+   ],
+   "numeric": 104,
+   "calling_codes": [
+    "95"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MN": {
+   "name": "Mongolia",
+   "languages": [
+    [
+     "mn",
+     93.0
+    ]
+   ],
+   "numeric": 496,
+   "calling_codes": [
+    "976"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MO": {
+   "name": "Macau",
+   "languages": [
+    [
+     "zh_Hant",
+     98.0
+    ],
+    [
+     "yue",
+     86.0
+    ],
+    [
+     "pt",
+     2.3
+    ]
+   ],
+   "numeric": 446,
+   "calling_codes": [
+    "853"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MP": {
+   "name": "Northern Mariana Islands",
+   "languages": [
+    [
+     "en",
+     97.0
+    ]
+   ],
+   "numeric": 580,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "9695[012]([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MQ": {
+   "name": "Martinique",
+   "languages": [
+    [
+     "fr",
+     81.0
+    ]
+   ],
+   "numeric": 474,
+   "calling_codes": [
+    "596"
+   ],
+   "postal_regex": "9[78]2\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MR": {
+   "name": "Mauritania",
+   "languages": [
+    [
+     "ar",
+     85.0
+    ]
+   ],
+   "numeric": 478,
+   "calling_codes": [
+    "222"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MS": {
+   "name": "Montserrat",
+   "languages": [
+    [
+     "en",
+     64.0
+    ]
+   ],
+   "numeric": 500,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MT": {
+   "name": "Malta",
+   "languages": [
+    [
+     "mt",
+     100.0
+    ],
+    [
+     "en",
+     88.0
+    ]
+   ],
+   "numeric": 470,
+   "calling_codes": [
+    "356"
+   ],
+   "postal_regex": "[A-Z]{3}[ ]?\\d{2,4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MU": {
+   "name": "Mauritius",
+   "languages": [
+    [
+     "fr",
+     73.0
+    ],
+    [
+     "en",
+     72.0
+    ]
+   ],
+   "numeric": 480,
+   "calling_codes": [
+    "230"
+   ],
+   "postal_regex": "(\\d{3}[A-Z]{2}\\d{3})?",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "MV": {
+   "name": "Maldives",
+   "languages": [
+    [
+     "dv",
+     98.0
+    ]
+   ],
+   "numeric": 462,
+   "calling_codes": [
+    "960"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MW": {
+   "name": "Malawi",
+   "languages": [
+    [
+     "en",
+     63.0
+    ],
+    [
+     "ny",
+     63.0
+    ]
+   ],
+   "numeric": 454,
+   "calling_codes": [
+    "265"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "MX": {
+   "name": "Mexico",
+   "languages": [
+    [
+     "es",
+     83.0
+    ]
+   ],
+   "numeric": 484,
+   "calling_codes": [
+    "52"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "MY": {
+   "name": "Malaysia",
+   "languages": [
+    [
+     "ms",
+     75.0
+    ]
+   ],
+   "numeric": 458,
+   "calling_codes": [
+    "60"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "MZ": {
+   "name": "Mozambique",
+   "languages": [
+    [
+     "pt",
+     27.0
+    ]
+   ],
+   "numeric": 508,
+   "calling_codes": [
+    "258"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "NA": {
+   "name": "Namibia",
+   "languages": [
+    [
+     "en",
+     7.0
+    ]
+   ],
+   "numeric": 516,
+   "calling_codes": [
+    "264"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "NC": {
+   "name": "New Caledonia",
+   "languages": [
+    [
+     "fr",
+     99.0
+    ]
+   ],
+   "numeric": 540,
+   "calling_codes": [
+    "687"
+   ],
+   "postal_regex": "988\\d{2}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "NE": {
+   "name": "Niger",
+   "languages": [
+    [
+     "fr",
+     13.0
+    ]
+   ],
+   "numeric": 562,
+   "calling_codes": [
+    "227"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "NF": {
+   "name": "Norfolk Island",
+   "languages": [
+    [
+     "en",
+     96.0
+    ]
+   ],
+   "numeric": 574,
+   "calling_codes": [
+    "672"
+   ],
+   "postal_regex": "2899",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "NG": {
+   "name": "Nigeria",
+   "languages": [
+    [
+     "en",
+     53.0
+    ],
+    [
+     "yo",
+     13.0
+    ]
+   ],
+   "numeric": 566,
+   "calling_codes": [
+    "234"
+   ],
+   "postal_regex": "(\\d{6})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "NI": {
+   "name": "Nicaragua",
+   "languages": [
+    [
+     "es",
+     78.0
+    ]
+   ],
+   "numeric": 558,
+   "calling_codes": [
+    "505"
+   ],
+   "postal_regex": "((\\d{4}-)?\\d{3}-\\d{3}(-\\d{1})?)?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "NL": {
+   "name": "Netherlands",
+   "languages": [
+    [
+     "nl",
+     100.0
+    ],
+    [
+     "fy",
+     4.3
+    ]
+   ],
+   "numeric": 528,
+   "calling_codes": [
+    "31"
+   ],
+   "postal_regex": "\\d{4}[ ]?[A-Z]{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "NO": {
+   "name": "Norway",
+   "languages": [
+    [
+     "nb",
+     100.0
+    ],
+    [
+     "no",
+     100.0
+    ],
+    [
+     "nn",
+     25.0
+    ],
+    [
+     "se",
+     0.29
+    ]
+   ],
+   "numeric": 578,
+   "calling_codes": [
+    "47"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "NP": {
+   "name": "Nepal",
+   "languages": [
+    [
+     "ne",
+     44.0
+    ]
+   ],
+   "numeric": 524,
+   "calling_codes": [
+    "977"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "NR": {
+   "name": "Nauru",
+   "languages": [
+    [
+     "en",
+     95.0
+    ],
+    [
+     "na",
+     70.0
+    ]
+   ],
+   "numeric": 520,
+   "calling_codes": [
+    "674"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "NU": {
+   "name": "Niue",
+   "languages": [
+    [
+     "en",
+     56.0
+    ],
+    [
+     "niu",
+     56.0
+    ]
+   ],
+   "numeric": 570,
+   "calling_codes": [
+    "683"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "NZ": {
+   "name": "New Zealand",
+   "languages": [
+    [
+     "en",
+     98.0
+    ],
+    [
+     "mi",
+     2.8
+    ]
+   ],
+   "numeric": 554,
+   "calling_codes": [
+    "64"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "OM": {
+   "name": "Oman",
+   "languages": [
+    [
+     "ar",
+     81.0
+    ]
+   ],
+   "numeric": 512,
+   "calling_codes": [
+    "968"
+   ],
+   "postal_regex": "(PC )?\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PA": {
+   "name": "Panama",
+   "languages": [
+    [
+     "es",
+     69.0
+    ]
+   ],
+   "numeric": 591,
+   "calling_codes": [
+    "507"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "PE": {
+   "name": "Peru",
+   "languages": [
+    [
+     "es",
+     73.0
+    ],
+    [
+     "qu",
+     15.0
+    ]
+   ],
+   "numeric": 604,
+   "calling_codes": [
+    "51"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "PF": {
+   "name": "French Polynesia",
+   "languages": [
+    [
+     "fr",
+     98.0
+    ],
+    [
+     "ty",
+     31.0
+    ]
+   ],
+   "numeric": 258,
+   "calling_codes": [
+    "689"
+   ],
+   "postal_regex": "987\\d{2}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "PG": {
+   "name": "Papua New Guinea",
+   "languages": [
+    [
+     "tpi",
+     71.0
+    ],
+    [
+     "en",
+     50.0
+    ],
+    [
+     "ho",
+     2.1
+    ]
+   ],
+   "numeric": 598,
+   "calling_codes": [
+    "675"
+   ],
+   "postal_regex": "\\d{3}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "PH": {
+   "name": "Philippines",
+   "languages": [
+    [
+     "en",
+     64.0
+    ],
+    [
+     "fil",
+     60.0
+    ],
+    [
+     "ceb",
+     24.0
+    ],
+    [
+     "ilo",
+     9.6
+    ],
+    [
+     "hil",
+     8.4
+    ],
+    [
+     "war",
+     2.9
+    ],
+    [
+     "pag",
+     1.4
+    ],
+    [
+     "mdh",
+     1.2
+    ],
+    [
+     "tsg",
+     1.1
+    ]
+   ],
+   "numeric": 608,
+   "calling_codes": [
+    "63"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "PK": {
+   "name": "Pakistan",
+   "languages": [
+    [
+     "ur",
+     95.0
+    ],
+    [
+     "en",
+     50.0
+    ]
+   ],
+   "numeric": 586,
+   "calling_codes": [
+    "92"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PL": {
+   "name": "Poland",
+   "languages": [
+    [
+     "pl",
+     96.0
+    ],
+    [
+     "de",
+     19.0
+    ],
+    [
+     "csb",
+     0.13
+    ],
+    [
+     "lt",
+     0.021
+    ]
+   ],
+   "numeric": 616,
+   "calling_codes": [
+    "48"
+   ],
+   "postal_regex": "\\d{2}-\\d{3}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PM": {
+   "name": "St Pierre & Miquelon",
+   "languages": [
+    [
+     "fr",
+     100.0
+    ]
+   ],
+   "numeric": 666,
+   "calling_codes": [
+    "508"
+   ],
+   "postal_regex": "9[78]5\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PN": {
+   "name": "Pitcairn",
+   "languages": [
+    [
+     "en",
+     92.0
+    ]
+   ],
+   "numeric": 612,
+   "calling_codes": [
+    "870"
+   ],
+   "postal_regex": "PCRN 1ZZ",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "PR": {
+   "name": "Puerto Rico",
+   "languages": [
+    [
+     "es",
+     87.0
+    ],
+    [
+     "en",
+     49.0
+    ]
+   ],
+   "numeric": 630,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "00[679]\\d{2}([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "PS": {
+   "name": "Palestine",
+   "languages": [
+    [
+     "ar",
+     100.0
+    ]
+   ],
+   "numeric": 275,
+   "calling_codes": [
+    "970",
+    "972"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PT": {
+   "name": "Portugal",
+   "languages": [
+    [
+     "pt",
+     96.0
+    ]
+   ],
+   "numeric": 620,
+   "calling_codes": [
+    "351"
+   ],
+   "postal_regex": "\\d{4}([\\-]\\d{3})?",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "PW": {
+   "name": "Palau",
+   "languages": [
+    [
+     "pau",
+     74.0
+    ],
+    [
+     "en",
+     8.6
+    ]
+   ],
+   "numeric": 585,
+   "calling_codes": [
+    "680"
+   ],
+   "postal_regex": "96940",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "PY": {
+   "name": "Paraguay",
+   "languages": [
+    [
+     "gn",
+     80.0
+    ],
+    [
+     "es",
+     3.2
+    ]
+   ],
+   "numeric": 600,
+   "calling_codes": [
+    "595"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "QA": {
+   "name": "Qatar",
+   "languages": [
+    [
+     "ar",
+     89.0
+    ]
+   ],
+   "numeric": 634,
+   "calling_codes": [
+    "974"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "RE": {
+   "name": "Réunion",
+   "languages": [
+    [
+     "fr",
+     89.0
+    ]
+   ],
+   "numeric": 638,
+   "calling_codes": [
+    "262"
+   ],
+   "postal_regex": "9[78]4\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "RO": {
+   "name": "Romania",
+   "languages": [
+    [
+     "ro",
+     90.0
+    ]
+   ],
+   "numeric": 642,
+   "calling_codes": [
+    "40"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "RS": {
+   "name": "Serbia",
+   "languages": [
+    [
+     "sr",
+     99.0
+    ],
+    [
+     "sr_Latn",
+     99.0
+    ],
+    [
+     "hu",
+     4.8
+    ],
+    [
+     "ro",
+     2.1
+    ],
+    [
+     "hr",
+     0.93
+    ],
+    [
+     "sk",
+     0.85
+    ],
+    [
+     "uk",
+     0.0
+    ]
+   ],
+   "numeric": 688,
+   "calling_codes": [
+    "381"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "RU": {
+   "name": "Russia",
+   "languages": [
+    [
+     "ru",
+     94.0
+    ],
+    [
+     "tt",
+     1.4
+    ],
+    [
+     "ba",
+     1.3
+    ],
+    [
+     "ce",
+     0.66
+    ],
+    [
+     "av",
+     0.39
+    ],
+    [
+     "udm",
+     0.38
+    ],
+    [
+     "sah",
+     0.32
+    ],
+    [
+     "kbd",
+     0.31
+    ],
+    [
+     "myv",
+     0.31
+    ],
+    [
+     "mdf",
+     0.21
+    ],
+    [
+     "kum",
+     0.2
+    ],
+    [
+     "kv",
+     0.18
+    ],
+    [
+     "lez",
+     0.18
+    ],
+    [
+     "krc",
+     0.17
+    ],
+    [
+     "inh",
+     0.16
+    ],
+    [
+     "tyv",
+     0.13
+    ],
+    [
+     "az_Cyrl",
+     0.093
+    ],
+    [
+     "ady",
+     0.088
+    ],
+    [
+     "lbe",
+     0.078
+    ],
+    [
+     "koi",
+     0.045
+    ]
+   ],
+   "numeric": 643,
+   "calling_codes": [
+    "7"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "RW": {
+   "name": "Rwanda",
+   "languages": [
+    [
+     "rw",
+     77.0
+    ],
+    [
+     "en",
+     15.0
+    ],
+    [
+     "fr",
+     5.8
+    ]
+   ],
+   "numeric": 646,
+   "calling_codes": [
+    "250"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "SA": {
+   "name": "Saudi Arabia",
+   "languages": [
+    [
+     "ar",
+     100.0
+    ]
+   ],
+   "numeric": 682,
+   "calling_codes": [
+    "966"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SB": {
+   "name": "Solomon Islands",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 90,
+   "calling_codes": [
+    "677"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "SC": {
+   "name": "Seychelles",
+   "languages": [
+    [
+     "fr",
+     53.0
+    ],
+    [
+     "en",
+     38.0
+    ]
+   ],
+   "numeric": 690,
+   "calling_codes": [
+    "248"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SD": {
+   "name": "Sudan",
+   "languages": [
+    [
+     "ar",
+     61.0
+    ],
+    [
+     "en",
+     61.0
+    ]
+   ],
+   "numeric": 729,
+   "calling_codes": [
+    "249"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SE": {
+   "name": "Sweden",
+   "languages": [
+    [
+     "sv",
+     95.0
+    ],
+    [
+     "fi",
+     2.2
+    ]
+   ],
+   "numeric": 752,
+   "calling_codes": [
+    "46"
+   ],
+   "postal_regex": "\\d{3}[ ]?\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SG": {
+   "name": "Singapore",
+   "languages": [
+    [
+     "en",
+     93.0
+    ],
+    [
+     "zh",
+     77.0
+    ],
+    [
+     "ms",
+     14.0
+    ],
+    [
+     "ta",
+     2.1
+    ]
+   ],
+   "numeric": 702,
+   "calling_codes": [
+    "65"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SH": {
+   "name": "St Helena",
+   "languages": [
+    [
+     "en",
+     68.0
+    ]
+   ],
+   "numeric": 654,
+   "calling_codes": [
+    "290"
+   ],
+   "postal_regex": "(ASCN|STHL) 1ZZ",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SI": {
+   "name": "Slovenia",
+   "languages": [
+    [
+     "sl",
+     87.0
+    ],
+    [
+     "vec",
+     1.4
+    ]
+   ],
+   "numeric": 705,
+   "calling_codes": [
+    "386"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SJ": {
+   "name": "Svalbard & Jan Mayen",
+   "languages": [
+    [
+     "nb",
+     51.0
+    ]
+   ],
+   "numeric": 744,
+   "calling_codes": [
+    "47"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SK": {
+   "name": "Slovakia",
+   "languages": [
+    [
+     "sk",
+     90.0
+    ]
+   ],
+   "numeric": 703,
+   "calling_codes": [
+    "421"
+   ],
+   "postal_regex": "\\d{3}[ ]?\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SL": {
+   "name": "Sierra Leone",
+   "languages": [
+    [
+     "en",
+     35.0
+    ]
+   ],
+   "numeric": 694,
+   "calling_codes": [
+    "232"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SM": {
+   "name": "San Marino",
+   "languages": [
+    [
+     "it",
+     89.0
+    ]
+   ],
+   "numeric": 674,
+   "calling_codes": [
+    "378"
+   ],
+   "postal_regex": "4789\\d",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SN": {
+   "name": "Senegal",
+   "languages": [
+    [
+     "wo",
+     70.0
+    ],
+    [
+     "fr",
+     26.0
+    ],
+    [
+     "ff",
+     21.0
+    ],
+    [
+     "srr",
+     11.0
+    ],
+    [
+     "dyo",
+     2.6
+    ],
+    [
+     "sav",
+     1.5
+    ],
+    [
+     "mfv",
+     0.77
+    ],
+    [
+     "bjt",
+     0.61
+    ],
+    [
+     "snf",
+     0.24
+    ],
+    [
+     "knf",
+     0.21
+    ],
+    [
+     "bsc",
+     0.097
+    ],
+    [
+     "mey",
+     0.038
+    ],
+    [
+     "tnr",
+     0.018
+    ]
+   ],
+   "numeric": 686,
+   "calling_codes": [
+    "221"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SO": {
+   "name": "Somalia",
+   "languages": [
+    [
+     "so",
+     78.0
+    ],
+    [
+     "ar",
+     34.0
+    ]
+   ],
+   "numeric": 706,
+   "calling_codes": [
+    "252"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "SR": {
+   "name": "Suriname",
+   "languages": [
+    [
+     "nl",
+     90.0
+    ]
+   ],
+   "numeric": 740,
+   "calling_codes": [
+    "597"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SS": {
+   "name": "South Sudan",
+   "languages": [
+    [
+     "en",
+     27.0
+    ]
+   ],
+   "numeric": 728,
+   "calling_codes": [
+    "211"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "ST": {
+   "name": "Sao Tome & Principe",
+   "languages": [
+    [
+     "pt",
+     85.0
+    ]
+   ],
+   "numeric": 678,
+   "calling_codes": [
+    "239"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SV": {
+   "name": "El Salvador",
+   "languages": [
+    [
+     "es",
+     89.0
+    ]
+   ],
+   "numeric": 222,
+   "calling_codes": [
+    "503"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SX": {
+   "name": "St Maarten (Dutch)",
+   "languages": [
+    [
+     "en",
+     68.0
+    ],
+    [
+     "nl",
+     3.4
+    ]
+   ],
+   "numeric": 534,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "SY": {
+   "name": "Syria",
+   "languages": [
+    [
+     "ar",
+     80.0
+    ]
+   ],
+   "numeric": 760,
+   "calling_codes": [
+    "963"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "SZ": {
+   "name": "Eswatini (Swaziland)",
+   "languages": [
+    [
+     "en",
+     80.0
+    ],
+    [
+     "ss",
+     58.0
+    ]
+   ],
+   "numeric": 748,
+   "calling_codes": [
+    "268"
+   ],
+   "postal_regex": "[HLMS]\\d{3}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "TC": {
+   "name": "Turks & Caicos Is",
+   "languages": [
+    [
+     "en",
+     98.0
+    ]
+   ],
+   "numeric": 796,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "TKCA 1ZZ",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TD": {
+   "name": "Chad",
+   "languages": [
+    [
+     "ar",
+     17.0
+    ],
+    [
+     "fr",
+     13.0
+    ]
+   ],
+   "numeric": 148,
+   "calling_codes": [
+    "235"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TF": {
+   "name": "French S. Terr.",
+   "languages": [],
+   "numeric": 260,
+   "calling_codes": [
+    "262"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TG": {
+   "name": "Togo",
+   "languages": [
+    [
+     "fr",
+     41.0
+    ]
+   ],
+   "numeric": 768,
+   "calling_codes": [
+    "228"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TH": {
+   "name": "Thailand",
+   "languages": [
+    [
+     "th",
+     80.0
+    ]
+   ],
+   "numeric": 764,
+   "calling_codes": [
+    "66"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TJ": {
+   "name": "Tajikistan",
+   "languages": [
+    [
+     "tg",
+     100.0
+    ]
+   ],
+   "numeric": 762,
+   "calling_codes": [
+    "992"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "TK": {
+   "name": "Tokelau",
+   "languages": [
+    [
+     "tkl",
+     69.0
+    ],
+    [
+     "en",
+     38.0
+    ]
+   ],
+   "numeric": 772,
+   "calling_codes": [
+    "690"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "TL": {
+   "name": "East Timor",
+   "languages": [
+    [
+     "pt",
+     59.0
+    ],
+    [
+     "tet",
+     59.0
+    ]
+   ],
+   "numeric": 626,
+   "calling_codes": [
+    "670"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "TM": {
+   "name": "Turkmenistan",
+   "languages": [
+    [
+     "tk",
+     70.0
+    ]
+   ],
+   "numeric": 795,
+   "calling_codes": [
+    "993"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "TN": {
+   "name": "Tunisia",
+   "languages": [
+    [
+     "ar",
+     90.0
+    ],
+    [
+     "fr",
+     53.0
+    ]
+   ],
+   "numeric": 788,
+   "calling_codes": [
+    "216"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "TO": {
+   "name": "Tonga",
+   "languages": [
+    [
+     "to",
+     95.0
+    ],
+    [
+     "en",
+     28.0
+    ]
+   ],
+   "numeric": 776,
+   "calling_codes": [
+    "676"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "TR": {
+   "name": "Turkey",
+   "languages": [
+    [
+     "tr",
+     93.0
+    ]
+   ],
+   "numeric": 792,
+   "calling_codes": [
+    "90"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "TT": {
+   "name": "Trinidad & Tobago",
+   "languages": [
+    [
+     "en",
+     88.0
+    ]
+   ],
+   "numeric": 780,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TV": {
+   "name": "Tuvalu",
+   "languages": [
+    [
+     "tvl",
+     85.0
+    ],
+    [
+     "en",
+     9.1
+    ]
+   ],
+   "numeric": 798,
+   "calling_codes": [
+    "688"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "TW": {
+   "name": "Taiwan",
+   "languages": [
+    [
+     "zh_Hant",
+     95.0
+    ],
+    [
+     "nan_Hant",
+     57.0
+    ],
+    [
+     "hak_Hant",
+     11.0
+    ]
+   ],
+   "numeric": 158,
+   "calling_codes": [
+    "886"
+   ],
+   "postal_regex": "\\d{3}(\\d{2})?",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "TZ": {
+   "name": "Tanzania",
+   "languages": [
+    [
+     "sw",
+     90.0
+    ],
+    [
+     "en",
+     69.0
+    ]
+   ],
+   "numeric": 834,
+   "calling_codes": [
+    "255"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "UA": {
+   "name": "Ukraine",
+   "languages": [
+    [
+     "uk",
+     65.0
+    ],
+    [
+     "ru",
+     46.0
+    ]
+   ],
+   "numeric": 804,
+   "calling_codes": [
+    "380"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "UG": {
+   "name": "Uganda",
+   "languages": [
+    [
+     "sw",
+     75.0
+    ],
+    [
+     "en",
+     3.9
+    ]
+   ],
+   "numeric": 800,
+   "calling_codes": [
+    "256"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "UM": {
+   "name": "US minor outlying islands",
+   "languages": [
+    [
+     "en",
+     100.0
+    ]
+   ],
+   "numeric": 581,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "US": {
+   "name": "United States",
+   "languages": [
+    [
+     "en",
+     96.0
+    ],
+    [
+     "es",
+     9.6
+    ],
+    [
+     "haw",
+     0.0089
+    ]
+   ],
+   "numeric": 840,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "\\d{5}([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "UY": {
+   "name": "Uruguay",
+   "languages": [
+    [
+     "es",
+     88.0
+    ]
+   ],
+   "numeric": 858,
+   "calling_codes": [
+    "598"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "UZ": {
+   "name": "Uzbekistan",
+   "languages": [
+    [
+     "uz",
+     85.0
+    ],
+    [
+     "uz_Cyrl",
+     15.0
+    ]
+   ],
+   "numeric": 860,
+   "calling_codes": [
+    "998"
+   ],
+   "postal_regex": "\\d{6}",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "VA": {
+   "name": "Vatican City",
+   "languages": [
+    [
+     "it",
+     82.0
+    ]
+   ],
+   "numeric": 336,
+   "calling_codes": [
+    "39"
+   ],
+   "postal_regex": "00120",
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "VC": {
+   "name": "St Vincent",
+   "languages": [
+    [
+     "en",
+     96.0
+    ]
+   ],
+   "numeric": 670,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "VE": {
+   "name": "Venezuela",
+   "languages": [
+    [
+     "es",
+     82.0
+    ]
+   ],
+   "numeric": 862,
+   "calling_codes": [
+    "58"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "VG": {
+   "name": "Virgin Islands (UK)",
+   "languages": [
+    [
+     "en",
+     98.0
+    ]
+   ],
+   "numeric": 92,
+   "calling_codes": [
+    "1"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "VI": {
+   "name": "Virgin Islands (US)",
+   "languages": [
+    [
+     "en",
+     75.0
+    ]
+   ],
+   "numeric": 850,
+   "calling_codes": [
+    "1"
+   ],
+   "postal_regex": "008(([0-4]\\d)|(5[01]))([ \\-]\\d{4})?",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "VN": {
+   "name": "Vietnam",
+   "languages": [
+    [
+     "vi",
+     86.0
+    ]
+   ],
+   "numeric": 704,
+   "calling_codes": [
+    "84"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "VU": {
+   "name": "Vanuatu",
+   "languages": [
+    [
+     "bi",
+     90.0
+    ],
+    [
+     "en",
+     83.0
+    ],
+    [
+     "fr",
+     31.0
+    ]
+   ],
+   "numeric": 548,
+   "calling_codes": [
+    "678"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "WF": {
+   "name": "Wallis & Futuna",
+   "languages": [
+    [
+     "fr",
+     83.0
+    ]
+   ],
+   "numeric": 876,
+   "calling_codes": [
+    "681"
+   ],
+   "postal_regex": "986\\d{2}",
+   "hemisphere": "N",
+   "uses_seasons": false
+  },
+  "WS": {
+   "name": "Samoa (western)",
+   "languages": [
+    [
+     "sm",
+     100.0
+    ],
+    [
+     "en",
+     2.1
+    ]
+   ],
+   "numeric": 882,
+   "calling_codes": [
+    "685"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "YE": {
+   "name": "Yemen",
+   "languages": [
+    [
+     "ar",
+     74.0
+    ]
+   ],
+   "numeric": 887,
+   "calling_codes": [
+    "967"
+   ],
+   "hemisphere": "N",
+   "uses_seasons": true
+  },
+  "YT": {
+   "name": "Mayotte",
+   "languages": [
+    [
+     "fr",
+     63.0
+    ]
+   ],
+   "numeric": 175,
+   "calling_codes": [
+    "262"
+   ],
+   "postal_regex": "976\\d{2}",
+   "hemisphere": "S",
+   "uses_seasons": false
+  },
+  "ZA": {
+   "name": "South Africa",
+   "languages": [
+    [
+     "en",
+     31.0
+    ],
+    [
+     "zu",
+     24.0
+    ],
+    [
+     "xh",
+     18.0
+    ],
+    [
+     "af",
+     13.0
+    ],
+    [
+     "nso",
+     9.4
+    ],
+    [
+     "tn",
+     8.2
+    ],
+    [
+     "st",
+     7.9
+    ],
+    [
+     "ts",
+     4.4
+    ],
+    [
+     "ss",
+     2.7
+    ],
+    [
+     "ve",
+     2.3
+    ],
+    [
+     "nr",
+     1.6
+    ]
+   ],
+   "numeric": 710,
+   "calling_codes": [
+    "27"
+   ],
+   "postal_regex": "\\d{4}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "ZM": {
+   "name": "Zambia",
+   "languages": [
+    [
+     "en",
+     16.0
+    ]
+   ],
+   "numeric": 894,
+   "calling_codes": [
+    "260"
+   ],
+   "postal_regex": "\\d{5}",
+   "hemisphere": "S",
+   "uses_seasons": true
+  },
+  "ZW": {
+   "name": "Zimbabwe",
+   "languages": [
+    [
+     "sn",
+     81.0
+    ],
+    [
+     "en",
+     42.0
+    ],
+    [
+     "nd",
+     12.0
+    ]
+   ],
+   "numeric": 716,
+   "calling_codes": [
+    "263"
+   ],
+   "hemisphere": "S",
+   "uses_seasons": true
+  }
+ },
+ "cities": {
+  "abidjan": "CI",
+  "accra": "GH",
+  "adak": "US",
+  "addis ababa": "ET",
+  "adelaide": "AU",
+  "aden": "YE",
+  "algiers": "DZ",
+  "almaty": "KZ",
+  "amman": "JO",
+  "amsterdam": "NL",
+  "anadyr": "RU",
+  "anchorage": "US",
+  "andorra": "AD",
+  "anguilla": "AI",
+  "antananarivo": "MG",
+  "antigua": "AG",
+  "apia": "WS",
+  "aqtau": "KZ",
+  "aqtobe": "KZ",
+  "araguaina": "BR",
+  "aruba": "AW",
+  "ashgabat": "TM",
+  "asmara": "ER",
+  "astrakhan": "RU",
+  "asuncion": "PY",
+  "athens": "GR",
+  "atikokan": "CA",
+  "atyrau": "KZ",
+  "auckland": "NZ",
+  "azores": "PT",
+  "baghdad": "IQ",
+  "bahia": "BR",
+  "bahia banderas": "MX",
+  "bahrain": "BH",
+  "baku": "AZ",
+  "bamako": "ML",
+  "bangkok": "TH",
+  "bangui": "CF",
+  "banjul": "GM",
+  "barbados": "BB",
+  "barnaul": "RU",
+  "beirut": "LB",
+  "belem": "BR",
+  "belgrade": "RS",
+  "belize": "BZ",
+  "berlin": "DE",
+  "bermuda": "BM",
+  "beulah": "US",
+  "bishkek": "KG",
+  "bissau": "GW",
+  "blanc-sablon": "CA",
+  "blantyre": "MW",
+  "boa vista": "BR",
+  "bogota": "CO",
+  "boise": "US",
+  "bougainville": "PG",
+  "bratislava": "SK",
+  "brazzaville": "CG",
+  "brisbane": "AU",
+  "broken hill": "AU",
+  "brunei": "BN",
+  "brussels": "BE",
+  "bucharest": "RO",
+  "budapest": "HU",
+  "buenos aires": "AR",
+  "bujumbura": "BI",
+  "busingen": "DE",
+  "cairo": "EG",
+  "cambridge bay": "CA",
+  "campo grande": "BR",
+  "canary": "ES",
+  "cancun": "MX",
+  "cape verde": "CV",
+  "caracas": "VE",
+  "casablanca": "MA",
+  "casey": "AQ",
+  "catamarca": "AR",
+  "cayenne": "GF",
+  "cayman": "KY",
+  "center": "US",
+  "ceuta": "ES",
+  "chagos": "IO",
+  "chatham": "NZ",
+  "chicago": "US",
+  "chihuahua": "MX",
+  "chisinau": "MD",
+  "chita": "RU",
+  "christmas": "CX",
+  "chuuk": "FM",
+  "ciudad juarez": "MX",
+  "cocos": "CC",
+  "colombo": "LK",
+  "comoro": "KM",
+  "conakry": "GN",
+  "copenhagen": "DK",
+  "cordoba": "AR",
+  "costa rica": "CR",
+  "coyhaique": "CL",
+  "creston": "CA",
+  "cuiaba": "BR",
+  "curacao": "CW",
+  "dakar": "SN",
+  "damascus": "SY",
+  "danmarkshavn": "GL",
+  "dar es salaam": "TZ",
+  "darwin": "AU",
+  "davis": "AQ",
+  "dawson": "CA",
+  "dawson creek": "CA",
+  "denver": "US",
+  "detroit": "US",
+  "dhaka": "BD",
+  "dili": "TL",
+  "djibouti": "DJ",
+  "dominica": "DM",
+  "douala": "CM",
+  "dubai": "AE",
+  "dublin": "IE",
+  "dumontdurville": "AQ",
+  "dushanbe": "TJ",
+  "easter": "CL",
+  "edmonton": "CA",
+  "efate": "VU",
+  "eirunepe": "BR",
+  "el aaiun": "EH",
+  "el salvador": "SV",
+  "eucla": "AU",
+  "fakaofo": "TK",
+  "famagusta": "CY",
+  "faroe": "FO",
+  "fiji": "FJ",
+  "fort nelson": "CA",
+  "fortaleza": "BR",
+  "freetown": "SL",
+  "funafuti": "TV",
+  "gaborone": "BW",
+  "galapagos": "EC",
+  "gambier": "PF",
+  "gaza": "PS",
+  "gibraltar": "GI",
+  "glace bay": "CA",
+  "goose bay": "CA",
+  "grand turk": "TC",
+  "grenada": "GD",
+  "guadalcanal": "SB",
+  "guadeloupe": "GP",
+  "guam": "GU",
+  "guatemala": "GT",
+  "guayaquil": "EC",
+  "guernsey": "GG",
+  "guyana": "GY",
+  "halifax": "CA",
+  "harare": "ZW",
+  "havana": "CU",
+  "hebron": "PS",
+  "helsinki": "FI",
+  "hermosillo": "MX",
+  "ho chi minh": "VN",
+  "hobart": "AU",
+  "hong kong": "HK",
+  "honolulu": "US",
+  "hovd": "MN",
+  "indianapolis": "US",
+  "inuvik": "CA",
+  "iqaluit": "CA",
+  "irkutsk": "RU",
+  "isle of man": "IM",
+  "istanbul": "TR",
+  "jakarta": "ID",
+  "jamaica": "JM",
+  "jayapura": "ID",
+  "jersey": "JE",
+  "jerusalem": "IL",
+  "johannesburg": "ZA",
+  "juba": "SS",
+  "jujuy": "AR",
+  "juneau": "US",
+  "kabul": "AF",
+  "kaliningrad": "RU",
+  "kamchatka": "RU",
+  "kampala": "UG",
+  "kanton": "KI",
+  "karachi": "PK",
+  "kathmandu": "NP",
+  "kerguelen": "TF",
+  "khandyga": "RU",
+  "khartoum": "SD",
+  "kigali": "RW",
+  "kinshasa": "CD",
+  "kiritimati": "KI",
+  "kirov": "RU",
+  "knox": "US",
+  "kolkata": "IN",
+  "kosrae": "FM",
+  "kralendijk": "BQ",
+  "krasnoyarsk": "RU",
+  "kuala lumpur": "MY",
+  "kuching": "MY",
+  "kuwait": "KW",
+  "kwajalein": "MH",
+  "kyiv": "UA",
+  "la paz": "BO",
+  "la rioja": "AR",
+  "lagos": "NG",
+  "libreville": "GA",
+  "lima": "PE",
+  "lindeman": "AU",
+  "lisbon": "PT",
+  "ljubljana": "SI",
+  "lome": "TG",
+  "london": "GB",
+  "longyearbyen": "SJ",
+  "lord howe": "AU",
+  "los angeles": "US",
+  "louisville": "US",
+  "lower princes": "SX",
+  "luanda": "AO",
+  "lubumbashi": "CD",
+  "lusaka": "ZM",
+  "luxembourg": "LU",
+  "macau": "MO",
+  "maceio": "BR",
+  "macquarie": "AU",
+  "madeira": "PT",
+  "madrid": "ES",
+  "magadan": "RU",
+  "mahe": "SC",
+  "majuro": "MH",
+  "makassar": "ID",
+  "malabo": "GQ",
+  "maldives": "MV",
+  "malta": "MT",
+  "managua": "NI",
+  "manaus": "BR",
+  "manila": "PH",
+  "maputo": "MZ",
+  "marengo": "US",
+  "mariehamn": "AX",
+  "marigot": "MF",
+  "marquesas": "PF",
+  "martinique": "MQ",
+  "maseru": "LS",
+  "matamoros": "MX",
+  "mauritius": "MU",
+  "mawson": "AQ",
+  "mayotte": "YT",
+  "mazatlan": "MX",
+  "mbabane": "SZ",
+  "mcmurdo": "AQ",
+  "melbourne": "AU",
+  "mendoza": "AR",
+  "menominee": "US",
+  "merida": "MX",
+  "metlakatla": "US",
+  "mexico city": "MX",
+  "midway": "UM",
+  "minsk": "BY",
+  "miquelon": "PM",
+  "mogadishu": "SO",
+  "monaco": "MC",
+  "moncton": "CA",
+  "monrovia": "LR",
+  "monterrey": "MX",
+  "montevideo": "UY",
+  "monticello": "US",
+  "montserrat": "MS",
+  "moscow": "RU",
+  "muscat": "OM",
+  "nairobi": "KE",
+  "nassau": "BS",
+  "nauru": "NR",
+  "ndjamena": "TD",
+  "new salem": "US",
+  "new york": "US",
+  "niamey": "NE",
+  "nicosia": "CY",
+  "niue": "NU",
+  "nome": "US",
+  "norfolk": "NF",
+  "noronha": "BR",
+  "nouakchott": "MR",
+  "noumea": "NC",
+  "novokuznetsk": "RU",
+  "novosibirsk": "RU",
+  "nuuk": "GL",
+  "ojinaga": "MX",
+  "omsk": "RU",
+  "oral": "KZ",
+  "oslo": "NO",
+  "ouagadougou": "BF",
+  "pago pago": "AS",
+  "palau": "PW",
+  "palmer": "AQ",
+  "panama": "PA",
+  "paramaribo": "SR",
+  "paris": "FR",
+  "perth": "AU",
+  "petersburg": "US",
+  "phnom penh": "KH",
+  "phoenix": "US",
+  "pitcairn": "PN",
+  "podgorica": "ME",
+  "pohnpei": "FM",
+  "pontianak": "ID",
+  "port moresby": "PG",
+  "port of spain": "TT",
+  "port-au-prince": "HT",
+  "porto velho": "BR",
+  "porto-novo": "BJ",
+  "prague": "CZ",
+  "puerto rico": "PR",
+  "punta arenas": "CL",
+  "pyongyang": "KP",
+  "qatar": "QA",
+  "qostanay": "KZ",
+  "qyzylorda": "KZ",
+  "rankin inlet": "CA",
+  "rarotonga": "CK",
+  "recife": "BR",
+  "regina": "CA",
+  "resolute": "CA",
+  "reunion": "RE",
+  "reykjavik": "IS",
+  "riga": "LV",
+  "rio branco": "BR",
+  "rio gallegos": "AR",
+  "riyadh": "SA",
+  "rome": "IT",
+  "rothera": "AQ",
+  "saipan": "MP",
+  "sakhalin": "RU",
+  "salta": "AR",
+  "samara": "RU",
+  "samarkand": "UZ",
+  "san juan": "AR",
+  "san luis": "AR",
+  "san marino": "SM",
+  "santarem": "BR",
+  "santiago": "CL",
+  "santo domingo": "DO",
+  "sao paulo": "BR",
+  "sao tome": "ST",
+  "sarajevo": "BA",
+  "saratov": "RU",
+  "scoresbysund": "GL",
+  "seoul": "KR",
+  "shanghai": "CN",
+  "simferopol": "UA",
+  "singapore": "SG",
+  "sitka": "US",
+  "skopje": "MK",
+  "sofia": "BG",
+  "south georgia": "GS",
+  "srednekolymsk": "RU",
+  "st barthelemy": "BL",
+  "st helena": "SH",
+  "st johns": "CA",
+  "st kitts": "KN",
+  "st lucia": "LC",
+  "st thomas": "VI",
+  "st vincent": "VC",
+  "stanley": "FK",
+  "stockholm": "SE",
+  "swift current": "CA",
+  "sydney": "AU",
+  "syowa": "AQ",
+  "tahiti": "PF",
+  "taipei": "TW",
+  "tallinn": "EE",
+  "tarawa": "KI",
+  "tashkent": "UZ",
+  "tbilisi": "GE",
+  "tegucigalpa": "HN",
+  "tehran": "IR",
+  "tell city": "US",
+  "thimphu": "BT",
+  "thule": "GL",
+  "tijuana": "MX",
+  "tirane": "AL",
+  "tokyo": "JP",
+  "tomsk": "RU",
+  "tongatapu": "TO",
+  "toronto": "CA",
+  "tortola": "VG",
+  "tripoli": "LY",
+  "troll": "AQ",
+  "tucuman": "AR",
+  "tunis": "TN",
+  "ulaanbaatar": "MN",
+  "ulyanovsk": "RU",
+  "urumqi": "CN",
+  "ushuaia": "AR",
+  "ust-nera": "RU",
+  "vaduz": "LI",
+  "vancouver": "CA",
+  "vatican": "VA",
+  "vevay": "US",
+  "vienna": "AT",
+  "vientiane": "LA",
+  "vilnius": "LT",
+  "vincennes": "US",
+  "vladivostok": "RU",
+  "volgograd": "RU",
+  "vostok": "AQ",
+  "wake": "UM",
+  "wallis": "WF",
+  "warsaw": "PL",
+  "whitehorse": "CA",
+  "winamac": "US",
+  "windhoek": "NA",
+  "winnipeg": "CA",
+  "yakutat": "US",
+  "yakutsk": "RU",
+  "yangon": "MM",
+  "yekaterinburg": "RU",
+  "yerevan": "AM",
+  "zagreb": "HR",
+  "zurich": "CH"
+ }
+}

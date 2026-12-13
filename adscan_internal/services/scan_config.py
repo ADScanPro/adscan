@@ -75,6 +75,11 @@ The schema (all keys optional)::
       name: "Corp example"    # report states whether this run's digest matches it
       revision: 3
       digest: "sha256:<64 hex>"
+    run_execution:            # a scheduled run's execution mode (the platform writes it):
+      mode: unattended        # unattended (execute the policy's steps on its own) | policy
+      reason: scheduled       # why the run carries it; disclosed in the report
+      schedule: "Weekly"      # the schedule's name, and who set its mode
+      set_by: "admin"
     asset_scope:              # the asset-level engagement scope (absent = keep the
                               # workspace's recorded scope; present, even empty, REPLACES it)
       allow: [198.51.100.0/24]             # entries (same grammar as --scope-allow)
@@ -212,13 +217,14 @@ _TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "cleanup_credential",
         "agreed_policy",
         "asset_scope",
+        "run_execution",
     }
 )
 _AGREED_POLICY_KEYS: frozenset[str] = frozenset({"name", "revision", "digest"})
 # The asset-scope section (the web platform writes it; mirrored by the web
 # schema ``ScanAssetScopeInput``, locked by the CLI<->web contract test).
 ASSET_SCOPE_KEYS: frozenset[str] = frozenset(
-    {"allow", "deny", "dc_access", "decided_by", "decided_by_label"}
+    {"allow", "deny", "domains", "dc_access", "decided_by", "decided_by_label"}
 )
 ASSET_SCOPE_DC_ACCESS_VALUES: frozenset[str] = frozenset({"directory", "directory_only", "full"})
 ASSET_SCOPE_DECIDED_BY_VALUES: frozenset[str] = frozenset({"scan_configuration", "web_user"})
@@ -517,6 +523,11 @@ class AssetScopeSection:
 
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
+    #: The engagement domain list. ``None`` (the key absent) KEEPS the list the
+    #: workspace recorded; a tuple, even empty, replaces it. A newly added key
+    #: must not wipe a list an operator set from the CLI or the trust prompt
+    #: because the request that came after simply did not name it.
+    domains: Optional[tuple[str, ...]] = None
     dc_access: Optional[str] = None
     decided_by: str = "scan_configuration"
     decided_by_label: str = ""
@@ -577,6 +588,11 @@ class ScanConfig:
     # The asset-level engagement scope (allow/deny lists). ``None`` = keep the
     # workspace's recorded scope.
     asset_scope: Optional[AssetScopeSection] = None
+    # The run-level execution mode a scheduled run carries
+    # (``{mode, reason, schedule, set_by}``,
+    # ``adscan_core.scan_policy.execution.normalize_run_execution``). ``None`` =
+    # the policy's own execution mode. Never changes WHICH checks run.
+    run_execution: Optional[dict[str, str]] = None
 
     # -- convenience predicates used by the gated decision points -----------
 
@@ -602,6 +618,7 @@ class ScanConfig:
             and self.cleanup_credential is None
             and self.agreed_policy is None
             and self.asset_scope is None
+            and self.run_execution is None
             and self.checks.is_default
             and self.pacing.is_default
         )
@@ -876,6 +893,28 @@ def _parse_agreed_policy(raw: Any) -> Optional[dict[str, Any]]:
     return normalized
 
 
+def _parse_run_execution(raw: Any) -> Optional[dict[str, str]]:
+    """Parse the ``run_execution`` section (a scheduled run's execution mode)."""
+    if raw is None:
+        return None
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        RUN_EXECUTION_KEYS,
+        RUN_EXECUTION_MODES,
+        RUN_EXECUTION_REASONS,
+        normalize_run_execution,
+    )
+
+    mapping = _require_mapping(raw, where="run_execution")
+    _reject_unknown_keys(mapping, RUN_EXECUTION_KEYS, where="run_execution")
+    normalized = normalize_run_execution(mapping)
+    if normalized is None:
+        raise ScanConfigError(
+            f"'run_execution.mode' must be one of {', '.join(RUN_EXECUTION_MODES)} and "
+            f"'run_execution.reason' one of {', '.join(RUN_EXECUTION_REASONS)}."
+        )
+    return normalized
+
+
 def _parse_asset_scope(raw: Any) -> Optional[AssetScopeSection]:
     """Parse the ``asset_scope`` section through the shared scope grammar.
 
@@ -886,6 +925,7 @@ def _parse_asset_scope(raw: Any) -> Optional[AssetScopeSection]:
         return None
     from adscan_core.engagement_scope_model import (  # noqa: PLC0415
         ScopeSyntaxError,
+        normalise_scope_domains,
         parse_scope_values,
     )
 
@@ -902,6 +942,13 @@ def _parse_asset_scope(raw: Any) -> Optional[AssetScopeSection]:
         except ScopeSyntaxError as exc:
             raise ScanConfigError(f"Invalid engagement scope entry: {exc}") from exc
         lists[name] = values
+    domains: Optional[tuple[str, ...]] = None
+    if mapping.get("domains") is not None:
+        domain_values = _coerce_str_list(mapping.get("domains"), where="asset_scope.domains")
+        try:
+            domains = normalise_scope_domains(domain_values)
+        except ScopeSyntaxError as exc:
+            raise ScanConfigError(f"Invalid engagement scope domain: {exc}") from exc
     dc_access = mapping.get("dc_access")
     if dc_access is not None and str(dc_access).strip().lower() not in ASSET_SCOPE_DC_ACCESS_VALUES:
         raise ScanConfigError(
@@ -920,6 +967,7 @@ def _parse_asset_scope(raw: Any) -> Optional[AssetScopeSection]:
     return AssetScopeSection(
         allow=lists["allow"],
         deny=lists["deny"],
+        domains=domains,
         dc_access=str(dc_access).strip().lower() if dc_access is not None else None,
         decided_by=decided_by,
         decided_by_label=str(label or "")[:200],
@@ -1028,6 +1076,7 @@ def parse_scan_config(data: Any) -> ScanConfig:
         cleanup_credential=_parse_cleanup_credential(mapping.get("cleanup_credential")),
         agreed_policy=_parse_agreed_policy(mapping.get("agreed_policy")),
         asset_scope=_parse_asset_scope(mapping.get("asset_scope")),
+        run_execution=_parse_run_execution(mapping.get("run_execution")),
     )
 
 

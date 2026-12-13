@@ -40,7 +40,12 @@ guard fails closed: one failed sign-in per principal per hour.
    is refused before it reaches the wire. The domain counts an empty secret like
    any other wrong one, and a caller that reaches a seam without a secret has a
    bug. The one deliberate exception, the blank-password check, opts in with
-   :func:`allow_empty_secret`.
+   :func:`allow_empty_secret`. A secret that is still an unresolved hand-over
+   reference (``@adscan-secret:<NAME>``, :mod:`adscan_core.secret_handoff`) is
+   refused the same way: it is the name of where the secret should have come
+   from, never the secret, and sending it would be a failed sign-in. A sealed
+   workspace value that was never opened (``enc:v1:...``,
+   :mod:`adscan_core.workspace_sealing`) is refused for the same reason.
 
 5. In a real environment, before a password, hash or key sign-in as a DOMAIN
    principal, the guard knows that principal's live headroom: its effective
@@ -108,6 +113,27 @@ guard fails closed: one failed sign-in per principal per hour.
    is never decided here: a domain-realm sign-in carries no host, which stays
    the business of the egress and contact seams.
 
+9. An account ADscan is CREATING itself is not a client account until it exists.
+   Some steps plant a change that creates an account later (a Group Policy task
+   that adds an administrator at the computer's next refresh) and confirm it by
+   signing in as it. A sign-in sent before the account exists is refused by the
+   host exactly like a wrong password, and rule 1 would then withhold every later
+   check: the step would never see the account appear. So the step DECLARES the
+   name (:func:`declare_pending_account`), keyed to the domain for a domain
+   account and to the host (:func:`local_realm`) for a host-local one, and marks
+   its own confirmation sign-ins (:func:`awaiting_pending_account`). Inside that
+   block only, a rejected sign-in as the declared name is counted as "not present
+   yet": it is not remembered as a rejected secret and does not spend the
+   failure budget, and rule 5 is not read (a name with no account has no
+   counter). The checks are bounded: one counted probe per
+   ``PENDING_PROBE_MIN_INTERVAL_SECONDS`` and ``PENDING_PROBE_MAX`` in all. A
+   name the session already knows as an account (a recorded sign-in outcome, or
+   a server report that it exists) can never be declared, the declaration ends
+   at the first accepted sign-in or account-state answer (the account exists
+   from then on and every rule applies), and outside the block a declared name
+   is judged like any other account. A caller that can read whether the account
+   exists without sending its secret (a directory lookup) does that first.
+
 What counts as a failure, an unusable account, or neither is decided by ONE
 classifier, :mod:`adscan_core.auth_outcome`: only a verdict the domain controller
 counted against ``badPwdCount`` is recorded as a failure, so a correct secret
@@ -137,6 +163,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
 from adscan_core.reporting.engagement_scope import NOT_EXECUTED_OUTSIDE_SCOPE
+from adscan_core.secret_handoff import is_unresolved_secret_reference
+from adscan_core.credential_envelope import is_envelope
 from adscan_core.sensitive import mark_sensitive
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -175,6 +203,7 @@ __all__ = [
     "refuse_guest_identity",
     "register_guest_exists_sink",
     "refusal_in_chain",
+    "secret_rejection",
     "unknown_headroom",
     "budget_from_policy",
     "check_attempt",
@@ -495,6 +524,9 @@ class _PrincipalState:
     failed_secrets: set[bytes] = field(default_factory=set)
     accepted_secrets: set[bytes] = field(default_factory=set)
     unusable_reason: str = ""
+    #: The domain's own words for the last secret it rejected ("pre-authentication
+    #: failed", "logon failure"), so a caller can say what was refused.
+    rejection_reason: str = ""
 
 
 _LOCK = threading.Lock()
@@ -505,6 +537,8 @@ _GUEST_DECLARED: dict[tuple[str, str], "_GuestState"] = {}
 _GUEST_EXISTS: dict[tuple[str, str], str] = {}
 #: (realm, name) -> why the session could not declare the name.
 _GUEST_REFUSED: dict[tuple[str, str], str] = {}
+#: Rule 9. (realm, name) -> the probes spent waiting for an account ADscan is creating.
+_PENDING_ACCOUNTS: dict[tuple[str, str], "_PendingAccount"] = {}
 _BUDGETS: dict[str, tuple[LockoutBudget, float]] = {}
 _PROVIDER: Optional[PolicyProvider] = None
 _CANONICALIZER: Optional[RealmCanonicalizer] = None
@@ -602,6 +636,7 @@ def reset_for_tests() -> None:
         _GUEST_DECLARED.clear()
         _GUEST_EXISTS.clear()
         _GUEST_REFUSED.clear()
+        _PENDING_ACCOUNTS.clear()
     register_guest_exists_sink(None)
     register_guest_gap_sink(None)
 
@@ -897,6 +932,110 @@ def _probe_identity_permitted(key: tuple[str, str]) -> bool:
         return state is None or not state.accepted_secrets
 
 
+#: Rule 9 bounds: the shortest time between two counted checks of an account
+#: ADscan is waiting for, and the most checks one declaration may spend.
+PENDING_PROBE_MIN_INTERVAL_SECONDS = 5.0
+PENDING_PROBE_MAX = 500
+
+#: Context marker for a confirmation sign-in as an account ADscan is creating:
+#: ``(realm, principal)``. Set only by the step that planted the creation
+#: (``awaiting_pending_account``) around its own confirmation sign-in.
+_PENDING_SIGN_IN: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar(
+    "adscan_auth_guard_pending_sign_in", default=None
+)
+
+
+@dataclass
+class _PendingAccount:
+    probes: int = 0
+    last_probe: float = 0.0
+
+
+def declare_pending_account(realm: str, principal: str) -> bool:
+    """Declare an account ADscan is creating itself and will confirm by signing in (rule 9).
+
+    ``realm`` is the domain for a domain account and :func:`local_realm` of the
+    host for a host-local one. Returns ``False``, declaring nothing, when no
+    realm or name is given or the session already has a sign of an account by
+    that name (a recorded sign-in outcome, or a server report that it exists):
+    a real account is never treated as one that is still to appear. Idempotent.
+    """
+    key = _key(realm, principal)
+    if not key[0] or not key[1]:
+        return False
+    with _LOCK:
+        if key in _PENDING_ACCOUNTS:
+            return True
+        if key in _STATES or key in _GUEST_EXISTS:
+            return False
+        _PENDING_ACCOUNTS[key] = _PendingAccount()
+        return True
+
+
+def retire_pending_account(realm: str, principal: str) -> None:
+    """End a rule 9 declaration (the account was removed, or the step is over)."""
+    with _LOCK:
+        _PENDING_ACCOUNTS.pop(_key(realm, principal), None)
+
+
+def is_pending_account(realm: str, principal: str) -> bool:
+    """True while ``principal`` is declared as an account ADscan is still waiting for."""
+    with _LOCK:
+        return _key(realm, principal) in _PENDING_ACCOUNTS
+
+
+def pending_account_probes(realm: str, principal: str) -> int:
+    """How many "not present yet" answers the declared account has cost so far."""
+    with _LOCK:
+        pending = _PENDING_ACCOUNTS.get(_key(realm, principal))
+        return pending.probes if pending is not None else 0
+
+
+@contextlib.contextmanager
+def awaiting_pending_account(realm: str, principal: str) -> Iterator[None]:
+    """Mark a confirmation sign-in as an account ADscan is creating (rule 9).
+
+    Changes nothing unless the name was declared with
+    :func:`declare_pending_account` and is still pending.
+    """
+    token = _PENDING_SIGN_IN.set(_key(realm, principal))
+    try:
+        yield
+    finally:
+        _PENDING_SIGN_IN.reset(token)
+
+
+def _pending_active(key: tuple[str, str]) -> bool:
+    """Rule 9 applies: this exact sign-in is marked AND the name is still declared."""
+    if _PENDING_SIGN_IN.get() != key:
+        return False
+    with _LOCK:
+        return key in _PENDING_ACCOUNTS
+
+
+def _check_pending_probe(key: tuple[str, str]) -> None:
+    """Rule 9 bounds, applied before a marked sign-in as a declared account."""
+    now = time.monotonic()
+    with _LOCK:
+        pending = _PENDING_ACCOUNTS.get(key)
+        if pending is None or pending.probes == 0:
+            return
+        if pending.probes >= PENDING_PROBE_MAX:
+            raise AuthAttemptRefused(
+                key[0],
+                key[1],
+                f"ADscan already checked {pending.probes} times for this account it is "
+                "creating, the most one wait may spend",
+            )
+        if now - pending.last_probe < PENDING_PROBE_MIN_INTERVAL_SECONDS:
+            raise AuthAttemptRefused(
+                key[0],
+                key[1],
+                "ADscan is waiting for this account to be created and checked for it a "
+                "moment ago",
+            )
+
+
 def check_attempt(realm: str, principal: str, secret: Optional[str]) -> None:
     """Raise :class:`AuthAttemptRefused` when this sign-in must not be sent.
 
@@ -916,6 +1055,21 @@ def check_attempt(realm: str, principal: str, secret: Optional[str]) -> None:
             "no password, hash or key was supplied for this sign-in; an empty secret "
             "is never sent, because the domain would count it as a failed sign-in",
         )
+    if is_unresolved_secret_reference(secret):
+        raise AuthAttemptRefused(
+            key[0],
+            key[1],
+            "the password is an unresolved secret reference, not a secret (the engine "
+            "image or the caller did not hand the value over); it is never sent, because "
+            "the domain would count it as a failed sign-in",
+        )
+    if is_envelope(secret):
+        raise AuthAttemptRefused(
+            key[0],
+            key[1],
+            "the password is an encrypted workspace value that was never opened, not a "
+            "secret; it is never sent, because the domain would count it as a failed sign-in",
+        )
     digest = _digest(secret)
     known_good = False
     with _LOCK:
@@ -933,8 +1087,13 @@ def check_attempt(realm: str, principal: str, secret: Optional[str]) -> None:
                     key[0], key[1], "the domain already rejected this exact secret"
                 )
             known_good = digest is not None and digest in state.accepted_secrets
+    # Rule 9: an account ADscan is creating has no counter to read until it
+    # exists; its marked confirmation sign-ins are bounded instead.
+    pending = _pending_active(key)
+    if pending:
+        _check_pending_probe(key)
     # Rule 5: the domain controller's own counter, read outside the lock.
-    live = _live_headroom(key)
+    live = None if pending else _live_headroom(key)
     if live is not None and live.known:
         remaining = live.remaining(known_good_secret=known_good)
         if live.locked or (remaining is not None and remaining < 1):
@@ -1273,7 +1432,12 @@ def remaining_failures(realm: str, principal: str) -> Optional[int]:
 
 
 def record_failure(
-    realm: str, principal: str, secret: Optional[str], *, weight: int = 1
+    realm: str,
+    principal: str,
+    secret: Optional[str],
+    *,
+    weight: int = 1,
+    reason: str = "",
 ) -> None:
     """Count a sign-in the domain rejected as a wrong secret.
 
@@ -1285,6 +1449,15 @@ def record_failure(
     if not key[1]:
         return
     now = time.monotonic()
+    if _pending_active(key):
+        # Rule 9: the account ADscan is creating is not there yet. Counted as a
+        # probe, never as a rejected secret, so the next check is still sent.
+        with _LOCK:
+            pending = _PENDING_ACCOUNTS.get(key)
+            if pending is not None:
+                pending.probes += 1
+                pending.last_probe = now
+                return
     digest = _digest(secret)
     with _LOCK:
         state = _STATES.setdefault(key, _PrincipalState())
@@ -1292,6 +1465,8 @@ def record_failure(
         _expire(state, budget, now)
         state.failures += max(1, int(weight))
         state.last_failure = now
+        if reason:
+            state.rejection_reason = str(reason)
         if digest is not None:
             state.failed_secrets.add(digest)
             state.accepted_secrets.discard(digest)
@@ -1305,6 +1480,8 @@ def record_unusable(realm: str, principal: str, reason: str) -> None:
     if not key[1]:
         return
     with _LOCK:
+        # An account-state answer proves the account exists: rule 9 ends.
+        _PENDING_ACCOUNTS.pop(key, None)
         state = _STATES.setdefault(key, _PrincipalState())
         state.unusable_reason = str(reason or "disabled or locked out")
         _LIVE_CACHE.pop(key, None)
@@ -1324,6 +1501,8 @@ def record_success(realm: str, principal: str, secret: Optional[str] = None) -> 
     with _LOCK:
         # The domain controller reset its counter: read it again next time.
         _LIVE_CACHE.pop(key, None)
+        # The account exists now: rule 9 ends and every rule applies to it.
+        _PENDING_ACCOUNTS.pop(key, None)
         state = _STATES.get(key)
         if state is None:
             if digest is None:
@@ -1342,12 +1521,15 @@ def record_verdict(
     verdict: "AuthVerdict",
     *,
     weight: int = 1,
+    signal: str = "",
 ) -> None:
     """Apply a classified outcome (:mod:`adscan_core.auth_outcome`) to the ledger.
 
     Only ``WRONG_SECRET`` counts, only ``ACCOUNT_STATE`` stops the principal,
     and ``SUCCESS`` clears it. ``METHOD_OR_CONFIG`` and ``UNKNOWN`` leave the
     ledger untouched, so the caller's fallback runs with the same secret.
+    ``signal`` is the protocol's own name for the answer (a Kerberos error code
+    name), kept with a rejected secret in place of the classified reason.
     """
     from adscan_core.auth_outcome import AuthOutcome  # noqa: PLC0415
 
@@ -1355,7 +1537,9 @@ def record_verdict(
     if outcome is AuthOutcome.SUCCESS:
         record_success(realm, principal, secret)
     elif outcome is AuthOutcome.WRONG_SECRET:
-        record_failure(realm, principal, secret, weight=weight)
+        record_failure(
+            realm, principal, secret, weight=weight, reason=signal or verdict.reason
+        )
     elif outcome is AuthOutcome.ACCOUNT_STATE:
         record_unusable(realm, principal, verdict.reason or "disabled or locked out")
 
@@ -1374,6 +1558,27 @@ def refusal_in_chain(exc: Optional[BaseException]) -> Optional[AuthAttemptRefuse
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     return None
+
+
+def secret_rejection(realm: str, principal: str, secret: Optional[str]) -> Optional[str]:
+    """How the domain rejected this exact ``secret`` in this session, or ``None``.
+
+    ``None`` when the domain never rejected it. Otherwise the domain's reason as
+    classified when it was recorded (``"pre-authentication failed"``, ``"logon
+    failure"``), or ``""`` when none was given. Read-only: what the ledger
+    already knows, whichever transport sent the rejected sign-in, so a caller can
+    report a wrong password even when the error it finally sees is a later
+    refusal or a fallback's.
+    """
+    key = _key(realm, principal)
+    digest = _digest(secret)
+    if not key[1] or digest is None:
+        return None
+    with _LOCK:
+        state = _STATES.get(key)
+        if state is None or digest not in state.failed_secrets:
+            return None
+        return state.rejection_reason
 
 
 def unusable_reason(realm: str, principal: str) -> str:

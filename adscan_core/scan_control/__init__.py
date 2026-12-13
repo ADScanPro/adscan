@@ -28,7 +28,10 @@ from adscan_core.scan_control.controller import (
     ScanAbortRequested,
     ScanControl,
     StepScope,
+    enter_announced_phase,
+    is_closing_phase,
     scan_control,
+    set_closing_phases,
     set_phase_title_resolver,
 )
 from adscan_core.scan_control.vocabulary import (
@@ -48,7 +51,10 @@ __all__ = [
     "ScanControl",
     "StepScope",
     "consume_control_request",
+    "enter_announced_phase",
+    "is_closing_phase",
     "scan_control",
+    "set_closing_phases",
     "set_phase_title_resolver",
     "write_control_request",
 ]

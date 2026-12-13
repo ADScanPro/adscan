@@ -126,7 +126,16 @@ def _bare_principal(principal: str | None) -> str:
 #: describes a bucket rather than a domain. Anything richer (a credential, a DC,
 #: a base DN, posture) means something real is recorded there and the entry is
 #: left alone whatever its name.
-_CAPTURE_ONLY_DOMAIN_KEYS = frozenset({"poison_captured_ntlmv2_users", "captured_netntlm"})
+_CAPTURE_ONLY_DOMAIN_KEYS = frozenset(
+    {
+        "poison_captured_ntlmv2_users",
+        "poison_captured_ntlmv1_users",
+        "poison_capture_interfaces",
+        "poison_capture_events",
+        "poison_capture_events_dropped",
+        "captured_netntlm",
+    }
+)
 
 
 def _collected_domains(domains_data: Mapping[str, Any] | None) -> list[str]:

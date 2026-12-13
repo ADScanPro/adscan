@@ -19,18 +19,22 @@ the step and the verdict SSOT counts the route. Nothing else needs to carry it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
 from adscan_core import telemetry
 from adscan_core.rich_output import print_exception, print_info_debug
 from adscan_core.scan_policy.annotate import (
+    NOTE_AWAITING_ABSENT_SINCE_KEY,
+    NOTE_AWAITING_QUESTION_KEY,
     NOTE_AWAITING_TIMEOUT_KEY,
+    NOTE_DECISION_BULK_KEY,
     NOTE_DECISION_DEPENDENT_KEY,
     NOTE_DECLINED_AT_KEY,
     NOTE_DECLINED_BY_KEY,
     NOTE_REASON_KEY,
+    QUESTION_ROUTE_CHOICE,
     status_is_not_run,
 )
 from adscan_core.scan_policy.execution import (
@@ -52,6 +56,35 @@ class OperatorDecision:
     declined_by: str = ""
     declined_at: str = ""
     timeout_seconds: int = 0
+    #: Set when the question was put while the operator was already absent
+    #: (an earlier question went unanswered): ISO-8601 UTC of that question.
+    absent_since: str = ""
+    #: Which question went unanswered (``annotate.QUESTION_*``), so a surface
+    #: names it ("a step approval", "a route choice"). ``""`` when unknown.
+    question: str = ""
+    #: Taken over several routes at once (a route choice, "Don't run a route
+    #: now", a stop before the routes left), not about one step. Never replaces
+    #: a decision taken about the step itself (``annotate.NOTE_DECISION_BULK_KEY``).
+    bulk: bool = False
+
+    def for_question(self, question: str) -> "OperatorDecision":
+        """This decision, recorded as the answer to ``question``.
+
+        An awaiting decision records which question went unanswered. The answer
+        to a route choice (declined or unanswered) covers every offered route,
+        so it is marked as taken over several routes at once.
+        """
+        token = str(question or "")
+        decision = self
+        if token == QUESTION_ROUTE_CHOICE:
+            decision = replace(decision, bulk=True)
+        if self.reason != REASON_AWAITING_APPROVAL:
+            return decision
+        return replace(decision, question=token)
+
+    def over_several_routes(self) -> "OperatorDecision":
+        """This decision, marked as taken over several routes at once."""
+        return self if self.bulk else replace(self, bulk=True)
 
     def notes(self, *, dependent: bool = False) -> dict[str, Any]:
         """The edge / step note for one covered step.
@@ -66,12 +99,19 @@ class OperatorDecision:
             NOTE_REASON_KEY: self.reason,
             NOTE_DECISION_DEPENDENT_KEY: bool(dependent),
         }
+        if self.bulk:
+            notes[NOTE_DECISION_BULK_KEY] = True
         if self.reason == REASON_OPERATOR_DECLINED:
             if self.declined_by:
                 notes[NOTE_DECLINED_BY_KEY] = self.declined_by
             notes[NOTE_DECLINED_AT_KEY] = self.declined_at
-        elif self.timeout_seconds:
-            notes[NOTE_AWAITING_TIMEOUT_KEY] = int(self.timeout_seconds)
+        else:
+            if self.timeout_seconds:
+                notes[NOTE_AWAITING_TIMEOUT_KEY] = int(self.timeout_seconds)
+            if self.absent_since:
+                notes[NOTE_AWAITING_ABSENT_SINCE_KEY] = self.absent_since
+            if self.question:
+                notes[NOTE_AWAITING_QUESTION_KEY] = self.question
         return notes
 
 
@@ -92,11 +132,17 @@ def resolve_negative_decision(shell: Any) -> OperatorDecision:
     if interactive_requests.is_remote_interaction_enabled():
         resolution = interactive_requests.last_resolution()
         if resolution != _RESOLUTION_ANSWERED:
+            # The configured wait is recorded even for a question put while the
+            # operator was absent (it waited less): the operator left a question
+            # of that full length unanswered, which is what the route sentence
+            # states; the step label names the earlier question instead.
+            timed_out = resolution == "timeout"
             return OperatorDecision(
                 reason=REASON_AWAITING_APPROVAL,
-                timeout_seconds=interactive_requests.request_timeout_seconds()
-                if resolution == "timeout"
-                else 0,
+                timeout_seconds=interactive_requests.request_timeout_seconds() if timed_out else 0,
+                absent_since=str(interactive_requests.last_request_absent_since() or "")
+                if timed_out
+                else "",
             )
         who = str(interactive_requests.last_responder() or "").strip()
         return OperatorDecision(
@@ -144,6 +190,11 @@ def _step_edges(summary: Mapping[str, Any]) -> list[tuple[int, str, str, str, st
             )
         )
     return edges
+
+
+def route_step_edges(summary: Mapping[str, Any]) -> list[tuple[int, str, str, str, str]]:
+    """``(index, from, relation, to, status)`` for each step of a display record."""
+    return _step_edges(summary)
 
 
 def record_operator_decision(
@@ -224,9 +275,94 @@ def record_operator_decision_on_edges(
     return written
 
 
+def decided_steps_from_graph(graph: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Every step an operator decision kept from running, as the scan records it.
+
+    Read from the attack graph's edge notes (the record this module writes),
+    not from a route listing: a decision about a step that sits on no route of
+    the client listing (a roast of a standard account, say) is still a decision
+    the client must see, with its reason. Only the step the operator was asked
+    about is listed (a step that merely waited on it is not), and only while it
+    has not run since. One row per edge, in the shape
+    :data:`adscan_core.scan_policy.coverage.OPERATOR_DECIDED_STEPS_KEY` persists.
+    Never raises; ``[]`` when there is nothing to state.
+    """
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        NOTE_AWAITING_ABSENT_SINCE_KEY,
+        NOTE_AWAITING_QUESTION_KEY,
+    )
+    from adscan_internal.services.attack_relation_labels import (  # noqa: PLC0415
+        business_relation_label_parts,
+    )
+
+    if not isinstance(graph, Mapping):
+        return []
+    nodes = graph.get("nodes")
+    edges = graph.get("edges")
+    if not isinstance(edges, list):
+        return []
+
+    def _label(node_id: Any) -> str:
+        node = nodes.get(node_id) if isinstance(nodes, Mapping) else None
+        if isinstance(node, Mapping) and str(node.get("label") or "").strip():
+            return str(node["label"]).strip()
+        text = str(node_id or "")
+        return text.split(":", 1)[1] if text.startswith("name:") else text
+
+    rows: list[dict[str, Any]] = []
+    for edge in edges:
+        if not isinstance(edge, Mapping):
+            continue
+        notes = edge.get("notes")
+        if not isinstance(notes, Mapping):
+            continue
+        reason = str(notes.get(NOTE_REASON_KEY) or "").strip().lower()
+        if reason not in (REASON_OPERATOR_DECLINED, REASON_AWAITING_APPROVAL):
+            continue
+        if notes.get(NOTE_DECISION_DEPENDENT_KEY) is True:
+            continue
+        if not status_is_not_run(edge.get("status")):
+            continue
+        relation = str(edge.get("relation") or "").strip()
+        phrase, token = business_relation_label_parts(relation)
+        row: dict[str, Any] = {
+            "relation": relation,
+            "technique_phrase": phrase,
+            "technique_token": token,
+            "source": _label(edge.get("from")),
+            "target": _label(edge.get("to")),
+            "reason": reason,
+        }
+        if reason == REASON_OPERATOR_DECLINED:
+            row["declined_by"] = str(notes.get(NOTE_DECLINED_BY_KEY) or "")
+            row["declined_at"] = str(notes.get(NOTE_DECLINED_AT_KEY) or "")
+        else:
+            try:
+                row["timeout_seconds"] = max(0, int(notes.get(NOTE_AWAITING_TIMEOUT_KEY) or 0))
+            except (TypeError, ValueError):
+                row["timeout_seconds"] = 0
+            row["absent_since"] = str(notes.get(NOTE_AWAITING_ABSENT_SINCE_KEY) or "")
+            row["question"] = str(notes.get(NOTE_AWAITING_QUESTION_KEY) or "")
+        row["over_several_routes"] = notes.get(NOTE_DECISION_BULK_KEY) is True
+        rows.append(row)
+    # Chronological where a time is known (declines), awaiting rows after them,
+    # then by technique and target, so the record reads in the order it happened.
+    rows.sort(
+        key=lambda r: (
+            str(r.get("declined_at") or "~"),
+            r["reason"],
+            r["relation"].lower(),
+            r["target"].lower(),
+        )
+    )
+    return rows
+
+
 __all__ = [
     "OperatorDecision",
+    "decided_steps_from_graph",
     "record_operator_decision",
     "record_operator_decision_on_edges",
     "resolve_negative_decision",
+    "route_step_edges",
 ]

@@ -14,11 +14,17 @@ carry no offensive-tool names.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Iterable
 
 from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META
 
+from adscan_core.reporting.adscan_severity import reported_finding_severity
+from adscan_internal.services.collector.hygiene_finding_keys import (
+    HYGIENE_CATEGORY_FINDING_KEYS,
+)
 from adscan_internal.cli.widgets.widget_contract import (
     FindingRow,
     FindingTableData,
@@ -103,21 +109,30 @@ def build_hygiene_widget(
     total_enabled_users: int,
     total_computers: int,
     pwd_policy_last_changed: str | None = None,
+    finding_ratings: Mapping[str, str] | None = None,
 ) -> Widget:
     """Reduce hygiene ``AuditFinding`` rows to a ``finding-table`` widget.
 
-    One row per finding category, carrying the worst severity in that category,
-    a contextual count (``X/Y enabled users`` etc.) and the privileged subset.
-    The ``footnote`` holds the contextual "policy last modified" date that the
-    legacy panel rendered dim under the findings.
+    One row per finding category, a contextual count (``X/Y enabled users``
+    etc.) and the privileged subset. A row whose category is reported as a
+    finding (:data:`HYGIENE_CATEGORY_FINDING_KEYS`) names it in ``finding_key``
+    and carries that finding's STAMPED rating from ``finding_ratings``; only a
+    category with no finding, or one not recorded yet, falls back to the worst
+    severity the audit observed. The ``footnote`` holds the contextual "policy
+    last modified" date that the legacy panel rendered dim under the findings.
 
     Args:
         domain: Owning domain.
         audit_findings: ``AuditFinding`` objects (``category`` / ``severity`` /
             ``detail`` / ``highvalue``).
-        total_enabled_users: Denominator for user-scoped categories.
+        total_enabled_users: Denominator for user-scoped categories: the
+            domain's enabled-account population (the figure the exposure KPIs
+            show beside it).
         total_computers: Denominator for computer-scoped categories.
-        pwd_policy_last_changed: ISO date string of the last policy change.
+        pwd_policy_last_changed: Timestamp of the last policy change, ISO 8601 or
+            LDAP GeneralizedTime; rendered as a long date (``May 01, 2026``).
+        finding_ratings: Finding key -> the band the scan stamped on it
+            (:func:`stamped_finding_ratings`).
 
     Returns:
         A :class:`Widget` of type ``finding-table``.
@@ -131,7 +146,8 @@ def build_hygiene_widget(
         if not cat:
             continue
         label = hygiene_category_label(cat)
-        worst = min(
+        finding_key = HYGIENE_CATEGORY_FINDING_KEYS.get(cat, "")
+        worst = (finding_ratings or {}).get(finding_key) or min(
             (str(getattr(f, "severity", "info")) for f in items),
             key=lambda s: _SEVERITY_ORDER.get(s, 9),
         )
@@ -144,6 +160,7 @@ def build_hygiene_widget(
                 value=value,
                 severity=_normalize_severity(worst),
                 privileged_count=privileged,
+                finding_key=finding_key,
             )
         )
 
@@ -152,17 +169,77 @@ def build_hygiene_widget(
     footnote = ""
     if pwd_policy_last_changed:
         footnote = (
-            f"Password policy attributes last modified: {pwd_policy_last_changed[:10]}"
+            "Password policy attributes last modified: "
+            f"{_readable_policy_date(pwd_policy_last_changed)}"
         )
 
     data = FindingTableData(rows=rows, footnote=footnote)
     return build_widget(
         "finding-table",
         key=HYGIENE_WIDGET_KEY,
-        title=f"Domain Hygiene Audit — {domain}",
+        title=f"Domain Hygiene Audit: {domain}",
         data=data,
         domain=domain,
     )
+
+
+def stamped_finding_ratings(report: Any, domain: str) -> dict[str, str]:
+    """Finding key -> the band the scan stamped on it, for one domain.
+
+    Read through :func:`reported_finding_severity`, the reader every report
+    counter uses, so a widget row and the finding it reports cannot disagree.
+    An unreadable report yields ``{}`` (the rows keep their own severity).
+    """
+    domains = report.get("domains") if isinstance(report, Mapping) else None
+    entry = domains.get(domain) if isinstance(domains, Mapping) else None
+    if not isinstance(entry, Mapping) and isinstance(domains, Mapping):
+        wanted = str(domain or "").strip().lower()
+        entry = next(
+            (value for name, value in domains.items() if str(name).strip().lower() == wanted),
+            None,
+        )
+    findings = entry.get("findings") if isinstance(entry, Mapping) else None
+    ratings: dict[str, str] = {}
+    for finding in findings if isinstance(findings, list) else ():
+        if not isinstance(finding, Mapping):
+            continue
+        key = str(finding.get("key") or "").strip()
+        band = reported_finding_severity(finding)
+        if key and band:
+            ratings[key] = band
+    return ratings
+
+
+def restamp_finding_table_ratings(data: Any, ratings: Mapping[str, str]) -> bool:
+    """Set each ``finding-table`` row that names a finding to its stamped band.
+
+    For a persisted widget payload (``data`` of a ``finding-table``): a rating
+    can rise after the panel was built (a finding another finding depends on
+    is elevated later in the scan), so the scan end re-reads it here. Rows are
+    re-ordered worst first, as the builder orders them. Returns whether any row
+    changed. Rows without a ``finding_key`` are left as they are.
+    """
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return False
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        band = ratings.get(str(row.get("finding_key") or ""))
+        if not band:
+            continue
+        band = _normalize_severity(band)
+        if row.get("severity") != band:
+            row["severity"] = band
+            changed = True
+    if changed:
+        rows.sort(
+            key=lambda r: _SEVERITY_ORDER.get(str(r.get("severity")), 9)
+            if isinstance(r, dict)
+            else 9
+        )
+    return changed
 
 
 def build_hygiene_kpi_widget(
@@ -199,10 +276,28 @@ def build_hygiene_kpi_widget(
     return build_widget(
         "kpi-strip",
         key=f"{HYGIENE_WIDGET_KEY}_kpis",
-        title=f"Domain Hygiene Overview — {domain}",
+        title=f"Domain Hygiene Overview: {domain}",
         data=KpiStripData(items=items),
         domain=domain,
     )
+
+
+def _readable_policy_date(raw: str) -> str:
+    """Render the policy-change timestamp as a long date, never as ``YYYY-MM-DD``.
+
+    Accepts ISO 8601 (``2026-05-01T14:40:58Z``, what the collector stores) or LDAP
+    GeneralizedTime (``20260501144058.0Z``). An unparseable value is shown as
+    received rather than dropped, so the panel never hides what it was given.
+    """
+    from adscan_core.reporting.i18n.formatting import format_date
+
+    text = str(raw or "").strip()
+    for pattern, width in (("%Y-%m-%d", 10), ("%Y%m%d", 8)):
+        try:
+            return format_date(datetime.strptime(text[:width], pattern).date())
+        except ValueError:
+            continue
+    return text
 
 
 def _hygiene_value(
@@ -218,21 +313,17 @@ def _hygiene_value(
     """
     if cat == "machine_quota_risk":
         detail = str(getattr(items[0], "detail", "") or "")
-        import re
-
         match = re.search(r"=\s*(\d+)", detail)
         if match:
-            return f"{match.group(1)} — any domain user can join computers"
-        return "MAQ > 0 — any domain user can join computers"
+            return f"Quota of {match.group(1)}: any domain user can join computers"
+        return "Quota above 0: any domain user can join computers"
     if cat == "weak_password_policy":
         detail = str(getattr(items[0], "detail", "") or "")
-        sub_part = detail.split("— ", 1)[-1]
+        sub_part = re.split(r"\s(?:—|:)\s", detail, maxsplit=1)[-1]
         if sub_part and sub_part != detail:
             return sub_part
         return f"{count} sub-issue(s)"
     if cat == "krbtgt_age":
-        import re
-
         for item in items:
             match = re.search(r"(\d+)\s+days", str(getattr(item, "detail", "") or ""))
             if match:
@@ -309,7 +400,7 @@ def build_posture_widget(
     return build_widget(
         "matrix-panel",
         key=POSTURE_WIDGET_KEY,
-        title=f"Domain Hardening Posture — {domain}",
+        title=f"Domain Hardening Posture: {domain}",
         data=MatrixPanelData(sections=sections),
         domain=domain,
     )

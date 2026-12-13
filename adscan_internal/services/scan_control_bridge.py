@@ -31,6 +31,7 @@ from adscan_core.rich_output import (
 )
 from adscan_core.scan_control import (
     OperatorStop,
+    enter_announced_phase,
     ScanControl,
     scan_control,
     set_phase_title_resolver,
@@ -50,6 +51,14 @@ def _phase_title(phase_id: str) -> str:
 
     phase = get_phase(phase_id)
     return str(getattr(phase, "title", "") or "")
+
+
+def _install_closing_phases() -> None:
+    """Hand the control plane the phases a "Finish now" still runs (scan_phases SSOT)."""
+    from adscan_core.scan_control import set_closing_phases  # noqa: PLC0415
+    from adscan_internal.services.scan_phases import closing_phase_ids  # noqa: PLC0415
+
+    set_closing_phases(closing_phase_ids())
 
 
 def _emit_control_event(fields: dict[str, Any]) -> None:
@@ -96,6 +105,8 @@ def record_operator_stop(stop: OperatorStop, *, shell: Any = None) -> None:
             total=stop.total,
             unit=stop.unit,
             source=stop.source,
+            not_started=bool(getattr(stop, "not_started", False)),
+            requested_by=str(getattr(stop, "requested_by", "") or ""),
         )
         if domain and stop.phase_id:
             from adscan_internal.services.scan_progress import (  # noqa: PLC0415
@@ -127,6 +138,10 @@ def record_operator_stop(stop: OperatorStop, *, shell: Any = None) -> None:
                     "step": stop.step_id or None,
                     "step_label": stop.label or None,
                     "statement": entry["statement"],
+                    # finish_scan only (additive): who finished the scan and
+                    # whether this phase never started.
+                    "not_started": bool(entry.get("not_started")) or None,
+                    "requested_by": entry.get("requested_by") or None,
                 }
             )
         except Exception as exc:  # noqa: BLE001 - observability is best-effort
@@ -135,7 +150,7 @@ def record_operator_stop(stop: OperatorStop, *, shell: Any = None) -> None:
             f"scan-control: recorded {stop.action} step={stop.step_id or '-'} "
             f"phase={stop.phase_id or '-'} domain={mark_sensitive(domain, 'domain')}"
         )
-        if stop.action == "skip_step" and stop.step_id:
+        if (stop.action == "skip_step" and stop.step_id) or stop.action == "finish_scan":
             print_info(entry["statement"].replace(" in this report", ""))
     except Exception as exc:  # noqa: BLE001 - recording never breaks the scan
         telemetry.capture_exception(exc)
@@ -155,6 +170,10 @@ def _detail_sentence(stop: OperatorStop) -> str:
             f"stopped during {label}: the account the scan signs in with is "
             "excluded from the engagement scope"
         )
+    if stop.action == "finish_scan":
+        if getattr(stop, "not_started", False):
+            return "not run: the operator finished the scan early"
+        return "cut short: the operator finished the scan early"
     if stop.examined is not None and stop.total:
         unit = f" {stop.unit}" if stop.unit else ""
         return f"stopped by the operator during {label}, after {stop.examined} of {stop.total}{unit}"
@@ -170,6 +189,7 @@ def install_scan_control_wiring(control: ScanControl | None = None) -> ScanContr
             ctl.set_gap_recorder(record_operator_stop)
             ctl.set_event_emitter(_emit_control_event)
             set_phase_title_resolver(_phase_title)
+            _install_closing_phases()
             if control is None:
                 _INSTALLED = True
     return ctl
@@ -223,6 +243,7 @@ def operator_scan_scope(shell: Any, kind: str) -> Iterator[ScanControl]:
 
 __all__ = [
     "OPERATOR_STOP_REASON",
+    "enter_announced_phase",
     "install_scan_control_wiring",
     "operator_scan_scope",
     "record_operator_stop",

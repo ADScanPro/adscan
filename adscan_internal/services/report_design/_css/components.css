@@ -366,3 +366,120 @@ table.adscan-table tr:last-child td { border-bottom: none; }
 .ds-doc .ds-delta { font-size: 7.5pt; font-weight: 700; white-space: nowrap; color: var(--text-3); }
 .ds-doc .ds-delta.good { color: var(--green); }
 .ds-doc .ds-delta.bad  { color: var(--critical); }
+
+/* ── Route diagram — a route drawn as a chain, with its key ─────────────────
+   The SVG comes from the shared diagram engine (services/report_diagrams),
+   the one the paid deliverable draws its routes with, so a shape or a line
+   style means the same thing in both documents. The figure is held to the
+   174mm column the engine sizes its labels for (DIAGRAM_COLUMN_PT), so the
+   printed label size is the one the engine's legibility contract promises,
+   and it is centred inside the page's measure, well clear of the printable
+   edge. The SVG is laid out in a page that carries no theme, so its text is
+   re-pointed at the document's own sans here.
+
+   The key repeats each node's real geometry: a hexagon swatch beside a
+   hexagon on the diagram is what makes the two connect. A ring row decodes a
+   decoration (an outline, no fill), an in-place row a step written inside a
+   box, a state row an outlined or filled stage.
+
+   Scoped under .ds-doc: new grammar, so it cannot reach the paid template,
+   which carries its own .ap-diagram-wrap and .ap-legend. */
+.ds-doc .ds-diagram {
+  max-width: 174mm; margin: 3mm auto 1mm;
+  break-inside: avoid; page-break-inside: avoid;
+}
+.ds-doc .ds-diagram svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+.ds-doc .ds-diagram svg text:not(.ag-mono),
+.ds-doc .ds-diagram svg text:not(.ag-mono) tspan { font-family: var(--font-sans) !important; }
+.ds-doc .ds-diagram svg text.ag-mono { font-family: var(--font-mono) !important; }
+.ds-doc .ds-swatch-svg { display: inline-flex; align-items: center; flex: none; }
+.ds-doc .ds-swatch-svg svg { display: block; height: 3.4mm; width: auto; }
+.ds-doc .ds-diagram-key {
+  max-width: 174mm; margin: 0 auto 2mm; padding-top: 1.5mm;
+  border-top: 1px solid var(--line);
+  break-inside: avoid; page-break-inside: avoid;
+}
+.ds-doc .ds-diagram-key-row { display: flex; flex-wrap: wrap; gap: 1.2mm 4.5mm; margin-bottom: 1mm; }
+.ds-doc .ds-diagram-key-item {
+  display: flex; align-items: center; gap: 1.6mm;
+  font-size: 6.5pt; color: var(--text-3); line-height: 1.3;
+}
+.ds-doc .ds-diagram-key-ref { font-size: 6.5pt; color: var(--text-4); }
+/* The attack-path overview opens the paths section and stays whole on its page. */
+.ds-doc .ds-overview {
+  break-inside: avoid; page-break-inside: avoid; margin-bottom: 5mm;
+}
+.ds-doc .ds-overview > .ds-diagram-key-ref { max-width: 174mm; margin: 0 auto 1.5mm; }
+.ds-doc .ds-swatch { display: inline-block; width: 3.4mm; height: 2.4mm; flex: none; }
+.ds-doc .ds-swatch.is-ellipse { border-radius: 50%; width: 3.4mm; height: 2.6mm; }
+.ds-doc .ds-swatch.is-round-rectangle { border-radius: 1px; }
+.ds-doc .ds-swatch.is-hexagon {
+  clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
+  width: 3.8mm;
+}
+.ds-doc .ds-swatch.is-diamond {
+  clip-path: polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%);
+  width: 3.6mm; height: 3.2mm;
+}
+.ds-doc .ds-swatch.is-octagon {
+  clip-path: polygon(30% 0%, 70% 0%, 100% 30%, 100% 70%, 70% 100%, 30% 100%, 0% 70%, 0% 30%);
+  width: 3.4mm; height: 3mm;
+}
+.ds-doc .ds-swatch.is-cut-rectangle {
+  clip-path: polygon(18% 0%, 82% 0%, 100% 22%, 100% 78%, 82% 100%, 18% 100%, 0% 78%, 0% 22%);
+}
+.ds-doc .ds-swatch.is-barrel {
+  border-radius: 1px;
+  clip-path: polygon(0% 12%, 50% 0%, 100% 12%, 100% 88%, 50% 100%, 0% 88%);
+  width: 3.2mm;
+}
+.ds-doc .ds-swatch.is-tag {
+  clip-path: polygon(0% 0%, 72% 0%, 100% 50%, 72% 100%, 0% 100%);
+  width: 3.8mm;
+}
+.ds-doc .ds-swatch.is-ring {
+  background: transparent !important; box-sizing: border-box;
+  width: 4mm; height: 3mm; position: relative;
+}
+.ds-doc .ds-swatch.is-ring::after {
+  content: ""; position: absolute; inset: 0.5mm;
+  background: var(--text-3); border-radius: 0.3mm;
+}
+.ds-doc .ds-swatch.is-in-place {
+  background: transparent !important; box-sizing: border-box;
+  width: 7mm; height: 3.2mm; position: relative;
+  border: 0.25mm solid var(--text-4); border-radius: 0.5mm;
+}
+.ds-doc .ds-swatch.is-in-place::before {
+  content: ""; position: absolute; left: 0.5mm; top: 0.6mm;
+  width: 2mm; height: 1.6mm; box-sizing: border-box;
+  border: 0.3mm solid var(--amber); border-radius: 0.3mm;
+}
+.ds-doc .ds-swatch.is-in-place::after {
+  content: ""; position: absolute; right: 0.5mm; top: 0.6mm;
+  width: 2mm; height: 1.6mm; border-radius: 0.3mm; background: var(--text-3);
+}
+.ds-doc .ds-swatch.is-state-access {
+  background: transparent !important; box-sizing: border-box;
+  border: 0.35mm solid var(--text-3);
+}
+.ds-doc .ds-swatch.is-state-compromised { background: var(--text-3) !important; }
+.ds-doc .ds-swatch.is-state-access_mapped,
+.ds-doc .ds-swatch.is-state-compromised_mapped {
+  background: transparent !important; box-sizing: border-box;
+  border: 0.35mm dashed var(--text-3);
+}
+.ds-doc .ds-swatch.is-state-property {
+  background: transparent !important; box-sizing: border-box;
+  border: 0.25mm solid var(--text-4); position: relative;
+}
+.ds-doc .ds-swatch.is-state-property::after {
+  content: ""; position: absolute; right: -0.5mm; top: -0.5mm;
+  width: 1.2mm; height: 1.2mm; border-radius: 50%; background: var(--text-3);
+}
+.ds-doc .ds-swatch-line { display: inline-block; width: 7mm; height: 0; flex: none; }
+.ds-doc .ds-swatch-line.is-tee { position: relative; }
+.ds-doc .ds-swatch-line.is-tee::after {
+  content: ""; position: absolute; right: 0; top: -1.6mm;
+  width: 0.5mm; height: 3mm; background: currentColor;
+}

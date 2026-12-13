@@ -45,6 +45,7 @@ from adscan_internal import (
     print_error,
     print_exception,
     print_info,
+    print_info_debug,
     print_warning,
     telemetry,
 )
@@ -250,6 +251,36 @@ EXECUTE_SAFE_VERBS: dict[str, ExecuteVerbSpec] = {
         summary="Read or declare the workspace's ENS compliance scope. No "
         "arguments reads it; `--profile <p> --levels C=..,I=..,T=..,A=..,D=..` "
         "declares it. Needs -w <workspace>.",
+    ),
+    # Workspace-local: settles and reverts the changes an interrupted run left in
+    # the environment, with the workspace's cleanup account (ADSCAN_CLEANUP_*)
+    # and the credentials it holds. The platform worker runs it at boot for each
+    # workspace a dead scan left changes in. Needs -w <workspace>.
+    "revert_interrupted": ExecuteVerbSpec(
+        summary="Settle and revert the changes an interrupted run left in the "
+        "environment, then list what still needs a manual step. Needs -w <workspace>.",
+    ),
+    # Workspace-local and offline: continues the password recovery a platform-run
+    # scan handed over at its end (adscan_core.scan_continuation). The platform
+    # worker runs it on its continuation queue. Needs -w <workspace>.
+    "recover_passwords": ExecuteVerbSpec(
+        summary="Continue the password recovery a scan handed over at its end "
+        "(offline; never contacts the network). Needs -w <workspace>; "
+        "`-- --continuation <id>` picks one.",
+    ),
+    # Contacts the client's directory: re-runs the routes passwords recovered
+    # after the scan moved. The platform runs it only when a person asks.
+    "rerun_recovered_routes": ExecuteVerbSpec(
+        summary="Re-run the routes that passwords recovered after the scan moved "
+        "(`-- --continuation <id>`). Needs -w <workspace>.",
+    ),
+    # Machine-level, no domain, no auth, no collection: measures this host's
+    # cracking hardware. The platform's worker runs
+    # `adscan execute benchmark --ephemeral -- calibrate` for "Re-measure".
+    "benchmark": ExecuteVerbSpec(
+        summary="Show or re-measure this machine's cracking hardware and the "
+        "crack-time estimates (`-- estimates`, `-- calibrate [--if-needed] "
+        "[--pass-minutes N]`).",
     ),
     "dump_host": ExecuteVerbSpec(
         summary="Dump LSA + DPAPI (+ LSASS) credentials from a single host. "
@@ -543,12 +574,39 @@ def _install_default_policy(workspace_dir: str) -> None:
     install_workspace_policy(workspace_dir, builtin_definition(BASE_AUDIT))
 
 
+def sweep_ephemeral_leftovers(workspaces_dir: str) -> int:
+    """Delete ``execute --ephemeral`` throwaways whose run is gone; return how many.
+
+    Recognition (the owner's lock, the declaration and idle time, so a run in
+    progress is never taken) is :func:`adscan_core.ephemeral_workspace.find_ephemeral_leftovers`;
+    deletion is the workspace SSOT, residue included. Best-effort: never blocks
+    the run.
+    """
+    from adscan_core.ephemeral_workspace import find_ephemeral_leftovers  # noqa: PLC0415
+    from adscan_internal.workspaces.manager import delete_workspace_dir  # noqa: PLC0415
+
+    removed = 0
+    for name in find_ephemeral_leftovers(workspaces_dir):
+        try:
+            delete_workspace_dir(workspaces_dir, name)
+            removed += 1
+        except Exception as exc:  # noqa: BLE001 - a leftover must not stop the run
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    if removed:
+        print_info_debug(f"execute: removed {removed} leftover throwaway workspace(s)")
+    return removed
+
+
 def _setup_workspace(shell: Any, config: ExecuteConfig) -> bool:
     """Establish the workspace, with the same retention rule as ``adscan ci``.
 
     ``--workspace NAME`` → that workspace (created when missing). Omitted → an
     auto-named ``exec-<domain>-<YYYYMMDD-HHMM>`` one. Either is kept on exit
     unless ``--ephemeral`` (``adscan_internal/workspaces/retention.py``).
+    ``--ephemeral`` without a name works in a hidden, declared throwaway
+    (:mod:`adscan_core.ephemeral_workspace`) that no workspace list shows and
+    that a later run removes if this one is killed before its cleanup.
 
     Returns ``True`` when this run created the workspace, the only kind
     ``--ephemeral`` may delete.
@@ -579,6 +637,25 @@ def _setup_workspace(shell: Any, config: ExecuteConfig) -> bool:
             shell, workspaces_dir=shell.workspaces_dir, workspace_name=config.workspace
         )
         shell.load_workspace_data(ws_dir)
+    elif config.ephemeral:
+        # Nothing of a throwaway run belongs to anybody once it ends, so it
+        # works in a HIDDEN, declared directory that no workspace list shows
+        # (the platform's calibration passes run this way). Leftovers of runs
+        # killed before their cleanup go first.
+        from adscan_core.ephemeral_workspace import (  # noqa: PLC0415
+            claim_ephemeral_workspace,
+        )
+
+        sweep_ephemeral_leftovers(shell.workspaces_dir)
+        claim = claim_ephemeral_workspace(
+            shell.workspaces_dir, command=f"execute {config.verb}"
+        )
+        shell._ephemeral_workspace_claim = claim  # noqa: SLF001
+        ws, ws_dir = claim.name, str(claim.root)
+        _install_default_policy(ws_dir)
+        activate_workspace(shell, workspaces_dir=shell.workspaces_dir, workspace_name=ws)
+        shell.load_workspace_data(ws_dir)
+        created = True
     else:
         ws = auto_workspace_name("exec", config.domain, shell.workspaces_dir)
         ws_dir = os.path.join(shell.workspaces_dir, ws)
@@ -1005,7 +1082,11 @@ def _add_execute_session_flags(parser: Any) -> None:
         ),
     )
     parser.add_argument("-u", "--username", help="Auth username (for verbs that authenticate).")
-    parser.add_argument("-p", "--password", help="Auth password or hash.")
+    parser.add_argument(
+        "-p",
+        "--password",
+        help="Auth password or hash. `-` reads it from standard input, so it stays off the command line.",
+    )
     parser.add_argument(
         "-w", "--workspace",
         help=(
@@ -1171,6 +1252,19 @@ def run_execute(*, config: ExecuteConfig, deps: ExecuteDeps) -> int:
     # that does not outlive the command.
     shell.workspace_is_ephemeral = bool(created and config.ephemeral)
 
+    # The client's cleanup-only account, exactly as `adscan ci` loads it: passed
+    # by reference (ADSCAN_CLEANUP_* from the platform worker, held for this run
+    # only), else the one saved in the workspace. After the workspace load on
+    # purpose: the load restores the saved account. Without it every revert an
+    # `execute` verb makes (the platform's Pending changes revert, a route's
+    # end-of-route undo) is offered only the account that made the change, and a
+    # change only the cleanup account can undo is left in the directory.
+    from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
+        load_cleanup_credential_for_run,
+    )
+
+    load_cleanup_credential_for_run(shell)
+
     # Best-effort myip auto-config from the interface (mirrors ci.py).
     if config.interface:
         try:
@@ -1199,6 +1293,15 @@ def run_execute(*, config: ExecuteConfig, deps: ExecuteDeps) -> int:
         ):
             return 2
         if config.domain and config.username:
+            # The cleanup account is never a scan credential.
+            from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+                is_reserved_cleanup_principal,
+                operator_credential_reserved_error,
+            )
+
+            if is_reserved_cleanup_principal(shell, config.domain, config.username):
+                print_error(operator_credential_reserved_error(config.username))
+                return 2
             # The operator passed this credential for the run: they vouch for it.
             from adscan_internal.services.engagement_scope_principals import (  # noqa: PLC0415
                 note_operator_credential,
@@ -1271,6 +1374,13 @@ def run_execute(*, config: ExecuteConfig, deps: ExecuteDeps) -> int:
         print_error(f"Error executing '{verb}'.")
         exit_code = 1
     finally:
+        # Withdraw the throwaway's declaration and release its owner lock before
+        # disposing of it (an open lock file cannot be deleted on Windows).
+        from adscan_core.ephemeral_workspace import (  # noqa: PLC0415
+            release_ephemeral_claim,
+        )
+
+        release_ephemeral_claim(getattr(shell, "_ephemeral_workspace_claim", None))
         close_run_workspace(
             name=shell.current_workspace,
             workspace_dir=shell.current_workspace_dir,

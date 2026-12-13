@@ -38,7 +38,10 @@ purpose because ADscan steps the host clock to the domain controller's time
 during a scan. While the clock is stepped (:func:`clock_currently_stepped`) the
 mark is never advanced, so a DC days ahead of real time cannot raise it, and at
 the end of the scan the host clock is restored to the pre-scan time plus the
-elapsed monotonic time (never the DC's clock).
+elapsed monotonic time (never the DC's clock). What a clock refusal (and a
+"not yet active" one) SAYS comes from :mod:`adscan_core.license_clock`: the
+clock reading, what the license expected and the appliance console option that
+sets the clock. It words the refusal; it never decides one.
 
 Entitlements. A format 2 licence (``license_format: 2`` inside the signed
 payload) declares one enforced mode in ``entitlements``: ``scoped`` (an agreed
@@ -101,6 +104,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from adscan_core import license_clock
 from adscan_core.license_storage import (
     LICENSE_STORAGE_UNAVAILABLE_MESSAGE,
     LicenseStorageError,
@@ -189,7 +193,6 @@ _ALLOWED_STATES = frozenset(
 _WARNING_STATES = frozenset({STATE_EXPIRING, STATE_GRACE})
 
 _KEEPS_DATA = "Existing reports, history and exports remain available."
-_HOW_TO_INSTALL = "An administrator can upload a license file under Settings > License."
 
 
 # ── Errors and value objects ─────────────────────────────────────────────────
@@ -257,6 +260,11 @@ class LicenseStatus:
     #: ``adscan_core.environment_ledger.EnvironmentUsage`` when the licence
     #: limits environments, else None.
     environments: Any = None
+    #: :class:`adscan_core.license_clock.LicenseClockProblem` when the refusal
+    #: reads the machine clock (not yet active, clock moved back), else None.
+    #: Its sentence is already in :attr:`message`; surfaces that show the
+    #: reading and the remedy apart use :meth:`LicenseClockProblem.to_dict`.
+    clock_problem: Any = None
 
     @property
     def environment_warning(self) -> str:
@@ -345,6 +353,9 @@ class LicenseStatus:
             else None,
             "environments": self.environments.to_dict()
             if self.environments is not None
+            else None,
+            "clock": self.clock_problem.to_dict()
+            if self.clock_problem is not None
             else None,
             "license": None
             if lic is None
@@ -677,7 +688,7 @@ def _days_until(target: datetime, now: datetime) -> int:
 
 
 def _human_date(value: date) -> str:
-    return f"{value.day} {value.strftime('%B %Y')}"
+    return license_clock.human_date(value)
 
 
 def _binary_warning(
@@ -715,8 +726,19 @@ def evaluate_license(
     error: LicenseError | None = None,
     last_seen: datetime | None = None,
     binary_expires: date | None = None,
+    display_timezone: str = "",
+    clock_held_by_assessment: bool = False,
+    delivery_profile: str = "",
 ) -> LicenseStatus:
-    """Decide the license state at ``now``. Pure: no I/O, no clock reads."""
+    """Decide the license state at ``now``. Pure: no I/O, no clock reads.
+
+    ``display_timezone`` and ``clock_held_by_assessment`` change only the
+    wording of a clock refusal (:mod:`adscan_core.license_clock`), never the
+    state: the zone the reading is shown in, and whether a running assessment
+    is holding the clock on a domain controller's time. ``delivery_profile``
+    words the remedies for the kind of appliance (the laptop loads a license
+    from a USB drive; on the OVA the hypervisor's clock is the usual cause).
+    """
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     if payload is None:
@@ -725,7 +747,8 @@ def evaluate_license(
                 state=STATE_MISSING,
                 message=(
                     "No ADscan license is installed on this appliance, so new "
-                    f"assessments cannot start. {_KEEPS_DATA} {_HOW_TO_INSTALL}"
+                    f"assessments cannot start. {_KEEPS_DATA} "
+                    f"{license_clock.license_install_hint(delivery_profile)}"
                 ),
                 error_code="missing",
                 binary_expires=binary_expires,
@@ -763,27 +786,37 @@ def evaluate_license(
         [payload.issued_at] + ([last_seen] if last_seen is not None else [])
     )
     if now < reference - tolerance:
+        problem = license_clock.clock_problem_for_rollback(
+            now,
+            issued_at=payload.issued_at,
+            last_seen=last_seen,
+            tolerance_hours=payload.clock_tolerance_hours,
+            display_timezone=display_timezone,
+            held_by_assessment=clock_held_by_assessment,
+            delivery_profile=delivery_profile,
+        )
         return LicenseStatus(
             state=STATE_CLOCK_ROLLBACK,
-            message=(
-                "The system clock is earlier than the last time this appliance "
-                f"was used ({_format_instant(reference)}), so new assessments "
-                "cannot start until it is corrected. Set the hypervisor time "
-                f"for this virtual machine to the current date. {_KEEPS_DATA}"
-            ),
+            message=f"{problem.sentence} {_KEEPS_DATA}",
             error_code="clock_rollback",
+            clock_problem=problem,
             **common,
         )
     if now < payload.starts_at:
+        problem = license_clock.clock_problem_for_start(
+            now,
+            starts_at=payload.starts_at,
+            customer=payload.customer,
+            display_timezone=display_timezone,
+            held_by_assessment=clock_held_by_assessment,
+            delivery_profile=delivery_profile,
+        )
         return LicenseStatus(
             state=STATE_NOT_YET_VALID,
-            message=(
-                f"The license for {payload.customer} starts on "
-                f"{_human_date(payload.valid_from)}. New assessments can start "
-                f"from that date. {_KEEPS_DATA}"
-            ),
+            message=f"{problem.sentence} {_KEEPS_DATA}",
             error_code="not_yet_valid",
             days_remaining=_days_until(payload.ends_at, now),
+            clock_problem=problem,
             **common,
         )
     if now < payload.ends_at:
@@ -1084,12 +1117,29 @@ def check_license(
         error=error,
         last_seen=read_last_seen(target),
         binary_expires=read_binary_expires(target),
+        display_timezone=license_clock.display_timezone(),
+        clock_held_by_assessment=clock_currently_stepped(target),
+        delivery_profile=license_clock.delivery_profile(),
     )
     if payload is not None:
         status = _with_environment_usage(status, payload, target)
     if record and status.scans_allowed:
         record_last_seen(current, target)
+        global _ASSESSMENT_LAUNCHED_IN_PROCESS  # noqa: PLW0603
+        _ASSESSMENT_LAUNCHED_IN_PROCESS = True
     return status
+
+
+#: Whether this process passed a scan-launch seam (``check_license(record=True)``
+#: allowed it). The clock mark is shown as "Last assessment", so only such a
+#: process may advance it again when it restores the clock at exit; a
+#: connection check or a report render steps no assessment and must not move it.
+_ASSESSMENT_LAUNCHED_IN_PROCESS = False
+
+
+def assessment_launched_in_process() -> bool:
+    """True once this process started a new assessment through the license gate."""
+    return _ASSESSMENT_LAUNCHED_IN_PROCESS
 
 
 def _with_environment_usage(
@@ -1198,6 +1248,7 @@ __all__ = [
     "parse_license_document",
     "public_key_b64_from_private_bytes",
     "read_binary_expires",
+    "assessment_launched_in_process",
     "read_last_seen",
     "record_engine_info",
     "record_last_seen",

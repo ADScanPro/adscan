@@ -64,7 +64,8 @@ def find_memory_stop_marker(
             epoch = float(raw) if isinstance(raw, (int, float)) else path.stat().st_mtime
             if epoch < since_epoch - _START_SLACK_SECONDS:
                 continue
-            if best is None or epoch > best[0]:
+            # The short-circuit guards the subscript; pylint does not narrow it.
+            if best is None or epoch > best[0]:  # pylint: disable=unsubscriptable-object
                 best = (epoch, path, marker)
         except (OSError, ValueError, TypeError):
             continue
@@ -114,7 +115,7 @@ def report_memory_stop_if_any(
         found = find_memory_stop_marker(workspaces_dir, since_epoch=since_epoch)
         if found is None:
             return False
-        path, marker = found
+        path, marker = found  # pylint: disable=unpacking-non-sequence
         try:
             location = str(path.parent.relative_to(Path(workspaces_dir).parent))
         except ValueError:

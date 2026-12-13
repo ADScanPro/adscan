@@ -40,6 +40,11 @@ from __future__ import annotations
 import ipaddress
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, gettext, gettext_noop, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: Per-domain key this block is stamped under, in ``technical_report.json``, in
 #: the renderer's ``report_data`` and in the web's per-domain stats. One name, so
 #: the writer, the PDF, the LITE report and the web cannot drift apart.
@@ -69,9 +74,9 @@ _SEGMENT_STATE_ORDER: dict[str, int] = {
 }
 
 _SEGMENT_STATE_LABELS: dict[str, str] = {
-    SEGMENT_UNREACHED: "No computer answered",
-    SEGMENT_PARTIAL: "Some computers did not answer",
-    SEGMENT_REACHED: "Every computer answered",
+    SEGMENT_UNREACHED: gettext_noop("No computer answered"),
+    SEGMENT_PARTIAL: gettext_noop("Some computers did not answer"),
+    SEGMENT_REACHED: gettext_noop("Every computer answered"),
 }
 
 #: How many segment rows a renderer shows; the rest are counted, never dropped
@@ -85,15 +90,16 @@ _HOSTNAME_PREVIEW = 5
 _SEGMENTS_NAMED_IN_STATEMENT = 3
 
 
-def _plural(count: int, singular: str, plural: str) -> str:
-    return singular if count == 1 else plural
-
-
 def _directory_clause(gap: int) -> str:
     """The reminder that directory-derived findings are not undersold."""
-    return (
+    if gap == 1:
+        return gettext(
+            "Findings drawn from the directory itself, such as accounts, groups, "
+            "permissions and certificate templates, still include it."
+        )
+    return gettext(
         "Findings drawn from the directory itself, such as accounts, groups, "
-        f"permissions and certificate templates, still include {_plural(gap, 'it', 'them')}."
+        "permissions and certificate templates, still include them."
     )
 
 
@@ -138,10 +144,10 @@ def ip_entry_is_reached(entry: Any) -> bool:
 def _join_names(names: list[str], extra: int) -> str:
     """Join segment names for prose: ``a``, ``a and b``, ``a, b and 2 more``."""
     if extra > 0:
-        return f"{', '.join(names)} and {extra:,} more"
+        return tr("{names} and {n} more", names=", ".join(names), n=format_int(extra))
     if len(names) <= 1:
         return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
+    return tr("{head} and {last}", head=", ".join(names[:-1]), last=names[-1])
 
 
 def _compose_statement(
@@ -155,14 +161,25 @@ def _compose_statement(
     scattered: int,
     excluded: int = 0,
     unconfirmed: int = 0,
+    legacy_pair: bool = False,
 ) -> str:
     """Render the client-facing sentence for one domain or the report-wide fold.
+
+    ``legacy_pair`` reproduces the wording before a pair of computers read as
+    "both", so a statement an earlier scan stored is recognised as ADscan's own.
 
     States what was and was not reached and what the client can do. Never the
     internal reason, never a verdict about the client's network. ``excluded``
     computers (the client's engagement scope) are outside every figure here and
     stated in one closing sentence, never as computers that did not answer.
     """
+    # The figures cover only the computers left in scope when the engagement
+    # scope set some aside, so they must not read as the whole directory.
+    where = (
+        gettext("in the directory and in scope")
+        if excluded > 0 or unconfirmed > 0
+        else gettext("in the directory")
+    )
     body = _compose_reach_statement(
         in_scope=in_scope,
         reached=reached,
@@ -171,37 +188,43 @@ def _compose_statement(
         not_measured=not_measured,
         silent_segments=silent_segments,
         scattered=scattered,
+        where=where,
+        legacy_pair=legacy_pair,
     )
     if not body:
         return body
-    if excluded > 0 or unconfirmed > 0:
-        # The figures above cover only the computers left in scope, so they must
-        # not read as the whole directory.
-        import re  # noqa: PLC0415
-
-        body = re.sub(r" in the directory(?=[ .,])", " in the directory and in scope", body)
     tails: list[str] = []
     if excluded == 1:
         tails.append(
-            "One further enabled computer was excluded from the engagement scope at "
-            "your request. It was not contacted and is not counted above."
+            gettext(
+                "One further enabled computer was excluded from the engagement scope at "
+                "your request. It was not contacted and is not counted above."
+            )
         )
     elif excluded > 1:
         tails.append(
-            f"A further {excluded:,} enabled computers were excluded from the engagement "
-            "scope at your request. They were not contacted and are not counted above."
+            tr(
+                "A further {n} enabled computers were excluded from the engagement "
+                "scope at your request. They were not contacted and are not counted above.",
+                n=format_int(excluded),
+            )
         )
     if unconfirmed == 1:
         tails.append(
-            "One further enabled computer could not be confirmed as within the "
-            "engagement scope, so it was left alone and is not counted above."
+            gettext(
+                "One further enabled computer could not be confirmed as within the "
+                "engagement scope, so it was left alone and is not counted above."
+            )
         )
     elif unconfirmed > 1:
         tails.append(
-            f"A further {unconfirmed:,} enabled computers could not be confirmed as "
-            "within the engagement scope, so they were left alone and are not counted above."
+            tr(
+                "A further {n} enabled computers could not be confirmed as "
+                "within the engagement scope, so they were left alone and are not counted above.",
+                n=format_int(unconfirmed),
+            )
         )
-    return " ".join([body, *tails])
+    return join_sentences([body, *tails])
 
 
 def _compose_reach_statement(
@@ -213,108 +236,166 @@ def _compose_reach_statement(
     not_measured: int,
     silent_segments: list[str],
     scattered: int,
+    where: str = "",
+    legacy_pair: bool = False,
 ) -> str:
-    """The reach sentence over the in-scope computers (see :func:`_compose_statement`)."""
+    """The reach sentence over the in-scope computers (see :func:`_compose_statement`).
+
+    ``where`` names the population ("in the directory", or "in the directory and
+    in scope" when the engagement scope set computers aside).
+    """
     if in_scope <= 0:
         return ""
-    computers = _plural(in_scope, "computer", "computers")
+    where = where or gettext("in the directory")
     if not_measured >= in_scope:
-        whom = (
-            "the one enabled computer in the directory was not"
-            if in_scope == 1
-            else f"none of the {in_scope:,} enabled {computers} in the directory was"
-        )
-        return (
-            f"Network reachability was not measured in this assessment, so {whom} "
-            f"assessed over the network. {_directory_clause(in_scope)} Running the "
-            "assessment with network discovery enabled will cover "
-            f"{_plural(in_scope, 'it', 'them')}."
+        if in_scope == 1:
+            return tr(
+                "Network reachability was not measured in this assessment, so the one enabled "
+                "computer {where} was not assessed over the network. {clause} Running the "
+                "assessment with network discovery enabled will cover it.",
+                where=where,
+                clause=_directory_clause(in_scope),
+            )
+        return tr(
+            "Network reachability was not measured in this assessment, so none of the {n} "
+            "enabled computers {where} was assessed over the network. {clause} Running the "
+            "assessment with network discovery enabled will cover them.",
+            n=format_int(in_scope),
+            where=where,
+            clause=_directory_clause(in_scope),
         )
     gap = not_reached + not_attempted + not_measured
     if gap <= 0:
-        subject = (
-            "The one enabled computer"
-            if in_scope == 1
-            else f"All {in_scope:,} enabled computers"
-        )
-        return (
-            f"{subject} in the directory answered over the network from where "
-            "the assessment ran."
+        if in_scope == 1:
+            return tr(
+                "The one enabled computer {where} answered over the network from where "
+                "the assessment ran.",
+                where=where,
+            )
+        if in_scope == 2 and not legacy_pair:
+            # "All 2" reads as a template; a pair is "both".
+            return tr(
+                "Both enabled computers {where} answered over the network from where "
+                "the assessment ran.",
+                where=where,
+            )
+        return tr(
+            "All {n} enabled computers {where} answered over the network from where "
+            "the assessment ran.",
+            n=format_int(in_scope),
+            where=where,
         )
 
     single = gap == 1
-    remaining = (
-        "The remaining computer was not assessed over the network, so its "
-        if single
-        else f"The remaining {gap:,} were not assessed over the network, so their "
-    )
     parts: list[str] = [
-        f"{reached:,} of {in_scope:,} enabled {computers} in the directory "
-        "answered over the network from where the assessment ran.",
-        remaining + "services, shares, sessions and local settings are not "
-        "covered by this report.",
+        trn(
+            "{reached} of {n} enabled computer {where} answered over the network from where "
+            "the assessment ran.",
+            "{reached} of {n} enabled computers {where} answered over the network from where "
+            "the assessment ran.",
+            in_scope,
+            reached=format_int(reached),
+            n=format_int(in_scope),
+            where=where,
+        ),
+        gettext(
+            "The remaining computer was not assessed over the network, so its "
+            "services, shares, sessions and local settings are not covered by this report."
+        )
+        if single
+        else tr(
+            "The remaining {n} were not assessed over the network, so their "
+            "services, shares, sessions and local settings are not covered by this report.",
+            n=format_int(gap),
+        ),
     ]
     if silent_segments:
         count = len(silent_segments)
         if count == 1:
             parts.append(
-                "No computer answered at all in the network segment "
-                f"{silent_segments[0]}."
+                tr("No computer answered at all in the network segment {segment}.", segment=silent_segments[0])
             )
         else:
             named = silent_segments[:_SEGMENTS_NAMED_IN_STATEMENT]
             parts.append(
-                f"No computer answered at all in {count:,} network segments "
-                f"({_join_names(named, count - len(named))})."
+                tr(
+                    "No computer answered at all in {n} network segments ({segments}).",
+                    n=format_int(count),
+                    segments=_join_names(named, count - len(named)),
+                )
             )
     if scattered:
         if silent_segments:
             parts.append(
-                "One more did not answer in a segment where other computers did."
+                gettext("One more did not answer in a segment where other computers did.")
                 if scattered == 1
-                else f"A further {scattered:,} did not answer in segments where "
-                "other computers did."
+                else tr(
+                    "A further {n} did not answer in segments where other computers did.",
+                    n=format_int(scattered),
+                )
             )
         elif scattered == gap:
             parts.append(
-                "It did not answer in a segment where other computers did."
+                gettext("It did not answer in a segment where other computers did.")
                 if single
-                else "They did not answer in segments where other computers did."
+                else gettext("They did not answer in segments where other computers did.")
             )
         else:
             parts.append(
-                f"Of these, {scattered:,} did not answer in segments where other "
-                "computers did."
+                tr(
+                    "Of these, {n} did not answer in segments where other computers did.",
+                    n=format_int(scattered),
+                )
             )
     if not_attempted:
-        whom = "it" if single else f"{not_attempted:,} of them"
         parts.append(
-            f"No network address could be found in the directory's DNS for {whom}, "
-            "so there was nothing to test."
+            gettext(
+                "No network address could be found in the directory's DNS for it, "
+                "so there was nothing to test."
+            )
+            if single
+            else tr(
+                "No network address could be found in the directory's DNS for {n} of them, "
+                "so there was nothing to test.",
+                n=format_int(not_attempted),
+            )
         )
     if not_measured:
-        whom = "it" if single else f"{not_measured:,} of them"
-        parts.append(f"Network reachability was not measured for {whom}.")
-    if silent_segments:
-        target = _plural(len(silent_segments), "that segment", "those segments")
-        pronoun = _plural(len(silent_segments), "it", "them")
         parts.append(
-            f"Giving the scanning host a network path to {target}, through an "
-            "interface on the segment or a route and firewall rule, and re-running "
-            f"the assessment will cover {pronoun}."
+            gettext("Network reachability was not measured for it.")
+            if single
+            else tr("Network reachability was not measured for {n} of them.", n=format_int(not_measured))
+        )
+    if silent_segments:
+        parts.append(
+            gettext(
+                "Giving the scanning host a network path to that segment, through an "
+                "interface on the segment or a route and firewall rule, and re-running "
+                "the assessment will cover it."
+            )
+            if len(silent_segments) == 1
+            else gettext(
+                "Giving the scanning host a network path to those segments, through an "
+                "interface on the segment or a route and firewall rule, and re-running "
+                "the assessment will cover them."
+            )
         )
     elif single:
         parts.append(
-            "Re-running the assessment while that computer is online, or from a "
-            "network position that reaches it, will cover it."
+            gettext(
+                "Re-running the assessment while that computer is online, or from a "
+                "network position that reaches it, will cover it."
+            )
         )
     else:
         parts.append(
-            "Re-running the assessment while those computers are online, or from "
-            "a network position that reaches them, will cover them."
+            gettext(
+                "Re-running the assessment while those computers are online, or from "
+                "a network position that reaches them, will cover them."
+            )
         )
     parts.append(_directory_clause(gap))
-    return " ".join(parts)
+    return join_sentences(parts)
 
 
 def _clean_interface_rows(rows: Any) -> list[dict[str, Any]]:
@@ -457,6 +538,7 @@ def build_host_reach_coverage(
     reachability_report: Any,
     vantage: Any = None,
     idle_interfaces: Any = None,
+    excluded_interfaces: Any = None,
     excluded_hosts: Iterable[Any] = (),
     unconfirmed_hosts: Iterable[Any] = (),
 ) -> dict[str, Any]:
@@ -486,6 +568,12 @@ def build_host_reach_coverage(
             target could call back to but that no in-scope AD host was reached
             through: a configured adapter on a segment the assessment did not
             cover. Declared, so an unused adapter never reads as covered.
+        excluded_interfaces: ``{name, address}`` rows for the interfaces AD
+            traffic used but that automatic poisoning and callback selection left
+            out: their assets are reached only through a gateway on a virtual
+            interface, so a callback may not arrive. Counted as
+            ``excluded_interface_count`` (only when non-zero, so a block without
+            one is unchanged); the operator output names each one.
 
     Returns:
         The block to hand to ``record_host_reach_coverage``. Always carries
@@ -598,6 +686,9 @@ def build_host_reach_coverage(
             unconfirmed=unconfirmed_count,
         ),
     }
+    excluded_iface_count = len(_clean_interface_rows(excluded_interfaces))
+    if excluded_iface_count:
+        block["excluded_interface_count"] = excluded_iface_count
     # Absent without an asset scope, so the block of a scan with none is
     # byte-identical to before.
     if excluded_count:
@@ -632,13 +723,21 @@ def _vantage_label(vantage: Any) -> str:
     )
     if not known and not pivoted:
         return ""
-    where = (
-        "a host connected to several network segments"
-        if count >= 2
-        else "a single network position inside the engagement network"
-    )
-    tail = f", with additional reach through a pivot on {pivot}" if pivoted else ""
-    return f"Assessed from {where}{tail}."
+    if count >= 2:
+        if pivoted:
+            return tr(
+                "Assessed from a host connected to several network segments, "
+                "with additional reach through a pivot on {pivot}.",
+                pivot=pivot,
+            )
+        return gettext("Assessed from a host connected to several network segments.")
+    if pivoted:
+        return tr(
+            "Assessed from a single network position inside the engagement network, "
+            "with additional reach through a pivot on {pivot}.",
+            pivot=pivot,
+        )
+    return gettext("Assessed from a single network position inside the engagement network.")
 
 
 def _idle_interfaces_label(count: int) -> str:
@@ -650,13 +749,36 @@ def _idle_interfaces_label(count: int) -> str:
     if n <= 0:
         return ""
     if n == 1:
-        return (
+        return gettext(
             "One network segment the scanning host was connected to had no in-scope "
             "computer reached through it, so no computer on that segment was assessed."
         )
-    return (
-        f"{n} network segments the scanning host was connected to had no in-scope "
-        "computer reached through them, so no computer on those segments was assessed."
+    return tr(
+        "{n} network segments the scanning host was connected to had no in-scope "
+        "computer reached through them, so no computer on those segments was assessed.",
+        n=n,
+    )
+
+
+def _excluded_interfaces_label(count: int) -> str:
+    """Client-facing sentence on interfaces left out of automatic callback selection.
+
+    Names nothing about the scanning host, like :func:`_idle_interfaces_label`.
+    """
+    n = max(0, int(count or 0))
+    if n <= 0:
+        return ""
+    if n == 1:
+        return gettext(
+            "One network interface reached in-scope computers only through a gateway "
+            "and was left out of automatic credential capture, because a computer on "
+            "that network may not be able to connect back to it."
+        )
+    return tr(
+        "{n} network interfaces reached in-scope computers only through a gateway "
+        "and were left out of automatic credential capture, because a computer on "
+        "those networks may not be able to connect back to them.",
+        n=n,
     )
 
 
@@ -690,7 +812,33 @@ def _empty_view() -> dict[str, Any]:
         "segments_omitted": 0,
         "vantage_label": "",
         "idle_interfaces_label": "",
+        "excluded_interfaces_label": "",
     }
+
+
+def _statement_in_report_language(
+    coverage: Mapping[str, Any], *, legacy_pair: bool = False
+) -> str:
+    """Re-word a recorded reach statement from the block's own counts.
+
+    The recorded ``statement`` is the English the scan wrote and an English
+    render keeps it. Another language words the same counts, segments and
+    scope exclusions again (the derivation the writer used).
+    """
+    rows = _sort_segment_rows([dict(r) for r in coverage.get("segments") or () if isinstance(r, Mapping)])
+    silent = [str(r.get("segment") or "") for r in rows if r.get("state") == SEGMENT_UNREACHED]
+    return _compose_statement(
+        in_scope=_int(coverage, "computers_in_scope"),
+        reached=_int(coverage, "computers_reached"),
+        not_reached=_int(coverage, "computers_not_reached"),
+        not_attempted=_int(coverage, "computers_not_attempted"),
+        not_measured=_int(coverage, "computers_not_measured"),
+        silent_segments=[s for s in silent if s],
+        scattered=_int(coverage, "scattered_not_reached"),
+        excluded=_int(coverage, "computers_excluded_by_scope"),
+        unconfirmed=_int(coverage, "computers_unconfirmed_scope"),
+        legacy_pair=legacy_pair,
+    )
 
 
 def host_reach_coverage_view(coverage: Any) -> dict[str, Any]:
@@ -715,6 +863,13 @@ def host_reach_coverage_view(coverage: Any) -> dict[str, Any]:
     complete = bool(coverage.get("complete", True))
     in_scope = _int(coverage, "computers_in_scope")
     statement = str(coverage.get("statement") or "").strip()
+    if statement and active_report_language() != SOURCE_LANGUAGE:
+        statement = _statement_in_report_language(coverage) or statement
+    elif statement and in_scope == 2:
+        # A scan before a pair read as "both" stored "All 2 enabled computers";
+        # that sentence is ADscan's own, so it is worded again from the counts.
+        if statement == _statement_in_report_language(coverage, legacy_pair=True):
+            statement = _statement_in_report_language(coverage) or statement
     rows: list[dict[str, Any]] = []
     for row in coverage.get("segments") or ():
         if not isinstance(row, Mapping):
@@ -729,7 +884,7 @@ def host_reach_coverage_view(coverage: Any) -> dict[str, Any]:
                 "reached": _int(row, "reached"),
                 "not_reached": _int(row, "not_reached"),
                 "state": state,
-                "state_label": _SEGMENT_STATE_LABELS.get(state, ""),
+                "state_label": gettext(_SEGMENT_STATE_LABELS[state]) if state in _SEGMENT_STATE_LABELS else "",
                 "hostnames_preview": [
                     str(h) for h in row.get("hostnames_preview") or () if str(h).strip()
                 ],
@@ -755,6 +910,9 @@ def host_reach_coverage_view(coverage: Any) -> dict[str, Any]:
         "vantage_label": _vantage_label(coverage.get("vantage")),
         "idle_interfaces_label": _idle_interfaces_label(
             _idle_count(coverage)
+        ),
+        "excluded_interfaces_label": _excluded_interfaces_label(
+            _int(coverage, "excluded_interface_count")
         ),
     }
 
@@ -853,6 +1011,9 @@ def merge_host_reach_coverage(domain_entries: Any) -> dict[str, Any]:
         # Idle adapters are a property of the scanning host, not of one domain,
         # so every domain block carries the same count: the largest wins.
         "idle_interface_count": max(_idle_count(block) for block in blocks),
+        "excluded_interface_count": max(
+            _int(block, "excluded_interface_count") for block in blocks
+        ),
         "statement": _compose_statement(
             in_scope=totals["computers_in_scope"],
             reached=totals["computers_reached"],
@@ -866,7 +1027,7 @@ def merge_host_reach_coverage(domain_entries: Any) -> dict[str, Any]:
         ),
     }
     view = host_reach_coverage_view(merged)
-    view["vantage_label"] = " ".join(vantages)
+    view["vantage_label"] = join_sentences(vantages)
     return view
 
 

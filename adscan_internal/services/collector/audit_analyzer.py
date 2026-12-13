@@ -19,6 +19,9 @@ from adscan_internal.services.collector.models import (
     DomainPolicy,
 )
 from adscan_internal.services.graph_queries.filters import is_active
+from adscan_internal.services.graph_queries.inventories import (
+    is_account_population_member,
+)
 
 _FILETIME_EPOCH_OFFSET = 116_444_736_000_000_000
 _100NS_PER_SECOND = 10_000_000
@@ -241,25 +244,17 @@ def analyze_audit_findings(
     findings: list[AuditFinding] = []
 
     def _is_human_user(node: Any) -> bool:
-        """True for ACTIVE, NON-``$`` User nodes — the hygiene audit's human scope.
+        """True for the hygiene audit's account scope: the enabled-account population.
 
-        Intentionally NARROWER than the inventory predicate
-        ``get_enabled_users`` (graph_queries/inventories.py): that predicate now
-        keeps gMSAs in the Users inventory, but stale-logon / password-not-required
-        hygiene findings target HUMAN accounts.  A gMSA has a machine-managed
-        password (no ``passwordnotreqd``) and a service-account logon cadence, so
-        ``$``-suffixed managed service accounts are deliberately excluded here.
-
-        ``is_active`` rather than ``node.enabled``: a deleted account keeps its
-        ``userAccountControl`` and its last-logon timestamp, so a tombstone is
-        the perfect shape for a false "stale enabled user" finding, stale by
-        definition and already remediated by the deletion the client performed.
+        The shared predicate ``is_account_population_member`` (live, enabled,
+        neither a trust account nor a managed service account), the same set the
+        panel divides by, so a category count can never exceed its denominator.
+        Narrower than the user inventory, which keeps gMSAs: their password is
+        machine-managed and their logon cadence is a service's, so stale-logon
+        and password findings do not describe them. A tombstone is out because
+        it is stale by definition and already removed by the client.
         """
-        return (
-            node.kind == "User"
-            and is_active(node)
-            and not str(node.samaccountname).endswith("$")
-        )
+        return is_account_population_member(node)
 
     for node in result.nodes.values():
         if _is_human_user(node):

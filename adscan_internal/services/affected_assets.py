@@ -30,6 +30,8 @@ from typing import Any
 from adscan_core.adcs_relations import is_adcs_relation
 from adscan_core.graph_secret_refs import note_has_recovered_secret
 from adscan_core.reporting.client_secret_redaction import client_secret_display
+from adscan_core.reporting.i18n import gettext, gettext_noop, is_translation, pgettext, tr, trn
+from adscan_core.reporting.tier_basis import localized_tier_basis
 from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_STEP_RELATIONS
 from adscan_internal.services.adcs_path_display import extract_adcs_template_names
 from adscan_internal.services.affected_asset_rules import (
@@ -40,6 +42,7 @@ from adscan_internal.services.affected_asset_rules import (
     SourceMode,
     TargetMode,
     extract_adcs_ca_names,
+    is_ca_setting_finding,
     rule_for,
 )
 from adscan_core.reporting.affected_assets_contract import (
@@ -524,7 +527,13 @@ def classify_asset_type(value: str) -> str:
         return "share"
     if lower.startswith("artifact: "):
         return "artifact"
-    if lower.startswith("reachable over an unauthenticated"):
+    # Asked of the SSOT, never matched on its opening words: the vector label is
+    # client copy, so a translated report would file it as a user account.
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        is_unauthenticated_vector_display,
+    )
+
+    if is_unauthenticated_vector_display(text):
         return "access_vector"
     if _looks_like_artifact(text):
         return "artifact"
@@ -701,6 +710,19 @@ def _template_cn_from_dn(value: Any) -> str:
     return text
 
 
+def _names_no_abused_template(details: Mapping[str, Any]) -> bool:
+    """True when the step lists its vulnerable resources and none is a template."""
+    resources = details.get("vulnerable_resources")
+    if not isinstance(resources, list) or not resources:
+        return False
+    kinds = [
+        str(entry.get("kind") or "").strip().lower()
+        for entry in resources
+        if isinstance(entry, Mapping)
+    ]
+    return bool(kinds) and all(kind and kind != "certtemplate" for kind in kinds)
+
+
 def _adcs_template_names(details: Mapping[str, Any] | None) -> list[str]:
     """Return abused certificate template names via the SSOT extractor.
 
@@ -716,13 +738,27 @@ def _adcs_template_names(details: Mapping[str, Any] | None) -> list[str]:
     ``template_used_for_run`` (the template name used in the executed run) — so
     findings that only carry those still surface their template.
     """
+    if isinstance(details, Mapping) and details.get("ca_setting_observations"):
+        # A step a certification authority's own SETTING produces (ESC6, ESC8,
+        # ESC11): the weakness and its fix are on the CA. The templates such a
+        # step names are the ones a request can go through, and the one the
+        # assessment enrolled from to prove it; none of them is abused.
+        return []
     template_names = list(extract_adcs_template_names(details))
     if isinstance(details, Mapping):
         cn = _template_cn_from_dn(details.get("template_dn"))
         if cn:
             template_names.append(cn)
         used = str(details.get("template_used_for_run") or "").strip()
-        if used:
+        if used and _names_no_abused_template(details):
+            # The template the assessment enrolled from to prove a step whose
+            # own resources are not templates (an account whose certificate
+            # mapping is written, a CA whose permissions are held) is the
+            # vehicle of the proof, not the object to correct.
+            template_names = [
+                name for name in template_names if name.strip().lower() != used.lower()
+            ]
+        elif used:
             template_names.append(used)
 
     if not template_names:
@@ -1318,8 +1354,12 @@ def _flat_assets_from_structured_entities(vuln_data: Any) -> list[str]:
     }
     out: list[str] = []
     seen: set[str] = set()
+    from adscan_core.reporting.affected_asset_roles import (  # noqa: PLC0415
+        is_synthetic_entry_entity,
+    )
+
     for entry in raw:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or is_synthetic_entry_entity(entry):
             continue
         asset_type = str(entry.get("type") or "").strip().lower()
         display = str(entry.get("display") or entry.get("identifier") or "").strip()
@@ -1379,15 +1419,18 @@ def extract_affected_assets(
     report details. This helper prefers explicit asset keys but also handles
     summarized lists stored under ``sample``.
     """
+    raw = _extract_affected_assets_raw(
+        vuln_name,
+        vuln_data,
+        domain_name=domain_name,
+        attack_paths=attack_paths,
+    )
+    if is_ca_setting_finding(vuln_name):
+        # The weakness is a setting of the certification authority: a template
+        # reached through a correlated route is a vehicle, never the asset.
+        raw = [value for value in raw if not str(value).lower().startswith("template: ")]
     return _humanize_principal_assets(
-        prefer_precise_share_locators(
-            _extract_affected_assets_raw(
-                vuln_name,
-                vuln_data,
-                domain_name=domain_name,
-                attack_paths=attack_paths,
-            )
-        ),
+        prefer_precise_share_locators(raw),
         vuln_data,
         domain_name,
     )
@@ -1740,10 +1783,11 @@ def affected_assets_overflow_line(remaining: int) -> str:
     points the reader at the bundled complete record so the truncation is never
     a dead end. Single source of truth for the wording across every PDF.
     """
-    asset_word = "asset" if remaining == 1 else "assets"
-    return (
-        f"… and {remaining} more {asset_word}: "
-        f"full list in {AFFECTED_ASSETS_APPENDIX_FILENAME}"
+    return trn(
+        "… and {n} more asset: full list in {appendix}",
+        "… and {n} more assets: full list in {appendix}",
+        remaining,
+        appendix=AFFECTED_ASSETS_APPENDIX_FILENAME,
     )
 
 
@@ -1889,10 +1933,12 @@ def _is_exchange_system_mailbox(asset: str) -> bool:
 
 def _exchange_system_mailbox_collapse_line(count: int) -> str:
     """Return the single annotated row that stands in for the Exchange mailboxes."""
-    noun = "mailbox" if count == 1 else "mailboxes"
-    return (
-        f"{count} Exchange system {noun} (HealthMailbox and SM_ accounts), "
-        "reset by Exchange as part of normal operation"
+    return trn(
+        "{n} Exchange system mailbox (HealthMailbox and SM_ accounts), reset by "
+        "Exchange as part of normal operation",
+        "{n} Exchange system mailboxes (HealthMailbox and SM_ accounts), reset by "
+        "Exchange as part of normal operation",
+        count,
     )
 
 
@@ -2070,6 +2116,10 @@ class AffectedAssetDisplayRow:
     # For a BROAD built-in identity (Authenticated Users, Domain Users): how many
     # accounts it covers, so it renders as one object with its reach explained.
     scope_note: str | None = None
+    # For an AD CS template or authority: its state as an instance of the step
+    # (proven, same configuration, not verified), read from the stamped
+    # entity's ``adcs_state_label``. ``None`` elsewhere.
+    adcs_label: str | None = None
     # The client-facing ROLE GROUP of the row on an attack-step finding
     # (``exploit`` / ``exposed`` / ``weak_point``, from
     # ``adscan_core.reporting.affected_asset_roles``) and its heading (``Who can
@@ -2126,18 +2176,20 @@ def _build_asset_display_meta_index(vuln_data: Any) -> dict[str, dict[str, str |
         if not isinstance(entity, dict):
             continue
         tier_badge = _tier_badge_from_label(entity.get("tier_label"))
-        tier_basis = str(entity.get("tier_basis") or "").strip() or None
+        tier_basis = localized_tier_basis(entity.get("tier_basis")) or None
         tier_confidence = str(entity.get("tier_confidence") or "").strip() or None
         role_label = str(entity.get("role_label") or "").strip() or None
-        metric = str(entity.get("metric") or "").strip() or None
+        metric = _localized_metric(entity.get("metric")) or None
         crack_status = str(entity.get("crack_status") or "").strip() or None
         secret_status = str(entity.get("secret_status") or "").strip() or None
+        adcs_label = _adcs_state_label(entity)
         if (
             tier_badge is None
             and role_label is None
             and metric is None
             and crack_status is None
             and secret_status is None
+            and adcs_label is None
         ):
             continue
         meta: dict[str, str | None] = {
@@ -2148,6 +2200,7 @@ def _build_asset_display_meta_index(vuln_data: Any) -> dict[str, dict[str, str |
             "metric": metric,
             "crack_status": crack_status,
             "secret_status": secret_status,
+            "adcs_label": adcs_label,
         }
         tokens: list[Any] = [entity.get("display"), entity.get("identifier")]
         etype = str(entity.get("type") or "").strip().lower()
@@ -2212,7 +2265,7 @@ def _endpoint_from_entities(
         if cand and rank < best_rank:
             best_rank = rank
             badge = cand
-            basis = str(entity.get("tier_basis") or "").strip() or None
+            basis = localized_tier_basis(entity.get("tier_basis")) or None
             confidence = str(entity.get("tier_confidence") or "").strip() or None
     return AffectedAssetPairEndpoint(
         text=text, tier_badge=badge, tier_confidence=confidence, tier_basis=basis
@@ -2261,7 +2314,7 @@ def _render_pair_row(
         # Words, not "@": the pair renders with a tier badge before each side,
         # so "robb.stark @" sat alone beside a chip and read as a dangling
         # address, and wrapped onto a line of its own in the roadmap.
-        connector = " signed in to "
+        connector = gettext(" signed in to ")
         left, right = _joined(users), _joined(hosts)
         text = f"{left}{connector}{right}" if left and right else (left or right)
     else:
@@ -2280,6 +2333,11 @@ def _render_pair_row(
             ),
             "",
         )
+        # The relation label is stamped onto the stored entity in the source
+        # language; a reader that prints the stored entity translates it here,
+        # under the context the label SSOT marks it with.
+        if pair_relation and not is_translation(pair_relation):
+            pair_relation = pgettext("technique", pair_relation)
         connector = f" → {pair_relation} → " if pair_relation else " → "
         left, right = _joined(sources), _joined(targets)
         text = f"{left}{connector}{right}" if left and right else (left or right)
@@ -2304,7 +2362,27 @@ def _render_pair_row(
         pair_endpoints=tuple(endpoints),
         pair_connector=connector if len(endpoints) == 2 else "",
         pairing_id=pairing_id,
+        scope_note=_gpo_reach_note(targets or group),
     )
+
+
+def _gpo_reach_note(entities: list[Mapping[str, Any]]) -> str | None:
+    """The full-reach sentence of a controlled Group Policy object, or ``None``.
+
+    Rendered now, in the report's language, from the language-neutral view the
+    entity carries (``gpo_reach``), so the free report, the SAR, the Playbook
+    and the web state the same counts. Counts and link sites only.
+    """
+    from adscan_core.reporting.gpo_reach_presentation import (  # noqa: PLC0415
+        gpo_reach_breadth_note,
+        reach_view_from_details,
+    )
+
+    for entity in entities:
+        view = reach_view_from_details(entity)
+        if view is not None:
+            return gpo_reach_breadth_note(view) or None
+    return None
 
 
 def _render_single_entity_row(
@@ -2319,13 +2397,74 @@ def _render_single_entity_row(
         text=text,
         tier_badge=_tier_badge_from_label(entity.get("tier_label")),
         tier_confidence=str(entity.get("tier_confidence") or "").strip() or None,
-        tier_basis=str(entity.get("tier_basis") or "").strip() or None,
+        tier_basis=localized_tier_basis(entity.get("tier_basis")) or None,
         role_label=str(entity.get("role_label") or "").strip() or None,
-        metric=str(entity.get("metric") or "").strip() or None,
+        metric=_localized_metric(entity.get("metric")) or None,
         crack_status=str(entity.get("crack_status") or "").strip() or None,
         secret_status=str(entity.get("secret_status") or "").strip() or None,
-        scope_note=str(entity.get("scope_note") or "").strip() or None,
+        adcs_label=_adcs_state_label(entity),
+        scope_note=_localized_stored_message(entity.get("scope_note"))
+        or _gpo_reach_note([entity])
+        or None,
     )
+
+
+def _adcs_state_label(entity: Mapping[str, Any]) -> str | None:
+    """An AD CS template or authority's instance state, in the report language.
+
+    The stamped label is English; it is re-worded from the stamped state token
+    through the one reader so a Spanish report never prints the English label.
+    """
+    state = str(entity.get("adcs_state") or "").strip()
+    if not state:
+        return None
+    from adscan_core.reporting.adcs_step_instances import instance_state_label  # noqa: PLC0415
+
+    return instance_state_label(state) or None
+
+
+def _localized_metric(value: Any) -> str:
+    """A stored per-asset metric in the active report language.
+
+    Every reader of a stored entity's metric goes through here, so the free
+    report, the SAR and the Playbook cannot print it in two languages.
+    """
+    # Deferred: ``affected_assets_struct`` imports this module at load time.
+    from adscan_internal.services.affected_assets_struct import (  # noqa: PLC0415
+        localized_age_metric,
+    )
+
+    return localized_age_metric(value)
+
+
+def stored_entity_metric(entity: Mapping[str, Any]) -> str:
+    """A stored entity's per-asset metric, in the active report language."""
+    return _localized_metric(entity.get("metric"))
+
+
+def stored_entity_adcs_label(entity: Mapping[str, Any]) -> str:
+    """A stored AD CS entity's instance-state label, in the active report language."""
+    return _adcs_state_label(entity) or ""
+
+
+def stored_entity_tier_basis(entity: Mapping[str, Any]) -> str:
+    """A stored entity's tier basis phrase, in the active report language."""
+    return localized_tier_basis(entity.get("tier_basis"))
+
+
+def _localized_stored_message(value: Any) -> str:
+    """A fixed sentence stored on an entity, in the active report language.
+
+    The scope note is one of a handful of fixed messages, stamped in the source
+    language when the scan writes the entity. A value already in the active
+    language (an entity re-derived inside this render) is kept as it is; a
+    stored English one is its own message key. The source language returns it
+    unchanged.
+    """
+    text = str(value or "").strip()
+    if not text or is_translation(text):
+        return text
+    return gettext(text)
 
 
 def _compose_pair_rows(vuln_data: Any) -> list[AffectedAssetDisplayRow]:
@@ -2454,7 +2593,7 @@ def build_affected_assets_role_rows(
             group.entities,
             key=lambda e: (
                 _CRACK_ROW_SORT_RANK.get(
-                    str(e.get("crack_status") or "").strip().lower(), 3
+                    str(e.get("crack_status") or "").strip().lower(), 4
                 ),
                 _entity_tier_rank(e),
             ),
@@ -2469,7 +2608,9 @@ def build_affected_assets_role_rows(
             rows.append(
                 replace(
                     row,
-                    text=f"{prefix}{row.text}" if prefix else row.text,
+                    # The prefix is a display word: the free report reads these
+                    # rows directly, so it is put into the report language here.
+                    text=_localized_typed_text(f"{prefix}{row.text}") if prefix else row.text,
                     role_group=group.key,
                     role_group_label=group.label,
                 )
@@ -2505,7 +2646,7 @@ def _cap_role_rows(
 
 
 #: CRACKED leads, then attempted, then merely exposed — the proven recovery first.
-_CRACK_ROW_SORT_RANK: dict[str, int] = {"cracked": 0, "attempted": 1, "exposed": 2}
+_CRACK_ROW_SORT_RANK: dict[str, int] = {"cracked": 0, "recovered_elsewhere": 1, "attempted": 2, "exposed": 3}
 
 
 def _sort_rows_cracked_first(rows: list[AffectedAssetDisplayRow]) -> None:
@@ -2521,9 +2662,27 @@ def _sort_rows_cracked_first(rows: list[AffectedAssetDisplayRow]) -> None:
     rows.sort(
         key=lambda row: (
             0 if row.kind == "bullet" else 1,
-            _CRACK_ROW_SORT_RANK.get((row.crack_status or "").strip().lower(), 3),
+            _CRACK_ROW_SORT_RANK.get((row.crack_status or "").strip().lower(), 4),
         )
     )
+
+
+#: The type prefixes the flat asset strings carry, as display words. The flat
+#: string itself keeps the English prefix: it is the key ``classify_asset_type``
+#: and the metadata index match on. Only the text a reader sees is translated.
+_TYPED_PREFIX_LABELS: dict[str, str] = {
+    "Template: ": gettext_noop("Template: "),
+    "Share: ": gettext_noop("Share: "),
+    "Artifact: ": gettext_noop("Artifact: "),
+}
+
+
+def _localized_typed_text(text: str) -> str:
+    """The display text with its English type prefix in the report language."""
+    for prefix, label in _TYPED_PREFIX_LABELS.items():
+        if text.startswith(prefix):
+            return gettext(label) + text[len(prefix):]
+    return text
 
 
 def build_affected_assets_display_rows(
@@ -2535,6 +2694,32 @@ def build_affected_assets_display_rows(
     inline_cap: int = INLINE_AFFECTED_ASSETS_CAP,
 ) -> list[AffectedAssetDisplayRow]:
     """Build the ENRICHED affected-asset display rows for a deliverable.
+
+    The type prefix of a typed asset (``Template: ESC1``) is put into the report
+    language here, once, after every lookup that keys on it.
+    """
+    rows = _build_affected_assets_display_rows(
+        vuln_name,
+        vuln_data,
+        domain_name=domain_name,
+        attack_paths=attack_paths,
+        inline_cap=inline_cap,
+    )
+    return [
+        replace(row, text=_localized_typed_text(row.text)) if row.text else row
+        for row in rows
+    ]
+
+
+def _build_affected_assets_display_rows(
+    vuln_name: str,
+    vuln_data: Any,
+    *,
+    domain_name: str | None = None,
+    attack_paths: list[dict[str, Any]] | None = None,
+    inline_cap: int = INLINE_AFFECTED_ASSETS_CAP,
+) -> list[AffectedAssetDisplayRow]:
+    """Build the enriched rows; :func:`build_affected_assets_display_rows` localizes them.
 
     The enriched SSOT the HTML deliverables (SAR, Playbook, LITE) consume, built
     on top of :func:`build_affected_assets_display_entries` (which stays the plain
@@ -2580,6 +2765,7 @@ def build_affected_assets_display_rows(
                 metric=meta.get("metric"),
                 crack_status=meta.get("crack_status"),
                 secret_status=meta.get("secret_status"),
+                adcs_label=meta.get("adcs_label"),
             )
         )
     _sort_rows_cracked_first(rows)
@@ -2717,15 +2903,25 @@ def build_affected_notes_display_entries(
     Returns an empty list when the finding carries no surfaceable notes, so the
     report renderers can skip the block entirely.
     """
+    from adscan_core.reporting.credential_testing import FINDING_KIND  # noqa: PLC0415
+
     notes = extract_affected_notes(finding_key, details)
     entries: list[tuple[str, str]] = []
+    if str(finding_key or "").strip().lower() in FINDING_KIND:
+        # What came of cracking each account of a finding credential testing
+        # covers is said once, by its statement and its badges
+        # (credential_testing.finding_credential_testing). A wordlist read off
+        # the roasting edges here is a second derivation that sees only this
+        # kind of hash, and it named a wordlist beside the statement's pass.
+        notes["wordlist_cracked"] = ""
+        notes["wordlists_tried"] = []
 
     templates = notes.get("templates") or []
     if templates:
-        entries.append(("bullet", "Templates: " + ", ".join(templates)))
+        entries.append(("bullet", gettext("Templates: ") + ", ".join(templates)))
     ca = notes.get("ca") or []
     if ca:
-        entries.append(("bullet", "Certification authority: " + ", ".join(ca)))
+        entries.append(("bullet", gettext("Certification authority: ") + ", ".join(ca)))
     if notes.get("wordlist_cracked"):
         from adscan_core.reporting.cracking_coverage import (  # noqa: PLC0415
             client_wordlist_label,
@@ -2734,7 +2930,10 @@ def build_affected_notes_display_entries(
         entries.append(
             (
                 "bullet",
-                f"Cracked with wordlist: {client_wordlist_label(notes['wordlist_cracked'])}",
+                tr(
+                    "Cracked with wordlist: {wordlist}",
+                    wordlist=client_wordlist_label(notes["wordlist_cracked"]),
+                ),
             )
         )
     elif notes.get("wordlists_tried"):
@@ -2747,15 +2946,32 @@ def build_affected_notes_display_entries(
             _label = client_wordlist_label(_wl)
             if _label and _label not in _tried:
                 _tried.append(_label)
-        entries.append(("bullet", "Wordlists tried: " + ", ".join(_tried)))
+        entries.append(("bullet", gettext("Wordlists tried: ") + ", ".join(_tried)))
     if notes.get("host"):
-        entries.append(("bullet", f"Host: {notes['host']}"))
-    if notes.get("share_path"):
-        entries.append(("bullet", f"Share: {notes['share_path']}"))
+        entries.append(("bullet", tr("Host: {host}", host=notes["host"])))
+    # The files the finding was read out of, named well enough for the client's
+    # administrator to open them on their own server: a scan may keep no copy
+    # (the Production-sensitive default), so this is all they get. ONE
+    # derivation, shared with the LITE report and the web.
+    from adscan_core.reporting.file_evidence import (  # noqa: PLC0415
+        file_evidence_lines,
+        file_evidence_omitted_line,
+    )
+
+    evidence_lines = file_evidence_lines(details)
+    for line in evidence_lines:
+        entries.append(("bullet", tr("File: {file}", file=line)))
+    omitted = file_evidence_omitted_line(details)
+    if omitted:
+        entries.append(("bullet", omitted))
+    if notes.get("share_path") and not evidence_lines:
+        entries.append(("bullet", tr("Share: {share}", share=notes["share_path"])))
     if notes.get("artifact"):
-        entries.append(("bullet", f"Artifact: {notes['artifact']}"))
+        entries.append(("bullet", tr("Artifact: {artifact}", artifact=notes["artifact"])))
     if notes.get("password"):
-        entries.append(("bullet", f"Recovered credential: {notes['password']}"))
+        entries.append(
+            ("bullet", tr("Recovered credential: {credential}", credential=notes["password"]))
+        )
     if finding_key == "recovered_account_passwords":
         from adscan_core.reporting.password_hygiene import (  # noqa: PLC0415
             recovered_password_population_note,

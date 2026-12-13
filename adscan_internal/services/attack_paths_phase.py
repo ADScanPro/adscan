@@ -71,6 +71,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Sequence
 
+from adscan_internal.services.scan_timeline import close_phase_span
+
 # The canonical phase id this seam checkpoints. Matches
 # ``scan_progress.RUN_ENUMERATION_PHASE_IDS`` and ``scan_phases`` exactly.
 ATTACK_PATHS_DISCOVERY_PHASE_ID = "attack_paths_discovery"
@@ -267,13 +269,21 @@ def run_attack_paths_discovery_phase(
                 return True
         else:
             _compute()
+    except BaseException as exc:
+        # An error or a stop unwinding: the recap must not read this phase as
+        # complete.
+        close_phase_span(_ap_phase_cm, exc)
+        _ap_phase_cm = None
+        raise
     finally:
-        if _ap_phase_cm is not None:
-            try:
-                _ap_phase_cm.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001 — telemetry must never block
-                pass
+        close_phase_span(_ap_phase_cm)
 
+    # The attack paths of every computed domain have now been offered from the
+    # assessment's own position: background results for them may be acted on
+    # (``scan_progress.background_results_held``). Includes the domains this
+    # call does not checkpoint (an already-collected trusted peer).
+    for computed_domain in domains:
+        scan_progress.note_attack_paths_settled(shell, computed_domain)
     for checkpoint_domain in checkpoint_domains:
         scan_progress.mark_phase_complete(
             shell, checkpoint_domain, ATTACK_PATHS_DISCOVERY_PHASE_ID

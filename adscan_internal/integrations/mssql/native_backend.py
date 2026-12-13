@@ -925,9 +925,18 @@ class ImpacketMSSQLBackend:
             # mark it sensitive for telemetry scrubbing. Escape-then-mark order
             # matters: mark_sensitive wraps with zero-width markers that escape
             # would otherwise pass through untouched.
+            # A statement that creates an account carries its password: mark it
+            # as a secret by its shape in the command, so no log file holds it
+            # in clear even when the value was never registered with the masker.
+            from adscan_internal.services.windows_account_commands import (  # noqa: PLC0415
+                mark_account_command_secrets,
+            )
+
+            safe_preview = mark_account_command_secrets(
+                rich_markup_escape(query_preview or query), mark_sensitive
+            )
             print_info_debug(
-                "mssql_native: Query:\n"
-                + mark_sensitive(rich_markup_escape(query_preview or query), "text"),
+                "mssql_native: Query:\n" + mark_sensitive(safe_preview, "text"),
                 panel=True,
             )
             synthetic_result = subprocess.CompletedProcess(

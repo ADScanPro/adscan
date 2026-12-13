@@ -18,7 +18,12 @@ Wording rules (founder decision 2026-11-12):
 
 from __future__ import annotations
 
-from adscan_core.pro_license.channel import LICENCE_CHANNEL_FIELDS
+from adscan_core.pro_license.channel import (
+    LICENCE_CHANNEL_FIELDS,
+    RUN_SIZE_COUNTS_DESCRIPTION,
+    RUN_SIZE_LICENCES,
+    RUN_SIZE_NEVER,
+)
 
 #: The scope keyword of ``set telemetry``. The telemetry preference service
 #: (``SCOPE_GLOBAL``) reads it from here, so the parser and every string that
@@ -84,10 +89,9 @@ LICENCE_ACTIVATION_ROWS: tuple[tuple[str, str], ...] = (
     (
         "Sent",
         f"{LICENCE_CHANNEL_FIELDS}, never scan data. Each domain you assess is registered "
-        "as a one-way code tied to this licence plus a size band, never its name. The size counts "
-        "are how many accounts, computers (by server or workstation, and by the tier their "
-        "membership or role gives them), domain controllers and certificate authorities a run "
-        "counted, never a name, an address or a finding.",
+        "as a one-way code tied to this licence plus a size band, never its name. On a "
+        f"{RUN_SIZE_LICENCES} licence the size counts say {RUN_SIZE_COUNTS_DESCRIPTION}. "
+        f"They are numbers only, {RUN_SIZE_NEVER}.",
     ),
     (
         "Off switch",
@@ -102,6 +106,20 @@ LICENCE_ACTIVATION_ROWS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+#: ``(label, value)`` rows printed the first time ``adscan web up`` starts the PRO
+#: console. The console's Settings switch and the CLI read and write ONE
+#: preference (``adscan_core.telemetry_preference``), so these rows say so.
+TELEMETRY_CONSOLE_ROWS: tuple[tuple[str, str], ...] = (
+    ("Default", "On, for scans started from the console and from the command line"),
+    ("What", "Usage and diagnostic telemetry, including sanitized, pseudonymized terminal output"),
+    ("Sanitized", "IPs, domains, hosts, users and credentials are pseudonymized or removed"),
+    ("Licence", "Linked to this licence, so we can help you when something fails"),
+    ("Off, always", "Settings in the console, or " + TELEMETRY_OFF_GLOBAL_COMMAND + "  (one switch, both places)"),
+)
+
+#: Title of the console disclosure block.
+TELEMETRY_CONSOLE_TITLE = "Telemetry"
+
 #: Titles of the two activation blocks and of the panel.
 TELEMETRY_ACTIVATION_TITLE = "Telemetry"
 LICENCE_ACTIVATION_TITLE = "Licence check-in"
@@ -113,6 +131,8 @@ __all__ = [
     "LICENCE_ACTIVATION_TITLE",
     "TELEMETRY_ACTIVATION_ROWS",
     "TELEMETRY_ACTIVATION_TITLE",
+    "TELEMETRY_CONSOLE_ROWS",
+    "TELEMETRY_CONSOLE_TITLE",
     "TELEMETRY_GLOBAL_KEYWORD",
     "TELEMETRY_OFF_GLOBAL_COMMAND",
     "TELEMETRY_OFF_WORKSPACE_COMMAND",

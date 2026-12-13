@@ -121,7 +121,7 @@ class DetectionChangeAuthorization:
 
 
 def authorize_detection_change(
-    shell: Any, check_id: str, *, domain: str, prompt: str
+    shell: Any, check_id: str, *, domain: str, prompt: str, statement: str | None = None
 ) -> DetectionChangeAuthorization | None:
     """Decide whether a detection may make the environment change ``check_id`` owns.
 
@@ -129,7 +129,9 @@ def authorize_detection_change(
         shell: The active shell.
         check_id: The registry check that owns the change.
         domain: The domain the change is made in.
-        prompt: The question shown when an operator decides.
+        prompt: The question shown when an operator at a terminal decides.
+        statement: What the run prints when the policy allows the change and
+            nobody is asked (a statement, never a question).
 
     Returns:
         The authorization, or ``None`` when the policy or the operator declines.
@@ -147,7 +149,9 @@ def authorize_detection_change(
         if check_excluded(shell, check_id):
             refuse(shell, check_id, surface=REFUSAL_SURFACE, domain=domain)
             return None
-        if not confirm_directory_change(shell, prompt, check_id=check_id):
+        if not confirm_directory_change(
+            shell, prompt, check_id=check_id, statement=statement
+        ):
             print_info_verbose(
                 f"{mark_sensitive(check_id, 'detail')} not run on "
                 f"{mark_sensitive(domain, 'domain')}: no consent for the change it makes."

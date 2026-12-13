@@ -258,12 +258,15 @@ def _offer_ntlm_hash_domain_validation(
             title="File NTLM Hash -> Domain Validation Results",
         )
     auth_state = str(shell.domains_data.get(domain, {}).get("auth", "")).strip().lower()
-    if validated_domain_hits and auth_state != "pwned":
+    if validated_domain_hits:
+        # Stored and attributed in every state; on a compromised domain only the
+        # attack-path offer is withheld (post-compromise validation owns it).
         handle_validated_domain_hits_followup(
             shell,
             domain=domain,
             hits=validated_domain_hits,
             discovery_label="validated",
+            offer_routes=auth_state != "pwned",
         )
 
 

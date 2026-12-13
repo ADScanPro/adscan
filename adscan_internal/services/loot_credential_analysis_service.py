@@ -207,6 +207,62 @@ def should_run_deeper_ai_loot_pass(
     return Confirm.ask(prompt, default=False)
 
 
+def drop_nonpassword_content_findings(
+    findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
+) -> dict[str, list[tuple[Any, Any, Any, Any, Any]]]:
+    """Drop grouped findings whose value cannot be a password.
+
+    A command switch (``/user:north\\svc_bk`` off a ``net use`` line), a bare
+    ``DOMAIN\\user`` principal, the ``*`` net-use prompt, or binary content read
+    as text (a zip is ``PK\\x03\\x04...``) is not a credential. Dropping it here,
+    at the one place every credential pass converges, keeps it out of the report
+    AND out of password spraying, whatever rule produced it.
+    """
+    from adscan_internal.services.content_secret_candidate_guard import (  # noqa: PLC0415
+        looks_like_nonpassword_content_token,
+    )
+
+    cleaned: dict[str, list[tuple[Any, Any, Any, Any, Any]]] = {}
+    for rule_name, entries in (findings or {}).items():
+        if not isinstance(entries, list):
+            cleaned[rule_name] = entries
+            continue
+        kept = [
+            entry
+            for entry in entries
+            if not (
+                isinstance(entry, tuple)
+                and entry
+                and looks_like_nonpassword_content_token(str(entry[0] or ""))
+            )
+        ]
+        if kept:
+            cleaned[rule_name] = kept
+    return cleaned
+
+
+def drop_nonpassword_secret_findings(
+    secret_findings: list[SecretFinding],
+) -> list[SecretFinding]:
+    """Drop ranked secret findings whose value cannot be a password.
+
+    The ranked findings (the console's Direct / Spray / Seeds tables and the
+    evidence a share review keeps) are the same values as the grouped findings,
+    so the same SSOT predicate filters them: binary content read as text (a zip
+    is ``PK\\x03\\x04...``) or a command fragment is never shown to the
+    operator as a credential.
+    """
+    from adscan_internal.services.content_secret_candidate_guard import (  # noqa: PLC0415
+        looks_like_nonpassword_content_token,
+    )
+
+    return [
+        finding
+        for finding in secret_findings or []
+        if not looks_like_nonpassword_content_token(str(getattr(finding, "value", "") or ""))
+    ]
+
+
 def merge_grouped_credential_findings(
     *findings_groups: dict[str, list[tuple[str, float | None, str, int, str]]],
 ) -> dict[str, list[tuple[str, float | None, str, int, str]]]:
@@ -657,6 +713,11 @@ def run_loot_credential_analysis(
                 )
                 findings = merge_grouped_credential_findings(findings, deeper_findings)
                 ai_success = bool(ai_success and deeper_result.completed)
+
+    # SSOT guard: a command switch, a DOMAIN\user principal, or binary content
+    # misread as text must never reach the report or the spray pipeline.
+    findings = drop_nonpassword_content_findings(findings)
+    secret_findings = drop_nonpassword_secret_findings(secret_findings)
 
     return LootCredentialAnalysisResult(
         analysis_engine=analysis_engine,

@@ -1200,6 +1200,52 @@ def _trust_path(edges: list[tuple[str, str]], start: set[str], goal: set[str]) -
     return None
 
 
+def trust_reachable_names(domains_data: Mapping[str, Any] | None, start: Iterable[str]) -> set[str]:
+    """Every DNS name reachable from ``start`` over observed trusts (:func:`confirmed_trust_edges`).
+
+    Direct or transitive, either direction; ``start`` itself excluded.
+    """
+    begin = {_normalize_dns(n) for n in start if n}
+    begin.discard("")
+    graph: dict[str, set[str]] = {}
+    for a, b in confirmed_trust_edges(domains_data):
+        graph.setdefault(a, set()).add(b)
+        graph.setdefault(b, set()).add(a)
+    seen = set(begin)
+    frontier = list(begin)
+    while frontier:
+        nxt = []
+        for name in frontier:
+            for neighbour in graph.get(name, ()):
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    nxt.append(neighbour)
+        frontier = nxt
+    return seen - begin
+
+
+def trust_path_between(
+    domains_data: Mapping[str, Any] | None, start: Iterable[str], goal: Iterable[str]
+) -> list[str] | None:
+    """Shortest observed trust path between two sets of DNS names, or None.
+
+    The public form of the link the ``organizations`` mode uses: only trusts
+    ADscan read from an assessed domain controller, enabled and with a known
+    direction (:func:`confirmed_trust_edges`), direct or transitive, either
+    direction. Also used by the PRO trial to tell a forest reached through a
+    trust of its origin from an unrelated one.
+    """
+    start_names = {_normalize_dns(n) for n in start if n}
+    goal_names = {_normalize_dns(n) for n in goal if n}
+    start_names.discard("")
+    goal_names.discard("")
+    if not start_names or not goal_names:
+        return None
+    if start_names & goal_names:
+        return sorted(start_names & goal_names)[:1]
+    return _trust_path(confirmed_trust_edges(domains_data), start_names, goal_names)
+
+
 # ── Entry points ─────────────────────────────────────────────────────────────
 
 
@@ -1821,6 +1867,12 @@ def usage_report(license_payload: Any, *, directory: Path | None = None) -> dict
     report["license_id"] = getattr(license_payload, "license_id", "")
     report["customer"] = getattr(license_payload, "customer", "")
     report["generated_at"] = _format_instant(datetime.now(timezone.utc))
+    # Clock changes made at the appliance console (option 14), chained on the
+    # host and sealed beside the licence clock state (appliance_clock_changes).
+    from adscan_core import appliance_clock_changes  # noqa: PLC0415 - it imports this module lazily too
+
+    target = directory or _default_directory()
+    report["clock_changes"] = appliance_clock_changes.clock_changes_for_report(target)
     return report
 
 
@@ -1866,6 +1918,8 @@ __all__ = [
     "admit_environment",
     "cap_label",
     "confirmed_trust_edges",
+    "trust_path_between",
+    "trust_reachable_names",
     "declaration_question",
     "declare_same_organization",
     "entitlement_policy",

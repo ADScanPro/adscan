@@ -24,6 +24,9 @@ from adscan_internal.services.numpy_baseline_diagnostic import (
     numpy_baseline_warning,
 )
 from adscan_internal.services.base_service import BaseService
+from adscan_internal.services.credsweeper_candidates import (
+    normalize_credsweeper_candidates,
+)
 from adscan_internal.services.credsweeper_service import (
     CREDSWEEPER_RULES_PROFILE_DEFAULT,
     drive_credsweeper_scan,
@@ -152,6 +155,23 @@ class CredSweeperLibraryService(BaseService):
                 continue
             findings = self._merge_grouped_findings(findings, run_findings)
 
+        # Local-language label pre-pass for the in-memory path (mirrors the disk
+        # seam in credsweeper_service): decode with the payload's real encoding
+        # (UTF-8, UTF-16, the registered legacy code pages), normalize labels of
+        # the languages the scanner has no rule for to the English it reads,
+        # scan, and map findings back to the original line and value.
+        cjk_findings = self._scan_cjk_normalized_targets(
+            targets=targets,
+            rulesets=rulesets,
+            doc=doc,
+            depth=depth,
+            no_filters=no_filters,
+            jobs=jobs,
+            find_by_ext=find_by_ext,
+        )
+        if cjk_findings:
+            findings = self._merge_grouped_findings(findings, cjk_findings)
+
         # Global table-aware augmentation for the in-memory (byte-payload) path.
         # CredSweeper flattens document tables so a secret cell is scanned apart
         # from its label; for every PDF/XLSX/DOCX byte target we ALSO reconstruct
@@ -166,6 +186,96 @@ class CredSweeperLibraryService(BaseService):
         if table_findings:
             findings = self._merge_grouped_findings(findings, table_findings)
         return findings
+
+    def _scan_cjk_normalized_targets(
+        self,
+        *,
+        targets: list[InMemoryCredSweeperTarget],
+        rulesets: list[tuple[str, Optional[str], bool, str]],
+        doc: bool,
+        depth: bool,
+        no_filters: bool,
+        jobs: int | None,
+        find_by_ext: bool,
+    ) -> Dict[str, List[Tuple[str, Optional[float], str, int, str]]]:
+        """Scan label-normalized copies of text payloads labelled in another language.
+
+        Binary documents (and ``depth`` scans, which go through the document
+        provider) are left to CredSweeper and the table layer. Best-effort: a
+        failure never degrades the base result.
+        """
+        from adscan_internal.services.credential_label_engine import (  # noqa: PLC0415
+            decode_text_bytes,
+            normalized_scan_text,
+            remap_normalized_findings,
+        )
+
+        if depth:
+            return {}
+        normalized_targets: list[InMemoryCredSweeperTarget] = []
+        original_lines: dict[str, list[str]] = {}
+        for target in targets:
+            file_type = str(target.file_type or "").strip().lower()
+            if not file_type.startswith("."):
+                file_type = f".{file_type}"
+            if file_type in DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS:
+                continue
+            decoded = decode_text_bytes(target.content)
+            if decoded is None:
+                continue
+            prepared = normalized_scan_text(decoded.text)
+            if prepared is None:
+                continue
+            normalized_text, lines = prepared
+            original_lines[target.file_path] = lines
+            normalized_targets.append(
+                InMemoryCredSweeperTarget(
+                    content=normalized_text.encode("utf-8"),
+                    file_path=target.file_path,
+                    file_type=target.file_type,
+                    info=target.info,
+                )
+            )
+        if not normalized_targets:
+            return {}
+
+        raw: Dict[str, List[Tuple[str, Optional[float], str, int, str]]] = {}
+        for label, selected_rules, selected_drop_ml_none, _selected_ml_threshold in rulesets:
+            if not selected_rules:
+                continue
+            try:
+                run_findings = self._run_ruleset(
+                    targets=normalized_targets,
+                    rules_path=selected_rules,
+                    drop_ml_none=selected_drop_ml_none,
+                    # The normalized copy is the anchor and the remap guard is the
+                    # FP control; CredSweeper's English ML scores a normalized
+                    # non-English finding near zero. Run every ruleset at 0.0, as
+                    # the disk overlay does (mirrors credsweeper_service).
+                    ml_threshold="0.0",
+                    doc=doc,
+                    depth=False,
+                    no_filters=no_filters,
+                    jobs=jobs,
+                    find_by_ext=find_by_ext,
+                )
+            except Exception as exc:  # noqa: BLE001
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+                print_warning_debug(
+                    f"CredSweeper local-language label pre-pass failed ({label}): "
+                    f"{type(exc).__name__}"
+                )
+                continue
+            raw = self._merge_grouped_findings(raw, run_findings)
+
+        def _line(path: str, line_num: int) -> Optional[str]:
+            lines = original_lines.get(path)
+            if not lines or line_num < 1 or line_num > len(lines):
+                return None
+            return lines[line_num - 1]
+
+        return remap_normalized_findings(raw, original_line=_line)
 
     def _augment_targets_with_table_extraction(
         self,
@@ -236,8 +346,17 @@ class CredSweeperLibraryService(BaseService):
                 continue
             if not reconstructed_text:
                 continue
+            from adscan_internal.services.credential_label_engine import (  # noqa: PLC0415
+                normalized_scan_text,
+                remap_normalized_findings,
+            )
+
+            # A header in another language (密碼 | 帳號) is normalized to the English label
+            # CredSweeper reads; findings are mapped back to the original row.
+            prepared = normalized_scan_text(reconstructed_text)
+            scan_text = prepared[0] if prepared else reconstructed_text
             text_target = InMemoryCredSweeperTarget(
-                content=reconstructed_text.encode("utf-8", errors="replace"),
+                content=scan_text.encode("utf-8", errors="replace"),
                 file_path=target.file_path,
                 file_type="txt",
                 info=target.info,
@@ -245,12 +364,16 @@ class CredSweeperLibraryService(BaseService):
             for _label, selected_rules, selected_drop_ml_none, selected_ml_threshold in rulesets:
                 if not selected_rules:
                     continue
+                # A table normalized from a non-English header is anchored by the
+                # normalization + remap guard, not by CredSweeper's English ML;
+                # run at 0.0 so the row is not gated out (mirrors the disk path).
+                row_ml_threshold = "0.0" if prepared is not None else selected_ml_threshold
                 try:
                     run_findings = self._run_ruleset(
                         targets=[text_target],
                         rules_path=selected_rules,
                         drop_ml_none=selected_drop_ml_none,
-                        ml_threshold=selected_ml_threshold,
+                        ml_threshold=row_ml_threshold,
                         doc=False,
                         depth=False,
                         no_filters=False,
@@ -265,6 +388,14 @@ class CredSweeperLibraryService(BaseService):
                         f"{type(exc).__name__}"
                     )
                     continue
+                if prepared is not None:
+                    row_lines = prepared[1]
+                    run_findings = remap_normalized_findings(
+                        run_findings,
+                        original_line=lambda _path, line, rows=row_lines: (
+                            rows[line - 1] if 0 < line <= len(rows) else None
+                        ),
+                    )
                 aggregate = self._merge_grouped_findings(aggregate, run_findings)
         return aggregate
 
@@ -360,40 +491,12 @@ class CredSweeperLibraryService(BaseService):
         candidates: list[Any],
         drop_ml_none: bool,
     ) -> Dict[str, List[Tuple[str, Optional[float], str, int, str]]]:
-        """Normalize CredSweeper Candidate objects into ADscan grouped findings."""
-        findings: Dict[str, List[Tuple[str, Optional[float], str, int, str]]] = {}
-        seen_credentials: set[Tuple[str, str, int, str]] = set()
+        """Normalize CredSweeper Candidate objects into ADscan grouped findings.
 
-        for candidate in candidates:
-            rule_name = str(getattr(candidate, "rule_name", "") or "")
-            ml_probability = getattr(candidate, "ml_probability", None)
-            if drop_ml_none and ml_probability is None:
-                continue
-            try:
-                if ml_probability is not None:
-                    ml_probability = float(ml_probability)
-            except (TypeError, ValueError):
-                ml_probability = None
-            findings.setdefault(rule_name, [])
-
-            for line_data in list(getattr(candidate, "line_data_list", []) or []):
-                value = str(getattr(line_data, "value", "") or "")
-                context_line = str(getattr(line_data, "line", "") or "")
-                file_path = str(getattr(line_data, "path", "") or "")
-                try:
-                    line_num = int(getattr(line_data, "line_num", 0) or 0)
-                except (TypeError, ValueError):
-                    line_num = 0
-                if not value or len(value) < 3:
-                    continue
-                dedup_key = (rule_name, value, line_num, file_path)
-                if dedup_key in seen_credentials:
-                    continue
-                seen_credentials.add(dedup_key)
-                findings[rule_name].append(
-                    (value, ml_probability, context_line, line_num, file_path)
-                )
-        return findings
+        Delegates to the one normalization SSOT, which keeps only the secret of
+        a paired finding (never the account name it is paired with).
+        """
+        return normalize_credsweeper_candidates(candidates, drop_ml_none=drop_ml_none)
 
     @staticmethod
     def _merge_grouped_findings(

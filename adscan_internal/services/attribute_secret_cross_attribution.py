@@ -120,12 +120,11 @@ def _pool_domains_data(workspace_dir: str) -> Mapping[str, Any]:
     it has, and the spray flow persists the workspace immediately after
     recording a hit.
     """
-    from adscan_internal.workspaces import read_json_file  # noqa: PLC0415
+    from adscan_internal.workspaces.sealing_io import read_workspace_variables  # noqa: PLC0415
 
     path = os.path.join(str(workspace_dir), _VARIABLES_FILENAME)
-    if not os.path.isfile(path):
-        return {}
-    variables = read_json_file(path)
+    # Opened in memory on a sealed (appliance) workspace.
+    variables = read_workspace_variables(path)
     if not isinstance(variables, dict):
         return {}
     domains_data = variables.get("domains_data")

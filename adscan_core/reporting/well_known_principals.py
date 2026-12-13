@@ -306,3 +306,69 @@ def is_broad_logon_principal(sid: str, name: str | None = None) -> bool:
         if s in {"S-1-1-0", "S-1-5-11", "S-1-5-32-545"} or s.endswith("-513"):
             return True
     return _name_token(name) in BROAD_LOGON_NAMES
+
+
+#: Authenticated Users: every principal that signed in with a credential.
+_AUTHENTICATED_USERS_SID = "S-1-5-11"
+
+#: Built-in groups whose membership can reach beyond authenticated principals
+#: (BUILTIN\\Users holds INTERACTIVE, Pre-Windows 2000 Compatible Access can
+#: hold Everyone and Anonymous Logon, Guests holds the Guest account). They are
+#: never treated as contained in Authenticated Users.
+_NOT_WITHIN_AUTHENTICATED_USERS: frozenset[str] = frozenset(
+    {
+        _EVERYONE_SID,
+        _ANONYMOUS_LOGON_SID,
+        _BUILTIN_GUESTS_SID,
+        "S-1-5-32-545",  # BUILTIN\Users
+        "S-1-5-32-554",  # Pre-Windows 2000 Compatible Access
+    }
+)
+
+
+def _within_authenticated_users(sid: str) -> bool:
+    """Whether every member of ``sid`` is necessarily an authenticated principal."""
+    if sid in _NOT_WITHIN_AUTHENTICATED_USERS:
+        return False
+    if sid in {"S-1-5-18", "S-1-5-9"}:  # SYSTEM, Enterprise Domain Controllers
+        return True
+    if sid.startswith("S-1-5-32-"):
+        return True
+    if sid.startswith("S-1-5-21-"):
+        # The domain Guest account and Domain Guests are not authenticated users.
+        return not (is_domain_guest_account_sid(sid) or sid.endswith("-514"))
+    return False
+
+
+def sid_population_contains(outer: str, inner: str) -> bool:
+    """Whether every principal in ``inner`` is necessarily also in ``outer``.
+
+    Decided from the SIDs alone, conservatively: equality, Everyone (contains
+    everybody), and Authenticated Users (contains a domain or built-in group
+    whose members all sign in with a credential). Anything else answers
+    ``False``, so a caller intersecting two access layers never assumes a
+    membership the SIDs do not prove.
+    """
+    o = str(outer or "").strip().upper()
+    i = str(inner or "").strip().upper()
+    if not o or not i:
+        return False
+    if o == i or o == _EVERYONE_SID:
+        return True
+    if o == _AUTHENTICATED_USERS_SID:
+        return _within_authenticated_users(i)
+    return False
+
+
+def is_authenticated_population_sid(sid: str) -> bool:
+    """The broad populations any authenticated domain account belongs to.
+
+    Authenticated Users, BUILTIN\\Users and Domain Users (RID 513): the groups an
+    access the scan account observed with its own token (``self_mxac``) can be
+    attributed to. Everyone is not one of them here, because a grant to Everyone
+    is also a claim about unauthenticated access.
+    """
+    s = str(sid or "").strip().upper()
+    return s in {_AUTHENTICATED_USERS_SID, "S-1-5-32-545"} or (
+        s.startswith("S-1-5-21-") and s.endswith("-513")
+    )

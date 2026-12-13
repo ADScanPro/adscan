@@ -873,7 +873,7 @@ def run_timeroast_quick_win(shell: TimeroastShell, target_domain: str) -> bool:
     if not candidates:
         marked_domain = mark_sensitive(target_domain, "domain")
         print_info(
-            f"No Timeroast candidates were identified in {marked_domain} by BloodHound."
+            f"No Timeroast candidates were identified in {marked_domain}."
         )
         return False
 

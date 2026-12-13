@@ -11,27 +11,6 @@ from adscan_core.rich_output import print_exception
 
 _LDAP_MATCHING_RULE_IN_CHAIN = "1.2.840.113556.1.4.1941"
 
-# Built-in domain group RIDs that always carry a fixed, language-independent
-# sAMAccountName. Used as a last-resort filter when the domain SID cannot be
-# resolved, so a missing SID degrades to a name-based lookup instead of the
-# opaque ``inappropriateMatching`` rejection raised by the constructed
-# ``primaryGroupToken`` attribute.
-_WELL_KNOWN_GROUP_SAM_NAMES: dict[int, str] = {
-    512: "Domain Admins",
-    513: "Domain Users",
-    514: "Domain Guests",
-    515: "Domain Computers",
-    516: "Domain Controllers",
-    518: "Schema Admins",
-    519: "Enterprise Admins",
-    520: "Group Policy Creator Owners",
-    521: "Read-only Domain Controllers",
-    525: "Protected Users",
-    526: "Key Admins",
-    527: "Enterprise Key Admins",
-}
-
-
 def _resolve_group_dn_filter_by_rid(shell: Any, domain: str, rid_value: int) -> str | None:
     """Build a group-DN-lookup LDAP filter for ``rid`` that AD will accept.
 
@@ -44,8 +23,11 @@ def _resolve_group_dn_filter_by_rid(shell: Any, domain: str, rid_value: int) -> 
     Resolution order:
       1. ``(&(objectCategory=group)(objectSid=<encoded domain_sid-rid>))`` — the
          canonical, exact match, preferred whenever the domain SID is known.
-      2. ``(&(objectCategory=group)(sAMAccountName=<well-known name>))`` — a
-         name-based fallback for built-in RIDs when the domain SID is missing.
+      2. ``(&(objectCategory=group)(sAMAccountName=<name>))`` — a name-based
+         fallback for built-in RIDs when the domain SID is missing. A built-in
+         group's name is set in the language the domain was created in, so the
+         name is the directory's own (read from the membership snapshot by the
+         built-in principal SSOT); the English default is the last resort.
       3. ``None`` — neither is available; the caller surfaces a clear error
          instead of emitting a filter AD will reject.
     """
@@ -73,13 +55,22 @@ def _resolve_group_dn_filter_by_rid(shell: Any, domain: str, rid_value: int) -> 
             f"{marked_domain} could not be encoded for RID {rid_value}; trying name fallback."
         )
 
-    well_known = _WELL_KNOWN_GROUP_SAM_NAMES.get(rid_value)
-    if well_known:
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        resolve_domain_group,
+    )
+
+    group = resolve_domain_group(shell, domain, rid_value, domain_sid=domain_sid or "")
+    if group.sid and not domain_sid:
+        encoded = _sid_to_ldap_filter_bytes(group.sid)
+        if encoded:
+            return f"(&(objectCategory=group)(objectSid={encoded}))"
+    if group.name:
         print_info_debug(
             f"[ldap-group-rid] domain SID unavailable for {marked_domain}; resolving group "
-            f"RID {rid_value} by well-known sAMAccountName '{well_known}'."
+            f"RID {rid_value} by sAMAccountName '{mark_sensitive(group.name, 'group')}' "
+            f"({group.name_source})."
         )
-        return f"(&(objectCategory=group)(sAMAccountName={escape_ldap_filter_value(well_known)}))"
+        return f"(&(objectCategory=group)(sAMAccountName={escape_ldap_filter_value(group.name)}))"
 
     print_info_debug(
         f"[ldap-group-rid] cannot build a valid group filter for RID {rid_value} in "
@@ -189,8 +180,14 @@ def is_principal_member_of_rid_native(
     operation_name: str | None = None,
     auth_username: str | None = None,
     auth_password: str | None = None,
+    exact_sid: str | None = None,
 ) -> bool | None:
     """Return whether a user/computer is recursively member of a domain group RID.
+
+    ``exact_sid`` names a group whose SID is not ``<domain SID>-<rid>``: a
+    BUILTIN alias such as ``S-1-5-32-544`` (the domain's Administrators). The
+    membership is then matched on that whole SID, and the primary-group
+    shortcut is skipped (an alias is never a primary group).
 
     ``auth_username``/``auth_password`` override the credential the LDAP bind
     authenticates with. Pass them when the ``domain`` being verified has no
@@ -249,7 +246,9 @@ def is_principal_member_of_rid_native(
                 "likely a pivot timeout / bind failure to the target DC)"
             )
             return None
-        if any(str(value).strip() == str(rid_value) for value in primary_group_ids):
+        if not exact_sid and any(
+            str(value).strip() == str(rid_value) for value in primary_group_ids
+        ):
             return True
         principal_dn = str(dns[0]).strip() if dns else ""
         if not principal_dn:
@@ -271,6 +270,9 @@ def is_principal_member_of_rid_native(
         )
         if group_sids is None:
             return None
+        if exact_sid:
+            wanted_sid = str(exact_sid).strip().upper()
+            return any(str(sid).strip().upper() == wanted_sid for sid in group_sids)
         target_suffix = f"-{rid_value}"
         return any(str(sid).strip().upper().endswith(target_suffix) for sid in group_sids)
     except Exception as exc:  # noqa: BLE001

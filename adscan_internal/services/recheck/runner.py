@@ -509,7 +509,8 @@ def execute_recheck(
             if target.level == LEVEL_PATH:
                 resolved = walk_mod.find_path(paths, target.path)
                 # The plan and the result record the full path id, whatever
-                # form was typed (a prefix, or a legacy P- label).
+                # form was typed (a prefix, a legacy P- label, or an id a
+                # report printed for this route before 15.0.1).
                 target = replace(target, path=resolved.path_id)
                 request = replace(request, target=target)
                 step_ids = walk_mod.path_step_item_ids(str(workspace_dir), resolved)

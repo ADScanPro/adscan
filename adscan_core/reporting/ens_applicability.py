@@ -100,6 +100,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Mapping, NamedTuple, Optional
 
+from adscan_core.reporting.i18n.runtime import _, gettext, gettext_noop, tr
+from adscan_core.reporting.i18n.formatting import label_then
+
 #: The normative version this table transcribes. Stamped on every resolution and
 #: compared against a declared scope's own version: an older workspace
 #: re-rendered against newer data would otherwise mismap silently, with no error.
@@ -406,11 +409,12 @@ class ComplianceProfile:
             f"{_LEVEL_LABEL_BY_LEVEL[scope.level(dimension)]}"
             for dimension in over
         )
-        return (
-            f"{self.name} covers a system valued "
-            f"{_LEVEL_LABEL_BY_LEVEL[self.max_level]} in every security "
-            f"dimension. This system declares {named}, so the profile's own "
-            "scope of application does not reach it."
+        return tr(
+            "{profile} covers a system valued {level} in every security dimension. This system "
+            "declares {named}, so the profile's own scope of application does not reach it.",
+            profile=gettext(self.name),
+            level=_LEVEL_LABEL_BY_LEVEL[self.max_level],
+            named=named,
         )
 
 
@@ -742,6 +746,11 @@ _LEVEL_LABEL_BY_LEVEL: dict[Level, str] = {
 }
 
 
+#: Words a client writes around the version number, stripped before comparing.
+#: Matched against the declaration, never shown.
+_VERSION_NOISE: tuple[str, ...] = ("real decreto", "rd", "r.d.", ",", "de 3 de mayo", " ")
+
+
 def _normalize_version(value: object) -> str:
     """Fold a declared version onto a comparable token.
 
@@ -751,7 +760,7 @@ def _normalize_version(value: object) -> str:
     reading it.
     """
     text = str(value or "").strip().lower()
-    for noise in ("real decreto", "rd", "r.d.", ",", "de 3 de mayo", " "):
+    for noise in _VERSION_NOISE:
         text = text.replace(noise, "")
     return text
 
@@ -1765,7 +1774,7 @@ _PCE_RFS_DECLARATION: dict[str, _ProfileRow] = {
 
 #: What CCN-STIC 890A says about the systems it may be applied to, in its own
 #: terms (apartado 2), translated without being broadened.
-_SCOPE_890A: str = (
+_SCOPE_890A: str = gettext_noop(
     "Systems supporting the services and information of Spanish local "
     "entities: municipalities under 5,000 inhabitants and groupings of them, "
     "and entidades locales menores (Ley 7/1985, art. 24 and following), where "
@@ -1777,7 +1786,7 @@ _SCOPE_890A: str = (
 )
 
 #: The same, for CCN-STIC 890C.
-_SCOPE_890C: str = (
+_SCOPE_890C: str = gettext_noop(
     "Systems supporting the services and information of smaller entities "
     "outside CCN-STIC 890A's scope, where the Anexo I valuation is BAJO in "
     "all five security dimensions: small public entities with limited "
@@ -1793,7 +1802,7 @@ _SCOPE_890C: str = (
 #: requires. That route is the CLIENT's undertaking with the certification
 #: body, not something a scan can assume, so a declaration above the ceiling
 #: resolves out of scope and this is what the surfaces say instead.
-PROFILE_IMPROVEMENT_COMMITMENT_NOTE: str = (
+PROFILE_IMPROVEMENT_COMMITMENT_NOTE: str = gettext_noop(
     "The guide that publishes this profile allows an entity inside its scope "
     "whose valuation reaches MEDIO or ALTO in a dimension to apply the profile "
     "anyway, provided the entity commits in writing, on the model in the "
@@ -1809,16 +1818,16 @@ PROFILE_IMPROVEMENT_COMMITMENT_NOTE: str = (
 #: certified under one of them should be told why no verdict follows, rather
 #: than meeting an "unknown profile" error for a document that does exist.
 _SUPERSEDED_883: tuple[tuple[str, str], ...] = (
-    ("ccn_stic_883a", "CCN-STIC 883A, local entities under 5,000 inhabitants"),
-    ("ccn_stic_883b", "CCN-STIC 883B, local entities under 20,000 inhabitants"),
+    ("ccn_stic_883a", gettext_noop("CCN-STIC 883A, local entities under 5,000 inhabitants")),
+    ("ccn_stic_883b", gettext_noop("CCN-STIC 883B, local entities under 20,000 inhabitants")),
     (
         "ccn_stic_883c",
-        "CCN-STIC 883C, local entities from 20,000 to 75,000 inhabitants",
+        gettext_noop("CCN-STIC 883C, local entities from 20,000 to 75,000 inhabitants"),
     ),
-    ("ccn_stic_883d", "CCN-STIC 883D, diputaciones and island councils"),
+    ("ccn_stic_883d", gettext_noop("CCN-STIC 883D, diputaciones and island councils")),
 )
 
-_883_SUPERSEDED_NOTE: str = (
+_883_SUPERSEDED_NOTE: str = gettext_noop(
     "This profile was published in May 2020 against Real Decreto 3/2010 and "
     "has not been reissued for RD 311/2022. The measure sets differ and one "
     "identifier changed meaning, so its table is not read here. The profiles "
@@ -1827,14 +1836,34 @@ _883_SUPERSEDED_NOTE: str = (
 )
 
 
+#: The CCN-STIC guides' own citations, in the language they are published in
+#: (Spanish), the same in every report language.
+CITATION_CCN_STIC_890A: str = (
+    "CCN-STIC 890A, Perfil de Cumplimiento Específico de "
+    "Requisitos Fundamentales de Seguridad (Entidades Locales), "
+    "edición noviembre 2025, apdos. 2 a 4"
+)
+CITATION_CCN_STIC_890C: str = (
+    "CCN-STIC 890C, Perfil de Cumplimiento Específico de "
+    "Requisitos Fundamentales de Seguridad (Entidades de menor "
+    "tamaño), edición noviembre 2025, apdos. 2 a 4"
+)
+
+
 def _published_profiles() -> dict[str, ComplianceProfile]:
-    """Every profile the product recognises, keyed by its declaration token."""
+    """Every profile the product recognises, keyed by its declaration token.
+
+    Names, scope statements and notes are English sources marked with
+    ``gettext_noop``; the readers (:func:`_profile_fields`, the resolvers)
+    print them in the report language, because this registry is built once at
+    import, before any render picks a language.
+    """
     profiles = {
         PROFILE_GENERAL: ComplianceProfile(
             key=PROFILE_GENERAL,
-            name="General profile of Anexo II",
+            name=gettext_noop("General profile of Anexo II"),
             citation=ENS_VERSION_LONG,
-            scope_statement=(
+            scope_statement=gettext_noop(
                 "Any system within the scope of the ENS that does not certify "
                 "under a specific compliance profile."
             ),
@@ -1843,15 +1872,11 @@ def _published_profiles() -> dict[str, ComplianceProfile]:
         ),
         PROFILE_CCN_STIC_890A: ComplianceProfile(
             key=PROFILE_CCN_STIC_890A,
-            name=(
+            name=gettext_noop(
                 "CCN-STIC 890A, fundamental security requirements for local "
                 "entities"
             ),
-            citation=(
-                "CCN-STIC 890A, Perfil de Cumplimiento Específico de "
-                "Requisitos Fundamentales de Seguridad (Entidades Locales), "
-                "edición noviembre 2025, apdos. 2 a 4"
-            ),
+            citation=CITATION_CCN_STIC_890A,
             scope_statement=_SCOPE_890A,
             declaration=_PCE_RFS_DECLARATION,
             table_status=ProfileTableStatus.POPULATED,
@@ -1859,15 +1884,11 @@ def _published_profiles() -> dict[str, ComplianceProfile]:
         ),
         PROFILE_CCN_STIC_890C: ComplianceProfile(
             key=PROFILE_CCN_STIC_890C,
-            name=(
+            name=gettext_noop(
                 "CCN-STIC 890C, fundamental security requirements for smaller "
                 "entities"
             ),
-            citation=(
-                "CCN-STIC 890C, Perfil de Cumplimiento Específico de "
-                "Requisitos Fundamentales de Seguridad (Entidades de menor "
-                "tamaño), edición noviembre 2025, apdos. 2 a 4"
-            ),
+            citation=CITATION_CCN_STIC_890C,
             scope_statement=_SCOPE_890C,
             declaration=_PCE_RFS_DECLARATION,
             table_status=ProfileTableStatus.POPULATED,
@@ -1876,9 +1897,9 @@ def _published_profiles() -> dict[str, ComplianceProfile]:
     }
     profiles[PROFILE_OTHER_SPECIFIC] = ComplianceProfile(
         key=PROFILE_OTHER_SPECIFIC,
-        name="Another specific compliance profile",
+        name=gettext_noop("Another specific compliance profile"),
         citation=CITATION_SPECIFIC_PROFILE,
-        scope_statement=(
+        scope_statement=gettext_noop(
             "A specific compliance profile published by the CCN other than "
             "CCN-STIC 890A and CCN-STIC 890C."
         ),
@@ -1890,7 +1911,7 @@ def _published_profiles() -> dict[str, ComplianceProfile]:
             key=key,
             name=name,
             citation=f"{name.split(',')[0]}, edición mayo 2020",
-            scope_statement=(
+            scope_statement=gettext_noop(
                 "Published against Real Decreto 3/2010, the repealed ENS."
             ),
             declaration=None,
@@ -2110,7 +2131,7 @@ def _resolve_declared_measure(
             dimensions=tuple(row.dimensions),
             column=None,
             column_label="",
-            reason=(
+            reason=_(
                 "The client declares this measure satisfied by a compensatory "
                 "measure in its Declaración de Aplicabilidad."
             ),
@@ -2136,10 +2157,10 @@ def _resolve_declared_measure(
                 dimensions=tuple(row.dimensions),
                 column=None,
                 column_label="",
-                reason=(
-                    "Not exigible: this measure is selected by the level of "
-                    f"{names}, and the declared scope records that dimension as "
-                    "not affected, so it is not assigned to any level."
+                reason=tr(
+                    "Not exigible: this measure is selected by the level of {names}, and the declared "
+                    "scope records that dimension as not affected, so it is not assigned to any level.",
+                    names=names,
                 ),
                 citation=CITATION_DIMENSION_NA,
                 name=row.name,
@@ -2165,10 +2186,10 @@ def _resolve_declared_measure(
             dimensions=tuple(row.dimensions),
             column=column,
             column_label=column_label,
-            reason=(
-                f"Not exigible: Anexo II records this measure as n.a. at "
-                f"{column_label}, which means it does not apply for compliance "
-                "purposes, without prejudice to its technical value."
+            reason=tr(
+                "Not exigible: Anexo II records this measure as n.a. at {column}, which means it does "
+                "not apply for compliance purposes, without prejudice to its technical value.",
+                column=column_label,
             ),
             citation=CITATION_TABLE_NA,
             name=row.name,
@@ -2183,7 +2204,7 @@ def _resolve_declared_measure(
         dimensions=tuple(row.dimensions),
         column=column,
         column_label=column_label,
-        reason=f"Exigible at {column_label}.",
+        reason=tr("Exigible at {column}.", column=column_label),
         citation=CITATION_REQUIRED,
         name=row.name,
         apartado=row.apartado,
@@ -2228,7 +2249,7 @@ def _resolve_profile_measure(
             dimensions=tuple(row.dimensions),
             column=None,
             column_label="",
-            reason=(
+            reason=_(
                 "The client declares this measure satisfied by a compensatory "
                 "measure in its Declaración de Aplicabilidad."
             ),
@@ -2245,7 +2266,7 @@ def _resolve_profile_measure(
             measure_id,
             row,
             ApplicabilityState.NOT_RESOLVABLE,
-            (
+            _(
                 "This measure does not appear in the declared profile's own "
                 "Declaración de Aplicabilidad."
             ),
@@ -2256,11 +2277,11 @@ def _resolve_profile_measure(
     if entry.applied_column is None:
         criteria = ""
         if entry.criteria_apartado:
-            criteria = (
-                " The profile records specific application criteria for it in "
-                f"its apartado {entry.criteria_apartado}, which can oblige it "
-                "for particular services; this assessment does not read those "
-                "criteria and does not decide whether they bind this system."
+            criteria = tr(
+                " The profile records specific application criteria for it in its apartado {apartado}, "
+                "which can oblige it for particular services; this assessment does not read those "
+                "criteria and does not decide whether they bind this system.",
+                apartado=entry.criteria_apartado,
             )
         return MeasureApplicability(
             measure_id=measure_id,
@@ -2269,10 +2290,10 @@ def _resolve_profile_measure(
             dimensions=tuple(row.dimensions),
             column=None,
             column_label="",
-            reason=(
-                "Not exigible: the declared compliance profile records this "
-                "measure as not applicable to it, without prejudice to its "
-                f"technical value.{criteria}"
+            reason=tr(
+                "Not exigible: the declared compliance profile records this measure as not applicable "
+                "to it, without prejudice to its technical value.{criteria}",
+                criteria=criteria,
             ),
             citation=profile.citation or CITATION_SPECIFIC_PROFILE,
             name=row.name,
@@ -2294,11 +2315,11 @@ def _resolve_profile_measure(
                 dimensions=tuple(row.dimensions),
                 column=None,
                 column_label="",
-                reason=(
-                    "Not exigible: this measure is selected by the level of "
-                    f"{names}, and the declared scope records that dimension as "
-                    "not affected, so it is not assigned to any level, and the "
-                    "declared compliance profile cannot require it of one."
+                reason=tr(
+                    "Not exigible: this measure is selected by the level of {names}, and the declared "
+                    "scope records that dimension as not affected, so it is not assigned to any level, "
+                    "and the declared compliance profile cannot require it of one.",
+                    names=names,
                 ),
                 citation=CITATION_DIMENSION_NA,
                 name=row.name,
@@ -2309,10 +2330,10 @@ def _resolve_profile_measure(
     cell = row.column(column)
     criteria = ""
     if entry.criteria_apartado:
-        criteria = (
-            " The profile states specific application criteria for it in its "
-            f"apartado {entry.criteria_apartado}, so what satisfies it is "
-            "narrower or wider than the Anexo II text alone."
+        criteria = tr(
+            " The profile states specific application criteria for it in its apartado {apartado}, so "
+            "what satisfies it is narrower or wider than the Anexo II text alone.",
+            apartado=entry.criteria_apartado,
         )
     return MeasureApplicability(
         measure_id=measure_id,
@@ -2321,9 +2342,10 @@ def _resolve_profile_measure(
         dimensions=tuple(row.dimensions),
         column=column,
         column_label=labels[column],
-        reason=(
-            f"Exigible under the declared compliance profile at "
-            f"{labels[column]}.{criteria}"
+        reason=tr(
+            "Exigible under the declared compliance profile at {column}.{criteria}",
+            column=labels[column],
+            criteria=criteria,
         ),
         citation=profile.citation or CITATION_SPECIFIC_PROFILE,
         name=row.name,
@@ -2358,10 +2380,10 @@ def _resolve_undeclared() -> EnsScopeResolution:
                 dimensions=tuple(row.dimensions),
                 column=column,
                 column_label=labels[column],
-                reason=(
-                    "Exigible at every category: this measure is required from "
-                    f"{labels[column]} upward, so it holds whatever the system's "
-                    "declared categorisation turns out to be."
+                reason=tr(
+                    "Exigible at every category: this measure is required from {column} upward, so it "
+                    "holds whatever the system's declared categorisation turns out to be.",
+                    column=labels[column],
                 ),
                 citation=CITATION_REQUIRED,
                 name=row.name,
@@ -2375,7 +2397,7 @@ def _resolve_undeclared() -> EnsScopeResolution:
             measure_id,
             row,
             ApplicabilityState.EXIGIBILITY_UNDECLARED,
-            (
+            _(
                 "Exigibility depends on the system's declared categorisation, "
                 "which this assessment did not receive."
             ),
@@ -2396,15 +2418,16 @@ def _resolve_undeclared() -> EnsScopeResolution:
         # stated the same two facts three times, with the third rendering at the
         # weight of the first. What is left is the action: what declaring the
         # scope would change. The arithmetic stays in the paragraph above it.
-        note=(
-            "Declaring the system's category and the level of each of the five "
-            f"security dimensions resolves the other "
-            f"{len(_ANEXO_II_GENERAL) - len(core)} measures and moves the "
-            f"exigible total up or down from {len(core)}."
+        note=tr(
+            "Declaring the system's category and the level of each of the five security dimensions "
+            "resolves the other {undeclared} measures and moves the exigible total up or down from "
+            "{core}.",
+            undeclared=len(_ANEXO_II_GENERAL) - len(core),
+            core=len(core),
         ),
-        profile_name=PROFILES[PROFILE_GENERAL].name,
+        profile_name=gettext(PROFILES[PROFILE_GENERAL].name),
         profile_citation=PROFILES[PROFILE_GENERAL].citation,
-        profile_scope_statement=PROFILES[PROFILE_GENERAL].scope_statement,
+        profile_scope_statement=gettext(PROFILES[PROFILE_GENERAL].scope_statement),
     )
 
 
@@ -2412,9 +2435,9 @@ def _profile_fields(scope: EnsScope) -> dict[str, object]:
     """The profile half of a resolution's header, for any outcome."""
     profile = scope.profile_definition
     return {
-        "profile_name": profile.name if profile else "",
+        "profile_name": gettext(profile.name) if profile else "",
         "profile_citation": profile.citation if profile else "",
-        "profile_scope_statement": profile.scope_statement if profile else "",
+        "profile_scope_statement": gettext(profile.scope_statement) if profile else "",
     }
 
 
@@ -2469,16 +2492,18 @@ def resolve_ens_applicability(scope: Optional[EnsScope]) -> EnsScopeResolution:
     if not scope.version_supported:
         return _resolve_all_unresolvable(
             scope,
-            (
-                "The declared normative version is not the one this "
-                f"assessment's applicability table transcribes ({ENS_VERSION})."
+            tr(
+                "The declared normative version is not the one this assessment's applicability table "
+                "transcribes ({version}).",
+                version=ENS_VERSION,
             ),
-            (
-                f"The system declares ENS version {scope.ens_version!r}, and this "
-                f"assessment's applicability table transcribes {ENS_VERSION}. The "
-                "measure sets differ between versions and one identifier changed "
-                "meaning, so no measure is reported as exigible or as not "
-                "applicable rather than mapped across versions."
+            tr(
+                "The system declares ENS version {declared}, and this assessment's applicability table "
+                "transcribes {version}. The measure sets differ between versions and one identifier "
+                "changed meaning, so no measure is reported as exigible or as not applicable rather "
+                "than mapped across versions.",
+                declared=repr(scope.ens_version),
+                version=ENS_VERSION,
             ),
         )
 
@@ -2486,44 +2511,43 @@ def resolve_ens_applicability(scope: Optional[EnsScope]) -> EnsScopeResolution:
     if profile is None:
         return _resolve_all_unresolvable(
             scope,
-            (
+            _(
                 "The declared compliance profile is not one this assessment "
                 "recognises."
             ),
-            (
-                f"The system declares the {_normalize_profile(scope.profile)!r} "
-                "compliance profile, which is not among the profiles this "
-                "assessment recognises: "
-                f"{', '.join(sorted(PROFILES))}. No measure is reported as "
-                "exigible or as not applicable under the general profile's "
-                "table in its place."
+            tr(
+                "The system declares the {profile} compliance profile, which is not among the profiles "
+                "this assessment recognises: {known}. No measure is reported as exigible or as not "
+                "applicable under the general profile's table in its place.",
+                profile=repr(_normalize_profile(scope.profile)),
+                known=", ".join(sorted(PROFILES)),
             ),
         )
 
     if profile.table_status is ProfileTableStatus.SUPERSEDED_BY_VERSION:
         return _resolve_all_unresolvable(
             scope,
-            (
+            _(
                 "The declared compliance profile was published against an "
                 "earlier version of the ENS."
             ),
-            f"{profile.name}. {profile.superseded_note}",
+            label_then(gettext(profile.name), gettext(profile.superseded_note)),
         )
 
     if not profile.table_populated:
         return _resolve_all_unresolvable(
             scope,
-            (
+            _(
                 "The declared compliance profile's applicability table is not "
                 "available to this assessment."
             ),
-            (
-                f"The system declares the {_normalize_profile(scope.profile)!r} "
-                "compliance profile. A specific compliance profile "
-                f"({CITATION_SPECIFIC_PROFILE}) carries its own applicability "
-                "table, which this assessment does not hold, so no measure is "
-                "reported as exigible or as not applicable under the general "
-                "profile's table instead."
+            tr(
+                "The system declares the {profile} compliance profile. A specific compliance profile "
+                "({citation}) carries its own applicability table, which this assessment does not "
+                "hold, so no measure is reported as exigible or as not applicable under the general "
+                "profile's table instead.",
+                profile=repr(_normalize_profile(scope.profile)),
+                citation=CITATION_SPECIFIC_PROFILE,
             ),
         )
 
@@ -2531,11 +2555,11 @@ def resolve_ens_applicability(scope: Optional[EnsScope]) -> EnsScopeResolution:
     if category is None:
         return _resolve_all_unresolvable(
             scope,
-            (
+            _(
                 "The declared scope records no dimension as affected, so no "
                 "system category can be derived from it."
             ),
-            (
+            _(
                 "The declared scope records every security dimension as not "
                 "affected, so no category can be derived (Anexo I, apdo. 4.1) "
                 "and no measure is reported as exigible or as not applicable."
@@ -2547,13 +2571,14 @@ def resolve_ens_applicability(scope: Optional[EnsScope]) -> EnsScopeResolution:
         return _resolve_all_unresolvable(
             scope,
             out_of_scope,
-            (
-                f"{out_of_scope} No measure is therefore reported as "
-                "exigible or as not applicable under it. The general profile "
-                "of Anexo II is what applies to a system valued above this "
-                "profile's ceiling: declaring it scopes the assessment "
-                f"against the {len(_ANEXO_II_GENERAL)} measures of the annex. "
-                f"{PROFILE_IMPROVEMENT_COMMITMENT_NOTE}"
+            tr(
+                "{reason} No measure is therefore reported as exigible or as not applicable under it. "
+                "The general profile of Anexo II is what applies to a system valued above this "
+                "profile's ceiling: declaring it scopes the assessment against the {total} measures of "
+                "the annex. {commitment}",
+                reason=out_of_scope,
+                total=len(_ANEXO_II_GENERAL),
+                commitment=gettext(PROFILE_IMPROVEMENT_COMMITMENT_NOTE),
             ),
             state=ApplicabilityState.PROFILE_OUT_OF_SCOPE,
             citation=profile.citation or CITATION_SPECIFIC_PROFILE,

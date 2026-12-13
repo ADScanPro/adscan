@@ -76,7 +76,6 @@ from adscan_internal.models.domain import resolve_dc_ip
 from adscan_core.rich_output import print_exception
 
 
-_RODC_ALLOWED_GROUP = "Allowed RODC Password Replication Group"
 _RODC_REQUIRED_ACCESS_PORTS = (445, 5985, 5986, 3389)
 _RODC_OBJECT_CONTROL_RELATIONS = frozenset(
     {
@@ -2205,17 +2204,39 @@ def offer_rodc_escalation(
             )
             return False
 
+        # The group is addressed by its SID (RID 571): its name and its
+        # container are localized on a domain created in another language.
+        from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+            ALLOWED_RODC_PASSWORD_REPLICATION_GROUP_RID,
+            resolve_domain_group,
+        )
+
+        allowed_group = resolve_domain_group(
+            shell,
+            domain,
+            ALLOWED_RODC_PASSWORD_REPLICATION_GROUP_RID,
+            allow_network=True,
+        )
         allowed_group_dn = _resolve_object_dn(
             service,
             pdc_host=pdc_host,
             domain=domain,
             username=policy_username,
             password=policy_password,
-            target_object=_RODC_ALLOWED_GROUP,
+            target_object=allowed_group.directory_identity,
         )
+        if not allowed_group_dn and allowed_group.sid:
+            allowed_group_dn = _resolve_object_dn(
+                service,
+                pdc_host=pdc_host,
+                domain=domain,
+                username=policy_username,
+                password=policy_password,
+                target_object=allowed_group.name,
+            )
         if not allowed_group_dn:
             allowed_group_dn = (
-                f"CN={_RODC_ALLOWED_GROUP},CN=Users,{derive_base_dn(domain)}"
+                f"CN={allowed_group.name},CN=Users,{derive_base_dn(domain)}"
             )
             print_info_debug(
                 "[rodc] Falling back to canonical DN for Allowed RODC Password Replication Group: "

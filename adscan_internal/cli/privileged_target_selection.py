@@ -18,6 +18,25 @@ from adscan_internal.services.attack_graph_service import resolve_group_members_
 from adscan_core.rich_output import print_exception
 
 
+#: Excluded-panel reason for the client's cleanup account.
+RESERVED_CLEANUP_TARGET_REASON = "cleanup account, reserved for undoing ADscan's changes"
+
+
+def _operator_manual_target(shell: Any, domain: str, manual: str) -> str | None:
+    """An operator-typed target, refused when it is the cleanup account."""
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(shell, domain, manual):
+        print_warning(
+            f"{mark_sensitive(manual, 'user')} is the cleanup account, reserved for "
+            "undoing ADscan's changes; it is never impersonated."
+        )
+        return None
+    return manual
+
+
 def _deduplicate_preserving_order(values: list[str]) -> list[str]:
     """Return unique non-empty strings while preserving the original order."""
     seen: set[str] = set()
@@ -190,6 +209,18 @@ def resolve_privileged_target_candidates(
                     exclude_principals_reason
                 )
 
+    # Acting AS the client's cleanup account (a certificate or ticket naming it)
+    # is acting as it: it is reserved for undoing ADscan's changes.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    for candidate in candidates:
+        if is_reserved_cleanup_principal(shell, domain, candidate):
+            excluded_reasons.setdefault(candidate, []).append(
+                RESERVED_CLEANUP_TARGET_REASON
+            )
+
     filtered_candidates = [
         candidate
         for candidate in candidates
@@ -258,7 +289,7 @@ def resolve_privileged_target_user(
             ),
             default="",
         ).strip()
-        if not manual:
+        if not manual or _operator_manual_target(shell, domain, manual) is None:
             return None
         marked_manual = mark_sensitive(manual, "user")
         print_info_debug(
@@ -287,7 +318,7 @@ def resolve_privileged_target_user(
             ),
             default="",
         ).strip()
-        if not manual:
+        if not manual or _operator_manual_target(shell, domain, manual) is None:
             return None
         marked_manual = mark_sensitive(manual, "user")
         print_info_debug(

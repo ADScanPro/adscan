@@ -28,7 +28,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from rich.markup import escape as rich_markup_escape
 from rich.padding import Padding
@@ -36,10 +36,10 @@ from rich.table import Table
 from rich.text import Text
 
 from adscan_core.reporting.attack_path_execution_events import (
-    DECISION_EXECUTION_MODE,
     DECISION_CHANGE_GATE,
     DECISION_STEP_GATE,
     EXECUTION_EVENT_SCHEMA,
+    NO_CHANGES_LEFT_SENTENCE,
     KIND_CONTEXTUAL,
     KIND_EXECUTABLE,
     KIND_POLICY_BLOCKED,
@@ -56,16 +56,32 @@ from adscan_core.reporting.attack_path_execution_events import (
     RESULT_COMPLETED,
     RESULT_NOT_STARTED,
     RESULT_PARTIAL,
+    FOLLOWUP_OFFLINE_PASSWORD_RECOVERY,
+    STAGE_FOLLOWUP_FINISHED,
+    STAGE_FOLLOWUP_STARTED,
     STAGE_RUN_FINISHED,
     STAGE_RUN_STARTED,
     STAGE_STEP_FINISHED,
     STAGE_STEP_STARTED,
     declined_explanation,
+    followup_label,
     declined_reason,
     not_needed_explanation,
     not_needed_reason,
+    not_reached_in_run_sentence,
     outcome_from_status,
     summarize_run_result,
+    withdrawn_change_sentence,
+)
+from adscan_core.reporting.attack_path_step_walk import (
+    SKIP_ALREADY_VALIDATED,
+    SKIP_ATTEMPTED_EARLIER,
+    build_step_card,
+    card_covers_change,
+    normalize_step_status,
+    skip_headline,
+    skip_line,
+    step_card_question,
 )
 from adscan_core.reporting.attack_step_reason_codes import (
     ReasonCode,
@@ -76,7 +92,7 @@ from adscan_core.reporting.execution_failure_explanations import (
     is_attempted_step_status,
     resolve_step_failure_reason,
 )
-from adscan_core.path_offer import display_label
+from adscan_core.path_offer import display_label, route_path_id
 from adscan_core.reporting.principal_display import declares_node_identities
 from adscan_core.sensitive import strip_sensitive_markers
 from adscan_core.theme import (
@@ -85,7 +101,7 @@ from adscan_core.theme import (
     COLOR_MUTED,
     COLOR_SAGE,
 )
-from adscan_internal import print_exception, print_info_debug, telemetry
+from adscan_internal import print_exception, print_info, print_info_debug, telemetry
 from adscan_internal.rich_output import mark_sensitive, print_panel
 
 _ACTIVE_RUN_ATTR = "_attack_path_execution_run"
@@ -288,6 +304,10 @@ class _StepState:
     #: The ``OperatorDecision`` recorded when the operator stopped here (who, when).
     decision: Any = None
     passed_over: bool = False
+    #: Passed over for its status, never asked about (``attack_path_step_walk``).
+    skip_kind: str = ""
+    #: The card the operator approved before this step ran (step mode).
+    card: dict[str, Any] | None = None
     error: BaseException | None = None
 
 
@@ -385,10 +405,17 @@ class AttackPathExecutionRun:
         self._render = render
         self._thread = threading.get_ident()
         self._started_mono = time.monotonic()
+        # Whether the domain was already compromised (by another route) when
+        # this run began: a route that did not walk end to end in an already
+        # compromised domain proves nothing about the compromise.
+        self._compromised_at_start = self._domain_compromised()
         self._refusal: str = ""
         self._refusal_view: dict[str, str] = {}
         #: The decision recorded when the step gate stopped the route (one per run).
         self._stop_decision: Any = None
+        #: Steps the operator already approved with their card at another
+        #: question (turning on a step the scan policy kept off by default).
+        self._preapproved: dict[int, dict[str, Any]] = {}
         self._finished = False
         self._outcomes: dict[int, str] = {}
         self._explanations: dict[int, dict[str, str]] = {}
@@ -399,6 +426,12 @@ class AttackPathExecutionRun:
         # domain controller mid-run, so timestamps are not a reliable order.
         self._seq = 0
         self._ledger_ids_at_start = self._ledger_change_ids()
+        self._withdrawn_ids_at_start = self._withdrawn_change_ids()
+        # Work a step handed off to run once its outcome is reported, in order
+        # (see :meth:`defer_followup`), and whether that queue is running now.
+        self._deferred: list[tuple[str, list[Callable[[], None]]]] = []
+        self._draining = False
+        self._followup_count = 0
 
     # ── identity helpers ───────────────────────────────────────────────────
     @property
@@ -483,6 +516,10 @@ class AttackPathExecutionRun:
                     str(self.summary.get("target") or ""), self.domain
                 ),
                 "executable_total": executable_total,
+                # The route's public path id (the one the offer, the snapshot
+                # and the web key on), so a console following this run focuses
+                # THIS route even when others share its endpoints.
+                "path_id": route_path_id(self.summary, self.domain),
                 "steps": [step.to_dict() for step in self.plan],
             },
         )
@@ -492,6 +529,13 @@ class AttackPathExecutionRun:
     def stop_line(self) -> str:
         """The path-level line for a route the step gate stopped, from its decision."""
         return _operator_stop_line(self._stop_decision)
+
+    @property
+    def stop_decision_reason(self) -> str:
+        """The reason the step gate stopped the route (``operator_declined`` /
+        ``operator_required``), or ``""`` when it was not stopped by the gate."""
+        decision = self._stop_decision
+        return str(getattr(decision, "reason", "") or "")
 
     def refuse(self, reason: str, *, explanation: dict[str, str] | None = None) -> None:
         """Record why the run is not going to execute any step.
@@ -506,19 +550,123 @@ class AttackPathExecutionRun:
                 key: strip_sensitive_markers(str(value or "")) for key, value in explanation.items()
             }
 
-    def begin_step(self, index: int) -> bool:
+    def prepare_step(self, index: int) -> None:
+        """Settle every step before ``index`` and run their follow-ups.
+
+        Called by the walk before it decides what to do with ``index`` (the
+        decision reads credentials a follow-up may have just produced, such as
+        a cracked password). Idempotent; :meth:`begin_step` calls it too.
+        """
+        if self._finished or threading.get_ident() != self._thread:
+            return
+        self._finalize_before(index)
+        # The previous step's outcome is reported: its follow-ups run now,
+        # before the next step starts (the order the work always had).
+        self.drain_followups()
+
+    def skip_step(self, index: int, skip_kind: str) -> None:
+        """Pass over ``index`` for its status: one line, never a question.
+
+        ``skip_kind`` is one of ``attack_path_step_walk.SKIP_KINDS``. The
+        step's persisted status is not touched.
+        """
+        if self._finished or threading.get_ident() != self._thread:
+            return
+        self.prepare_step(index)
+        if index not in self._by_index:
+            return
+        state = self._state(index)
+        if state.finished:
+            return
+        state.skip_kind = str(skip_kind or "")
+        self._finalize(index)
+
+    def step_card(self, index: int, *, rerun_reason: str = "", note: str = "") -> dict[str, Any]:
+        """The card the operator approves before ``index`` runs (both surfaces)."""
+        step = self._by_index.get(index)
+        if step is None:
+            return {}
+        try:
+            from adscan_internal.services.attack_step_catalog import (  # noqa: PLC0415
+                relation_dispatch_key,
+            )
+
+            relation_key = relation_dispatch_key(step.relation)
+        except Exception:  # noqa: BLE001 - the registry lookup lowercases anyway
+            relation_key = step.relation.strip().lower()
+        return build_step_card(
+            position=self._position(index),
+            total=len(self.executable_steps),
+            relation=step.relation,
+            relation_key=relation_key,
+            technique=step.technique,
+            relation_label=step.relation_label,
+            from_display=step.from_display or step.from_label,
+            to_display=step.to_display or step.to_label,
+            summary=step.summary,
+            mitre_id=step.mitre_id,
+            rerun_reason=rerun_reason,
+            note=note,
+        )
+
+    def step_position(self, index: int) -> int:
+        """The 1-based position of ``index`` among the executable steps (0 if absent)."""
+        return self._position(index)
+
+    def preapprove_step(self, index: int, card: dict[str, Any]) -> None:
+        """Record that the operator approved ``index`` with ``card`` at another question.
+
+        Turning on a step the scan policy keeps off by default ("Turn it on and
+        continue") showed the same card and is the approval: :meth:`begin_step`
+        then does not ask a second time.
+        """
+        if self._finished or threading.get_ident() != self._thread:
+            return
+        if index in self._by_index and isinstance(card, dict) and card:
+            self._preapproved[index] = dict(card)
+
+    def current_step_approved(self) -> bool:
+        """True when the step running now was approved with its card (step mode).
+
+        Only on the thread walking the route: a worker thread never inherits an
+        approval.
+        """
+        if self.mode != MODE_STEP or self._finished or self._current is None:
+            return False
+        if threading.get_ident() != self._thread:
+            return False
+        state = self._states.get(self._current)
+        return bool(state is not None and state.card)
+
+    def begin_step(self, index: int, *, rerun_reason: str = "", note: str = "") -> bool:
         """Mark ``index`` as starting. Returns False when the operator stops.
 
         Finalizes every earlier step first, so in step mode the operator sees
-        the previous outcome before deciding on the next step.
+        the previous outcome before deciding on the next step. In step mode it
+        is ONLY reached for a step that will really execute (the walk passes
+        the others with :meth:`skip_step`), so every executable step of an
+        interactive walk is approved here, once, with its card.
+
+        Args:
+            index: The step's 1-based index in the route.
+            rerun_reason: Why a step that already has a status runs again
+                (``attack_path_step_walk.RERUN_*``), stated on the card.
+            note: One more line for the card (a later step the scan policy
+                excludes, so this change leads nowhere).
         """
         if self._finished or threading.get_ident() != self._thread:
             return True
-        self._finalize_before(index)
+        self.prepare_step(index)
         step = self._by_index.get(index)
         if step is None:
             return True
-        if self.mode == MODE_STEP and not self._confirm_step(step):
+        card: dict[str, Any] | None = None
+        preapproved = self._preapproved.pop(index, None)
+        if preapproved is not None:
+            card = preapproved
+        elif self.mode == MODE_STEP:
+            card = self.step_card(index, rerun_reason=rerun_reason, note=note)
+        if card is not None and preapproved is None and not self._confirm_step(step, card):
             decision = self._record_step_gate_refusal(step)
             state = self._state(index)
             state.operator_stopped = True
@@ -529,6 +677,7 @@ class AttackPathExecutionRun:
             return False
         state = self._state(index)
         state.started_at = time.monotonic()
+        state.card = card
         self._current = index
         position = self._position(index)
         self._emit(
@@ -540,7 +689,8 @@ class AttackPathExecutionRun:
                 "executable_total": len(self.executable_steps),
             },
         )
-        if self._render:
+        if self._render and card is None:
+            # In step mode the approved card already showed the step.
             _render_step_header(self, step, position)
         return True
 
@@ -567,6 +717,13 @@ class AttackPathExecutionRun:
             key: strip_sensitive_markers(value) if isinstance(value, str) else value
             for key, value in (notes or {}).items()
         }
+
+    def status_in_run(self, index: int) -> str:
+        """The normalized status THIS run observed for step ``index`` (``""`` if none)."""
+        state = self._states.get(index)
+        if state is None:
+            return ""
+        return normalize_step_status(state.status)
 
     def observe_legacy_event(
         self,
@@ -617,17 +774,37 @@ class AttackPathExecutionRun:
         if self._current is not None:
             self._state(self._current).error = exc
 
-    def finish(self) -> None:
-        """Finalize every step and emit ``run_finished`` (idempotent)."""
+    def finish(self, *, run_followups: bool = True) -> None:
+        """Finalize every step, emit ``run_finished``, then run the follow-ups.
+
+        Idempotent. ``run_followups=False`` (the run is unwinding on an
+        exception or an operator abort) drops the queued follow-ups instead of
+        starting more work; each one is either recoverable later (the lab
+        post-compromise queue lives on the shell) or optional (the offline
+        password recovery: the hashes are already stored).
+        """
         if self._finished:
+            if run_followups:
+                self.drain_followups()
+            else:
+                self._drop_followups()
             return
         self._finalize_before(None)
         executable = self.executable_steps
+        # Where this run stopped: the first step it settled that did not succeed.
+        # Every step after it was not reached BY THIS RUN, whatever another route
+        # proved on the same edge: the result describes this run, so those steps
+        # never count as succeeded here.
+        stopped = False
         for step in executable:
             state = self._states.get(step.index)
             if state is not None and state.finished:
+                if self._outcomes.get(step.index) not in {OUTCOME_SUCCESS, OUTCOME_NOT_REACHED}:
+                    stopped = True
                 continue
-            if outcome_from_status(_summary_step_status(self.summary, step.index)) == OUTCOME_SUCCESS:
+            if stopped:
+                outcome, explanation = OUTCOME_NOT_REACHED, {}
+            elif outcome_from_status(_summary_step_status(self.summary, step.index)) == OUTCOME_SUCCESS:
                 outcome, explanation = OUTCOME_SUCCESS, {
                     "code": "",
                     "reason_code": "",
@@ -647,12 +824,14 @@ class AttackPathExecutionRun:
         result = summarize_run_result(outcomes, executable_total=len(executable))
         succeeded = sum(1 for outcome in outcomes if outcome == OUTCOME_SUCCESS)
         not_needed = sum(1 for outcome in outcomes if outcome == OUTCOME_NOT_NEEDED)
+        # A step that did not run (a legacy "not needed" note included) breaks
+        # the walk: it was not validated by this route.
         first_break = next(
             (
                 step
                 for step in executable
                 if self._outcomes.get(step.index)
-                not in {OUTCOME_SUCCESS, OUTCOME_NOT_NEEDED, OUTCOME_NOT_REACHED}
+                not in {OUTCOME_SUCCESS, OUTCOME_NOT_REACHED}
             ),
             None,
         )
@@ -672,16 +851,81 @@ class AttackPathExecutionRun:
                 "explanation": self._refusal_view or _refusal_explanation(self._refusal),
             }
         changes = self._run_changes()
+        withdrawn = self._run_withdrawn_changes()
+        # Every step this run left unreached is named, whatever ended the walk.
+        # After a stop they are the steps behind it. With NO stop (every settled
+        # step succeeded) they are steps the walk ended before: named all the
+        # same, with their own line, so a run never reads "4 of 5 succeeded"
+        # with nothing said about the fifth.
+        last_settled = max(
+            (
+                step.index
+                for step in executable
+                if self._outcomes.get(step.index) not in {None, OUTCOME_NOT_REACHED}
+            ),
+            default=0,
+        )
+        boundary = first_break.index if first_break is not None else last_settled
+        not_reached = [
+            {"step_index": step.index, "technique": step.technique}
+            for step in executable
+            if step.index > boundary
+            and self._outcomes.get(step.index) == OUTCOME_NOT_REACHED
+        ]
+        ended_without_stop = bool(not_reached) and first_break is None and succeeded > 0
+        if ended_without_stop:
+            # A walk that ends with steps left and no stop is a defect of the
+            # walk, not a property of the route: say so where it can be found.
+            try:
+                telemetry.capture(
+                    "attack_path_walk_ended_without_stop",
+                    {"unreached_steps": len(not_reached)},
+                )
+            except Exception as exc:  # noqa: BLE001 - telemetry never breaks a run
+                print_info_debug(f"[attack_paths] telemetry signal failed: {exc}")
+            print_info_debug(
+                "[attack_paths] the walk ended with no stop recorded and "
+                f"{len(not_reached)} step(s) not reached: "
+                + ", ".join(str(item["step_index"]) for item in not_reached)
+            )
         duration_ms = int((time.monotonic() - self._started_mono) * 1000)
-        domain_compromised = self._domain_compromised()
+        # The result describes THIS route, never the domain's state. "Domain
+        # compromise proven" only when this route was walked end to end, or the
+        # domain fell during this run through a step of this route. A route that
+        # stopped (a safeguard, the policy, the scope, a refusal, an attempt that
+        # did not complete) in a domain another route had compromised says where
+        # it stopped, and adds once that the domain fell through another route.
+        domain_now = self._domain_compromised()
+        domain_compromised = domain_now and (
+            result == RESULT_COMPLETED or not self._compromised_at_start
+        )
+        compromised_elsewhere = domain_now and not domain_compromised
         summary = {
             "result": result,
             "executable_total": len(executable),
             "succeeded": succeeded,
             "first_break": breaking,
+            # Steps after the stop: named, never counted as succeeded.
+            "not_reached": not_reached,
+            "not_reached_sentence": not_reached_in_run_sentence(
+                item["technique"] for item in not_reached
+            ),
+            # No step stopped the path and yet steps were left: stated as such.
+            "ended_without_stop": ended_without_stop,
+            "ended_without_stop_sentence": (
+                ENDED_WITHOUT_STOP_SENTENCE if ended_without_stop else ""
+            ),
             "changes": changes,
+            "no_changes_sentence": "" if changes else NO_CHANGES_LEFT_SENTENCE,
+            # Announced, then withdrawn because never applied (in no report).
+            # Each carries its sentence, so the CLI and the console word it once.
+            "withdrawn_changes": [
+                {**item, "sentence": withdrawn_change_sentence(item["kind"], item["target"])}
+                for item in withdrawn
+            ],
             "duration_ms": duration_ms,
             "domain_compromised": domain_compromised,
+            "domain_compromised_elsewhere": compromised_elsewhere,
             "not_needed": not_needed,
             "headline": _result_headline(
                 result,
@@ -690,6 +934,7 @@ class AttackPathExecutionRun:
                 domain_compromised,
                 breaking,
                 not_needed=not_needed,
+                compromised_elsewhere=compromised_elsewhere,
             ),
             # Internal measurement (sanitized, never rendered to a client): the
             # attempted steps whose cause no reason category explains yet.
@@ -699,6 +944,123 @@ class AttackPathExecutionRun:
         if self._render:
             _render_summary(self, summary)
         _notify_run_finished(self, summary)
+        if run_followups:
+            self.drain_followups()
+        else:
+            self._drop_followups()
+
+    # ── follow-ups ─────────────────────────────────────────────────────────
+    def defer_followup(self, kind: str, action: Callable[[], None]) -> bool:
+        """Queue ``action`` to run once the running step's outcome is reported.
+
+        A step's technique can hand off work that follows from its result but
+        is not part of it (recovering passwords from the hashes a replication
+        returned, the lab post-compromise actions). Run inline, that work kept
+        the step "running" for minutes after it had finished. Deferred, it runs
+        after ``step_finished`` (and after ``run_finished`` for the last step),
+        in the same order and on the same thread as before, between
+        ``followup_started`` and ``followup_finished`` events.
+
+        Returns False when the work cannot be deferred (no step is running on
+        this run, another thread, or a follow-up is already running): the
+        caller then runs it at once, exactly as before. Consecutive work of the
+        same kind is one follow-up (every hash of one dump is one "recovering
+        passwords" line, not one line per account).
+        """
+        if not self.can_defer_followup():
+            return False
+        kind = str(kind or "")
+        if self._deferred and self._deferred[-1][0] == kind:
+            self._deferred[-1][1].append(action)
+        else:
+            self._deferred.append((kind, [action]))
+        return True
+
+    def can_defer_followup(self) -> bool:
+        """Whether work handed off now would wait for the running step to report."""
+        return not (
+            self._finished
+            or self._draining
+            or self._current is None
+            or threading.get_ident() != self._thread
+        )
+
+    def settle_current_step(self) -> None:
+        """Report the running step's outcome now, before its follow-ups begin.
+
+        Called where a step hands over to its follow-ups (the runtime
+        follow-ups of a terminal step). When the step is the run's last
+        executable step, the run result is emitted too, so the operator sees
+        the route as finished while the follow-ups run. Then the deferred
+        follow-ups run.
+        """
+        if threading.get_ident() != self._thread:
+            return
+        index = self._current
+        if index is not None and not self._finished:
+            self._finalize(index)
+            executable = self.executable_steps
+            if executable and executable[-1].index == index:
+                self.finish()
+                return
+        self.drain_followups()
+
+    def drain_followups(self) -> None:
+        """Run the queued follow-ups in order (no-op while one is running)."""
+        if self._draining or threading.get_ident() != self._thread:
+            return
+        self._draining = True
+        try:
+            while self._deferred:
+                kind, actions = self._deferred.pop(0)
+                self._run_followup(kind, actions)
+        finally:
+            self._draining = False
+
+    def _drop_followups(self) -> None:
+        if self._deferred:
+            print_info_debug(
+                "attack_paths run: dropped "
+                f"{len(self._deferred)} follow-up(s) on an interrupted run: "
+                + ", ".join(kind for kind, _ in self._deferred)
+            )
+        self._deferred.clear()
+
+    def _run_followup(self, kind: str, actions: list[Callable[[], None]]) -> None:
+        self._followup_count += 1
+        followup_id = self._followup_count
+        label = followup_label(kind)
+        self._emit(
+            STAGE_FOLLOWUP_STARTED,
+            f"{label}.",
+            {"followup_id": followup_id, "kind": kind, "label": label},
+        )
+        if self._render:
+            print_info(f"Follow-up of this route: {label.lower()}.")
+        started = time.monotonic()
+        outcome = "stopped"
+        try:
+            failed = False
+            for action in actions:
+                try:
+                    action()
+                except Exception as exc:  # noqa: BLE001 - a follow-up never undoes the route
+                    failed = True
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+            outcome = "failed" if failed else "completed"
+        finally:
+            self._emit(
+                STAGE_FOLLOWUP_FINISHED,
+                f"{label}: {outcome}.",
+                {
+                    "followup_id": followup_id,
+                    "kind": kind,
+                    "label": label,
+                    "outcome": outcome,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
+            )
 
     def step_outcomes(self) -> list[StepOutcome]:
         """Each executable step's final outcome (valid once :meth:`finish` ran).
@@ -736,7 +1098,13 @@ class AttackPathExecutionRun:
             # they never read as "not reached" behind a later step.
             for step in self.executable_steps:
                 if step.index < index and step.index not in self._states:
-                    self._state(step.index).passed_over = True
+                    state = self._state(step.index)
+                    state.passed_over = True
+                    prior = normalize_step_status(_summary_step_status(self.summary, step.index))
+                    if prior == "success":
+                        state.skip_kind = SKIP_ALREADY_VALIDATED
+                    elif prior == "attempted":
+                        state.skip_kind = SKIP_ATTEMPTED_EARLIER
         pending = sorted(
             idx
             for idx, state in self._states.items()
@@ -762,6 +1130,33 @@ class AttackPathExecutionRun:
         state.finished = True
         notes = state.status_notes
         explanation: dict[str, str] = {}
+        if state.skip_kind and state.started_at is None and not state.status:
+            # Passed over for its status, never asked about: one line, and the
+            # outcome the status already proves (a validated step stays a
+            # success of the route; an earlier attempt is not run again).
+            outcome = OUTCOME_SKIPPED if state.skip_kind == SKIP_ATTEMPTED_EARLIER else OUTCOME_SUCCESS
+            explanation = {
+                "code": "",
+                "reason_code": "",
+                "headline": skip_headline(state.skip_kind),
+                "detail": "",
+                "next_step": "",
+            }
+            self._explanations[index] = explanation
+            self._emit_step_finished(
+                step,
+                outcome,
+                explanation,
+                duration_ms=None,
+                actor="",
+                target_host="",
+                skip_kind=state.skip_kind,
+            )
+            if self._render:
+                _render_skip_line(step, self._position(index), state.skip_kind)
+            if self._current == index:
+                self._current = None
+            return
         if state.operator_stopped:
             outcome = OUTCOME_SKIPPED
             explanation = {
@@ -793,7 +1188,7 @@ class AttackPathExecutionRun:
         elif _excluded_by_scan_policy(notes, state.reasons):
             # The scan policy kept the step off: a choice, not a failure.
             outcome = OUTCOME_SKIPPED
-            explanation = _scan_policy_explanation(self.shell, step, notes)
+            explanation = _scan_policy_explanation(self.shell, step, notes, plan=self.plan)
         elif _declined_before_acting(state):
             # Declined before any write because the change could not be shown
             # to be undoable (``reversal_not_proven`` / ``revert_not_permitted``):
@@ -891,6 +1286,7 @@ class AttackPathExecutionRun:
         actor: str,
         target_host: str,
         cause_signature: str = "",
+        skip_kind: str = "",
     ) -> None:
         self._outcomes[step.index] = outcome
         payload: dict[str, Any] = {
@@ -902,6 +1298,9 @@ class AttackPathExecutionRun:
             "actor": actor or None,
             "target_host": target_host or None,
         }
+        if skip_kind:
+            # Passed over for its status: the web prints the same one line.
+            payload["skip_kind"] = skip_kind
         if cause_signature:
             # Internal measurement only (sanitized): the raw shape of a cause
             # no reason category explains yet. Never rendered to a client.
@@ -1032,8 +1431,12 @@ class AttackPathExecutionRun:
                 resolve_negative_decision,
             )
 
+            from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+                QUESTION_STEP_APPROVAL,
+            )
+
             remaining = [s for s in self.plan if s.index >= step.index]
-            decision = resolve_negative_decision(self.shell)
+            decision = resolve_negative_decision(self.shell).for_question(QUESTION_STEP_APPROVAL)
             # The gated step first, then the steps that waited on it.
             record_operator_decision_on_edges(
                 self.shell,
@@ -1047,10 +1450,10 @@ class AttackPathExecutionRun:
             telemetry.capture_exception(exc)
             return None
 
-    def _confirm_step(self, step: PlanStep) -> bool:
+    def _confirm_step(self, step: PlanStep, card: dict[str, Any]) -> bool:
         position = self._position(step.index)
         total = len(self.executable_steps)
-        prompt = f"Run step {position} of {total} now ({step.technique})?"
+        prompt = step_card_question(card)
         context = {
             "remote_interaction": True,
             "category": "attack_path_execution",
@@ -1060,6 +1463,8 @@ class AttackPathExecutionRun:
             "step_index": step.index,
             "position": position,
             "executable_total": total,
+            # The same card the terminal shows, for the web's step card.
+            "step_card": card,
         }
         from adscan_core.scan_policy.execution import (  # noqa: PLC0415
             suppress_remote_decision,
@@ -1068,6 +1473,8 @@ class AttackPathExecutionRun:
         if suppress_remote_decision(self.shell, "attack_path_execution"):
             # An unattended policy already answered every attack-step decision.
             return True
+        if self._render:
+            _render_step_card(card)
         # Silence never approves (release gate 14.0.0): the gate's default is
         # "skip" on every channel, a relayed request that times out resolves to
         # "skip" (``timeout_result=False``), and a run with nobody to ask does
@@ -1108,6 +1515,15 @@ class AttackPathExecutionRun:
             return None
         if threading.get_ident() != self._thread:
             return None
+        current = self._states.get(self._current) if self._current is not None else None
+        if current is not None and card_covers_change(current.card, change_kind):
+            # The step's card already named this change and the operator
+            # approved the step: one question per step, never two.
+            print_info_debug(
+                "attack_paths in-step change approved with its step: "
+                f"change_kind={change_kind} step={self._current}"
+            )
+            return True
         context = {
             "remote_interaction": True,
             "category": "attack_path_execution",
@@ -1162,32 +1578,127 @@ class AttackPathExecutionRun:
         except Exception:  # noqa: BLE001
             return set()
 
+    def _withdrawn_change_ids(self) -> set[str]:
+        ledger = self._ledger()
+        if ledger is None or not hasattr(ledger, "get_withdrawn_changes"):
+            return set()
+        try:
+            return {
+                str(entry.get("change_id")) for entry in ledger.get_withdrawn_changes()
+            }
+        except Exception:  # noqa: BLE001
+            return set()
+
     def _run_changes(self) -> list[dict[str, Any]]:
         ledger = self._ledger()
         if ledger is None:
             return []
         try:
+            from adscan_core.reporting.cleanup_outcome import (  # noqa: PLC0415
+                is_revert_scheduled,
+                scheduled_revert_status_label,
+                surface_bucket,
+            )
             from adscan_internal.services import cleanup_taxonomy as tax  # noqa: PLC0415
 
             changes = []
+            route_end_ids, run_end_ids = _pending_removal_schedule(self.shell)
             for entry in ledger.get_changes():
                 change_id = str(entry.get("change_id") or "")
                 if not change_id or change_id in self._ledger_ids_at_start:
                     continue
                 status = str(entry.get("revert_status") or "")
+                # The run is still going: a revert scheduled for its final pass
+                # is pending, said with who will undo it, never "manual" (the
+                # record on disk is the manual floor in case the run dies first).
+                if is_revert_scheduled(entry):
+                    label = scheduled_revert_status_label(entry)
+                else:
+                    label = _cleanup_label(
+                        status,
+                        tax.status_label(status),
+                        change_id=change_id,
+                        route_end=route_end_ids,
+                        run_end=run_end_ids,
+                    )
                 changes.append(
                     {
                         "kind": tax.kind_display(entry.get("kind")),
                         "target": str(entry.get("target") or ""),
                         "cleanup_status": status,
-                        "cleanup_label": tax.status_label(status),
-                        "cleanup_bucket": tax.cleanup_bucket(status),
+                        "cleanup_label": label,
+                        "cleanup_bucket": surface_bucket(tax.cleanup_bucket(status), entry),
                     }
                 )
             return changes
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             return []
+
+    def _run_withdrawn_changes(self) -> list[dict[str, str]]:
+        """Changes this run announced and then withdrawn because never applied."""
+        ledger = self._ledger()
+        if ledger is None or not hasattr(ledger, "get_withdrawn_changes"):
+            return []
+        try:
+            from adscan_internal.services import cleanup_taxonomy as tax  # noqa: PLC0415
+
+            return [
+                {
+                    "kind": tax.kind_display(entry.get("kind")),
+                    "target": str(entry.get("target") or ""),
+                }
+                for entry in ledger.get_withdrawn_changes()
+                if str(entry.get("change_id") or "") not in self._ledger_ids_at_start
+                and str(entry.get("change_id") or "") not in self._withdrawn_ids_at_start
+            ]
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            return []
+
+
+#: Said once in the run result when the walk ended with steps left and no stop.
+ENDED_WITHOUT_STOP_SENTENCE = (
+    "No step stopped the path: the run ended before the steps named above."
+)
+
+#: When a still-pending change is undone, said next to "Pending" in the run result.
+PENDING_UNTIL_PATH_ENDS = "Pending, removed when this path ends"
+PENDING_UNTIL_ASSESSMENT_ENDS = "Pending, removed when the assessment ends"
+
+
+def _pending_removal_schedule(shell: Any) -> tuple[set[str], set[str]]:
+    """Ledger ids owed at the end of this route, and at the end of the run."""
+    route_end: set[str] = set()
+    run_end: set[str] = set()
+    try:
+        from adscan_internal.services.mssql_admin_account_cleanup import (  # noqa: PLC0415
+            pending_run_end_change_ids,
+        )
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            route_end_owed_change_ids,
+        )
+
+        route_end = route_end_owed_change_ids(shell)
+        run_end = pending_run_end_change_ids(shell) - route_end
+    except Exception as exc:  # noqa: BLE001 - the label falls back to the plain status
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return route_end, run_end
+
+
+def _cleanup_label(
+    status: str, label: str, *, change_id: str, route_end: set[str], run_end: set[str]
+) -> str:
+    """The cleanup label of one change; a pending one says WHEN it is undone."""
+    if str(status or "").strip().lower() != "pending":
+        return label
+    if change_id in route_end:
+        return PENDING_UNTIL_PATH_ENDS
+    if change_id in run_end:
+        return PENDING_UNTIL_ASSESSMENT_ENDS
+    return label
 
 
 def acting_principal_from_notes(notes: dict[str, Any]) -> str:
@@ -1271,13 +1782,72 @@ def _excluded_by_scan_policy(notes: dict[str, Any], reasons: list[str]) -> bool:
     return any(str(r).strip() == EXPLANATION_REASON_CODE for r in reasons)
 
 
+def _held_back_title(
+    step: "PlanStep", notes: dict[str, Any], plan: list["PlanStep"] | None
+) -> str | None:
+    """The later excluded check that held THIS route's write back, or ``None``.
+
+    The note sits on an edge every route crossing it shares, so it is this
+    route's reason only when this route has the named step after this one.
+    """
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        NOTE_HELD_BACK_BY_KEY,
+        NOTE_HELD_BACK_TITLE_KEY,
+    )
+
+    held_back_by = str(notes.get(NOTE_HELD_BACK_BY_KEY) or "").strip().lower()
+    if not held_back_by:
+        return None
+    if plan is not None and not any(
+        later.index > step.index and later.relation.strip().lower() == held_back_by
+        for later in plan
+    ):
+        return None
+    return str(notes.get(NOTE_HELD_BACK_TITLE_KEY) or "")
+
+
+def _held_back_explanation(title: str, notes: dict[str, Any]) -> dict[str, str]:
+    """A write held back because a later step of THIS route is excluded.
+
+    The step's own relation is allowed, so "the scan policy turns this step off"
+    would be false. When the step also could not run on its own (declined
+    earlier because its change could not be shown undoable), that reason is
+    stated too: it is true on every route.
+    """
+    from adscan_core.scan_policy.annotate import held_back_write_label  # noqa: PLC0415
+
+    own = declined_reason(notes)
+    detail = ""
+    if own:
+        view = declined_explanation(own)
+        detail = str(view.get("headline") or "")
+        if detail:
+            detail = f"On its own, this step could not run here either: {detail}"
+    return {
+        "code": "",
+        "reason_code": "excluded_by_scan_policy",
+        "headline": held_back_write_label(title) + ".",
+        "detail": detail,
+        "next_step": "",
+        "held_back_title": title,
+    }
+
+
 def _scan_policy_explanation(
-    shell: Any, step: "PlanStep", notes: dict[str, Any]
+    shell: Any,
+    step: "PlanStep",
+    notes: dict[str, Any],
+    *,
+    plan: list["PlanStep"] | None = None,
 ) -> dict[str, str]:
     """The skip-notice SSOT wording for a step the scan policy kept off."""
     from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
         check_id_for,
     )
+
+    held_back = _held_back_title(step, notes, plan)
+    if held_back is not None:
+        return _held_back_explanation(held_back, notes)
     from adscan_internal.services.scan_policy_notice import (  # noqa: PLC0415
         policy_skip_explanation,
     )
@@ -1346,6 +1916,16 @@ def _breaks_on_scan_policy(breaking: dict[str, Any] | None) -> bool:
     return isinstance(explanation, dict) and explanation.get("reason_code") == "excluded_by_scan_policy"
 
 
+def _breaking_held_back_title(breaking: dict[str, Any] | None) -> str | None:
+    """The title of the later excluded check a held-back break names, or ``None``."""
+    if not isinstance(breaking, dict):
+        return None
+    explanation = breaking.get("explanation")
+    if not isinstance(explanation, dict) or "held_back_title" not in explanation:
+        return None
+    return str(explanation.get("held_back_title") or "")
+
+
 def _result_headline(
     result: str,
     succeeded: int,
@@ -1354,12 +1934,29 @@ def _result_headline(
     breaking: dict[str, Any] | None = None,
     *,
     not_needed: int = 0,
+    compromised_elsewhere: bool = False,
 ) -> str:
+    """The run's one-line result: what THIS route proved, never the domain state.
+
+    ``compromised`` is "this route proved the compromise" (walked end to end, or
+    the domain fell during this run). ``compromised_elsewhere`` is "the domain is
+    compromised, but not by this route": the headline says where the route
+    stopped and adds that sentence once.
+    """
     headline = _base_result_headline(result, succeeded, total, compromised, breaking)
     if not_needed and headline.endswith(" steps succeeded."):
         noun = "step was" if not_needed == 1 else "steps were"
-        headline = f"{headline[:-1]}. {not_needed} {noun} not needed."
+        headline = f"{headline[:-1]}. {not_needed} {noun} not run."
+    if compromised_elsewhere and not compromised:
+        headline = f"{headline} {COMPROMISED_ELSEWHERE_SENTENCE}"
     return headline
+
+
+#: Added once to the result of a route that did not prove the compromise itself
+#: in a domain another route had already compromised.
+COMPROMISED_ELSEWHERE_SENTENCE = (
+    "This route did not prove the compromise; the domain is compromised through another route."
+)
 
 
 def _base_result_headline(
@@ -1377,6 +1974,18 @@ def _base_result_headline(
         and breaking.get("outcome") == OUTCOME_SAFETY_BLOCKED
     ):
         return "Not executed for safety. This path includes a step ADscan never runs automatically."
+    held_back = _breaking_held_back_title(breaking)
+    if held_back is not None:
+        later = held_back or "a later step"
+        if result == RESULT_NOT_STARTED:
+            return (
+                f"The path was not run. {later} later in this path is excluded by the "
+                "scan policy, so its first change was not made."
+            )
+        return (
+            f"Path stopped before a change: {later} later in this path is excluded by "
+            f"the scan policy, {succeeded} of {total} steps succeeded."
+        )
     if _breaks_on_scan_policy(breaking):
         if result == RESULT_NOT_STARTED:
             return "The path was not run. The scan policy turns its first step off."
@@ -1448,6 +2057,76 @@ def get_active_execution_run(shell: Any) -> AttackPathExecutionRun | None:
     return run if isinstance(run, AttackPathExecutionRun) else None
 
 
+def run_after_step_settles(shell: Any, kind: str, action: Callable[[], None]) -> None:
+    """Run ``action`` once the attack-path step running now has reported its outcome.
+
+    The seam for work a technique starts from its own result but that is not
+    part of the step (see :meth:`AttackPathExecutionRun.defer_followup`). With no
+    attack-path step running (a REPL command, a scan phase) the action runs at
+    once, so a caller never needs to know which context it is in.
+    """
+    run = get_active_execution_run(shell)
+    if run is not None:
+        try:
+            if run.defer_followup(kind, action):
+                return
+        except Exception as exc:  # noqa: BLE001 - never lose the work itself
+            telemetry.capture_exception(exc)
+    action()
+
+
+def _looks_like_nt_hash(shell: Any, secret: str) -> bool:
+    is_hash = getattr(shell, "is_hash", None)
+    if callable(is_hash):
+        try:
+            return bool(is_hash(secret))
+        except Exception as exc:  # noqa: BLE001 - fall back to the shape
+            telemetry.capture_exception(exc)
+    value = str(secret or "").strip()
+    return len(value) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def store_then_crack_after_step(
+    shell: Any,
+    *,
+    secrets: Iterable[str],
+    store_without_cracking: Callable[[], Any],
+    store_and_crack: Callable[[], Any],
+) -> None:
+    """Store obtained hashes now; recover their passwords once the step reports.
+
+    The seam for every technique that persists NT hashes it just obtained (a
+    replication, a SAM / LSA / LSASS dump) with offline cracking enabled. The
+    hashes are the step's result, so they are stored at once
+    (``store_without_cracking``: the persist call with cracking off, and no
+    follow-up prompt). ``store_and_crack`` runs as the step's follow-up: usually
+    the caller's ORIGINAL persist call, which finds the stored hash, cracks it
+    and records the plaintext as a derived offline recovery.
+
+    Outside a running attack-path step, or when no secret is a hash, only
+    ``store_and_crack`` runs, at once: byte-identical to the call it replaces.
+    """
+    run = get_active_execution_run(shell)
+    deferrable = run is not None and run.can_defer_followup()
+    if not deferrable or not any(_looks_like_nt_hash(shell, s) for s in secrets):
+        store_and_crack()
+        return
+    store_without_cracking()
+    run_after_step_settles(shell, FOLLOWUP_OFFLINE_PASSWORD_RECOVERY, store_and_crack)
+
+
+def settle_active_step_before_followups(shell: Any) -> None:
+    """Report the active run's running step (and result, when last) now."""
+    run = get_active_execution_run(shell)
+    if run is None:
+        return
+    try:
+        run.settle_current_step()
+    except Exception as exc:  # noqa: BLE001 - reporting never blocks the follow-ups
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def notify_edge_status(
     shell: Any,
     *,
@@ -1484,109 +2163,66 @@ def notify_legacy_event(shell: Any, **kwargs: Any) -> None:
         telemetry.capture_exception(exc)
 
 
-# ── execution mode decision ──────────────────────────────────────────────────
-
-_MODE_OPTIONS: tuple[tuple[str, str | None], ...] = (
-    ("Run continuously", MODE_CONTINUOUS),
-    ("Step through, confirming each step", MODE_STEP),
-    ("Do not execute now", None),
-)
+# ── how a route is walked ────────────────────────────────────────────────────
 
 
-def prompt_execution_mode(
-    shell: Any,
-    *,
-    domain: str,
-    summary: dict[str, Any],
-    run_id: str,
-    default_mode: str = MODE_CONTINUOUS,
-) -> str | None:
-    """Ask how to run the selected path. Returns a mode, or ``None`` for "not now".
+def resolve_route_walk_mode(shell: Any = None) -> str | None:
+    """How a route runs in this session: step by step, continuously, or not at all.
 
-    One decision for the web, the CLI and unattended runs: it goes through the
-    shell's remote-capable select, so the web renders it with the plan carried
-    in its context. Silence never runs anything (release gate 14.0.0): a relayed
-    request that times out resolves to "not now", and so does a run with no
-    operator and no remote bridge unless an unattended policy (or no policy at
-    all, the legacy ``ci`` behaviour) answered the decision already.
-    """
+    Founder requirement, 2026-11-27: in every interactive mode a route runs one
+    step at a time and each step that will execute is approved before it runs.
+    There is no "run the whole route" choice where a person decides.
 
-    from adscan_core.scan_policy.execution import silence_must_not_run  # noqa: PLC0415
-    from adscan_internal import interactive_requests  # noqa: PLC0415
-    from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+    * ``None``: nobody can answer and no policy answered for them (an attended
+      policy with no console connected). Nothing runs; the caller records the
+      route as awaiting approval. Silence never runs anything.
+    * :data:`MODE_STEP`: a person decides each step. Every interactive session
+      (``adscan start``, the REPL), a run whose policy leaves the steps to an
+      operator and has one connected (the web under "Decide during scan"), and
+      a run with no policy that has a console to ask.
+    * :data:`MODE_CONTINUOUS`: an unattended policy (or the legacy ``ci`` with
+      no policy and nobody to ask) runs the enabled steps on its own. Unchanged.
 
-    labels = [label for label, _mode in _MODE_OPTIONS]
-    default_idx = 1 if default_mode == MODE_STEP else 0
-    if (
-        is_non_interactive(shell)
-        and not interactive_requests.is_remote_interaction_enabled()
-        and silence_must_not_run(shell)
-    ):
-        # Nobody can answer and no policy answered for them: do not execute.
-        return None
-    plan = build_execution_plan(summary, domain)
-    context = {
-        "remote_interaction": True,
-        "category": "attack_path_execution",
-        "decision": DECISION_EXECUTION_MODE,
-        "domain": domain,
-        "run_id": run_id,
-        "path_source": str(summary.get("source") or ""),
-        "path_target": str(summary.get("target") or ""),
-        # The raw labels stay the matching key; the console prints these.
-        "path_source_display": display_label(str(summary.get("source") or ""), domain),
-        "path_target_display": display_label(str(summary.get("target") or ""), domain),
-        "steps": [step.to_dict() for step in plan],
-    }
-    select = getattr(shell, "_questionary_select", None)
-    selected: int | None
-    if callable(select):
-        try:
-            selected = select(
-                "How should ADscan run this attack path?",
-                labels,
-                default_idx=default_idx,
-                context=context,
-            )
-        except TypeError:
-            selected = select(
-                "How should ADscan run this attack path?", labels, default_idx=default_idx
-            )
-    elif is_non_interactive(shell):
-        selected = default_idx
-    else:
-        from adscan_core.rich_output import questionary_select_index  # noqa: PLC0415
-
-        selected = questionary_select_index(
-            title="How should ADscan run this attack path?",
-            options=labels,
-            default_idx=default_idx,
-            shell=shell,
-        )
-    if selected is None or not 0 <= int(selected) < len(_MODE_OPTIONS):
-        return None
-    return _MODE_OPTIONS[int(selected)][1]
-
-
-def resolve_default_execution_mode(shell: Any = None) -> str:
-    """Return the run-mode prompt's default.
-
-    ``ADSCAN_ATTACK_PATH_EXECUTION_MODE=step`` selects step-through. So does a
-    policy that leaves each attack step to an operator ("Decide during scan"):
-    its default must be the conservative choice, where every step still asks,
-    never "Run continuously" (release gate 14.0.0). Otherwise continuous.
+    ``ADSCAN_ATTACK_PATH_EXECUTION_MODE=step`` forces step mode wherever a
+    person or a console can answer.
     """
     import os  # noqa: PLC0415
 
-    value = str(os.environ.get("ADSCAN_ATTACK_PATH_EXECUTION_MODE") or "").strip().lower()
-    if value == MODE_STEP:
-        return MODE_STEP
-    if shell is not None:
-        from adscan_core.scan_policy.execution import policy_asks_operator  # noqa: PLC0415
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        DECISION_ATTENDED,
+        DECISION_LEGACY,
+        DECISION_UNATTENDED,
+        ENTRY_INTERACTIVE,
+        execution_decision,
+        run_entry,
+        silence_must_not_run,
+    )
+    from adscan_internal import interactive_requests  # noqa: PLC0415
+    from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
 
-        if policy_asks_operator(shell):
+    if shell is None:
+        return MODE_CONTINUOUS
+    non_interactive = is_non_interactive(shell)
+    remote = interactive_requests.is_remote_interaction_enabled()
+    someone_answers = not non_interactive or remote
+    if not someone_answers and silence_must_not_run(shell):
+        # Nobody can answer and no policy answered for them: do not execute.
+        return None
+    try:
+        decision = execution_decision(shell)
+    except Exception:  # noqa: BLE001 - unknown decision: a person decides
+        decision = DECISION_ATTENDED
+    forced = str(os.environ.get("ADSCAN_ATTACK_PATH_EXECUTION_MODE") or "").strip().lower()
+    if forced == MODE_STEP and someone_answers:
+        return MODE_STEP
+    if decision == DECISION_UNATTENDED:
+        return MODE_CONTINUOUS
+    if decision == DECISION_LEGACY:
+        if run_entry(shell) == ENTRY_INTERACTIVE and not non_interactive:
             return MODE_STEP
-    return MODE_CONTINUOUS
+        return MODE_STEP if remote else MODE_CONTINUOUS
+    # Attended (and map-only with a console): a person approves each step.
+    return MODE_STEP if someone_answers else None
 
 
 # ── terminal rendering ───────────────────────────────────────────────────────
@@ -1618,7 +2254,8 @@ def _render_plan(run: AttackPathExecutionRun) -> None:
         edge.append(mark_sensitive(step.to_display or step.to_label or "?", "node"))
         table.add_row(marker, label, edge)
     mode_line = Text(
-        "Step through. Each step asks before it runs."
+        "One step at a time. Each step that will run asks first; a step already "
+        "validated is skipped with one line."
         if run.mode == MODE_STEP
         else "Runs continuously, one step after another.",
         style=COLOR_MUTED,
@@ -1642,6 +2279,57 @@ def _render_step_header(run: AttackPathExecutionRun, step: PlanStep, position: i
     get_console().print(header)
     if step.summary:
         get_console().print(Padding(Text(step.summary, style=COLOR_MUTED), (0, 0, 0, 2)))
+
+
+def render_step_card(card: dict[str, Any]) -> None:
+    """Public name of the step card panel, for another question about the same step."""
+    _render_step_card(card)
+
+
+def _render_step_card(card: dict[str, Any]) -> None:
+    """The panel shown above the yes / no question of one step (step mode)."""
+    if not card:
+        return
+    rows = Table(show_header=False, box=None, pad_edge=False, padding=(0, 1))
+    rows.add_column(style=COLOR_MUTED, no_wrap=True)
+    rows.add_column()
+    edge = Text()
+    edge.append(mark_sensitive(str(card.get("from_display") or "?"), "node"))
+    edge.append(" → ")
+    edge.append(mark_sensitive(str(card.get("to_display") or "?"), "node"))
+    rows.add_row("Route", edge)
+    relation = Text(str(card.get("relation_label") or card.get("relation") or ""))
+    if card.get("mitre_id"):
+        relation.append(f"  {card['mitre_id']}", style=COLOR_MUTED)
+    rows.add_row("Relation", relation)
+    if card.get("summary"):
+        rows.add_row("What it does", Text(str(card["summary"])))
+    change_style = COLOR_AMBER if card.get("changes") else ""
+    rows.add_row("Changes", Text(str(card.get("change") or ""), style=change_style))
+    if card.get("undo"):
+        rows.add_row("Undo", Text(str(card["undo"])))
+    body: list[Any] = [rows]
+    for key in ("rerun_note", "note"):
+        if card.get(key):
+            body.append(Text(""))
+            body.append(Text(str(card[key]), style=COLOR_MUTED))
+    title = Text(
+        f"Step {card.get('position') or '?'} of {card.get('total') or '?'}  ",
+        style=f"bold {ADSCAN_PRIMARY}",
+    )
+    title.append(str(card.get("technique") or ""), style="bold")
+    print_panel(body, title=title, border_style=ADSCAN_PRIMARY, expand=False)
+
+
+def _render_skip_line(step: PlanStep, position: int, skip_kind: str) -> None:
+    """One concise line for a step passed over for its status."""
+    from adscan_internal import get_console  # noqa: PLC0415
+
+    line = Text("  ")
+    line.append(f"{_OUTCOME_GLYPH[OUTCOME_NOT_NEEDED]} ", style=COLOR_MUTED)
+    line.append(skip_line(position, skip_kind), style=COLOR_MUTED)
+    line.append(f"  {step.technique}", style="bold")
+    get_console().print(line)
 
 
 def _render_step_outcome(
@@ -1699,6 +2387,17 @@ def _render_summary(run: AttackPathExecutionRun, summary: dict[str, Any]) -> Non
             body.append(Text(str(explanation["next_step"]), style=COLOR_MUTED))
         if explanation.get("code"):
             body.append(Text(f"Code {explanation['code']}", style=COLOR_MUTED))
+    not_reached = (
+        summary.get("not_reached") if isinstance(summary.get("not_reached"), list) else []
+    )
+    not_reached_line = str(summary.get("not_reached_sentence") or "") or not_reached_in_run_sentence(
+        str(item.get("technique") or "") for item in not_reached if isinstance(item, dict)
+    )
+    if not_reached_line:
+        body.append(Text(not_reached_line, style=COLOR_MUTED))
+    ended_line = str(summary.get("ended_without_stop_sentence") or "")
+    if ended_line:
+        body.append(Text(ended_line, style=COLOR_MUTED))
     changes = summary.get("changes") if isinstance(summary.get("changes"), list) else []
     if changes:
         table = Table(show_header=True, header_style="bold", box=None, padding=(0, 1))
@@ -1714,7 +2413,25 @@ def _render_summary(run: AttackPathExecutionRun, summary: dict[str, Any]) -> Non
         body.append(Text("\nChanges made in the environment", style="bold"))
         body.append(table)
     else:
-        body.append(Text("\nNo changes were recorded in the environment.", style=COLOR_MUTED))
+        body.append(Text("\n" + NO_CHANGES_LEFT_SENTENCE, style=COLOR_MUTED))
+    withdrawn = (
+        summary.get("withdrawn_changes")
+        if isinstance(summary.get("withdrawn_changes"), list)
+        else []
+    )
+    for change in withdrawn:
+        if not isinstance(change, dict):
+            continue
+        # The target is a directory object: marked so the recording scrubs it,
+        # through the same sentence the console prints.
+        body.append(
+            Text(
+                withdrawn_change_sentence(
+                    change.get("kind"), mark_sensitive(str(change.get("target") or ""), "text")
+                ),
+                style=COLOR_MUTED,
+            )
+        )
     result = str(summary.get("result") or "")
     border = COLOR_SAGE if result == RESULT_COMPLETED else COLOR_AMBER if result == RESULT_PARTIAL else COLOR_MUTED
     print_panel(
@@ -1731,13 +2448,15 @@ __all__ = [
     "PlanStep",
     "StepOutcome",
     "add_run_finished_listener",
+    "run_after_step_settles",
+    "settle_active_step_before_followups",
+    "store_then_crack_after_step",
     "build_execution_plan",
     "get_active_execution_run",
     "install_execution_run",
     "new_run_id",
     "notify_edge_status",
     "notify_legacy_event",
-    "prompt_execution_mode",
     "remove_run_finished_listener",
-    "resolve_default_execution_mode",
+    "resolve_route_walk_mode",
 ]

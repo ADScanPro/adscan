@@ -28,8 +28,9 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
+from adscan_core.scan_policy.account_effects import decide_account_effects
 from adscan_core.scan_policy.families import FAMILY_IDS
 from adscan_core.scan_policy.model import (
     ENV_MANUAL_CLEANUP,
@@ -40,6 +41,7 @@ from adscan_core.scan_policy.model import (
     EXECUTION_GRAPH,
     KIND_DETECTION,
     LOCKED_ALWAYS_RUNS,
+    LOCKED_DERIVED,
     LOCKED_NEVER_EXECUTED,
     CheckDefinition,
 )
@@ -78,15 +80,31 @@ _MANUAL_CLASSES = frozenset({ENV_MANUAL_CLEANUP, ENV_NOT_REVERSIBLE})
 class RevertPermissionContext:
     """What the run knows, before it starts, about undoing changes.
 
+    Everything a reversibility-dependent default is computed from. It is
+    fixed before the attack phase (the cleanup-account checklist runs once the
+    directory is collected, and the policy is re-resolved then); no step
+    re-checks reversibility when it runs.
+
     Attributes:
         cleanup_account_supplied: A client cleanup account is configured for at
             least one domain of the run (passed with it or saved in the
-            workspace). Whether it holds the right in a given domain is verified
-            per domain, read-only, before the write
-            (``adscan_internal.services.revert_permission``).
+            workspace).
+        verified_rights: Directory revert-right tokens the cleanup account was
+            verified, read-only, to hold in EVERY in-scope domain checked
+            (``adscan_internal.services.cleanup_capability``). Empty before the
+            check ran, or without a cleanup account.
     """
 
     cleanup_account_supplied: bool = False
+    verified_rights: frozenset[str] = frozenset()
+    #: Whether the cleanup-account checklist has recorded a directory verdict.
+    #: False before the directory is collected: a right is then "not confirmed
+    #: yet", never "not confirmed" (``cleanup_dependent`` words the difference).
+    rights_checked: bool = False
+    #: ``((token, (target, ...)), ...)``: where each directory right was checked
+    #: and NOT confirmed. Disclosure only; the default is decided by
+    #: ``verified_rights``.
+    unconfirmed_rights: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,13 +142,15 @@ class ResolvedScanPolicy:
     excluded_cve_ids: frozenset[str] = field(default_factory=frozenset)
     excluded_jobs: frozenset[str] = field(default_factory=frozenset)
     permitted_change_classes: frozenset[str] = field(default_factory=frozenset)
-    #: ``reverted_when_permitted`` checks the policy selected that run only
-    #: because a cleanup account was supplied; each is verified per domain
-    #: before it writes. Empty when the policy accepts manual cleanup (they run
-    #: unconditionally, as any manual-cleanup check does).
+    #: ``reverted_when_permitted`` checks on BY DEFAULT because the cleanup
+    #: account was verified, before the attack phase, to be able to undo their
+    #: change. Empty when the policy accepts manual cleanup (they are on by
+    #: default then, as any manual-cleanup check is).
     revert_conditional_ids: frozenset[str] = field(default_factory=frozenset)
-    #: The same checks left out because no cleanup account was supplied (or no
-    #: run context was given: a policy view resolves conservatively).
+    #: The same checks off by default because no account known before the
+    #: attack phase can undo their change (no cleanup account, one not verified
+    #: to hold the right, or no run context: a policy view resolves
+    #: conservatively). An explicit "on" is never here.
     revert_excluded_ids: frozenset[str] = field(default_factory=frozenset)
     #: The context the policy was resolved with; ``None`` for a policy view.
     revert_permission: "RevertPermissionContext | None" = None
@@ -138,6 +158,53 @@ class ResolvedScanPolicy:
     #: inputs when the cleanup account changes mid-session.
     legacy_disabled_phases: tuple[str, ...] = ()
     legacy_disabled_steps: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: ACL rights (``LOCKED_DERIVED``) this policy switched off explicitly,
+    #: saved before techniques were the switches. Honoured as a compatibility
+    #: rule (a step over that right stays excluded) and disclosed as such until
+    #: the policy is edited.
+    legacy_right_rules: tuple[str, ...] = ()
+    #: Whether a change no available account can undo runs and is listed for
+    #: manual cleanup (``True``) or the step is skipped (``False``). From the
+    #: ``unrevertable_changes`` setting, or implied by a policy that enables a
+    #: technique whose change always needs a manual cleanup.
+    lists_unrevertable_changes: bool = False
+    #: Checks the policy turns on itself (by id or by family): an explicit
+    #: choice always runs, even when no known account can undo its change.
+    explicit_on_ids: frozenset[str] = field(default_factory=frozenset)
+    #: The explicit ones among the reversibility-dependent checks whose change
+    #: no account known before the scan can undo: they run and are listed for
+    #: manual cleanup, and the disclosure names them.
+    explicit_unrevertable_ids: frozenset[str] = field(default_factory=frozenset)
+    #: ``{effect: EffectDecision}`` for the "Accounts and privileges" switches.
+    account_effects: Mapping[str, Any] = field(default_factory=dict)
+
+    def verified_revert_rights(self) -> frozenset[str]:
+        """The revert rights known, before the attack phase, to be held."""
+        context = self.revert_permission
+        return context.verified_rights if context is not None else frozenset()
+
+    def revert_permitted(self, rights: Iterable[str], *, check_id: str = "") -> bool:
+        """Whether a change needing ``rights`` to be undone may be made.
+
+        A definition-time answer, never a live verification: the policy lists
+        such changes for manual cleanup, or the user turned ``check_id`` on
+        themselves, or every right was verified before the attack phase.
+        """
+        if self.lists_unrevertable_changes:
+            return True
+        if check_id and check_id in self.explicit_on_ids:
+            return True
+        held = self.verified_revert_rights()
+        return all(str(r) in held for r in rights)
+
+    def account_effect(self, effect: str) -> Any:
+        """The :class:`EffectDecision` of an effect, or ``None`` when unknown."""
+        return self.account_effects.get(str(effect or ""))
+
+    def account_effect_enabled(self, effect: str) -> bool:
+        """Whether steps producing ``effect`` run under this policy."""
+        decision = self.account_effect(effect)
+        return bool(getattr(decision, "enabled", False))
 
     @property
     def execution_mode(self) -> str:
@@ -266,8 +333,30 @@ def resolve_policy(
     base_rule = BASE_RULES[definition.base]
     selected: dict[str, bool] = {}
     never_executed: set[str] = set()
+    legacy_rights: list[str] = []
+    explicit_on: set[str] = set()
     for check in reg.checks:
         cid = check.check_id
+        if check.locked_state == LOCKED_DERIVED:
+            # An ACL right is decided by its techniques, never by a base rule or
+            # a family selector. Only an explicit ``disabled`` saved before the
+            # change is honoured, as a visible compatibility rule.
+            if cid in off_ids:
+                legacy_rights.append(cid)
+                warnings.append(
+                    f"Check '{cid}' is an access right, now decided by the techniques it is "
+                    "executed through. This policy still switches it off as a legacy rule "
+                    "until it is edited."
+                )
+                selected[cid] = False
+            else:
+                if cid in on_ids:
+                    warnings.append(
+                        f"Check '{cid}' is an access right, now decided by the techniques it "
+                        "is executed through; enabling it has no effect."
+                    )
+                selected[cid] = True
+            continue
         if check.locked_state == LOCKED_NEVER_EXECUTED:
             never_executed.add(cid)
             if cid in on_ids:
@@ -293,10 +382,12 @@ def resolve_policy(
             value = False
         elif cid in on_ids:
             value = True
+            explicit_on.add(cid)
         elif check.family in off_families:
             value = False
         elif check.family in on_families:
             value = True
+            explicit_on.add(cid)
         elif (
             definition.new_checks == NEW_CHECKS_DISABLED
             and definition.saved_at_registry_version > 0
@@ -318,29 +409,49 @@ def resolve_policy(
             if check is not None and check.locked_state != LOCKED_ALWAYS_RUNS:
                 selected[check.check_id] = False
 
-    # Changes only a cleanup account can undo (reversible-by-construction § 3):
-    # a policy that already accepts manual cleanup runs them as it runs any
-    # manual-cleanup check; one that does not runs them only with a cleanup
-    # account, and leaves them out otherwise.
+    # Changes only a cleanup account can undo (reversible-by-construction § 3).
+    # Decided HERE, once, never re-decided when a step runs (founder decision,
+    # 2026-11-23): an explicit "on" always runs (listed for manual cleanup when
+    # nobody can undo it); otherwise the default is on when the policy lists
+    # unrevertable changes for manual cleanup or when every directory right the
+    # revert needs was verified for the cleanup account before the attack
+    # phase, and off otherwise.
     conditional = {
         cid
         for cid, on in selected.items()
         if on and (c := reg.get(cid)) is not None
         and c.environment_change == ENV_REVERTED_WHEN_PERMITTED
     }
-    accepts_manual = any(
+    from adscan_core.scan_policy.settings import (  # noqa: PLC0415
+        UNREVERTABLE_CHANGES,
+        UNREVERTABLE_CHANGES_LIST,
+        setting_value,
+    )
+
+    lists_by_setting = (
+        setting_value(definition, UNREVERTABLE_CHANGES) == UNREVERTABLE_CHANGES_LIST
+    )
+    accepts_manual = lists_by_setting or any(
         on and (c := reg.get(cid)) is not None and c.environment_change in _MANUAL_CLASSES
         for cid, on in selected.items()
     )
+    context = revert_permission or RevertPermissionContext()
     revert_conditional: set[str] = set()
     revert_excluded: set[str] = set()
-    if conditional and not accepts_manual:
-        if revert_permission is not None and revert_permission.cleanup_account_supplied:
-            revert_conditional = set(conditional)
+    explicit_unrevertable: set[str] = set()
+    for cid in sorted(conditional):
+        check = reg.get(cid)
+        revertible = _revert_known_possible(check, context)
+        if cid in explicit_on:
+            if not (accepts_manual or revertible):
+                explicit_unrevertable.add(cid)
+        elif accepts_manual:
+            continue
+        elif revertible:
+            revert_conditional.add(cid)
         else:
-            revert_excluded = set(conditional)
-            for cid in conditional:
-                selected[cid] = False
+            revert_excluded.add(cid)
+            selected[cid] = False
 
     # Dependency fixpoint.
     effective = {cid for cid, on in selected.items() if on}
@@ -367,11 +478,28 @@ def resolve_policy(
                 dependency_excluded[cid] = blocker
                 changed = True
 
+    # An ACL right runs when at least one technique it is executed through is
+    # on (and no legacy rule switches it off): decided after the techniques'
+    # own selection and dependencies, never by a base rule. It is never listed
+    # as excluded by the policy itself unless a legacy rule did it.
+    for check in reg.checks:
+        if not check.is_derived_right or check.check_id in legacy_rights:
+            continue
+        if any(t in effective for t in check.techniques_for(None)):
+            effective.add(check.check_id)
+        else:
+            effective.discard(check.check_id)
+            selected[check.check_id] = True  # not a policy exclusion of its own
     excluded_ids = {
         cid
         for cid, on in selected.items()
         if not on and cid not in never_executed and cid not in revert_excluded
     }
+    permitted = set(_permitted_change_classes(reg, effective))
+    if lists_by_setting:
+        # Running a change no account can undo and listing it for manual cleanup
+        # is accepting a manual-cleanup change, and every less invasive class.
+        permitted |= set(CHANGE_CLASS_ORDER[: CHANGE_CLASS_ORDER.index(ENV_MANUAL_CLEANUP) + 1])
     off_checks: list[CheckDefinition] = [c for c in reg.checks if c.check_id not in effective]
     technique_off = [c for c in off_checks if c.kind != KIND_DETECTION]
     return ResolvedScanPolicy(
@@ -398,7 +526,7 @@ def resolve_policy(
         ),
         excluded_cve_ids=frozenset(i for c in technique_off for i in c.cve_ids),
         excluded_jobs=frozenset(j for c in technique_off for j in c.jobs),
-        permitted_change_classes=_permitted_change_classes(reg, effective),
+        permitted_change_classes=frozenset(permitted),
         revert_conditional_ids=frozenset(revert_conditional & effective),
         revert_excluded_ids=frozenset(revert_excluded),
         revert_permission=revert_permission,
@@ -407,7 +535,43 @@ def resolve_policy(
             (str(phase), tuple(str(s) for s in (subs or ())))
             for phase, subs in sorted((legacy_disabled_steps or {}).items())
         ),
+        legacy_right_rules=tuple(sorted(legacy_rights)),
+        lists_unrevertable_changes=bool(accepts_manual),
+        explicit_on_ids=frozenset(explicit_on),
+        explicit_unrevertable_ids=frozenset(explicit_unrevertable & effective),
+        account_effects=decide_account_effects(
+            definition.settings,
+            base=definition.base,
+            lists_unrevertable=bool(accepts_manual),
+            verified_rights=context.verified_rights,
+        ),
     )
+
+
+def _revert_known_possible(check: CheckDefinition | None, context: RevertPermissionContext) -> bool:
+    """Whether a check's change is known, before the attack phase, to be undoable.
+
+    Every DIRECTORY right its revert needs must be in the verified set. A right
+    of a certification authority is established by the CA itself at the
+    issuance seam (``adcs.reversal_capability``), so for it a supplied cleanup
+    account is what is known here.
+    """
+    if check is None:
+        return False
+    from adscan_core.scan_policy.revert_rights import SCOPE_CA, revert_right  # noqa: PLC0415
+
+    rights = list(check.revert_rights or ())
+    if not rights:
+        return bool(context.cleanup_account_supplied)
+    for token in rights:
+        right = revert_right(token)
+        if right is not None and right.scope == SCOPE_CA:
+            if not context.cleanup_account_supplied:
+                return False
+            continue
+        if token not in context.verified_rights:
+            return False
+    return True
 
 
 def re_resolve_with_revert_permission(

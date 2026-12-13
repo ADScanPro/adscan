@@ -898,7 +898,7 @@ def _render_intel_sheet(
             else "  AS-REP roastable accounts : [dim]not readable without credentials[/dim]"
         ),
         Text.from_markup(
-            f"  Descriptions disclosing a credential : [bold]{len(sens)}[/bold]"
+            f"  Descriptions disclosing credentials : [bold]{len(sens)}[/bold]"
         ),
         Text.from_markup(
             f"  GPP cpassword leaks (decrypted) : [bold]{len(decrypted)}[/bold]"

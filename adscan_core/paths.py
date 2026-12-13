@@ -70,6 +70,23 @@ def get_workspace_lock_path(workspace_name: str) -> Path:
     return get_locks_dir() / f"workspace-{sanitized}.lock"
 
 
+def get_gpu_locks_dir() -> Path:
+    """Lock directory for the cracking device (the hashcat GPU slot).
+
+    Under the STATE directory, not :func:`get_locks_dir`, on purpose. The slot
+    has to be one file for every process that can run hashcat on this machine:
+    the host, each scan container (CLI and the platform's worker launch a new
+    one per run) and the Windows bundle. ``state/`` is bind-mounted into every
+    container at ``/opt/adscan/state``; ``run/locks`` is not (inside a container
+    it is the ephemeral ``/opt/adscan/run/locks``), so a slot there excluded
+    nothing across two scans and a rate probe in one measured the GPU while the
+    other cracked on it (2026-11-19). Mounting ``run/locks`` instead would also
+    share the per-workspace single-instance lock the host launcher holds, which
+    the runtime must not see as taken.
+    """
+    return get_state_dir() / "locks"
+
+
 def get_resolver_locks_dir() -> Path:
     """Lock directory for atomic loopback-IP claims (in-container Unbound)."""
     return get_locks_dir() / "resolvers"

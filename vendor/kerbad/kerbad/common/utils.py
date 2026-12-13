@@ -62,7 +62,16 @@ def TGTTicket2hashcat(res):
 	tgt_encryption_type    = int(res['enc-part']['etype'])
 	tgt_name_string        = res['cname']['name-string'][0]
 	tgt_realm              = res['crealm']
-	tgt_checksum           = res['enc-part']['cipher'][:16]
-	tgt_encrypted_data2    = res['enc-part']['cipher'][16:]
-	
+	cipher                 = res['enc-part']['cipher']
+
+	if tgt_encryption_type in [17,18]:
+		# AES (hashcat 32100/32200): the HMAC-SHA1-96 checksum is the LAST 12
+		# bytes of the cipher and user and realm are separate fields, as in the
+		# TGS formatter above. The RC4 layout below (16-byte checksum first,
+		# ``user@REALM:``) loads under no hashcat mode for an AES AS-REP.
+		# $krb5asrep$17$user$EXAMPLE.COM$a419c4030e555734b06c2629$c09a1421f96e...
+		return '$krb5asrep$%s$%s$%s$%s$%s' % (tgt_encryption_type, tgt_name_string, tgt_realm, cipher[-12:].hex(), cipher[:-12].hex())
+
+	tgt_checksum           = cipher[:16]
+	tgt_encrypted_data2    = cipher[16:]
 	return '$krb5asrep$%s$%s@%s:%s$%s' % (tgt_encryption_type,tgt_name_string, tgt_realm, tgt_checksum.hex(), tgt_encrypted_data2.hex())

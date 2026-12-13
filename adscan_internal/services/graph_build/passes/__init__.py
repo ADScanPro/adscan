@@ -151,6 +151,26 @@ def _run_drop_redundant(graph: Graph, store: GraphStore, context: "GraphBuildCon
     return _drop_redundant_direct_compromise_to_domain_edges(graph)
 
 
+def _run_fold_gpo_subcontainers(
+    graph: Graph, store: GraphStore, context: "GraphBuildContext"
+) -> int:
+    del store, context  # graph-dict rule: retargets over whatever the graph holds
+    from adscan_internal.services.graph_build.passes.prunes import (  # noqa: PLC0415
+        fold_gpo_subcontainer_control_edges,
+    )
+
+    return fold_gpo_subcontainer_control_edges(graph)
+
+
+def _run_gpo_reach(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> int:
+    del store, context  # graph-dict rule: reads nodes + edges already in the graph
+    from adscan_internal.services.graph_build.passes.gpo_reach import (  # noqa: PLC0415
+        derive_gpo_reach_edges,
+    )
+
+    return derive_gpo_reach_edges(graph)
+
+
 def _run_trusts(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> int:
     del store  # the partner domains' stores and the recorded trusts
     from adscan_internal.services.graph_build.passes.trusts import (  # noqa: PLC0415
@@ -162,6 +182,19 @@ def _run_trusts(graph: Graph, store: GraphStore, context: "GraphBuildContext") -
         domains_data=context.domains_data_for_passes(),
         sibling_stores=context.sibling_stores,
     )
+
+
+def _run_deleted_objects(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> int:
+    from adscan_internal.services.graph_build.passes.deleted_objects import (  # noqa: PLC0415
+        graph_holds_deleted_objects,
+        retire_deleted_object_edges,
+    )
+
+    if not graph_holds_deleted_objects(graph):
+        return 0  # the common case: no Recycle Bin read, nothing to judge
+    inputs = _inputs(graph, store, context)
+    result = getattr(inputs, "result", None)
+    return retire_deleted_object_edges(graph, raw_edges=getattr(result, "edges", None))
 
 
 #: The relations each AD CS derivation can write: the ESCs re-targeted at the
@@ -246,10 +279,36 @@ def registry() -> tuple[RegisteredPass, ...]:
             _run=_run_drop_redundant,
         ),
         RegisteredPass(
+            name="fold_gpo_subcontainers",
+            reads_stages=(STAGE_LDAP_OBJECTS, STAGE_LDAP_ACLS),
+            emits=(),
+            _run=_run_fold_gpo_subcontainers,
+        ),
+        # After the fold, so a principal who writes only the Machine sub-container
+        # counts as a GPO writer; its reach edges then feed the DFS follow-ups.
+        RegisteredPass(
+            name="gpo_reach",
+            reads_stages=(
+                STAGE_LDAP_OBJECTS,
+                STAGE_LDAP_ACLS,
+                STAGE_LDAP_RELATIONSHIPS,
+            ),
+            emits=("GPOImmediateTask",),
+            _run=_run_gpo_reach,
+        ),
+        RegisteredPass(
             name="trusts",
             reads_stages=(STAGE_TRUSTS, STAGE_LDAP_OBJECTS),
             emits=("CrossOrgTgtDelegation", "RaiseChild"),
             _run=_run_trusts,
+        ),
+        # LAST: judges every edge the passes above wrote, so an edge onto a
+        # deleted object leaves the graph whichever rule produced it.
+        RegisteredPass(
+            name="deleted_objects",
+            reads_stages=(STAGE_LDAP_OBJECTS, STAGE_LDAP_ACLS, STAGE_LDAP_RELATIONSHIPS),
+            emits=(),
+            _run=_run_deleted_objects,
         ),
     )
 

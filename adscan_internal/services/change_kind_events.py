@@ -49,6 +49,8 @@ CHANGE_KIND_EVENT_IDS: dict[str, tuple[str, ...]] = {
     # Directory objects created or undeleted.
     "dns_record_added": ("5137",),
     "object_restored": ("5138",),
+    # SDProp's write of adminCount and the protected access list on the member.
+    "protected_group_residue": ("5136",),
     # Accounts.
     "password_changed": ("4723", "4724"),
     "account_enabled": ("4722",),
@@ -66,6 +68,9 @@ CHANGE_KIND_EVENT_IDS: dict[str, tuple[str, ...]] = {
     "ca_officer_added": ("4882",),
     # Host-side writes.
     "scheduled_task_created": ("4698",),
+    # Short-lived scheduled task ADscan registers to force a Group Policy refresh
+    # on the target (the Invoke-GPUpdate equivalent), created and then removed.
+    "gpo_force_refresh_task": ("4698", "4699"),
     "ca_backup_service": ("7045",),
     "ca_backup_temp_pfx": ("4663",),
     "file_written": ("4663",),
@@ -105,6 +110,10 @@ WRITE_ONLY_EVENT_IDS: frozenset[str] = frozenset(
 #: (cli/attack_path_execution.py, the group_membership_added write sites).
 RELATION_KIND_EVENT_IDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("scheduledtask", "group_membership_added"): ("4728",),
+    # GPOImmediateTask's payload runs ``net localgroup administrators <u> /add`` on
+    # the one targeted computer: it adds to that host's LOCAL Administrators
+    # (4732) only, never a global (4728) or universal (4756) group.
+    ("gpoimmediatetask", "group_membership_added"): ("4732",),
 }
 
 

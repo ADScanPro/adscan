@@ -45,12 +45,15 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
+from adscan_core.reporting.i18n.runtime import gettext, pgettext, pgettext_noop, tr
+
 from adscan_core.reporting.verification_model import (
     _inline_hash_comment_index,
     command_comment_violations,
     join_wrapped_comments,
     unfilled_tokens,
 )
+from adscan_core.reporting.i18n.formatting import TRAILING_PUNCTUATION, end_sentence, join_sentences
 
 __all__ = [
     "ASSET_ROLE_TOKENS",
@@ -58,6 +61,7 @@ __all__ = [
     "RUNBOOK_PLATFORMS",
     "assets_by_role_from_roles",
     "expand_for_assets",
+    "ACCOUNT_POPULATIONS",
     "expand_options_for_assets",
     "infer_command_platform",
     "legacy_runbook_items",
@@ -80,24 +84,32 @@ MULTI_ASSET_LIST_LIMIT = 10
 #: reads. ``$host`` is a PowerShell automatic variable, so the SPN host loops as
 #: ``$spnHost``.
 ASSET_ROLE_TOKENS: dict[str, dict[str, str]] = {
-    "account": {"token": "<ACCOUNT>", "var": "account", "noun": "account"},
-    "template": {"token": "<TEMPLATE>", "var": "template", "noun": "certificate template"},
-    "trustee": {"token": "<TRUSTEE>", "var": "trustee", "noun": "principal holding the right"},
-    "computer": {"token": "<COMPUTER>", "var": "computer", "noun": "computer"},
-    "spn_host": {"token": "<SPN-HOST>", "var": "spnHost", "noun": "service host"},
-    "share": {"token": "<SHARE>", "var": "share", "noun": "share"},
-    "ca": {"token": "<CA>", "var": "ca", "noun": "certificate authority"},
+    "account": {"token": "<ACCOUNT>", "var": "account", "noun": pgettext_noop("runbook noun", "account")},
+    "template": {"token": "<TEMPLATE>", "var": "template", "noun": pgettext_noop("runbook noun", "certificate template")},
+    "trustee": {"token": "<TRUSTEE>", "var": "trustee", "noun": pgettext_noop("runbook noun", "principal holding the right")},
+    "computer": {"token": "<COMPUTER>", "var": "computer", "noun": pgettext_noop("runbook noun", "computer")},
+    "spn_host": {"token": "<SPN-HOST>", "var": "spnHost", "noun": pgettext_noop("runbook noun", "service host")},
+    "share": {"token": "<SHARE>", "var": "share", "noun": pgettext_noop("runbook noun", "share")},
+    "ca": {"token": "<CA>", "var": "ca", "noun": pgettext_noop("runbook noun", "certificate authority")},
     # A host a check or a fix is run against by network name. Not a canonical
     # personalizer token: with one affected host it stays an honest fill-in.
-    "host": {"token": "<host>", "var": "targetHost", "noun": "host"},
+    "host": {"token": "<host>", "var": "targetHost", "noun": pgettext_noop("runbook noun", "host")},
     # A full service principal name (MSSQLSvc/sql01.corp.example:1433), for a
     # command that moves or removes the exact SPN a roasting finding exposed.
-    "spn": {"token": "<service_principal_name>", "var": "spn", "noun": "service principal name"},
+    "spn": {"token": "<service_principal_name>", "var": "spn", "noun": pgettext_noop("runbook noun", "service principal name")},
     # The account an explicit certificate mapping points at (ESC14). Kept apart
     # from ``account`` on purpose: the single-value personalizer resolves
     # ``<ACCOUNT>`` from the finding's subject, which for ESC14 is the template,
     # and a template name must never land in a mapping command.
-    "mapped_account": {"token": "<mapped_account>", "var": "account", "noun": "mapped account"},
+    "mapped_account": {"token": "<mapped_account>", "var": "account", "noun": pgettext_noop("runbook noun", "mapped account")},
+    # The distinguished name of the object a finding controls (a user, a group,
+    # a computer, a Group Policy object, an OU, the domain object). The one
+    # identifier every object class has: a command that reads or changes the
+    # controlled object's ACL names it by DN, never by a sAMAccountName filter.
+    "object_dn": {"token": "<OBJECT-DN>", "var": "objectDn", "noun": pgettext_noop("runbook noun", "controlled object")},
+    # The GUID of a Group Policy object the finding controls, for the Group
+    # Policy cmdlets' -Guid parameter.
+    "gpo_guid": {"token": "<GPO-GUID>", "var": "gpoGuid", "noun": pgettext_noop("runbook noun", "Group Policy object")},
 }
 
 #: Tokens the personalizer fills from the domain itself. A command may carry them
@@ -105,9 +117,21 @@ ASSET_ROLE_TOKENS: dict[str, dict[str, str]] = {
 #: every object.
 _ENVIRONMENT_TOKENS: frozenset[str] = frozenset({"DOMAIN", "DOMAIN-DN", "DC-FQDN", "SHARE-FILE"})
 
+#: Each role noun's plural (every multi-object note names at least two objects),
+#: marked so a note reads in the report language with ``pgettext("runbook nouns", ...)``.
 _PLURAL_NOUNS: dict[str, str] = {
-    "principal holding the right": "principals holding the right",
-    "certificate authority": "certificate authorities",
+    "account": pgettext_noop("runbook nouns", "accounts"),
+    "certificate template": pgettext_noop("runbook nouns", "certificate templates"),
+    "principal holding the right": pgettext_noop("runbook nouns", "principals holding the right"),
+    "computer": pgettext_noop("runbook nouns", "computers"),
+    "service host": pgettext_noop("runbook nouns", "service hosts"),
+    "share": pgettext_noop("runbook nouns", "shares"),
+    "certificate authority": pgettext_noop("runbook nouns", "certificate authorities"),
+    "host": pgettext_noop("runbook nouns", "hosts"),
+    "service principal name": pgettext_noop("runbook nouns", "service principal names"),
+    "mapped account": pgettext_noop("runbook nouns", "mapped accounts"),
+    "controlled object": pgettext_noop("runbook nouns", "controlled objects"),
+    "Group Policy object": pgettext_noop("runbook nouns", "Group Policy objects"),
 }
 
 # ── Platform inference ────────────────────────────────────────────────────────
@@ -167,13 +191,11 @@ def _prose(text: str) -> str:
     """
     out = re.sub(r"\s+", " ", str(text or "")).strip()
     out = out.replace(" — ", ", ").replace("—", ", ").replace(" -> ", " to ")
-    out = out.rstrip(" :;,")
+    out = out.rstrip(TRAILING_PUNCTUATION)
     if not out:
         return ""
     out = out[0].upper() + out[1:]
-    if out[-1] not in ".!?":
-        out += "."
-    return out
+    return end_sentence(out)
 
 _GPO_RE = re.compile(r"^GPO(?:\s+path)?\s*(?:\(([^)]*)\))?\s*:\s*(.+)$", re.IGNORECASE)
 _GUI_RE = re.compile(r"^GUI\s*:\s*(.+)$", re.IGNORECASE)
@@ -183,22 +205,32 @@ _SETTING_RE = re.compile(r"^(.*\S)\s+=\s+(\S.*)$")
 
 
 def _instruction_prose(line: str) -> str:
-    """Rewrite a Group Policy / console click-path line as an instruction sentence."""
+    """Rewrite a Group Policy / console click-path line as an instruction sentence.
+
+    The frame reads in the report language; the click-path, the setting and its
+    value stay as written (console labels follow the administrator's console).
+    """
     gpo = _GPO_RE.match(line)
     if gpo:
         scope, body = gpo.group(1), gpo.group(2).strip()
-        where = f"In the Group Policy linked to the {scope.strip()}" if scope else "In Group Policy"
+        where = (
+            tr("In the Group Policy linked to the {container}", container=scope.strip())
+            if scope
+            else gettext("In Group Policy")
+        )
         setting = _SETTING_RE.match(body)
         if setting:
-            return _prose(f"{where}, set {setting.group(1)} to {setting.group(2)}")
+            return _prose(
+                tr("{where}, set {setting} to {value}", where=where, setting=setting.group(1), value=setting.group(2))
+            )
         if ">" in body:
-            return _prose(f"{where}, open {body}")
+            return _prose(tr("{where}, open {path}", where=where, path=body))
         return _prose(f"{where}, {body[:1].lower()}{body[1:]}")
     gui = _GUI_RE.match(line)
     if gui:
-        return _prose(f"In the console, go to {gui.group(1).strip()}")
+        return _prose(tr("In the console, go to {path}", path=gui.group(1).strip()))
     if _MSC_PATH_RE.match(line):
-        return _prose(f"In the console, go to {line.strip()}")
+        return _prose(tr("In the console, go to {path}", path=line.strip()))
     return _prose(line)
 
 
@@ -266,7 +298,7 @@ def legacy_runbook_items(lines: Iterable[Any]) -> list[dict[str, Any]]:
 
     def intro_text(parts: list[str]) -> str:
         # A comment wrapped over several lines stays one sentence.
-        return " ".join(p for p in (_prose(x) for x in join_wrapped_comments(parts)) if p)
+        return join_sentences(p for p in (_prose(x) for x in join_wrapped_comments(parts)) if p)
 
     def flush() -> None:
         nonlocal block_platform
@@ -306,7 +338,7 @@ def legacy_runbook_items(lines: Iterable[Any]) -> list[dict[str, Any]]:
                 {
                     "platform": "windows",
                     "audience": "sysadmin",
-                    "intro": " ".join(p for p in (intro_text(intro_parts), sentence) if p),
+                    "intro": join_sentences(p for p in (intro_text(intro_parts), sentence) if p),
                     "command": "",
                 }
             )
@@ -348,9 +380,17 @@ def _clean_item(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "intro": intro,
         "command": command,
     }
-    for key in ("scope_note",):
+    # ``scope_note`` is client-facing. ``applies_when`` is authoring metadata
+    # that must reach the catalog seam alive: normalisation runs BEFORE the
+    # multi-asset expansion and the personalisation that resolves it, and the
+    # seam strips it, so it never reaches a renderer. SSOT for the vocabulary:
+    # adscan_core.reporting.constrained_delegation.
+    for key in ("scope_note", "applies_when"):
         if str(raw.get(key) or "").strip():
             item[key] = str(raw.get(key)).strip()
+    population = str(raw.get("population") or "").strip().lower()
+    if population in ACCOUNT_POPULATIONS:
+        item["population"] = population
     applies_to = raw.get("applies_to")
     if isinstance(applies_to, Mapping) and applies_to.get("role"):
         item["applies_to"] = {
@@ -406,6 +446,10 @@ def stamp_unfilled(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return stamped
 
 
+#: Developer diagnostic for a command whose stated platform contradicts it.
+_PLATFORM_MISMATCH = "platform is {stated!r} but the command is a {inferred} command"
+
+
 def runbook_command_violations(item: Mapping[str, Any]) -> list[str]:
     """Return every authoring violation of one structured runbook command."""
     problems = list(command_comment_violations(str(item.get("command") or "")))
@@ -414,7 +458,7 @@ def runbook_command_violations(item: Mapping[str, Any]) -> list[str]:
         stated = str(item.get("platform") or "")
         inferred = infer_command_platform(command)
         if inferred in ("sql", "linux") and stated != inferred:
-            problems.append(f"platform is {stated!r} but the command is a {inferred} command")
+            problems.append(_PLATFORM_MISMATCH.format(stated=stated, inferred=inferred))
     if not command.strip() and not str(item.get("intro") or "").strip():
         problems.append("empty item")
     return problems
@@ -692,6 +736,20 @@ def expand_for_assets(
     if not command.strip() or not assets_by_role:
         return result
     platform = str(item.get("platform") or "windows")
+    population = str(item.get("population") or "").strip().lower()
+    population_key = f"account@{population}"
+    if population in ACCOUNT_POPULATIONS and population_key in assets_by_role:
+        # A command written for one population of accounts (a standard
+        # account's change at next logon, an administrative account's reset
+        # now) iterates only those accounts. The finding-wide query would
+        # select all of them, so it is not offered here.
+        if "account" in _role_in_command(command, ASSET_ROLE_TOKENS):
+            subset = [str(v).strip() for v in assets_by_role[population_key] or () if str(v).strip()]
+            if not subset:
+                result["omit"] = True
+                return result
+            assets_by_role = {**assets_by_role, "account": subset}
+            selectors = {k: v for k, v in (selectors or {}).items() if k != "account"}
 
     def objects(role_name: str) -> list[str]:
         return [str(v).strip() for v in (assets_by_role.get(role_name) or ()) if str(v).strip()]
@@ -711,12 +769,19 @@ def expand_for_assets(
     noun = _plural(spec["noun"], count)
     selector = str((selectors or {}).get(role) or "").strip()
 
+    singular = pgettext("runbook noun", spec["noun"])
+    plural = pgettext("runbook nouns", noun)
+
     def example() -> dict[str, Any]:
         result["command"] = _fill_single(command, spec["token"], values[0], platform)
         result["applies_to"] = {"role": role, "count": count, "mode": "example"}
-        result["scope_note"] = (
-            f"Shown for {values[0]}. Run it for each of the {count} affected {noun}, "
-            f"with that {spec['noun']}'s own values. The full list is under Affected Assets."
+        result["scope_note"] = tr(
+            "Shown for {value}. Run it for each of the {count} affected {nouns}, "
+            "with that {noun}'s own values. The full list is under Affected Assets.",
+            value=values[0],
+            count=count,
+            nouns=plural,
+            noun=singular,
         )
         return result
 
@@ -754,9 +819,11 @@ def expand_for_assets(
         body = [_bash_variable_in_line(ln, spec["token"], spec["var"]) for ln in lines]
         source = " ".join(_bash_quote(v) for v in values)
         if len(body) == 1:
-            result["command"] = f"for {spec['var']} in {source}; do {body[0]}; done"
+            result["command"] = _BASH_LOOP["one_line"].format(var=spec["var"], source=source, body=body[0])
         else:
-            result["command"] = "\n".join([f"for {spec['var']} in {source}; do", *("  " + b for b in body), "done"])
+            result["command"] = "\n".join(
+                [_BASH_LOOP["head"].format(var=spec["var"], source=source), *("  " + b for b in body), "done"]
+            )
         mode = "list"
     else:
         body = [_ps_variable_in_line(ln, spec["token"], spec["var"]) for ln in lines]
@@ -771,15 +838,43 @@ def expand_for_assets(
             result["command"] = "\n".join([head, *("    " + b for b in body), "}"])
     result["applies_to"] = {"role": role, "count": count, "mode": mode}
     if mode == "selector":
-        result["scope_note"] = (
-            f"Run this once. Its query selects every affected {spec['noun']}, "
-            f"{count} at the time of the assessment."
+        result["scope_note"] = tr(
+            "Run this once. Its query selects every affected {noun}, "
+            "{count} at the time of the assessment.",
+            noun=singular,
+            count=count,
+        )
+    elif role == "account" and population == "administrative" and population_key in assets_by_role:
+        result["scope_note"] = tr(
+            "Run this once. It covers the {count} administrative accounts among the affected ones.",
+            count=count,
+        )
+    elif role == "account" and population == "standard" and population_key in assets_by_role:
+        result["scope_note"] = tr(
+            "Run this once. It covers the {count} standard accounts among the affected ones.",
+            count=count,
         )
     elif count == 2:
-        result["scope_note"] = f"Run this once. It covers both affected {noun}."
+        result["scope_note"] = tr("Run this once. It covers both affected {nouns}.", nouns=plural)
     else:
-        result["scope_note"] = f"Run this once. It covers all {count} affected {noun}."
+        result["scope_note"] = tr("Run this once. It covers all {count} affected {nouns}.", count=count, nouns=plural)
     return result
+
+
+#: The account populations a runbook command may be written for. A command
+#: carrying ``population`` iterates only the affected accounts of that tier
+#: (``assets_by_role["account@<population>"]``, from the affected-asset roles):
+#: administrative = Tier 0 and Tier 1 (and any account without a tier), standard
+#: = Tier 2.
+ACCOUNT_POPULATIONS = frozenset({"administrative", "standard"})
+
+
+#: The bash loop a multi-object Linux command is written as (command syntax,
+#: never translated).
+_BASH_LOOP: dict[str, str] = {
+    "one_line": "for {var} in {source}; do {body}; done",
+    "head": "for {var} in {source}; do",
+}
 
 
 def _short_host_name(name: str) -> str:
@@ -809,7 +904,10 @@ def assets_by_role_from_roles(roles: Mapping[str, Any] | None) -> dict[str, list
     * ``<host>``: the affected computers by network name, for a remote check;
     * ``<SPN-HOST>``: the host part of each exposed service principal name;
     * ``<mapped_account>``: the principals an explicit certificate mapping
-      points at (ESC14), computers as ``NAME$``.
+      points at (ESC14), computers as ``NAME$``;
+    * ``<OBJECT-DN>``: the distinguished names of the objects the finding
+      controls, whatever their class;
+    * ``<GPO-GUID>``: the GUIDs of the Group Policy objects among them.
 
     Roles the finding has nothing for are omitted, so their tokens stay with the
     single-value personalizer.
@@ -839,6 +937,14 @@ def assets_by_role_from_roles(roles: Mapping[str, Any] | None) -> dict[str, list
         host = spn.split("/", 1)[-1].split(":", 1)[0].split("/", 1)[0].strip()
         if host and host.casefold() not in {h.casefold() for h in spn_hosts}:
             spn_hosts.append(host)
+    tiered = {}
+    if roles.get("accounts_tiered"):
+        # Both lists, even an empty one: an empty population is a fact (no
+        # administrative account is affected), not an absence of data.
+        tiered = {
+            f"account@{population}": names(f"{population}_accounts")
+            for population in sorted(ACCOUNT_POPULATIONS)
+        }
     candidate = {
         "spn": names("exposed_spns"),
         "spn_host": spn_hosts,
@@ -849,8 +955,10 @@ def assets_by_role_from_roles(roles: Mapping[str, Any] | None) -> dict[str, list
         "computer": computers,
         "host": hosts,
         "mapped_account": mapped,
+        "object_dn": names("controlled_object_dns"),
+        "gpo_guid": names("gpo_guids"),
     }
-    return {role: values for role, values in candidate.items() if values}
+    return {**{role: values for role, values in candidate.items() if values}, **tiered}
 
 
 def expand_options_for_assets(
@@ -871,9 +979,12 @@ def expand_options_for_assets(
         copy = dict(option)
         for field in ("commands", "validation_commands"):
             if field in option:
-                copy[field] = [
+                expanded_items = [
                     expand_for_assets(cmd, assets_by_role, selectors=selectors)
                     for cmd in normalize_runbook_commands(option.get(field))
                 ]
+                # A command for a population the finding has no account in
+                # (no administrative account among them) does not apply.
+                copy[field] = [cmd for cmd in expanded_items if not cmd.get("omit")]
         expanded.append(copy)
     return expanded

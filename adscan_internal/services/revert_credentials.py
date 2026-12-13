@@ -26,14 +26,18 @@ change. Nothing here iterates the credential store.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 from adscan_core import telemetry
 from adscan_core.rich_output import mark_sensitive, print_exception, print_info_debug
 
 __all__ = [
+    "operator_review_privilege",
+    "record_observed_absent",
     "ROLE_CLEANUP",
     "ROLE_CLEANUP_SAVED",
     "ROLE_PRIVILEGED",
@@ -74,6 +78,26 @@ KIND_NT_HASH = "nt_hash"
 KIND_AES256 = "aes256_key"
 KIND_AES128 = "aes128_key"
 KIND_CCACHE = "ccache_path"
+
+
+#: Inside an operator review of leftover changes, whether a privileged account
+#: the workspace holds (often a Domain Admin the assessment recovered) may undo a
+#: change. ``None`` outside a review: a scan's own reverts are unchanged. A
+#: review never uses it as a silent default; the operator chooses it explicitly
+#: (founder decision 2026-11-25). A ContextVar, not a loop-bound primitive.
+_REVIEW_PRIVILEGED_ALLOWED: ContextVar[Optional[bool]] = ContextVar(
+    "adscan_review_privileged_allowed", default=None
+)
+
+
+@contextmanager
+def operator_review_privilege(allowed: bool) -> Iterator[None]:
+    """Scope an operator review: privileged accounts only when ``allowed``."""
+    token = _REVIEW_PRIVILEGED_ALLOWED.set(bool(allowed))
+    try:
+        yield
+    finally:
+        _REVIEW_PRIVILEGED_ALLOWED.reset(token)
 
 
 def role_label(role: str) -> str:
@@ -223,7 +247,7 @@ def _privileged_candidate(shell: Any, domain: str) -> Optional[RevertCandidate]:
             pick_credential_for_local_admin,
         )
 
-        picked = pick_credential_for_local_admin(shell, domain=domain)
+        picked = pick_credential_for_local_admin(shell, domain=domain, for_revert=True)
     except Exception as exc:  # noqa: BLE001 - an ungraded graph degrades to None
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -313,7 +337,7 @@ def revert_candidates(
         ordered.append(candidate)
 
     _add(_cleanup_candidate(domain, purpose))
-    if include_privileged:
+    if include_privileged and _REVIEW_PRIVILEGED_ALLOWED.get() is not False:
         _add(_privileged_candidate(shell, domain))
     for extra in extra_before_creator:
         _add(extra)
@@ -521,6 +545,16 @@ def run_revert_cascade(
     return result
 
 
+def _admitted(admit: Callable[[RevertCandidate], bool], candidate: RevertCandidate) -> bool:
+    """``admit(candidate)``; a raise reads as not admitted (never signed in as)."""
+    try:
+        return bool(admit(candidate))
+    except Exception as exc:  # noqa: BLE001 - an unanswered admission is a no
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
 def run_revert_with_precedence(
     shell: Any,
     *,
@@ -540,6 +574,9 @@ def run_revert_with_precedence(
     supported_kinds: Optional[Iterable[str]] = None,
     description: str = "Revert",
     creator_empty_secret_ok: bool = False,
+    candidates: Optional[Sequence[RevertCandidate]] = None,
+    admit: Optional[Callable[[RevertCandidate], bool]] = None,
+    none_admitted_error: str = "",
 ) -> RevertCascadeResult:
     """Revert ONE change through the shared precedence, on ANY transport.
 
@@ -574,6 +611,17 @@ def run_revert_with_precedence(
         description: Operator-facing name of the revert, for the log.
         creator_empty_secret_ok: The creator authenticated with an empty secret
             (a guest session on a share) and may revert with it.
+        candidates: The precedence, already built by the caller from
+            :func:`revert_candidates` when one domain's precedence is not enough
+            (a CA owned by another domain than the run's); replaces the
+            ``creator_*`` / ``extra_before_creator`` / ``exclude`` arguments.
+        admit: Asked of each candidate before any attempt: True only when the
+            target system itself establishes that the account holds the right to
+            undo the change (a CA's own role answer). An account not admitted is
+            never signed in as, and is not recorded as holding the rights.
+        none_admitted_error: With ``admit``, the recorded reason when nobody is
+            admitted; the entry is then ``manual_required`` /
+            ``missing_credential`` and nothing is attempted.
 
     Returns:
         A :class:`RevertCascadeResult`.
@@ -607,17 +655,34 @@ def run_revert_with_precedence(
             )
         return True
 
-    candidates = revert_candidates(
-        shell,
-        domain=domain,
-        purpose=purpose,
-        creator_username=creator_username,
-        creator_secret=creator_secret,
-        creator_domain=creator_domain,
-        extra_before_creator=extra_before_creator,
-        exclude=exclude,
-        creator_empty_secret_ok=creator_empty_secret_ok,
-    )
+    if candidates is None:
+        candidates = revert_candidates(
+            shell,
+            domain=domain,
+            purpose=purpose,
+            creator_username=creator_username,
+            creator_secret=creator_secret,
+            creator_domain=creator_domain,
+            extra_before_creator=extra_before_creator,
+            exclude=exclude,
+            creator_empty_secret_ok=creator_empty_secret_ok,
+        )
+    else:
+        candidates = [c for c in candidates if c is not None and c.usable]
+    if admit is not None:
+        candidates = [c for c in candidates if _admitted(admit, c)]
+        if not candidates:
+            error = none_admitted_error or "No account holds the right to undo this change."
+            if ledger is not None and change_id:
+                ledger.mark_manual_required(
+                    change_id,
+                    reason=_tax.MANUAL_REASON_MISSING_CREDENTIAL,
+                    remediation_command=manual_instructions,
+                    remediation_object_dn=object_dn,
+                    error=error,
+                    manual_cleanup_instructions=manual_instructions,
+                )
+            return RevertCascadeResult(confirmed=False, last_error=error)
     # Recorded before the transport filter: an account with the rights that
     # this transport cannot use is ADscan's limitation, never a missing input.
     record_revert_rights(ledger, change_id, candidates)
@@ -791,3 +856,23 @@ def record_operator_attested_revert(ledger: Any, change_id: str, *, operator: st
     if callable(record):
         record(change_id, principal=operator or "operator", role=ROLE_OPERATOR, outcome="reverted")
     ledger.mark_reverted_confirmed(change_id, verification_method=VERIFY_OPERATOR_ATTESTED)
+
+
+#: Verification method recorded for a change someone removed outside ADscan
+#: that a read-only check then found gone (``adscan_core`` SSOT, tested equal).
+VERIFY_OBSERVED_ABSENT = "observed_absent_outside_adscan"
+
+
+def record_observed_absent(ledger: Any, change_id: str) -> None:
+    """Settle a change a read-only check found GONE, removed outside ADscan.
+
+    The one path to ``reverted_confirmed`` for a change ADscan did not undo
+    itself: the operator review's presence check
+    (``pending_change_observers.observe_still_present``) read the object and the
+    change was not there. ``verification_method = observed_absent_outside_adscan``
+    makes every surface say "removed outside ADscan, verified", never that
+    ADscan reverted it. No attempt is recorded: nobody reverted anything.
+    """
+    if ledger is None or not change_id:
+        return
+    ledger.mark_reverted_confirmed(change_id, verification_method=VERIFY_OBSERVED_ABSENT)

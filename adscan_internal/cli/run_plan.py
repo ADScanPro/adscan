@@ -93,6 +93,7 @@ _CI_FIELDS: tuple[_Field, ...] = (
     _Field(("workspace", "name"), "workspace"),
     _Field(("workspace", "type"), "type"),
     _Field(("workspace", "ephemeral"), "ephemeral", _BOOL, False),
+    _Field(("workspace", "overwrite_interactive"), "overwrite_interactive", _BOOL, False),
     _Field(("target", "mode"), "mode"),
     _Field(("target", "domain"), "domain"),
     _Field(("target", "dc_ip"), "dc_ip"),
@@ -109,6 +110,10 @@ _CI_FIELDS: tuple[_Field, ...] = (
     _Field(("scan", "policy"), "policy"),
     _Field(("scan", "pace_profile"), "pace_profile"),
     _Field(("scan", "auto_revert"), "auto_revert"),
+    _Field(("scan", "downloaded_files"), "downloaded_files"),
+    _Field(("scan", "downloaded_files_expiry"), "downloaded_files_expiry"),
+    _Field(("scan", "environment_languages"), "environment_languages"),
+    _Field(("scan", "environment_languages_mode"), "environment_languages_mode"),
     _Field(("report", "generate"), "generate_report", _BOOL, False),
     _Field(("report", "only"), "only", _SLUGS, "report"),
     _Field(("report", "format"), "report_format", _VALUE, "pdf"),
@@ -124,6 +129,7 @@ _CI_FIELDS: tuple[_Field, ...] = (
     _Field(("report", "client"), "client"),
     _Field(("report", "engagement"), "engagement"),
     _Field(("report", "branding"), "branding"),
+    _Field(("report", "language"), "language"),
     _Field(("report", "emit"), "emit", _SLUGS),
     _Field(("report", "no_navigator"), "no_navigator", _BOOL, False),
     _Field(("report", "client_logo"), "client_logo", _ASSET),
@@ -154,6 +160,7 @@ _DELIVER_FIELDS: tuple[_Field, ...] = (
     _Field(("deliver", "theme"), "theme", _VALUE, ""),
     _Field(("deliver", "report_theme"), "report_theme", _VALUE, ""),
     _Field(("deliver", "branding"), "branding"),
+    _Field(("deliver", "language"), "language"),
     _Field(("deliver", "emit"), "emit", _SLUGS),
     _Field(("deliver", "client_logo"), "client_logo", _ASSET),
     _Field(("deliver", "client_cover"), "client_cover", _ASSET),
@@ -176,6 +183,7 @@ _SCOPE_FLAG_DESTS = (
     "scope_allow_file",
     "scope_deny_file",
     "scope_dc_access",
+    "scope_domains",
 )
 _UNREPRESENTABLE_DESTS = {"deliver": ("output",), "scan": ("output", *_SCOPE_FLAG_DESTS)}
 
@@ -315,6 +323,9 @@ def scan_config_to_plan(config: Any) -> dict[str, Any]:
     asset_scope = getattr(config, "asset_scope", None)
     if asset_scope is not None:
         section: dict[str, Any] = {"allow": list(asset_scope.allow), "deny": list(asset_scope.deny)}
+        if getattr(asset_scope, "domains", None) is not None:
+            # Present (even empty) replaces the recorded list; absent keeps it.
+            section["domains"] = list(asset_scope.domains)
         if asset_scope.dc_access:
             section["dc_access"] = asset_scope.dc_access
         if asset_scope.decided_by != "scan_configuration":

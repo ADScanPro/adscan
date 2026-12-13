@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "ADscan"
-version: "15.0.0"
-date-released: "2026-11-16"
+version: "15.1.0"
+date-released: "2026-12-13"
 authors:
   - family-names: "Martin Dominguez"
     given-names: "Yeray"
@@ -15,7 +15,6 @@ keywords:
   - pentesting
   - kerberoasting
   - adcs
-  - bloodhound
   - dcsync
   - enumeration
   - red-team

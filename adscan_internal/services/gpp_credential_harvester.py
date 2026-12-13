@@ -133,10 +133,20 @@ class GPPHarvestResult:
 
     cpassword_leaks: list[GPPCpasswordLeak] = field(default_factory=list)
     autologin_leaks: list[GPPAutologinLeak] = field(default_factory=list)
+    #: Per-GPO Group Policy refresh settings read from each ``Machine\\Registry.pol``
+    #: during the SAME SYSVOL pass, keyed by the policy GUID (upper, no braces).
+    #: Only GPOs that configure a refresh value appear. Values are
+    #: :meth:`GpoRefreshSettings.to_dict` output, so a reader rebuilds them with
+    #: ``GpoRefreshSettings.from_dict``.
+    refresh_settings_by_gpo: dict[str, dict] = field(default_factory=dict)
     status: TaskStatus = "skipped"
     error: str | None = None
     targets_walked: list[str] = field(default_factory=list)
     shares_walked: list[str] = field(default_factory=list)
+    #: A time or file budget cut a walk short: the policy files that were read
+    #: are real, but the ones past the cut were not, so a "nothing found" from
+    #: this result is a partial reading (``source_gap_observations``).
+    incomplete: bool = False
 
     @property
     def has_findings(self) -> bool:
@@ -160,12 +170,17 @@ class GPPHarvestResult:
             seen_al.add(key)
             self.autologin_leaks.append(leak)
 
+        # One reading per GPO is enough (SYSVOL is replicated); keep the first.
+        for guid, settings in other.refresh_settings_by_gpo.items():
+            self.refresh_settings_by_gpo.setdefault(guid, settings)
+
         for share in other.shares_walked:
             if share not in self.shares_walked:
                 self.shares_walked.append(share)
         for target in other.targets_walked:
             if target not in self.targets_walked:
                 self.targets_walked.append(target)
+        self.incomplete = self.incomplete or other.incomplete
 
         # Status promotion: any "done" wins over "denied"/"error", any
         # finding promotes to "done".
@@ -269,6 +284,18 @@ def _share_from_root_unc(root_unc: str) -> str:
     return parts[1] if len(parts) >= 2 else ""
 
 
+def _policy_guid_from_path(path: str) -> str:
+    """The policy GUID (upper, no braces) from a ``...\\Policies\\{GUID}\\...`` path.
+
+    Returns ``""`` when the path carries no ``{GUID}`` segment.
+    """
+    for segment in str(path or "").replace("/", "\\").split("\\"):
+        seg = segment.strip()
+        if seg.startswith("{") and seg.endswith("}") and len(seg) >= 34:
+            return seg.strip("{}").upper()
+    return ""
+
+
 def _build_gpp_policy_roots(
     target: str, domain: str, shares: Sequence[str]
 ) -> list[str]:
@@ -367,9 +394,12 @@ async def harvest_gpp_on_connection(
     dom = str(domain or "").strip().strip("\\/")
 
     async def _on_file(path: Any) -> None:
-        """Parse one XML file entry for GPP cpassword + autologin credentials."""
+        """Parse one policy file: GPP XML (credentials) or Registry.pol (refresh)."""
         fullpath_lower = str(getattr(path, "fullpath", "") or "").lower()
-        if not fullpath_lower.endswith(".xml"):
+        is_registry_pol = fullpath_lower.endswith("\\machine\\registry.pol") or (
+            fullpath_lower.endswith("/machine/registry.pol")
+        )
+        if not fullpath_lower.endswith(".xml") and not is_registry_pol:
             return
         is_registry = fullpath_lower.endswith("\\registry.xml") or (
             fullpath_lower.endswith("/registry.xml")
@@ -387,6 +417,21 @@ async def harvest_gpp_on_connection(
                 pass
         if derr is not None or not data:
             return
+
+        if is_registry_pol:
+            # Read the GPO's Group Policy refresh settings in the SAME pass. Any
+            # authenticated user can read SYSVOL; no admin. Keyed by policy GUID.
+            from adscan_internal.services.gpo_refresh_settings import (  # noqa: PLC0415
+                parse_registry_pol_refresh_settings,
+            )
+
+            guid = _policy_guid_from_path(str(getattr(path, "unc_path", "") or ""))
+            if guid:
+                settings = parse_registry_pol_refresh_settings(bytes(data))
+                if not settings.is_empty:
+                    result.refresh_settings_by_gpo.setdefault(guid, settings.to_dict())
+            return
+
         text = data.decode("utf-8", errors="ignore")
         text_lower = text.lower()
         share = _share_from_root_unc(str(path.unc_path))
@@ -475,6 +520,8 @@ async def harvest_gpp_on_connection(
         share_name = _share_from_root_unc(root_unc)
         if share_name and share_name not in result.shares_walked:
             result.shares_walked.append(share_name)
+    # A walk a budget cut short read only part of the policy files.
+    result.incomplete = bool(outcome.partial or outcome.max_files_reached)
 
     if not result.shares_walked and not result.has_findings:
         # Nothing readable anywhere. Distinguish an honest timeout (a reachable DC

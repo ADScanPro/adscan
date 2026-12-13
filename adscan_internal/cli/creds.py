@@ -7,15 +7,17 @@ behaviour stable for the current CLI.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, MutableMapping
+from typing import TYPE_CHECKING, Any, Callable, MutableMapping
 
 if TYPE_CHECKING:
     from adscan_internal.services.credentials import CredentialMetadata
+    from adscan_internal.services.credential_scope import CredentialScope
 
 from rich.panel import Panel
 from rich.prompt import Confirm
@@ -200,6 +202,39 @@ def _source_steps_contain_default_local_admin_rid(
             if str(notes.get(key) or "").strip() == DEFAULT_LOCAL_ADMIN_RID:
                 return True
     return False
+
+
+#: Shell attribute holding the (domain, user, secret) credentials this session
+#: already verified against the DC, so an unchanged re-add is not re-verified.
+_SESSION_VERIFIED_ATTR = "_session_verified_domain_credentials"
+
+
+def _session_verified_key(domain: str, user: str, cred: str) -> tuple[str, str, str]:
+    return (
+        str(domain or "").strip().rstrip(".").lower(),
+        str(user or "").strip().lower(),
+        str(cred or ""),
+    )
+
+
+def _mark_session_verified(shell: Any, domain: str, user: str, cred: str) -> None:
+    """Remember that this exact credential verified this session (best-effort)."""
+    if not str(cred or ""):
+        return
+    try:
+        seen = getattr(shell, _SESSION_VERIFIED_ATTR, None)
+        if not isinstance(seen, set):
+            seen = set()
+            setattr(shell, _SESSION_VERIFIED_ATTR, seen)
+        seen.add(_session_verified_key(domain, user, cred))
+    except Exception:  # noqa: BLE001 - a frozen shell just re-verifies next time
+        pass
+
+
+def _is_session_verified(shell: Any, domain: str, user: str, cred: str) -> bool:
+    """Whether this exact credential already verified against the DC this session."""
+    seen = getattr(shell, _SESSION_VERIFIED_ATTR, None)
+    return isinstance(seen, set) and _session_verified_key(domain, user, cred) in seen
 
 
 def _should_prompt_local_reuse_after(
@@ -1020,6 +1055,16 @@ def _ensure_verified_domain_credential_ticket(
         is_non_loginable_principal,
     )
 
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(shell, domain, user):
+        # The cleanup account's secret is evidence, never a ticket ADscan acts with.
+        print_info_debug(
+            f"[kerberos] No ticket minted for the cleanup account {mark_sensitive(user, 'user')}."
+        )
+        return
     store_service = CredentialStoreService()
     is_explicit_blank_password = credential == ""
     try:
@@ -1319,6 +1364,21 @@ def handle_auth_and_optional_privs(
     stored-but-unenumerated user (e.g. a sprayed credential) is enumerated normally.
     """
     marked_domain = mark_sensitive(domain, "domain")
+    # The client's cleanup account never drives an authenticated pipeline: it is
+    # reserved for undoing ADscan's changes, even when its secret was recovered.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        drop_reserved_principals,
+    )
+
+    users_with_creds = drop_reserved_principals(
+        shell,
+        domain,
+        users_with_creds,
+        context="authenticated pipeline",
+        key=lambda pair: pair[0],
+    )
+    if not users_with_creds:
+        return
     current_auth_status = shell.domains_data.get(domain, {}).get("auth", "")
     print_info_debug(
         f"[creds] handle_auth_and_optional_privs start: domain={marked_domain} "
@@ -2413,6 +2473,70 @@ def _render_credential_stored_panel(
     )
 
 
+#: Leading parameters of :func:`add_credential`, in positional order.
+_ADD_CREDENTIAL_LEADING_PARAMS = ("shell", "domain", "user", "cred", "host", "service")
+
+
+def _declares_route_material(func: Any) -> Any:
+    """Declare every credential ``add_credential`` stores as route material.
+
+    ``add_credential`` is the seam every credential producer passes through
+    (roasting plus cracking, shadow credentials, AD CS, a password reset, the
+    credential dumps, a replication, the accounts a step creates), so this is where
+    a credential becomes material of the attack route executing now, never each
+    call site. A stored credential (``VERIFIED`` or ``UNVERIFIED``) is declared to
+    ``route_artifact_registry.declare_route_credential``, which records it only
+    while a route is executing on the calling thread: a credential obtained outside
+    a route is not route material. Declaring never changes the verdict.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        verdict = func(*args, **kwargs)
+        if verdict not in (CredentialVerdict.VERIFIED, CredentialVerdict.UNVERIFIED):
+            return verdict
+        try:
+            from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+                declare_route_credential,
+            )
+
+            bound = dict(zip(_ADD_CREDENTIAL_LEADING_PARAMS, args))
+            bound.update(kwargs)
+            declare_route_credential(
+                bound.get("shell"),
+                user=str(bound.get("user") or ""),
+                domain=str(bound.get("domain") or ""),
+                host=bound.get("host"),
+            )
+            # Tell every step window open on the shell that THIS store wrote a
+            # credential for this account (``services/step_credential_products``,
+            # the SOURCE_STORE side the module documents). A step whose product is
+            # a recovered password (a spray that finds one) reads its own window
+            # to decide success, never the credential store — which after a
+            # DCSync already holds every account's secret, so "a credential is
+            # stored" says nothing about whether THIS step produced it. Best
+            # effort; mirrors the SOURCE_CRACK writer in the crack-outcome seam.
+            from adscan_internal.services.step_credential_products import (  # noqa: PLC0415
+                SOURCE_STORE,
+                record_step_product,
+            )
+
+            record_step_product(
+                bound.get("shell"),
+                domain=str(bound.get("domain") or ""),
+                account=str(bound.get("user") or ""),
+                secret=str(bound.get("cred") or ""),
+                source=SOURCE_STORE,
+            )
+        except Exception as exc:  # noqa: BLE001 - lineage never costs the credential
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        return verdict
+
+    return wrapper
+
+
+@_declares_route_material
 def add_credential(
     shell: Any,
     domain: str,
@@ -2441,6 +2565,8 @@ def add_credential(
     metadata: "CredentialMetadata | None" = None,
     force_recheck_user_privs: bool = False,
     offline_crack_source_hash: str | None = None,
+    *,
+    scope: "CredentialScope | None" = None,
 ) -> CredentialVerdict:
     """Add a credential to the workspace.
 
@@ -2460,8 +2586,15 @@ def add_credential(
             see the normalization blocks at
             the top of the function body).
         cred: The credential (password or hash).
-        host: Optional host for local credentials.
-        service: Optional service for local credentials.
+        host: The host of a host-local credential (with ``service``), or, with
+            ``scope="domain"``, only a label of where a DOMAIN credential was seen.
+        service: The service of a host-local credential. Requires ``host``.
+        scope: ``"local"`` (host-local account: needs ``host`` AND ``service``) or
+            ``"domain"`` (``host`` is then only a label). Omitted, it is inferred
+            from the arguments: host+service is local, neither is domain, and one
+            without the other raises ``ValueError`` (a host named without a
+            service used to become a silent domain credential). See
+            ``services/credential_scope.py``.
         skip_hash_cracking: Whether to skip hash cracking attempts.
         pdc_ip: Optional PDC IP address for domain discovery when creating subworkspace.
         source_steps: Optional list of provenance step descriptors to record in the
@@ -2561,6 +2694,11 @@ def add_credential(
         CredentialStoreService,
     )
 
+    from adscan_internal.services.credential_scope import (  # noqa: PLC0415
+        resolve_credential_scope,
+    )
+
+    is_local_credential = resolve_credential_scope(host, service, scope) == "local"
     store_service = CredentialStoreService()
     normalized_domain = str(domain or "").strip().rstrip(".").lower()
     if not normalized_domain:
@@ -2743,12 +2881,55 @@ def add_credential(
     ):
         credential_origin = ORIGIN_ADSCAN_PROVISIONED
 
+    # The client's cleanup account is reserved for undoing ADscan's changes.
+    # Supplied as a scan credential it is refused. Recovered by a technique, its
+    # secret is kept as evidence (the exposure is real) and stamped reserved,
+    # with nothing that signs in as it: no verification, no ticket, no privilege
+    # enumeration, no follow-up scan. The cleanup credential the operator
+    # supplied lives in its own store and is never replaced by this copy.
+    reserved_secret_proven = False
+    # The cleanup account's recovered secret is kept as evidence only. It is
+    # ADscan's instrument for undoing its changes, never a client compromise, so
+    # it must not reach a client-facing live surface: skip the live "credential"
+    # event below (the web's compromised feed + tile), exactly as the compromised
+    # list excludes it (``is_cleanup_reserved_credential``).
+    is_cleanup_reserved_user = False
+    if not is_local_credential:
+        from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+            is_reserved_cleanup_principal,
+            operator_credential_reserved_error,
+            prove_reserved_secret,
+            record_reserved_recovered_credential,
+        )
+
+        if is_reserved_cleanup_principal(shell, domain, user):
+            is_cleanup_reserved_user = True
+            if str(credential_origin or "").strip().lower() in NON_COMPROMISE_ORIGINS:
+                print_error(operator_credential_reserved_error(user))
+                return CredentialVerdict.NOT_STORED
+            record_reserved_recovered_credential(shell, domain, user)
+            # Proven without a sign-in: compared in memory with the supplied
+            # cleanup secret. A match proves the credential step.
+            reserved_secret_proven = prove_reserved_secret(domain, user, cred) is True
+            print_info(
+                f"Recovered the secret of {mark_sensitive(user, 'user')}, the cleanup "
+                "account. It is recorded as a finding and kept for the report; ADscan "
+                "never uses it for the assessment."
+            )
+            verify_credential = False
+            ensure_fresh_kerberos_ticket = False
+            skip_user_privs_enumeration = True
+            prompt_for_user_privs_after = False
+            force_authenticated_enumeration = False
+            prompt_when_already_authenticated = False
+            force_recheck_user_privs = False
+
     if not skip_hash_cracking and not ui_silent:
         # Professional credential addition header
         cred_type = "Hash" if shell.is_hash(cred) else "Password"
-        scope = "Local" if (host and service) else "Domain"
+        scope_label = "Local" if is_local_credential else "Domain"
         details = {
-            "Scope": scope,
+            "Scope": scope_label,
             "Domain": domain,
             "Username": user,
             # Keep the secret CLEARTEXT on the operator terminal (the pentester
@@ -2761,11 +2942,11 @@ def add_credential(
         if service:
             details["Service"] = service.upper()
 
-        print_operation_header(f"Adding {scope} Credential", details=details, icon="➕")
+        print_operation_header(f"Adding {scope_label} Credential", details=details, icon="➕")
 
     # Initial validations
     user = user.lower()
-    credential_verified = False
+    credential_verified = reserved_secret_proven
     # Verification was attempted but could not run (no DC/KDC IP). Distinct from
     # ``credential_verified``: the credential is still stored, just unverified —
     # and the second verification site must not re-run the same doomed check.
@@ -2798,7 +2979,7 @@ def add_credential(
     # once, before both domain verification sites (subworkspace-creation and the
     # main domain branch), so neither can purge the real credential.
     empty_fed_over_stored_secret = False
-    if not (host and service) and allow_empty_credential and cred == "":
+    if not is_local_credential and allow_empty_credential and cred == "":
         _domain_data = shell.domains_data.get(domain, {})
         _credentials_dict = (
             _domain_data.get("credentials", {}) if isinstance(_domain_data, dict) else {}
@@ -2900,7 +3081,7 @@ def add_credential(
     if domain not in shell.domains_data:
         shell.domains_data[domain] = {}
 
-    if host and service:
+    if is_local_credential:
         # Defect detector, not a policy gate. A local credential's username
         # names an account inside the host's SAM; the host's OWN name (short,
         # FQDN or HOST$) is never such an account, so anything filed under it
@@ -2927,11 +3108,33 @@ def add_credential(
             except Exception as exc:  # noqa: BLE001 - telemetry must never break a flow
                 print_info_debug(f"add_credential: telemetry signal failed: {exc}")
 
+        # An unchanged duplicate (this exact secret is already the stored local
+        # credential for this host/service/account) is re-affirmed without a new
+        # sign-in and without re-cracking: both are redundant, and a local
+        # verification is a logon on the wire the account does not need again.
+        _existing_local_cred = (
+            ((shell.domains_data.get(domain, {}) or {}).get("local_credentials", {}) or {})
+            .get(host, {})
+            .get(service, {})
+            .get(user)
+            if isinstance(shell.domains_data.get(domain), dict)
+            else None
+        )
+        local_duplicate_unchanged = (
+            isinstance(_existing_local_cred, str)
+            and _existing_local_cred != ""
+            and _existing_local_cred == cred
+        )
+
         # Verify local credentials before adding them unless caller requested
         # candidate-only persistence (for example: SAM single-host workflows) or
         # already proved the credential with its own logon.
         local_verified = True
-        if verify_local_credential and not local_credential_prevalidated:
+        if (
+            verify_local_credential
+            and not local_credential_prevalidated
+            and not local_duplicate_unchanged
+        ):
             local_verified = bool(
                 shell.check_local_creds(domain, user, cred, host, service)
             )
@@ -2942,6 +3145,16 @@ def add_credential(
             credential_source_verified = local_credential_proven
             is_hash = shell.is_hash(cred)
             if is_hash and not user.endswith("$") and not skip_hash_cracking:
+                # The hash recovery is NOT gated on ``local_duplicate_unchanged``:
+                # resolving a held hash offline is not a sign-in, and the one
+                # place that decides "this exact hash was already tested" is the
+                # credential-testing ledger inside the local NT crack lane (it
+                # skips a pass already run to completion against this unchanged
+                # hash). An unchanged re-add whose first store skipped cracking
+                # (``skip_hash_cracking=True``) must therefore still get the
+                # offline attack here; gating it on the duplicate flag discarded
+                # that legitimate recovery (see
+                # ``test_offline_crack_of_an_already_stored_hash_is_not_discarded``).
                 cred, is_hash = handle_hash_cracking(shell, domain, user, cred)
 
             # Update local credential using the service
@@ -2975,7 +3188,12 @@ def add_credential(
                 f"Local credential added for user '{marked_user}' on host {marked_host} ({service}) of domain {marked_domain}: {marked_cred}"
             )
 
-            if service == "mssql":
+            if local_duplicate_unchanged:
+                # An unchanged re-add: the MSSQL token-theft offer and the local
+                # reuse sweep already ran when this credential was first stored;
+                # repeating them costs sign-ins and a prompt for no new material.
+                pass
+            elif service == "mssql":
                 shell.ask_for_mssql_steal(domain, host, user, cred, "false")
             elif _should_prompt_local_reuse_after(
                 prompt_local_reuse_after=prompt_local_reuse_after,
@@ -3062,6 +3280,14 @@ def add_credential(
         )
 
         skip_store_update = False
+        # ``True`` when this exact secret is already the stored credential for
+        # this account: an unchanged re-add. A NEW or CHANGED credential is never
+        # this. It gates out the work a re-add must not repeat — the offline
+        # crack and the live DC re-verification (a sign-in; one less on the wire
+        # is also lockout-friendlier) — while the store write, the provenance,
+        # the source-step recording and the route-lineage declaration all still
+        # run, so the route still knows its step produced this material.
+        domain_duplicate_unchanged = False
         # ``True`` when the stored plaintext outranked an incoming hash. The
         # secret we keep is then the STORED one, so an incoming
         # ``metadata.secret_kind`` (which describes the hash we discarded) no
@@ -3110,6 +3336,7 @@ def add_credential(
                     "Current credential is the same as the new credential. Reusing existing."
                 )
                 skip_store_update = True
+                domain_duplicate_unchanged = True
         store_update_skipped = skip_store_update
         offline_crack_recovered = False
         declared_source_hash = str(offline_crack_source_hash or "").strip()
@@ -3123,6 +3350,16 @@ def add_credential(
             offline_crack_recovered = True
             superseded_nt_hash = declared_source_hash
         if is_hash and not user.endswith("$") and not skip_hash_cracking:
+            # Not gated on ``domain_duplicate_unchanged``: an offline crack is
+            # not a sign-in, and de-duplication of the actual cracking passes is
+            # owned by the credential-testing ledger inside the NT crack lane,
+            # the single place that keys on (domain, account, password epoch).
+            # Gating it here discarded the offline recovery of a hash whose first
+            # store skipped cracking, while doing nothing the ledger does not
+            # already do for a hash that WAS tested (the expensive hashcat re-run
+            # is what the ledger skips; this call then costs only the breach
+            # lookup). The on-the-wire re-verification and the ticket refresh
+            # stay gated on the duplicate flag below, since those ARE sign-ins.
             pre_crack_cred = cred
             cred, is_hash = handle_hash_cracking(shell, domain, user, cred)
             if not is_hash and cred != pre_crack_cred:
@@ -3134,12 +3371,39 @@ def add_credential(
                 skip_store_update = False
                 superseded_nt_hash = pre_crack_cred
 
+        # An unchanged re-add of a credential this session already verified (the
+        # same account reached again, e.g. a replication returning the secret an
+        # earlier step of the same route recovered). Nothing new was obtained,
+        # so the re-verification below is skipped only when the caller still
+        # wanted verification; see the ``verify_credential`` guard on the branch.
+        credential_unchanged_in_session = bool(
+            domain_duplicate_unchanged and _is_session_verified(shell, domain, user, cred)
+        )
         # Verify domain credentials before adding them (skip when domain is already pwned)
         if trusted_manual_validation:
             credential_verified = True
             print_info_verbose(
                 "[creds] Treating domain credential as manually validated; "
                 "live verification skipped."
+            )
+        elif credential_unchanged_in_session and verify_credential:
+            # A caller that asked for no verification (a replication storing
+            # every account it returned) gets the same treatment for an account
+            # it re-adds as for the rest of its batch: the earlier verification
+            # does not turn the re-add into a verified credential that enters the
+            # authenticated pipeline and its follow-ups.
+            #
+            # An unchanged re-add of a credential this session ALREADY verified
+            # (the same account reached through several routes): it does not go
+            # back on the wire. A re-verification is a sign-in, so the repeat is
+            # dropped; the verdict and source-step recording stay unchanged, and
+            # the ticket refresh below is skipped too. A credential NOT verified
+            # this session falls through and is verified once.
+            credential_verified = True
+            print_info_debug(
+                "[creds] Unchanged re-add of a credential already verified this "
+                f"session for {mark_sensitive(user, 'user')}@{mark_sensitive(domain, 'domain')}: "
+                "not re-verified against the DC."
             )
         elif (
             verify_credential
@@ -3213,13 +3477,27 @@ def add_credential(
             # both: the AES keys were dropped, so pass-the-key and
             # Golden-Ticket-with-AES were unavailable on an AES-enforced
             # domain, and the report showed one route where two existed.
+            # The kind label describes the ACTIVE secret. When the store kept a
+            # different one in front (proven key material outranking an
+            # unverified string), labelling the account with the incoming
+            # secret's kind left an NT hash described as a password.
+            _active_secret = (
+                (shell.domains_data.get(domain, {}) or {}).get("credentials", {}) or {}
+            ).get(str(user).lower())
+            _store_kept_other = (
+                credential_persisted
+                and isinstance(_active_secret, str)
+                and _active_secret != ""
+                and _active_secret != cred
+            )
             _apply_credential_metadata(
                 shell,
                 domain=domain,
                 user=user,
                 metadata=metadata,
-                secret=cred,
-                trust_metadata_secret_kind=not incoming_secret_superseded,
+                secret=_active_secret if _store_kept_other else cred,
+                trust_metadata_secret_kind=not incoming_secret_superseded
+                and not _store_kept_other,
             )
             if superseded_nt_hash and not shell.is_hash(cred):
                 # Keep the hash the stored plaintext replaced. The workspace
@@ -3254,6 +3532,24 @@ def add_credential(
                     origin=credential_origin,
                     secret=cred,
                     evidence=_first_source_relation(source_steps),
+                    verified=credential_verified,
+                )
+            if (
+                not is_hash
+                and cred
+                and not is_self_introduced_credential
+                and not str(user).endswith("$")
+            ):
+                # A recovered password of a domain account: the credential
+                # testing ledger keeps when, and (secret file) the plaintext, so
+                # a later scan verifies the unchanged password first and reports
+                # how long it has been known.
+                from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+                    record_recovered_credential,
+                )
+
+                record_recovered_credential(
+                    shell, domain, user, cred, origin=credential_origin or None
                 )
             if offline_crack_recovered:
                 # The plaintext came from an offline transform of a hash we
@@ -3323,7 +3619,7 @@ def add_credential(
                         # Try to determine source context (limited by add_credential not having full context)
                         # We'll track if it's a hash vs password and if host/service were provided
                         cred_source_hint = "domain"
-                        if host and service:
+                        if is_local_credential:
                             cred_source_hint = f"local_{service}"
 
                         # Derive the acquisition METHOD (the technique that produced
@@ -3443,7 +3739,7 @@ def add_credential(
                 print_exception(exception=e)
                 # Telemetry failures shouldn't break the credential addition flow
 
-            if not is_self_introduced_credential:
+            if not is_self_introduced_credential and not is_cleanup_reserved_user:
                 try:
                     emit_event(
                         "credential",
@@ -3547,14 +3843,25 @@ def add_credential(
                     telemetry.capture_exception(exc)
                     print_exception(exception=exc)
 
-            _ensure_verified_domain_credential_ticket(
-                shell,
-                domain=domain,
-                user=user,
-                credential=cred,
-                ui_silent=ui_silent,
-                ensure_fresh_kerberos_ticket=ensure_fresh_kerberos_ticket,
-            )
+            _mark_session_verified(shell, domain, user, cred)
+            if domain_duplicate_unchanged and not ensure_fresh_kerberos_ticket:
+                # Unchanged re-add: a ticket for this credential was already
+                # minted when it was first stored, so skip the opportunistic
+                # AS-REQ. A caller that explicitly asks for a fresh ticket
+                # (``ensure_fresh_kerberos_ticket``) still gets one.
+                print_info_debug(
+                    "[creds] Skipping opportunistic ticket refresh for an unchanged "
+                    f"re-add of {mark_sensitive(user, 'user')}."
+                )
+            else:
+                _ensure_verified_domain_credential_ticket(
+                    shell,
+                    domain=domain,
+                    user=user,
+                    credential=cred,
+                    ui_silent=ui_silent,
+                    ensure_fresh_kerberos_ticket=ensure_fresh_kerberos_ticket,
+                )
 
             # Set shell.domain and proceed with enumeration if applicable.
             # Single source of truth: ``set_active_domain`` (shared with the
@@ -3563,9 +3870,14 @@ def add_credential(
 
             set_active_domain(shell, domain)
 
+            from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+                is_reserved_cleanup_principal as _is_reserved_principal,
+            )
+
             if (
                 not is_explicit_blank_password
                 and shell.domains_data[domain].get("username") is None
+                and not _is_reserved_principal(shell, domain, user)
             ):
                 shell.domains_data[domain]["username"] = user
                 shell.domains_data[domain]["password"] = cred
@@ -3686,6 +3998,7 @@ def add_credentials_batch(
     ensure_fresh_kerberos_ticket: bool = True,
     metadata_by_user: "dict[str, CredentialMetadata] | None" = None,
     credential_origin: str | None = None,
+    offline_crack_sources: "dict[str, str] | None" = None,
 ) -> list[tuple[str, str]]:
     """Persist multiple domain credentials with optional batch hash cracking.
 
@@ -3704,6 +4017,10 @@ def add_credentials_batch(
         credential_origin: Machine-readable provenance label (e.g. ``"spray"``)
             forwarded to each ``add_credential`` so the Provenance column never
             degrades to "via unknown" on the batch path.
+        offline_crack_sources: ``{lower(username): nt_hash}`` for passwords the
+            CALLER already recovered offline from those hashes (a batch cracked
+            after its hashes were stored). Recorded exactly as the in-batch
+            crack records its own recoveries.
 
     Returns:
         List of persisted candidates ``[(username, resolved_credential), ...]``.
@@ -3713,7 +4030,11 @@ def add_credentials_batch(
     # plaintext, so each one is recorded as the DERIVED offline recovery it is
     # instead of attributing the cleartext to the technique that only ever
     # produced the hash.
-    offline_crack_outcome: dict[str, str] = {}
+    offline_crack_outcome: dict[str, str] = {
+        str(user).lower(): str(source_hash)
+        for user, source_hash in (offline_crack_sources or {}).items()
+        if user and source_hash
+    }
     resolved_credentials = resolve_credential_pairs_for_batch(
         shell,
         credentials=credentials,
@@ -3811,24 +4132,25 @@ def resolve_credential_pairs_for_batch(
     if not prepared:
         return []
 
+    from adscan_core.credential_origins import is_directory_key_account
+
+    def _crackable(user: str, cred: str) -> bool:
+        # krbtgt's password is a random value the directory generates: never
+        # cracked, never sent to the breach lookup, never in the local batch.
+        return (
+            _is_hash_value(cred)
+            and not (skip_machine_accounts_cracking and str(user).endswith("$"))
+            and not is_directory_key_account(user)
+        )
+
     cracked_by_hash: dict[str, str] = {}
     if not skip_hash_cracking:
-        hash_candidates = [
-            cred
-            for user, cred in prepared
-            if _is_hash_value(cred)
-            and not (skip_machine_accounts_cracking and str(user).endswith("$"))
-        ]
+        hash_candidates = [cred for user, cred in prepared if _crackable(user, cred)]
         # Hand the seam the account each hash belongs to. The lookup does not
         # need it (it keys on the hash), but the local wordlist attack does: a
         # recovery it makes has to be credited to a real principal in the
         # harvest review and the deliverable, not to an opaque hash.
-        principals = {
-            cred.lower(): user
-            for user, cred in prepared
-            if _is_hash_value(cred)
-            and not (skip_machine_accounts_cracking and str(user).endswith("$"))
-        }
+        principals = {cred.lower(): user for user, cred in prepared if _crackable(user, cred)}
         cracked_by_hash = handle_hash_cracking_batch(
             shell, hash_candidates, domain=domain, principals=principals
         )
@@ -3836,13 +4158,12 @@ def resolve_credential_pairs_for_batch(
     resolved_credentials: list[tuple[str, str]] = []
     for username, credential in prepared:
         resolved_credential = credential
-        if not skip_hash_cracking and _is_hash_value(credential):
-            if not (skip_machine_accounts_cracking and str(username).endswith("$")):
-                cracked_password = cracked_by_hash.get(credential.lower())
-                if cracked_password:
-                    resolved_credential = cracked_password
-                    if offline_crack_outcome is not None:
-                        offline_crack_outcome[username.lower()] = credential.lower()
+        if not skip_hash_cracking and _crackable(username, credential):
+            cracked_password = cracked_by_hash.get(credential.lower())
+            if cracked_password:
+                resolved_credential = cracked_password
+                if offline_crack_outcome is not None:
+                    offline_crack_outcome[username.lower()] = credential.lower()
         resolved_credentials.append((username, resolved_credential))
     return resolved_credentials
 
@@ -4763,6 +5084,21 @@ def check_local_creds(
     account). It is only a hint — the SMB branch derives a safe value from
     ``host`` when it is not supplied.
     """
+    # A service logon needs an account to log on AS. A secret discovered in file
+    # content with no owner (a bare password in a note) can reach here with an
+    # empty username; attempting the probe then authenticates "the user None",
+    # which is a guaranteed failure that still costs a round trip and, worse,
+    # one attempt against the account the empty name resolves to. There is
+    # nothing to verify without a username, so skip it (spraying the ownerless
+    # secret is a separate, lockout-aware step).
+    if not str(username or "").strip():
+        print_warning_debug(
+            "check_local_creds: skipping local credential verification on "
+            f"{mark_sensitive(host, 'hostname')} via {service}: no username to "
+            "authenticate as (an ownerless content secret)."
+        )
+        return False
+
     if str(service or "").strip().lower() == "smb":
         return _check_local_creds_native_smb(
             shell,
@@ -4853,21 +5189,20 @@ def extract_creds_from_hash(file_path: str) -> dict[str, str] | None:
     Returns:
         Dictionary mapping usernames to passwords/hashes, or None on error
     """
+    from adscan_internal.services.hashcat_service import (  # noqa: PLC0415
+        parse_hashcat_show_line,
+    )
+
     creds = {}  # Dictionary to store credentials
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             for line in f:
-                line = line.strip()  # Remove whitespace and newline characters
-                if line:  # Check that the line is not empty
-                    parts = line.split(":")  # Split the line using ":" delimiter
-                    if (
-                        len(parts) >= 2
-                    ):  # Check that there is at least a username and a password
-                        username = parts[0]
-                        password = parts[1]
-                        creds[username] = (
-                            password  # Add the username:password pair to the dictionary
-                        )
+                # The shared hashcat-output parser: also decodes a ``$HEX[...]``
+                # plaintext hashcat wrote for a password it could not print raw.
+                pair = parse_hashcat_show_line(line)
+                if pair is not None:
+                    username, password = pair
+                    creds[username] = password
         return creds
     except Exception as e:
         telemetry.capture_exception(e)
@@ -5199,7 +5534,9 @@ def process_cpassword_text(
                     # which would over-state reach (Task 1.7).
                     shell=shell,
                     domain=domain,
-                    share=source_shares[0] if source_shares else None,
+                    # Only an unambiguous share: the file's own origin (read from
+                    # ``artifact`` by the SSOT) decides when several were reviewed.
+                    share=source_shares[0] if source_shares and len(source_shares) == 1 else None,
                     auth_username=auth_username,
                     perspective=ambient_perspective,
                     reached_via=reached_via,
@@ -5316,7 +5653,7 @@ def _store_recovered_securestring_credential(
             # Authenticated Users (Task 1.7).
             shell=shell,
             domain=domain,
-            share=source_shares[0] if source_shares else None,
+            share=source_shares[0] if source_shares and len(source_shares) == 1 else None,
             auth_username=auth_username,
             perspective=ambient_perspective,
             reached_via=reached_via,
@@ -5696,10 +6033,183 @@ def deduplicate_credential_entries_for_spraying(
     return list(deduplicated.values())
 
 
+def collect_candidate_origins(
+    credential_entries: list[tuple[str, tuple]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Where each candidate value was found: ``{value: [origin, ...]}``.
+
+    Deduplication for spraying keeps ONE finding per value, and the batch's
+    hosts and shares describe every file the batch read. Neither says where a
+    given value lives. This keeps, per value, the list of places it appears
+    (host, share, UNC path and line for a share file; the logical path for any
+    other artifact), one record per distinct place, in the order found. A value
+    that appears in three files has three origins, never one merged record.
+
+    Each place comes from :func:`credential_origin_record`, the one builder the
+    finding's ``secret_locations`` use too, so the attack step and the finding
+    name the same files.
+    """
+    origins: dict[str, list[dict[str, Any]]] = {}
+    seen: dict[tuple[str, str, Any], dict[str, Any]] = {}
+    for rule_name, cred_tuple in credential_entries:
+        value = str(cred_tuple[0] or "").strip() if cred_tuple else ""
+        if not value:
+            continue
+        origin = credential_origin_record(
+            cred_tuple[4] if len(cred_tuple) > 4 else "",
+            cred_tuple[3] if len(cred_tuple) > 3 else None,
+            detector=rule_name,
+        )
+        if origin is None:
+            continue
+        # One physical file is one place: the same file read through two shares
+        # (NETLOGON and SYSVOL on a domain controller) keeps one origin, the
+        # other path listed as an alias.
+        key = (value, origin.location.casefold(), origin.line)
+        known = seen.get(key)
+        if known is not None:
+            _merge_origin_aliases(known, origin)
+            continue
+        record = origin.as_step_origin()
+        seen[key] = record
+        origins.setdefault(value, []).append(record)
+    return origins
+
+
+def _merge_origin_aliases(record: dict[str, Any], origin: "CredentialOrigin") -> None:
+    """Add the other UNC paths of ``origin``'s file to an origin record already kept."""
+    from adscan_core.reporting.share_file_identity import merge_aliases  # noqa: PLC0415
+
+    canonical = str(record.get("artifact") or record.get("unc") or "")
+    aliases = merge_aliases(record.get("aliases"), origin.aliases, canonical=canonical)
+    if aliases:
+        record["aliases"] = aliases
+
+
+@dataclass(frozen=True)
+class CredentialOrigin:
+    """One place a credential was found in a file, read from the review's tuple.
+
+    The single derivation behind both the attack step's ``origins`` (the edge
+    notes) and the finding's ``secret_locations``: the same UNC path, host,
+    share, line and detector, projected to each consumer's persisted keys
+    (``artifact`` on a step origin, ``unc`` on a finding location).
+    """
+
+    #: The UNC path of a share file, ``""`` for another artifact.
+    unc: str
+    #: The logical path of an artifact that is not a share file.
+    path: str
+    host: str
+    share: str
+    line: int | None
+    detector: str
+    #: Other UNC paths of the same file (the ``SYSVOL`` path of a ``NETLOGON``
+    #: script), from :func:`adscan_core.reporting.share_file_identity.share_file_identity`.
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def location(self) -> str:
+        return self.unc or self.path
+
+    def as_step_origin(self) -> dict[str, Any]:
+        record: dict[str, Any] = {"artifact": self.unc} if self.unc else {"path": self.path}
+        if self.host:
+            record["host"] = self.host
+        if self.share:
+            record["share"] = self.share
+        if self.aliases:
+            record["aliases"] = list(self.aliases)
+        if self.line is not None:
+            record["line"] = self.line
+        if self.detector:
+            record["detector"] = self.detector
+        return record
+
+    def as_finding_location(self) -> dict[str, Any]:
+        record: dict[str, Any] = {"unc": self.unc} if self.unc else {"path": self.path}
+        if self.host:
+            record["host"] = self.host
+        if self.share:
+            record["share"] = self.share
+        if self.aliases:
+            record["aliases"] = list(self.aliases)
+        if self.line is not None:
+            record["line"] = self.line
+        record["detector"] = self.detector
+        return record
+
+
+def credential_origin_record(
+    file_path: Any, line_num: Any, *, detector: Any = ""
+) -> CredentialOrigin | None:
+    """The origin of one credential hit, or ``None`` when its file has no locator."""
+    path_text = str(file_path or "").strip()
+    if not path_text:
+        return None
+    unc = derive_credential_unc_path(path_text)
+    location = unc or _derive_credential_origin_path(path_text)
+    if not location:
+        return None
+    try:
+        line = int(line_num) if line_num is not None else None
+    except (TypeError, ValueError):
+        line = None
+    host = share = ""
+    smb_parts = _split_smb_loot_path(path_text)
+    if smb_parts is not None:
+        host, share, _tail = smb_parts
+    aliases: tuple[str, ...] = ()
+    if unc:
+        from adscan_core.reporting.share_file_identity import (  # noqa: PLC0415
+            share_file_identity,
+        )
+
+        identity = share_file_identity(unc)
+        if identity is not None:
+            unc, host, share, aliases = identity.unc, identity.host, identity.share, identity.aliases
+    return CredentialOrigin(
+        unc=unc,
+        path="" if unc else location,
+        host=str(host or ""),
+        share=str(share or ""),
+        line=line,
+        detector=str(detector or ""),
+        aliases=aliases,
+    )
+
+
+def known_domain_account_names(shell: Any, domain: str) -> set[str]:
+    """Every sAMAccountName the workspace already knows for ``domain`` (casefolded).
+
+    Read from the membership snapshot (all users, enabled or not) and the
+    enabled-users inventory. Best-effort: an empty set when neither exists yet.
+    Used by the spray seams to refuse an account NAME found in content as a
+    password candidate.
+    """
+    names: set[str] = set()
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            get_domain_users_for_domain,
+            get_enabled_users_for_domain,
+        )
+
+        for loader in (get_domain_users_for_domain, get_enabled_users_for_domain):
+            for name in loader(shell, domain) or ():
+                text = str(name or "").strip().casefold()
+                if text:
+                    names.add(text)
+    except Exception as exc:  # noqa: BLE001 - best-effort; the context check still applies
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return names
+
+
 def filter_sprayable_credential_entries(
     credential_entries: list[tuple[str, tuple]],
     *,
     include_implausible: bool = False,
+    known_accounts: set[str] | None = None,
 ) -> tuple[list[tuple], int]:
     """Filter one deduplicated finding set down to spraying-eligible credentials.
 
@@ -5720,13 +6230,21 @@ def filter_sprayable_credential_entries(
     summary line; downstream debug logs surface the per-candidate
     reason so operators can audit exactly what the gate rejected.
 
+    A content-candidate gate runs before both and is never overridden: a value
+    that cannot be a password (a command switch, binary content) or that is an
+    account NAME (named as the account on its own line, or a known
+    sAMAccountName of the domain) is never sprayed, whatever rule produced it.
+
     Args:
         credential_entries: ``(rule_name, cred_tuple)`` pairs produced
-            by the dedup step. ``cred_tuple[0]`` is the password value.
+            by the dedup step. ``cred_tuple[0]`` is the password value and
+            ``cred_tuple[2]``, when present, the line it was found on.
         include_implausible: When ``True``, skip the plausibility gate
             and let implausible candidates through. The legacy
             sprayability gate still applies. Used by the
             ``spray --include-implausible`` override flag.
+        known_accounts: The domain's known sAMAccountNames
+            (:func:`known_domain_account_names`).
 
     Returns:
         ``(sprayable_tuples, skipped_count)``. ``sprayable_tuples`` is
@@ -5738,11 +6256,30 @@ def filter_sprayable_credential_entries(
         is_plausible_password,
     )
 
+    from adscan_internal.services.content_secret_candidate_guard import (  # noqa: PLC0415
+        looks_like_nonpassword_content_token,
+        names_an_account_not_a_password,
+    )
+
     sprayable: list[tuple] = []
     skipped = 0
     for rule_name, cred_tuple in credential_entries:
         if not is_sprayable_credsweeper_candidate(rule_name, cred_tuple):
             skipped += 1
+            continue
+
+        candidate_value = str(cred_tuple[0] or "")
+        context_line = str(cred_tuple[2] or "") if len(cred_tuple) > 2 else ""
+        if looks_like_nonpassword_content_token(candidate_value) or names_an_account_not_a_password(
+            candidate_value,
+            context_line=context_line,
+            known_accounts=known_accounts,
+        ):
+            skipped += 1
+            print_info_debug(
+                "[spray-gate] dropped a content value that is not a password "
+                f"(command fragment or account name): rule={rule_name!r}"
+            )
             continue
 
         if not include_implausible:
@@ -6195,27 +6732,17 @@ def _relativize_credential_loot_path(shell: Any, file_path: str) -> str:
 
 
 def _split_smb_loot_path(file_path: str) -> tuple[str, str, str] | None:
-    """Return ``(host, share, remote_tail)`` for a local SMB loot path.
+    """``(host, share, remote_tail)`` for a local SMB loot path, else ``None``.
 
-    Share spidering mirrors the remote tree locally, so the remote location of a
-    recovered secret is recoverable from where its file landed on disk:
-    ``…/smb/rclone/<run>/loot/<host>/<share>/<path>`` for the deterministic scan
-    and ``…/smb/cifs/mounts/<host>/<share>/<path>`` for the mounted one. Returns
-    ``None`` for any other layout (WinRM sensitive files, ad-hoc artifacts).
+    The layout knowledge lives with the share-credential provenance SSOT
+    (``split_smb_loot_path``), which derives a credential's per-file origin
+    from it.
     """
-    normalized = str(file_path or "").strip().replace("\\", "/")
-    if not normalized:
-        return None
-    if "/smb/rclone/" in normalized and "/loot/" in normalized:
-        relative = normalized.split("/loot/", 1)[1]
-    elif "/smb/cifs/mounts/" in normalized:
-        relative = normalized.split("/smb/cifs/mounts/", 1)[1]
-    else:
-        return None
-    parts = [part for part in relative.strip("/").split("/") if part]
-    if len(parts) < 2:
-        return None
-    return parts[0], parts[1], "/".join(parts[2:])
+    from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
+        split_smb_loot_path,
+    )
+
+    return split_smb_loot_path(file_path)
 
 
 def derive_credential_unc_path(file_path: str) -> str:
@@ -6304,8 +6831,10 @@ def _attribute_secret_principal(
     next to this secret. The file text is read once per file and cached, since
     one file commonly yields several hits.
 
-    Falls back to the detector's own context line when the file is unreadable
-    (a loot tree pruned after the scan) — less to go on, same rules. Returns
+    Falls back to the detector's own context line when the file names no owner
+    (a loot tree pruned after the scan, or a document whose bytes are a
+    container and whose row the detector reconstructed) — less to go on, same
+    rules. Returns
     ``None`` whenever the source named no owner or named more than one with no
     way to tell which is this secret's: a credential-exposure finding that names
     the WRONG account sends the client to rotate an account that never leaked
@@ -6316,22 +6845,29 @@ def _attribute_secret_principal(
         if file_path not in file_cache:
             file_cache[file_path] = _read_full_file_text(file_path) or ""
         text = file_cache[file_path]
-    if not text:
-        text = str(context_line or "")
-    if not text:
-        return None
     secret_text = str(secret or "").strip() or None
-    return extract_adjacent_principal(
-        text,
-        secret=secret_text,
-        secret_line=line_num,
-    )
+    if text:
+        principal = extract_adjacent_principal(
+            text,
+            secret=secret_text,
+            secret_line=line_num,
+        )
+        if principal:
+            return principal
+    # The detector's own line: a document (a spreadsheet, a PDF) reads as
+    # container bytes, so its text is the reconstructed row the secret came
+    # from ("account: svc_app password: ..."), not the file.
+    context_text = str(context_line or "")
+    if not context_text or context_text == text:
+        return None
+    return extract_adjacent_principal(context_text, secret=secret_text)
 
 
 def build_secret_location_records(
     credentials: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
     *,
     limit: int = MAX_PERSISTED_SECRET_LOCATIONS,
+    readers_for: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return where each recovered secret actually lives, for the finding details.
 
@@ -6339,17 +6875,24 @@ def build_secret_location_records(
     ("DOC_CREDENTIALS", "CMD ConvertTo-SecureString") tells the reader nothing
     they can act on. These records carry the concrete file — its UNC path, host,
     share and line — so the deliverable's affected assets name what to go clear.
+    Each place comes from :func:`credential_origin_record`, the builder the
+    attack step's ``origins`` use too.
 
     Each record also carries the ``principal`` the source file named next to the
     secret, when it named one: that is what lets the finding's affected assets
     name the exposed ACCOUNT (and so grade it by its privilege tier and rotate
     the right one), not only the file. The secret VALUE is never persisted here.
 
+    ``readers_for`` (the share-read-set SSOT bound to the session, see
+    :func:`share_file_readers_resolver`) adds ``readers`` to each record: who can
+    read that file and on what proof, the same answer the attack step's source
+    rests on.
+
     Ordered by host/share/path for a stable report, deduplicated per
     ``(location, line, detector)``, and capped at *limit*.
     """
     records: list[dict[str, Any]] = []
-    seen: set[tuple[str, Any, str]] = set()
+    seen: dict[tuple[str, Any, str], dict[str, Any]] = {}
     file_text_cache: dict[str, str] = {}
     for cred_type, creds_list in sorted((credentials or {}).items()):
         for entry in creds_list or []:
@@ -6357,40 +6900,143 @@ def build_secret_location_records(
                 value, _ml, context_line, line_num, file_path = entry
             except (TypeError, ValueError):
                 continue
-            path_text = str(file_path or "").strip()
-            if not path_text:
+            origin = credential_origin_record(file_path, line_num, detector=cred_type)
+            if origin is None:
                 continue
-            unc = derive_credential_unc_path(path_text)
-            location = unc or _derive_credential_origin_path(path_text)
-            if not location:
+            key = (origin.location.casefold(), origin.line, str(cred_type))
+            known = seen.get(key)
+            if known is not None:
+                _merge_origin_aliases(known, origin)
                 continue
-            try:
-                line = int(line_num) if line_num is not None else None
-            except (TypeError, ValueError):
-                line = None
-            key = (location, line, str(cred_type))
-            if key in seen:
-                continue
-            seen.add(key)
-            record: dict[str, Any] = {"unc": unc} if unc else {"path": location}
-            smb_parts = _split_smb_loot_path(path_text)
-            if smb_parts is not None:
-                record["host"], record["share"], _tail = smb_parts
-            if line is not None:
-                record["line"] = line
-            record["detector"] = str(cred_type)
+            record = origin.as_finding_location()
+            seen[key] = record
             principal = _attribute_secret_principal(
                 file_text_cache,
-                file_path=path_text,
+                file_path=str(file_path or "").strip(),
                 secret=value,
                 context_line=context_line,
-                line_num=line,
+                line_num=origin.line,
             )
             if principal:
                 record["principal"] = principal
+            if readers_for is not None:
+                readers = readers_for(record)
+                if readers:
+                    record["readers"] = readers
             records.append(record)
     records.sort(key=lambda item: str(item.get("unc") or item.get("path") or ""))
     return records[:limit]
+
+
+def share_file_readers_resolver(
+    shell: Any,
+    domain: str,
+    *,
+    auth_username: str | None,
+    relationships_path: str | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Who can read one file, from the share-read-set SSOT, memoised per share.
+
+    The same resolver the attack step's source uses
+    (:meth:`ShareCredentialProvenanceService.file_readers`), so a finding's
+    ``secret_locations[*].readers`` and the step built from the same file agree.
+    """
+    from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
+        ShareCredentialProvenanceService,
+    )
+
+    service = ShareCredentialProvenanceService()
+    cache: dict[str, dict[str, Any]] = {}
+
+    def _resolve(record: dict[str, Any]) -> dict[str, Any]:
+        share = str(record.get("share") or "").strip()
+        key = share.casefold()
+        if key not in cache:
+            cache[key] = service.file_readers(
+                record,
+                domain=domain,
+                shell=shell,
+                auth_username=auth_username,
+                relationships_path=relationships_path,
+            )
+        return dict(cache[key])
+
+    return _resolve
+
+
+def _secret_location_key(record: dict[str, Any]) -> tuple[str, Any, str]:
+    from adscan_core.reporting.share_file_identity import share_file_key  # noqa: PLC0415
+
+    unc = str(record.get("unc") or "")
+    return (
+        share_file_key(unc) if unc else str(record.get("path") or ""),
+        record.get("line"),
+        str(record.get("detector") or ""),
+    )
+
+
+def merge_secret_location_records(
+    previous: Any,
+    current: list[dict[str, Any]],
+    *,
+    limit: int = MAX_PERSISTED_SECRET_LOCATIONS,
+) -> tuple[list[dict[str, Any]], int]:
+    """Every file the share review found a secret in, across every batch.
+
+    The review hands its results to :func:`handle_found_credentials` one batch
+    at a time, and the finding's details are replaced key by key, so each batch
+    used to replace the files the earlier ones had found: a review that kept
+    five files as evidence reported the last one. The records already on the
+    finding are kept, the new ones added, deduplicated per ``(location, line,
+    detector)``; a record that now names its account replaces one that did not.
+
+    Returns:
+        ``(records, total)``: the merged records capped at ``limit``, and how
+        many distinct records there are before the cap.
+    """
+    merged: dict[tuple[str, Any, str], dict[str, Any]] = {}
+    for record in [*(previous if isinstance(previous, list) else []), *(current or [])]:
+        if not isinstance(record, dict):
+            continue
+        key = _secret_location_key(record)
+        if not key[0]:
+            continue
+        known = merged.get(key)
+        if known is None or (record.get("principal") and not known.get("principal")):
+            kept = dict(record)
+            if known is not None:
+                _carry_location_aliases(kept, known)
+            merged[key] = kept
+        else:
+            _carry_location_aliases(known, record)
+    records = sorted(merged.values(), key=lambda item: str(item.get("unc") or item.get("path") or ""))
+    return records[:limit], len(records)
+
+
+def _carry_location_aliases(kept: dict[str, Any], other: dict[str, Any]) -> None:
+    """Keep one record per physical file: ``other``'s paths become ``kept``'s aliases."""
+    from adscan_core.reporting.share_file_identity import (  # noqa: PLC0415
+        merge_aliases,
+        share_file_identity,
+    )
+
+    canonical = str(kept.get("unc") or "")
+    if not canonical:
+        return
+    identity = share_file_identity(canonical)
+    if identity is not None and identity.unc != canonical:
+        # An older record written before the canonical form: rewrite it.
+        kept["unc"], kept["share"], kept["host"] = identity.unc, identity.share, identity.host
+    aliases = merge_aliases(
+        kept.get("aliases"),
+        identity.aliases if identity is not None else (),
+        [canonical],
+        other.get("aliases"),
+        [str(other.get("unc") or "")],
+        canonical=str(kept.get("unc") or ""),
+    )
+    if aliases:
+        kept["aliases"] = aliases
 
 
 def _format_local_credential_source(
@@ -6859,6 +7505,11 @@ def _run_ai_follow_up_actions(
                 )
 
     if spray_candidates and domain in getattr(shell, "domains", []):
+        # Sends nothing, so it does not depend on the selection or the answer
+        # below: every candidate is compared offline with the credentials held.
+        from adscan_internal.cli.spraying import check_candidates_offline  # noqa: PLC0415
+
+        check_candidates_offline(shell, domain, list(spray_candidates))
         selected_secrets = spray_candidates
         if len(spray_candidates) > 1:
             choice = _select_action_index(
@@ -6960,7 +7611,10 @@ def handle_found_credentials(
     display_local_credential_review_paths(shell, aggregated_credentials)
 
     try:
-        from adscan_core.reporting.technical_report import record_technical_finding
+        from adscan_core.reporting.technical_report import (
+            read_technical_finding_details,
+            record_technical_finding,
+        )
 
         total_found = sum(len(creds_list) for creds_list in credentials.values())
         evidence_entries = [
@@ -6971,10 +7625,22 @@ def handle_found_credentials(
             }
             for cred_type, file_path in saved_files.items()
         ]
-        secret_locations = build_secret_location_records(credentials)
+        # The finding accumulates across review batches: every file any batch
+        # confirmed a secret in, never only the last batch's.
+        previous = read_technical_finding_details(shell, domain, "smb_share_secrets")
+        secret_locations, located_total = merge_secret_location_records(
+            previous.get("secret_locations"),
+            build_secret_location_records(
+                credentials,
+                readers_for=share_file_readers_resolver(shell, domain, auth_username=auth_username),
+            ),
+        )
+        previous_types = previous.get("credential_types")
         finding_details: dict[str, Any] = {
-            "total_credentials": total_found,
-            "credential_types": sorted(credentials.keys()),
+            "total_credentials": max(total_found, located_total),
+            "credential_types": sorted(
+                {*credentials.keys(), *(previous_types if isinstance(previous_types, list) else [])}
+            ),
         }
         # Where the secrets are, not just what kind they were: the report's
         # affected assets name each file by UNC path so the reader can go clear
@@ -6999,6 +7665,10 @@ def handle_found_credentials(
             finding_details["credential_username"] = exposed_principals
             if len(exposed_principals) == 1:
                 finding_details["username"] = exposed_principals[0]
+            elif previous.get("username"):
+                # An earlier batch named one account; there are several now, so
+                # no single one is THE exposed account. Cleared, never stale.
+                finding_details["username"] = ""
         record_technical_finding(
             shell,
             domain,
@@ -7044,6 +7714,9 @@ def handle_found_credentials(
             credential_entries.extend((cred_type, cred_tuple) for cred_tuple in creds_list)
 
     deduplicated_entries = deduplicate_credential_entries_for_spraying(credential_entries)
+    # Deduplication keeps one finding per value; every place a value was found
+    # is kept here, before it, so a credential is attributed to its own files.
+    candidate_origins = collect_candidate_origins(credential_entries)
 
     # Recover PowerShell key-encrypted SecureString secrets before spraying: an
     # anchored secret is stored and chained (fires the PasswordInShare edge); an
@@ -7060,6 +7733,10 @@ def handle_found_credentials(
         provenance_origin=provenance_origin,
     )
     deduplicated_credentials = [cred_tuple for _, cred_tuple in deduplicated_entries]
+    # A recovered SecureString plaintext replaces its encrypted blob: it is a
+    # new value, found in the file its blob was in.
+    for value, places in collect_candidate_origins(deduplicated_entries).items():
+        candidate_origins.setdefault(value, places)
 
     # Inform user if duplicates were removed
     if len(credential_entries) > len(deduplicated_credentials):
@@ -7087,7 +7764,8 @@ def handle_found_credentials(
         if str(cred_tuple[0] or "").strip() in retained_values
     ]
     sprayable_credentials, skipped_non_sprayable = filter_sprayable_credential_entries(
-        deduplicated_entries
+        deduplicated_entries,
+        known_accounts=known_domain_account_names(shell, domain),
     )
     if skipped_non_sprayable:
         print_info_debug(
@@ -7135,6 +7813,7 @@ def handle_found_credentials(
             access_vector=access_vector or None,
             include_origin_without_fields=False,
             reached_via=ambient_reached_via,
+            candidate_origins=candidate_origins,
         )
         shell.spraying_with_passwords(
             domain,

@@ -37,12 +37,14 @@ from adscan_core.scan_policy.model import (
     REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT,
     REVERT_RIGHT_LABELS,
     REVERT_RIGHT_MANAGE_CA,
+    REVERT_RIGHT_RESTORE_OBJECT_OWNER,
     REVERT_RIGHT_REVOKE_CERTIFICATE,
     REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     REVERT_RIGHT_WRITE_FOREST_CONFIGURATION,
     REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK,
     REVERT_RIGHT_WRITE_RBCD_DELEGATION,
 )
+from adscan_core.reporting.i18n.runtime import gettext_noop
 
 # ── scopes ───────────────────────────────────────────────────────────────────
 SCOPE_DOMAIN = "domain"
@@ -147,12 +149,19 @@ def rights_for_scope(scope: str, tokens: Iterable[str] | None = None) -> tuple[R
     )
 
 
+#: The CA permissions as the Certification Authority console names them. A
+#: console label follows the administrator's console, so it stays as written.
+_CA_CONSOLE_PERMISSIONS: dict[str, str] = {
+    CA_ROLE_OFFICER: "Issue and Manage Certificates",
+    CA_ROLE_ADMIN: "Manage CA",
+}
+
 register_revert_right(
     RevertRight(
         token=REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT,
         scope=SCOPE_DOMAIN,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT],
-        row_label="computer accounts ADscan creates",
+        row_label=gettext_noop("computer accounts ADscan creates"),
         granting_roles=_DOMAIN_ADMIN_ROLES,
         checklist_order=10,
     )
@@ -162,7 +171,7 @@ register_revert_right(
         token=REVERT_RIGHT_WRITE_RBCD_DELEGATION,
         scope=SCOPE_DOMAIN,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_WRITE_RBCD_DELEGATION],
-        row_label="delegation a relayed computer writes on itself",
+        row_label=gettext_noop("delegation a relayed computer writes on itself"),
         granting_roles=_DOMAIN_ADMIN_ROLES,
         checklist_order=20,
     )
@@ -172,7 +181,7 @@ register_revert_right(
         token=REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK,
         scope=SCOPE_DOMAIN,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK],
-        row_label="key credentials a relayed computer writes on itself",
+        row_label=gettext_noop("key credentials a relayed computer writes on itself"),
         granting_roles=_DOMAIN_ADMIN_ROLES,
         checklist_order=30,
     )
@@ -182,9 +191,24 @@ register_revert_right(
         token=REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
         scope=SCOPE_DOMAIN,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_UNDO_DIRECTORY_CHANGE],
-        row_label="other directory changes (permissions, owners, group memberships, attributes)",
+        row_label=gettext_noop("other directory changes (permissions, group memberships, attributes)"),
         granting_roles=_DOMAIN_ADMIN_ROLES,
         checklist_order=40,
+    )
+)
+register_revert_right(
+    RevertRight(
+        token=REVERT_RIGHT_RESTORE_OBJECT_OWNER,
+        scope=SCOPE_DOMAIN,
+        label=REVERT_RIGHT_LABELS[REVERT_RIGHT_RESTORE_OBJECT_OWNER],
+        row_label=gettext_noop("owners ADscan takes on directory objects"),
+        # Assigning an owner other than oneself needs SeRestorePrivilege on the
+        # domain controllers, granted by default to the domain's Administrators
+        # (Domain Admins and Enterprise Admins are members). Backup and Server
+        # Operators hold it too by default, but a GPO can take it from them, so
+        # only the administrative roles are counted.
+        granting_roles=_DOMAIN_ADMIN_ROLES,
+        checklist_order=45,
     )
 )
 register_revert_right(
@@ -192,7 +216,7 @@ register_revert_right(
         token=REVERT_RIGHT_WRITE_FOREST_CONFIGURATION,
         scope=SCOPE_FOREST,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_WRITE_FOREST_CONFIGURATION],
-        row_label="certificate templates and the templates a CA publishes",
+        row_label=gettext_noop("certificate templates and the templates a CA publishes"),
         # The configuration partition is forest-wide: a Domain Admin of a child
         # domain holds nothing there, so only Enterprise Admins is counted.
         granting_roles=frozenset({ROLE_ENTERPRISE_ADMINS}),
@@ -204,9 +228,9 @@ register_revert_right(
         token=REVERT_RIGHT_REVOKE_CERTIFICATE,
         scope=SCOPE_CA,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_REVOKE_CERTIFICATE],
-        row_label="certificates ADscan requests",
+        row_label=gettext_noop("certificates ADscan requests"),
         granting_roles=frozenset({CA_ROLE_OFFICER}),
-        console_name="Issue and Manage Certificates",
+        console_name=_CA_CONSOLE_PERMISSIONS[CA_ROLE_OFFICER],
         checklist_order=60,
     )
 )
@@ -215,9 +239,9 @@ register_revert_right(
         token=REVERT_RIGHT_MANAGE_CA,
         scope=SCOPE_CA,
         label=REVERT_RIGHT_LABELS[REVERT_RIGHT_MANAGE_CA],
-        row_label="certificate manager rights ADscan grants on the CA",
+        row_label=gettext_noop("certificate manager rights ADscan grants on the CA"),
         granting_roles=frozenset({CA_ROLE_ADMIN}),
-        console_name="Manage CA",
+        console_name=_CA_CONSOLE_PERMISSIONS[CA_ROLE_ADMIN],
         checklist_order=70,
     )
 )

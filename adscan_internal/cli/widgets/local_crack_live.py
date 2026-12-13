@@ -79,6 +79,11 @@ class _State:
     eta_seconds: Optional[int] = None
     tiers_run: int = 0
     finished: bool = False
+    #: Set once the run is over: how many of the hashes under test had their
+    #: password recovered, and whether the longest stage carries on elsewhere.
+    recovered: Optional[int] = None
+    total: Optional[int] = None
+    continues_in_background: bool = False
 
 
 class LocalCrackProgress:
@@ -140,6 +145,24 @@ class LocalCrackProgress:
                 if isinstance(eta, (int, float)):
                     self._state.eta_seconds = int(eta)
         except Exception:  # noqa: BLE001
+            pass
+
+    def set_outcome(
+        self, *, recovered: int, total: int, continues_in_background: bool = False
+    ) -> None:
+        """Record what the run found, for the panel's last frame.
+
+        The scope line names the hashes UNDER TEST, which says nothing about
+        how many passwords came out of them. The last frame states that figure,
+        and says when the longest stage was moved to a background job, so a run
+        that recovered nothing is never read as one that recovered something.
+        """
+        try:
+            with self._lock:
+                self._state.recovered = max(0, int(recovered))
+                self._state.total = max(0, int(total))
+                self._state.continues_in_background = bool(continues_in_background)
+        except Exception:  # noqa: BLE001 - a surface never breaks the attack
             pass
 
     # ---- lifecycle ---------------------------------------------------------
@@ -240,9 +263,25 @@ class LocalCrackProgress:
 
         line_tier: RenderableType
         if state.finished:
-            line_tier = Text.assemble(
-                ("finished", "green"), (_SEP, COLOR_MUTED), (state.tier_name or "", "")
-            )
+            parts: list[tuple[str, str]] = [("finished", "green")]
+            if state.recovered is not None and state.total is not None:
+                parts += [
+                    (_SEP, COLOR_MUTED),
+                    (
+                        f"{state.recovered:,} of {state.total:,} password"
+                        + ("s" if state.total != 1 else "")
+                        + " recovered",
+                        "",
+                    ),
+                ]
+            elif state.tier_name:
+                parts += [(_SEP, COLOR_MUTED), (state.tier_name, "")]
+            if state.continues_in_background:
+                parts += [
+                    (_SEP, COLOR_MUTED),
+                    ("longest stage continues in the background", COLOR_STEEL),
+                ]
+            line_tier = Text.assemble(*parts)
         else:
             row = Table.grid(padding=(0, 1))
             row.add_column(no_wrap=True)
@@ -250,9 +289,12 @@ class LocalCrackProgress:
             row.add_row(self._spinner, headline)
             line_tier = row
 
+        # The hashes this run is testing. Never "recovered": the word reads as
+        # a count of recovered PASSWORDS, which is the last frame's own figure.
         hashes = (
-            f"{self._hash_count:,} recovered NT hash"
+            f"{self._hash_count:,} NT hash"
             + ("es" if self._hash_count != 1 else "")
+            + " under test"
         )
         line_scope = Text.assemble(
             (hashes, ""),

@@ -84,8 +84,13 @@ class ComplianceFramework:
             conformance verdict, so the regime is a scoping input the client
             supplies and ADscan never infers.
         recommended: Whether selectors mark it as the suggested choice.
-        tagline_en: One-line context shown beside the label in a selector.
+        tagline_en: One-line context shown beside the label in a selector
+            (the issuer or the instrument, e.g. "Spain / CCN-CERT").
         tagline_es: The same, in Spanish.
+        applies_to_en: WHO the framework applies to, in one short line (for
+            ENS, Spanish public sector bodies and their technology providers),
+            never the issuer. Product data a "Applies to" column renders.
+        applies_to_es: The same, in Spanish.
         display_name_en_template: The full descriptive name, in English. A
             ``{edition}`` placeholder is filled with the provenance record's
             version suffix, so the version is never typed twice.
@@ -103,6 +108,8 @@ class ComplianceFramework:
     region: FrameworkRegion
     tagline_en: str
     tagline_es: str
+    applies_to_en: str
+    applies_to_es: str
     display_name_en_template: str
     display_name_es_template: str
     aliases: tuple[str, ...] = ()
@@ -166,6 +173,16 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         # declared dimension levels, so a framework name must not assert one.
         tagline_en="Spain / CCN-CERT",
         tagline_es="España / CCN-CERT",
+        # RD 311/2022 art. 2: the public sector, and the private-sector entities
+        # that provide it with services or technology solutions.
+        applies_to_en=(
+            "Spanish public sector bodies and their technology providers "
+            "(Real Decreto 311/2022)"
+        ),
+        applies_to_es=(
+            "Entidades del sector público español y sus proveedores de "
+            "tecnología (Real Decreto 311/2022)"
+        ),
         display_name_en_template="Esquema Nacional de Seguridad (Real Decreto 311/2022)",
         display_name_es_template="Esquema Nacional de Seguridad (Real Decreto 311/2022)",
         recommended=True,
@@ -176,8 +193,12 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         short_name="NIS2",
         kind="regulation",
         region="EU",
-        tagline_en="EU 2022/2555, critical infrastructure",
-        tagline_es="UE 2022/2555, infraestructuras críticas",
+        # NIS2 governs essential and important entities (arts. 2-3). Critical
+        # infrastructure is the CER Directive (EU) 2022/2557, not NIS2.
+        tagline_en="EU 2022/2555, essential and important entities",
+        tagline_es="UE 2022/2555, entidades esenciales e importantes",
+        applies_to_en="Essential and important entities in the EU",
+        applies_to_es="Entidades esenciales e importantes de la UE",
         display_name_en_template=(
             "Network and Information Security Directive (EU) 2022/2555"
         ),
@@ -194,6 +215,8 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         region="global",
         tagline_en="International ISMS standard",
         tagline_es="Norma internacional de SGSI",
+        applies_to_en="Voluntary: any organisation certifying its ISMS",
+        applies_to_es="Voluntaria: cualquier organización que certifique su SGSI",
         display_name_en_template=(
             "ISO/IEC 27001{edition}, Information security management systems"
         ),
@@ -210,6 +233,8 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         region="EU",
         tagline_en="EU 2022/2554, financial sector",
         tagline_es="UE 2022/2554, sector financiero",
+        applies_to_en="EU financial entities and their critical ICT providers",
+        applies_to_es="Entidades financieras de la UE y sus proveedores TIC críticos",
         display_name_en_template="Digital Operational Resilience Act (EU) 2022/2554",
         display_name_es_template=(
             "Reglamento (UE) 2022/2554 sobre la resiliencia operativa digital "
@@ -227,6 +252,8 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         region="global",
         tagline_en="Payment Card Industry",
         tagline_es="Industria de tarjetas de pago",
+        applies_to_en="Organisations that store, process or transmit card data",
+        applies_to_es="Organizaciones que almacenan, procesan o transmiten datos de tarjetas",
         display_name_en_template="Payment Card Industry Data Security Standard{edition}",
         display_name_es_template=(
             "Norma de seguridad de datos de la industria de tarjetas de pago "
@@ -243,6 +270,8 @@ COMPLIANCE_FRAMEWORKS: tuple[ComplianceFramework, ...] = (
         # operator never mistakes it for a legal obligation.
         tagline_en="Technical hardening baseline, not a regulation",
         tagline_es="Guía de bastionado técnico, no es una normativa",
+        applies_to_en="Voluntary hardening benchmark, no legal obligation",
+        applies_to_es="Referencia voluntaria de bastionado, sin obligación legal",
         display_name_en_template=(
             "CIS Microsoft Windows Server Benchmark: technical hardening, not a "
             "regulation"
@@ -344,9 +373,11 @@ NO_FRAMEWORK_MENU_LABEL = (
 
 #: What a report says when the assessor decided no framework applies. The
 #: deliverable, the terminal and the web compliance view print this sentence.
+#: It states the engagement's scope, never a regulatory fact about the client:
+#: whether a regime binds an organisation is not something a report can assert.
 NO_FRAMEWORK_DECISION_NOTICE = (
-    "No compliance framework applies to this organisation, by the assessor's "
-    "decision; this report carries no compliance mapping."
+    "No compliance framework was selected for this engagement, by the "
+    "assessor's decision. This report carries no compliance mapping."
 )
 
 #: Why "none" cannot be ticked or passed together with a framework.
@@ -482,8 +513,12 @@ def export_framework_registry() -> list[dict[str, object]]:
                 "display_name": fw.label,
                 "name_en": fw.display_name_en,
                 "name_es": fw.display_name_es,
-                "description_en": fw.tagline_en,
-                "description_es": fw.tagline_es,
+                # ``description_*`` is what the site renders as "Applies to"
+                # (adscan-site src/lib/frameworks.ts: "One line on who it
+                # applies to"): WHO the framework applies to, never the issuer.
+                # The selector's issuer line (``tagline_*``) is not exported.
+                "description_en": fw.applies_to_en,
+                "description_es": fw.applies_to_es,
                 "kind": fw.kind,
                 "scope": fw.region,
                 "default": fw.default,

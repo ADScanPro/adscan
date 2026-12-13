@@ -22,18 +22,25 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from adscan_core.reporting.i18n.languages import LANGUAGES
+from adscan_core.reporting.powershell_names import CMDLET_PATTERN
 from adscan_core.reporting.runbook_model import (
     infer_command_platform,
     normalize_runbook_commands,
 )
+from adscan_core.reporting.i18n.formatting import join_sentences
+from adscan_core.reporting.i18n.formatting import ANNOUNCING_COLONS, end_sentence, full_stop, reads_as_prose
 
 __all__ = ["remediation_steps", "remediation_step_commands"]
 
 #: ``1. Confirm it exists:`` style procedure labels are prose, never a command.
 _NUMBERED_RE = re.compile(r"^\d+[.)]\s")
-#: First token of a PowerShell cmdlet (``Remove-ADUser``) or a native console tool.
+#: First token of a PowerShell cmdlet (``Remove-ADUser``) or a native console
+#: tool. The cmdlet half is the shared, case-sensitive verb-anchored pattern: a
+#: sentence opening on an English compound ("Resource-based constrained
+#: delegation was configured on ...") is prose, not a command.
 _COMMAND_START_RE = re.compile(
-    r"^(?:\$\w|\(|@\(|\[|[A-Za-z]+-[A-Za-z][\w]*\b"
+    rf"^(?:\$\w|\(|@\(|\[|(?-i:{CMDLET_PATTERN})\b"
     r"|(?:net|net1|certutil|dsacls|sc|reg|schtasks|del|rm|rd|icacls|takeown|wmic"
     r"|cmd|powershell|pwsh|ntdsutil|repadmin|dnscmd|dcdiag|gpupdate|klist|nltest"
     r"|setspn|ldifde|csvde|esentutl|vssadmin|whoami|sudo)(?:\.exe)?(?:\s|$))",
@@ -45,16 +52,30 @@ _SQL_START_RE = re.compile(
     r"^(?:EXEC|EXECUTE|DROP|ALTER|CREATE|SELECT|RECONFIGURE|REVOKE|GRANT|DENY|USE)\b"
 )
 _COMMENT_START = ("#", "//", "--")
-#: A sentence that says where, or as whom, the commands run. It is lifted out of
+#: A sentence that says where, or as whom, the commands run, is lifted out of
 #: the intro and shown as a caption beside the command block, the way every
-#: other command surface shows the account a command runs as.
-_RUN_NOTE_RE = re.compile(r"^Run\b.*\b(?:as|on)\b", re.IGNORECASE)
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.:)])\s+(?=[A-Z])")
-_BELOW_RE = (
-    (re.compile(r"\bthe commands below\b"), "these commands"),
-    (re.compile(r"\bthe command below\b"), "this command"),
-    (re.compile(r"\bthem below\b"), "them"),
-)
+#: other command surface shows the account a command runs as. Its wording comes
+#: from the language registry (``RunbookPhrasing``): a stored instruction may be
+#: in any registered language (a scan stores English, a report rebuilds it in
+#: its own), so every language's phrasing is recognised whatever the active one.
+#: Read at call time, so a language added to the registry is recognised with no
+#: code change (``re`` caches the compiled patterns).
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.:)])\s+(?=[A-Z\u00c0-\u00de\u00bf\u00a1])")
+
+
+def _is_run_note(sentence: str) -> bool:
+    return any(
+        re.match(language.runbook.run_note, sentence, re.IGNORECASE)
+        for language in LANGUAGES.values()
+        if language.runbook.run_note
+    )
+
+
+def _as_caption(note: str) -> str:
+    for language in LANGUAGES.values():
+        for pattern, repl in language.runbook.caption_rewrites:
+            note = re.sub(pattern, repl, note)
+    return note
 
 
 def _is_comment(stripped: str) -> bool:
@@ -64,8 +85,8 @@ def _is_comment(stripped: str) -> bool:
 def _sentence_like(stripped: str) -> bool:
     """Whether an indented line reads as a sentence rather than a command."""
     return (
-        stripped.endswith((".", ":"))
-        and len(stripped.split()) >= 4
+        stripped.endswith((".", "。", *ANNOUNCING_COLONS))
+        and reads_as_prose(stripped)
         and not _COMMAND_START_RE.match(stripped)
         and not _SQL_START_RE.match(stripped)
     )
@@ -122,7 +143,7 @@ def _chunks(text: str) -> list[tuple[list[str], list[str]]]:
             continue
         indented = len(raw) - len(raw.lstrip(" ")) >= 2
         numbered = bool(_NUMBERED_RE.match(stripped))
-        if after_command and indented and not numbered and not body.endswith(":"):
+        if after_command and indented and not numbered and not body.endswith(ANNOUNCING_COLONS):
             outro.append(body)
             continue
         if after_command:
@@ -142,19 +163,16 @@ def _split_run_note(intro: str) -> tuple[str, str]:
     for sentence in _SENTENCE_SPLIT_RE.split(str(intro or "").strip()):
         if not sentence:
             continue
-        if _RUN_NOTE_RE.match(sentence):
-            note = sentence.rstrip(" :.")
-            for pattern, repl in _BELOW_RE:
-                note = pattern.sub(repl, note)
-            notes.append(note + ".")
+        if _is_run_note(sentence):
+            notes.append(_as_caption(sentence.rstrip(" :.：。")) + full_stop())
         else:
             kept.append(sentence)
-    return " ".join(kept).strip(), " ".join(notes).strip()
+    return join_sentences(kept).strip(), join_sentences(notes).strip()
 
 
 def _sentence(text: str) -> str:
-    out = re.sub(r"\s+", " ", str(text or "")).strip().rstrip(" :;,")
-    return out if not out or out.endswith((".", "!", "?", ")")) else out + "."
+    out = re.sub(r"\s+", " ", str(text or "")).strip().rstrip(" :;,：；，")
+    return end_sentence(out, also=")")
 
 
 def remediation_steps(text: str | None) -> list[dict[str, Any]]:
@@ -195,7 +213,7 @@ def remediation_steps(text: str | None) -> list[dict[str, Any]]:
                     }
                 )
             if outro:
-                note = " ".join(_sentence(o) for o in outro)
+                note = join_sentences(_sentence(o) for o in outro)
                 with_command = [s for s in chunk_steps if s["command"].strip()]
                 if with_command:
                     with_command[-1]["outro"] = note

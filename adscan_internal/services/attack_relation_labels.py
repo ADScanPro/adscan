@@ -32,10 +32,21 @@ the reader who owns the feature is the one who has to allow it.
 ``tests/unit/scan_policy/test_check_titles_are_named.py`` fails when a catalog
 relation has no name in either map.
 
+The business headlines are translated when read (``pgettext``, context
+``technique``), so a report rendered inside ``report_language_scope`` names each
+technique in its language; the web backend, which never opens a scope, reads
+English. The technical tokens are technique names and stay as they are.
+
 Standard library only, so any tier and the appliance backend can import it.
 """
 
 from __future__ import annotations
+
+from adscan_core.reporting.i18n.runtime import pgettext, pgettext_noop
+
+#: Translation context of the business headlines (a headline reads like a
+#: title, and the same words can carry another sense elsewhere).
+_TECHNIQUE_CONTEXT = "technique"
 
 
 def _relation_key(relation: str) -> str:
@@ -129,6 +140,8 @@ _TECHNICAL_RELATION_LABELS: dict[str, str] = {
     "managerodcprp": "ManageRODCPrp",
     "writesmbpath": "WriteSmbPath",
     "memberof": "MemberOf",
+    "gplink": "GPLink",
+    "gpoimmediatetask": "GPOImmediateTask",
     "ldapanonymousbind": "LDAPAnonymousBind",
     "userdescription": "UserDescription",
     "passwordinshare": "PasswordInShare",
@@ -219,141 +232,143 @@ def format_relation_label(relation: str) -> str:
 # Keys mirror the normalized (lowercase) relation tokens of ``format_relation_label``.
 _BUSINESS_RELATION_HEADLINES: dict[str, str] = {
     # Object-control edges (ACL abuse) ────────────────────────────────────
-    "genericall": "Full Control of the Target Object",
-    "genericwrite": "Modify the Target Object",
-    "writedacl": "Rewrite Object Permissions",
-    "writeowner": "Seize Object Ownership",
-    "owns": "Object Ownership",
-    "forcechangepassword": "Reset the Account Password",
-    "addmember": "Add a Member to the Group",
-    "addself": "Add Self to the Group",
-    "writespn": "Set a Service Principal Name",
-    "writelogonscript": "Set the Account Logon Script",
-    "addkeycredentiallink": "Add Shadow Credentials",
-    "readlapspassword": "Read the Local Administrator Password",
-    "readgmsapassword": "Read the Managed Service Account Password",
-    "allowedtodelegate": "Constrained Delegation Abuse",
-    "unconstraineddelegation": "Unconstrained Kerberos Delegation",
-    "allowedtoactonbehalfofotheridentity": "Resource-Based Delegation Abuse",
+    "genericall": pgettext_noop("technique", "Full Control of the Target Object"),
+    "genericwrite": pgettext_noop("technique", "Modify the Target Object"),
+    "writedacl": pgettext_noop("technique", "Rewrite Object Permissions"),
+    "writeowner": pgettext_noop("technique", "Seize Object Ownership"),
+    "owns": pgettext_noop("technique", "Object Ownership"),
+    "forcechangepassword": pgettext_noop("technique", "Reset the Account Password"),
+    "addmember": pgettext_noop("technique", "Add a Member to the Group"),
+    "addself": pgettext_noop("technique", "Add Self to the Group"),
+    "writespn": pgettext_noop("technique", "Set a Service Principal Name"),
+    "writelogonscript": pgettext_noop("technique", "Set the Account Logon Script"),
+    "addkeycredentiallink": pgettext_noop("technique", "Add Shadow Credentials"),
+    "readlapspassword": pgettext_noop("technique", "Read the Local Administrator Password"),
+    "readgmsapassword": pgettext_noop("technique", "Read the Managed Service Account Password"),
+    "allowedtodelegate": pgettext_noop("technique", "Constrained Delegation Abuse"),
+    "unconstraineddelegation": pgettext_noop("technique", "Unconstrained Kerberos Delegation"),
+    "allowedtoactonbehalfofotheridentity": pgettext_noop("technique", "Resource-Based Delegation Abuse"),
     # Access / lateral-movement edges ─────────────────────────────────────
-    "adminto": "Local Administrator Access",
-    "canrdp": "Remote Desktop Access",
-    "canpsremote": "Remote PowerShell Access",
-    "executedcom": "Remote DCOM Execution",
-    "sqladmin": "Database Administrator Access",
-    "sqlaccess": "Database Session Access",
-    "writesmbpath": "Write Access to a Network Share",
-    "hassession": "Abuse a Logged-On User Session",
-    "mssql_linked_server_lateral": "SQL Server Linked-Server Lateral Movement",
+    "adminto": pgettext_noop("technique", "Local Administrator Access"),
+    "canrdp": pgettext_noop("technique", "Remote Desktop Access"),
+    "canpsremote": pgettext_noop("technique", "Remote PowerShell Access"),
+    "executedcom": pgettext_noop("technique", "Remote DCOM Execution"),
+    "sqladmin": pgettext_noop("technique", "Database Administrator Access"),
+    "sqlaccess": pgettext_noop("technique", "Database Session Access"),
+    "writesmbpath": pgettext_noop("technique", "Write Access to a Network Share"),
+    "hassession": pgettext_noop("technique", "Abuse a Logged-On User Session"),
+    "mssql_linked_server_lateral": pgettext_noop("technique", "SQL Server Linked-Server Lateral Movement"),
     # Membership / structural ─────────────────────────────────────────────
-    "memberof": "Group Membership",
-    "managerodcprp": "Read-Only Domain Controller Replication Control",
+    "memberof": pgettext_noop("technique", "Group Membership"),
+    "gplink": pgettext_noop("technique", "Group Policy Link"),
+    "gpoimmediatetask": pgettext_noop("technique", "Group Policy Code Execution"),
+    "managerodcprp": pgettext_noop("technique", "Read-Only Domain Controller Replication Control"),
     # Credential access / post-exploitation ───────────────────────────────
-    "dcsync": "Replicate Directory Secrets",
-    "dumplsa": "Extract LSA Secrets",
-    "dumpdpapi": "Extract Stored Credentials",
-    "dumplsass": "Extract Credentials from Memory",
-    "dumpsam": "Extract Local Account Hashes",
-    "getchanges": "Directory Replication Right",
-    "getchangesall": "Directory Replication Right",
-    "scheduledtask": "Session User Impersonation via Scheduled Task",
-    "xp_cmdshell": "Command Execution on the SQL Server Host",
+    "dcsync": pgettext_noop("technique", "Replicate Directory Secrets"),
+    "dumplsa": pgettext_noop("technique", "Extract LSA Secrets"),
+    "dumpdpapi": pgettext_noop("technique", "Extract Stored Credentials"),
+    "dumplsass": pgettext_noop("technique", "Extract Credentials from Memory"),
+    "dumpsam": pgettext_noop("technique", "Extract Local Account Hashes"),
+    "getchanges": pgettext_noop("technique", "Directory Replication Right"),
+    "getchangesall": pgettext_noop("technique", "Directory Replication Right"),
+    "scheduledtask": pgettext_noop("technique", "Session User Impersonation via Scheduled Task"),
+    "xp_cmdshell": pgettext_noop("technique", "Command Execution on the SQL Server Host"),
     # Credential-theft roasting ───────────────────────────────────────────
-    "kerberoasting": "Service Account Credential Theft",
-    "asreproasting": "Pre-Authentication-less Credential Theft",
-    "timeroasting": "Computer Account Credential Theft",
+    "kerberoasting": pgettext_noop("technique", "Service Account Credential Theft"),
+    "asreproasting": pgettext_noop("technique", "Pre-Authentication-less Credential Theft"),
+    "timeroasting": pgettext_noop("technique", "Computer Account Credential Theft"),
     # ADCS certificate-services escalation ────────────────────────────────
-    "adcsesc1": "Certificate Template Privilege Escalation",
-    "adcsesc2": "Any-Purpose Certificate Template Abuse",
-    "adcsesc3": "Certificate Request-Agent Escalation",
-    "adcsesc4": "Certificate Template Takeover",
-    "adcsesc5": "Certificate Infrastructure Takeover",
-    "adcsesc6": "Certificate Authority Accepts Requester-Supplied Names",
-    "adcsesc6a": "Certificate Authority Accepts Requester-Supplied Names",
-    "adcsesc6b": "Certificate Authority Accepts Requester-Supplied Names",
-    "adcsesc7": "Certificate Authority Administration Abuse",
-    "adcsesc8": "Credential Relay to Web Certificate Enrollment",
-    "adcsesc9": "Certificate Mapping Abuse via a Template Without the SID Extension",
-    "adcsesc9a": "Certificate Mapping Abuse via a Template Without the SID Extension",
-    "adcsesc9b": "Certificate Mapping Abuse via a Template Without the SID Extension",
-    "adcsesc10": "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings",
-    "adcsesc10a": "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings",
-    "adcsesc10b": "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings",
-    "adcsesc11": "Credential Relay to RPC Certificate Enrollment",
-    "adcsesc12": "Certificate Authority Key Misuse",
-    "adcsesc13": "Certificate-Bound Group Escalation",
-    "adcsesc14": "Certificate Mapping Abuse via a Weak Explicit Mapping",
-    "adcsesc15": "Certificate Application-Policy Abuse",
-    "adcsesc16": "Certificate Mapping Abuse via a CA Without the SID Extension",
-    "adcsesc17": "Server Authentication Certificate Abuse",
-    "certighost": "Certificate Authority Domain Controller Impersonation",
+    "adcsesc1": pgettext_noop("technique", "Certificate Template Privilege Escalation"),
+    "adcsesc2": pgettext_noop("technique", "Any-Purpose Certificate Template Abuse"),
+    "adcsesc3": pgettext_noop("technique", "Certificate Request-Agent Escalation"),
+    "adcsesc4": pgettext_noop("technique", "Certificate Template Takeover"),
+    "adcsesc5": pgettext_noop("technique", "Certificate Infrastructure Takeover"),
+    "adcsesc6": pgettext_noop("technique", "Certificate Authority Accepts Requester-Supplied Names"),
+    "adcsesc6a": pgettext_noop("technique", "Certificate Authority Accepts Requester-Supplied Names"),
+    "adcsesc6b": pgettext_noop("technique", "Certificate Authority Accepts Requester-Supplied Names"),
+    "adcsesc7": pgettext_noop("technique", "Certificate Authority Administration Abuse"),
+    "adcsesc8": pgettext_noop("technique", "Credential Relay to Web Certificate Enrollment"),
+    "adcsesc9": pgettext_noop("technique", "Certificate Mapping Abuse via a Template Without the SID Extension"),
+    "adcsesc9a": pgettext_noop("technique", "Certificate Mapping Abuse via a Template Without the SID Extension"),
+    "adcsesc9b": pgettext_noop("technique", "Certificate Mapping Abuse via a Template Without the SID Extension"),
+    "adcsesc10": pgettext_noop("technique", "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings"),
+    "adcsesc10a": pgettext_noop("technique", "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings"),
+    "adcsesc10b": pgettext_noop("technique", "Certificate Mapping Abuse via Weak Domain Controller Mapping Settings"),
+    "adcsesc11": pgettext_noop("technique", "Credential Relay to RPC Certificate Enrollment"),
+    "adcsesc12": pgettext_noop("technique", "Certificate Authority Key Misuse"),
+    "adcsesc13": pgettext_noop("technique", "Certificate-Bound Group Escalation"),
+    "adcsesc14": pgettext_noop("technique", "Certificate Mapping Abuse via a Weak Explicit Mapping"),
+    "adcsesc15": pgettext_noop("technique", "Certificate Application-Policy Abuse"),
+    "adcsesc16": pgettext_noop("technique", "Certificate Mapping Abuse via a CA Without the SID Extension"),
+    "adcsesc17": pgettext_noop("technique", "Server Authentication Certificate Abuse"),
+    "certighost": pgettext_noop("technique", "Certificate Authority Domain Controller Impersonation"),
     # Named CVEs / coercion ───────────────────────────────────────────────
-    "zerologon": "Domain Controller Takeover",
-    "nopac": "Kerberos Privilege Escalation",
-    "printnightmare": "Remote Code Execution via Print Spooler",
-    "dfscoerce": "Authentication Coercion",
-    "petitpotam": "Authentication Coercion",
-    "printerbug": "Authentication Coercion",
-    "mseven": "Authentication Coercion",
-    "ms17-010": "Remote Code Execution via SMBv1",
+    "zerologon": pgettext_noop("technique", "Domain Controller Takeover"),
+    "nopac": pgettext_noop("technique", "Kerberos Privilege Escalation"),
+    "printnightmare": pgettext_noop("technique", "Remote Code Execution via Print Spooler"),
+    "dfscoerce": pgettext_noop("technique", "Authentication Coercion"),
+    "petitpotam": pgettext_noop("technique", "Authentication Coercion"),
+    "printerbug": pgettext_noop("technique", "Authentication Coercion"),
+    "mseven": pgettext_noop("technique", "Authentication Coercion"),
+    "ms17-010": pgettext_noop("technique", "Remote Code Execution via SMBv1"),
     # Findings / credential exposure ──────────────────────────────────────
-    "ldapanonymousbind": "Anonymous Directory Access",
-    "userdescription": "Credentials in an Account Description",
-    "passwordinshare": "Credentials in a Network Share",
-    "passwordinfile": "Credentials in a File",
-    "gpppassword": "Password in Group Policy Preferences",
-    "domainpassreuse": "Domain Password Reuse",
-    "domainpassreusesource": "Domain Password Reuse Source",
-    "localadminpassreuse": "Local Administrator Password Reuse",
-    "localcredreusesource": "Local Credential Reuse Source",
-    "localcredtodomainreuse": "Local-to-Domain Credential Reuse",
-    "ntlmv1enabled": "Legacy NTLMv1 Authentication Allowed",
-    "ntlmv1relayrbcd": "Credential Relay to Delegation",
-    "ntlmv1relayshadowcreds": "Credential Relay to Shadow Credentials",
-    "crackntlmv1": "Offline NTLMv1 Credential Recovery",
+    "ldapanonymousbind": pgettext_noop("technique", "Anonymous Directory Access"),
+    "userdescription": pgettext_noop("technique", "Credentials in an Account Description"),
+    "passwordinshare": pgettext_noop("technique", "Credentials in a Network Share"),
+    "passwordinfile": pgettext_noop("technique", "Credentials in a File"),
+    "gpppassword": pgettext_noop("technique", "Password in Group Policy Preferences"),
+    "domainpassreuse": pgettext_noop("technique", "Domain Password Reuse"),
+    "domainpassreusesource": pgettext_noop("technique", "Domain Password Reuse Source"),
+    "localadminpassreuse": pgettext_noop("technique", "Local Administrator Password Reuse"),
+    "localcredreusesource": pgettext_noop("technique", "Local Credential Reuse Source"),
+    "localcredtodomainreuse": pgettext_noop("technique", "Local-to-Domain Credential Reuse"),
+    "ntlmv1enabled": pgettext_noop("technique", "Legacy NTLMv1 Authentication Allowed"),
+    "ntlmv1relayrbcd": pgettext_noop("technique", "Credential Relay to Delegation"),
+    "ntlmv1relayshadowcreds": pgettext_noop("technique", "Credential Relay to Shadow Credentials"),
+    "crackntlmv1": pgettext_noop("technique", "Offline NTLMv1 Credential Recovery"),
     # Trust abuse ──────────────────────────────────────────────────────────
-    "crossorgtgtdelegation": "Cross-Forest Kerberos Ticket Delegation",
-    "raisechild": "Child-to-Forest-Root Escalation",
+    "crossorgtgtdelegation": pgettext_noop("technique", "Cross-Forest Kerberos Ticket Delegation"),
+    "raisechild": pgettext_noop("technique", "Child-to-Forest-Root Escalation"),
     # Backup-privilege escalation ─────────────────────────────────────────
-    "backupoperatorescalation": "Backup Operators Escalation to Domain Secrets",
+    "backupoperatorescalation": pgettext_noop("technique", "Backup Operators Escalation to Domain Secrets"),
     # Additional object-control / ACL edges ───────────────────────────────
-    "allextendedrights": "Full Extended-Rights Control of the Target Object",
-    "allowedtoact": "Resource-Based Constrained Delegation Abuse",
-    "getchangesinfilteredset": "Directory Replication Right",
-    "hasshadowcredentials": "Shadow Credential Authentication Key",
-    "writeaccountrestrictions": "Modify Delegation Settings via Account Restrictions",
+    "allextendedrights": pgettext_noop("technique", "Full Extended-Rights Control of the Target Object"),
+    "allowedtoact": pgettext_noop("technique", "Resource-Based Constrained Delegation Abuse"),
+    "getchangesinfilteredset": pgettext_noop("technique", "Directory Replication Right"),
+    "hasshadowcredentials": pgettext_noop("technique", "Shadow Credential Authentication Key"),
+    "writeaccountrestrictions": pgettext_noop("technique", "Modify Delegation Settings via Account Restrictions"),
     # Share access ─────────────────────────────────────────────────────────
-    "readshare": "Read Access to a Network Share",
-    "writeshare": "Write Access to a Network Share",
-    "fullcontrolshare": "Full Control of a Network Share",
-    "guestsession": "Anonymous Guest Session Access",
+    "readshare": pgettext_noop("technique", "Read Access to a Network Share"),
+    "writeshare": pgettext_noop("technique", "Write Access to a Network Share"),
+    "fullcontrolshare": pgettext_noop("technique", "Full Control of a Network Share"),
+    "guestsession": pgettext_noop("technique", "Anonymous Guest Session Access"),
     # Credential-recovery / weak-secret findings ──────────────────────────
-    "blankpassword": "Authentication with a Blank Password",
-    "computerpre2k": "Legacy Pre-Windows-2000 Computer Password",
-    "useraspass": "Username Used as the Account Password",
-    "passwordspray": "Password Spraying Across Many Accounts",
-    "poisoncapturentlmv2crack": "Network Authentication Poisoning and Credential Recovery",
-    "synclapspassword": "Replicate the Local Administrator Password",
-    "spnjack": "Service Principal Name Hijack for Delegation Abuse",
+    "blankpassword": pgettext_noop("technique", "Authentication with a Blank Password"),
+    "computerpre2k": pgettext_noop("technique", "Legacy Pre-Windows-2000 Computer Password"),
+    "useraspass": pgettext_noop("technique", "Username Used as the Account Password"),
+    "passwordspray": pgettext_noop("technique", "Password Spraying Across Many Accounts"),
+    "poisoncapturentlmv2crack": pgettext_noop("technique", "Network Authentication Poisoning and Credential Recovery"),
+    "synclapspassword": pgettext_noop("technique", "Replicate the Local Administrator Password"),
+    "spnjack": pgettext_noop("technique", "Service Principal Name Hijack for Delegation Abuse"),
     # Named CVEs / coercion ────────────────────────────────────────────────
-    "ms17010": "Remote Code Execution via SMBv1",
-    "coerceandrelayntlmtoadcs": "Certificate Enrollment via Coerced Authentication Relay",
+    "ms17010": pgettext_noop("technique", "Remote Code Execution via SMBv1"),
+    "coerceandrelayntlmtoadcs": pgettext_noop("technique", "Certificate Enrollment via Coerced Authentication Relay"),
     # Privileged-group escalation ──────────────────────────────────────────
-    "dnsadminabuse": "DNS Administrators Escalation to Domain Controller Compromise",
-    "printoperatorabuse": "Print Operators Escalation to Domain Controller Compromise",
-    "privilegedgroupcontrol": "Control of a Privileged Group",
+    "dnsadminabuse": pgettext_noop("technique", "DNS Administrators Escalation to Domain Controller Compromise"),
+    "printoperatorabuse": pgettext_noop("technique", "Print Operators Escalation to Domain Controller Compromise"),
+    "privilegedgroupcontrol": pgettext_noop("technique", "Control of a Privileged Group"),
     # RODC credential-theft chain ──────────────────────────────────────────
-    "preparerodccredentialcaching": "Read-Only Domain Controller Credential Caching Setup",
-    "extractrodckrbtgtsecret": "Read-Only Domain Controller Credential Extraction",
-    "forgerodcgoldenticket": "Forged Golden Ticket via a Read-Only Domain Controller",
-    "kerberoskeylist": "Kerberos Key List Credential Recovery",
+    "preparerodccredentialcaching": pgettext_noop("technique", "Read-Only Domain Controller Credential Caching Setup"),
+    "extractrodckrbtgtsecret": pgettext_noop("technique", "Read-Only Domain Controller Credential Extraction"),
+    "forgerodcgoldenticket": pgettext_noop("technique", "Forged Golden Ticket via a Read-Only Domain Controller"),
+    "kerberoskeylist": pgettext_noop("technique", "Kerberos Key List Credential Recovery"),
     # MSSQL escalation / lateral movement ──────────────────────────────────
-    "mssql_impersonate_login": "SQL Login Impersonation Escalation",
-    "mssql_trustworthy_db_escalation": "Privilege Escalation via a Trusted SQL Database",
-    "mssql_ntlmv2_theft": "Credential Theft via SQL Server-Coerced Authentication",
-    "mssql_seimpersonate_escalation": "Privilege Escalation to SYSTEM via SQL Service Impersonation",
-    "mssql_token_theft_escalation": "Privilege Escalation to SYSTEM via SQL Session Token Theft",
-    "mssql_openrowset_bulk_read": "Arbitrary File Read via the SQL Server",
+    "mssql_impersonate_login": pgettext_noop("technique", "SQL Login Impersonation Escalation"),
+    "mssql_trustworthy_db_escalation": pgettext_noop("technique", "Privilege Escalation via a Trusted SQL Database"),
+    "mssql_ntlmv2_theft": pgettext_noop("technique", "Credential Theft via SQL Server-Coerced Authentication"),
+    "mssql_seimpersonate_escalation": pgettext_noop("technique", "Privilege Escalation to SYSTEM via SQL Service Impersonation"),
+    "mssql_token_theft_escalation": pgettext_noop("technique", "Privilege Escalation to SYSTEM via SQL Session Token Theft"),
+    "mssql_openrowset_bulk_read": pgettext_noop("technique", "Arbitrary File Read via the SQL Server"),
 }
 
 #: Resolved lookup, keyed exactly like the technical one above.
@@ -361,17 +376,124 @@ _BUSINESS_HEADLINES_BY_KEY: dict[str, str] = {
     _relation_key(token): phrase for token, phrase in _BUSINESS_RELATION_HEADLINES.items()
 }
 
+#: Relations whose technical token is a RECOGNISED, client-lookupable technique
+#: identifier, so the business headline keeps it in parentheses (the executive
+#: reads the phrase, the engineer verifies the exact edge). "Recognised" means a
+#: reader can search the token and find documentation for it: a standard
+#: BloodHound edge primitive, a named technique (the roasting family, DCSync), a
+#: named CVE or coercion method, or an ADCS ESC identifier.
+#:
+#: Every OTHER relation drops the parenthetical and renders the business phrase
+#: alone. Its technical token is an ADscan-coined relation name, an action verb
+#: or a finding descriptor (``DumpLSA``, ``GPOImmediateTask``, ``UserDescription``,
+#: ``PoisonCaptureNtlmv2Crack``) a client cannot look up, so appending it to a
+#: client headline is jargon noise, not the verification aid the parenthetical
+#: exists to be. Keyed through :func:`_relation_key`, so either token shape
+#: resolves. Locked by ``tests/unit/test_business_relation_headlines.py``.
+_RECOGNISED_TECHNIQUE_KEYS: frozenset[str] = frozenset(
+    _relation_key(token)
+    for token in (
+        # Named roasting techniques + DCSync.
+        "kerberoasting",
+        "asreproasting",
+        "timeroasting",
+        "dcsync",
+        # ADCS ESC series (every variant).
+        "adcsesc1",
+        "adcsesc2",
+        "adcsesc3",
+        "adcsesc4",
+        "adcsesc5",
+        "adcsesc6",
+        "adcsesc6a",
+        "adcsesc6b",
+        "adcsesc7",
+        "adcsesc8",
+        "adcsesc9",
+        "adcsesc9a",
+        "adcsesc9b",
+        "adcsesc10",
+        "adcsesc10a",
+        "adcsesc10b",
+        "adcsesc11",
+        "adcsesc12",
+        "adcsesc13",
+        "adcsesc14",
+        "adcsesc15",
+        "adcsesc16",
+        "adcsesc17",
+        # Named CVEs / coercion methods.
+        "zerologon",
+        "nopac",
+        "printnightmare",
+        "dfscoerce",
+        "petitpotam",
+        "printerbug",
+        "mseven",
+        "ms17-010",
+        "ms17010",
+        # BloodHound standard edge primitives (ACL / access / membership /
+        # replication): the exact identifiers a technical reader verifies.
+        "genericall",
+        "genericwrite",
+        "writedacl",
+        "writeowner",
+        "owns",
+        "forcechangepassword",
+        "addmember",
+        "addself",
+        "writespn",
+        "addkeycredentiallink",
+        "readlapspassword",
+        "readgmsapassword",
+        "synclapspassword",
+        "allowedtodelegate",
+        "unconstraineddelegation",
+        "allowedtoactonbehalfofotheridentity",
+        "allowedtoact",
+        "writeaccountrestrictions",
+        "allextendedrights",
+        "adminto",
+        "canrdp",
+        "canpsremote",
+        "executedcom",
+        "sqladmin",
+        "sqlaccess",
+        "hassession",
+        "memberof",
+        "gplink",
+        "getchanges",
+        "getchangesall",
+        "getchangesinfilteredset",
+    )
+)
+
+
+def relation_token_is_recognised(relation: str) -> bool:
+    """Whether a relation's technical token is kept in a client headline.
+
+    ``True`` when the token is a recognised, lookupable technique identifier
+    (:data:`_RECOGNISED_TECHNIQUE_KEYS`); ``False`` for an ADscan-coined relation
+    name a client cannot search for, which drops the parenthetical.
+    """
+    return bool(relation) and _relation_key(relation) in _RECOGNISED_TECHNIQUE_KEYS
+
 
 def format_business_relation_label(relation: str) -> str:
     """Business-facing headline for a relation/edge (client report + web).
 
-    Returns ``"<business phrase> (<technical token>)"`` so an executive reader
-    gets the plain-language impact while the technical reader still sees the
-    canonical BloodHound edge token — the Nomenclature Standard's "one data
-    model, two translations". When no business phrase is defined for the
-    relation, falls back to the technical label (``format_relation_label``).
+    Returns ``"<business phrase> (<technical token>)"`` when the token is a
+    RECOGNISED technique identifier (a BloodHound edge, a named technique, a
+    named CVE, an ADCS ESC) so the executive reads the plain-language impact
+    while the engineer verifies the exact edge. For an ADscan-coined relation
+    token a client cannot look up (``DumpLSA``, ``GPOImmediateTask``,
+    ``UserDescription``, ``PoisonCaptureNtlmv2Crack``), returns the business
+    phrase ALONE: the token would be jargon, not a verification aid. When no
+    business phrase is defined, falls back to the technical label
+    (``format_relation_label``).
 
-    This is the report/web translation ONLY; the CLI keeps using
+    This is the Nomenclature Standard's "one data model, two translations", and
+    it is the report/web translation ONLY; the CLI keeps using
     ``format_relation_label``.
     """
     technical = format_relation_label(relation)
@@ -380,7 +502,51 @@ def format_business_relation_label(relation: str) -> str:
     business = _BUSINESS_HEADLINES_BY_KEY.get(_relation_key(relation))
     if not business:
         return technical
-    return f"{business} ({technical})"
+    phrase = pgettext(_TECHNIQUE_CONTEXT, business)
+    if _relation_key(relation) in _RECOGNISED_TECHNIQUE_KEYS:
+        return f"{phrase} ({technical})"
+    return phrase
+
+
+def business_relation_label_parts(relation: str) -> tuple[str, str]:
+    """``(business phrase msgid, technical token)`` of a relation's client headline.
+
+    The two halves :func:`format_business_relation_label` joins, kept apart so
+    a record persisted by a scan (English) can be worded again in the report
+    language: the phrase is translated with ``pgettext("technique", phrase)``
+    and the token, when present, is appended as ``" (<token>)"``. The token is
+    ``""`` for an ADscan-coined relation a client cannot look up. With no
+    business phrase defined, the phrase is the technical label and the token
+    ``""``.
+    """
+    technical = format_relation_label(relation)
+    if not relation:
+        return technical, ""
+    business = _BUSINESS_HEADLINES_BY_KEY.get(_relation_key(relation))
+    if not business:
+        return technical, ""
+    token = technical if _relation_key(relation) in _RECOGNISED_TECHNIQUE_KEYS else ""
+    return business, token
+
+
+def format_graph_relation_label(relation: str) -> str:
+    """Short label for a relation drawn on a client attack graph (web chip).
+
+    The graph speaks the technical register (``GenericAll``, ``DCSync``,
+    ``ADCS ESC1``) because that is what an engineer verifies against. That holds
+    for a RECOGNISED technique identifier only. An ADscan-coined token a client
+    cannot look up (``BackupOperatorEscalation``, ``DumpLSA``) would be raw
+    jargon on the chip, so it takes its business phrase instead, the same rule
+    :func:`format_business_relation_label` applies to the parenthetical. Falls
+    back to :func:`format_relation_label` when no business phrase is defined.
+    """
+    technical = format_relation_label(relation)
+    if not relation or _relation_key(relation) in _RECOGNISED_TECHNIQUE_KEYS:
+        return technical
+    business = _BUSINESS_HEADLINES_BY_KEY.get(_relation_key(relation))
+    if not business:
+        return technical
+    return pgettext(_TECHNIQUE_CONTEXT, business)
 
 
 def business_relation_phrase(relation: str) -> str:
@@ -398,12 +564,38 @@ def business_relation_phrase(relation: str) -> str:
         return format_relation_label(relation)
     business = _BUSINESS_HEADLINES_BY_KEY.get(_relation_key(relation))
     if business:
-        return business
+        return pgettext(_TECHNIQUE_CONTEXT, business)
     return format_relation_label(relation)
 
 
+#: A relation whose meaning CHANGES when its target is a domain controller. A
+#: domain controller has no local accounts database: "local administrator" on
+#: it is membership of the domain's built-in Administrators group, which
+#: administers every domain controller of the domain. Naming that step "Local
+#: Administrator Access" understates it to a reader who knows the difference.
+_DOMAIN_CONTROLLER_HEADLINES: dict[str, str] = {
+    "adminto": pgettext_noop("technique", "Built-in Administrators Membership"),
+}
+
+
+def business_relation_phrase_for_target(relation: str, *, target_is_domain_controller: bool) -> str:
+    """:func:`business_relation_phrase`, worded for what the step lands on.
+
+    Identical to it except for the relations in
+    :data:`_DOMAIN_CONTROLLER_HEADLINES` when the target is a domain controller.
+    """
+    if target_is_domain_controller and relation:
+        headline = _DOMAIN_CONTROLLER_HEADLINES.get(_relation_key(relation))
+        if headline:
+            return pgettext(_TECHNIQUE_CONTEXT, headline)
+    return business_relation_phrase(relation)
+
+
 __all__ = [
+    "business_relation_label_parts",
     "business_relation_phrase",
+    "business_relation_phrase_for_target",
     "format_business_relation_label",
     "format_relation_label",
+    "relation_token_is_recognised",
 ]

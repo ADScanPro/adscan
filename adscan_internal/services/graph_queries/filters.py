@@ -69,6 +69,18 @@ def _resolve_enabled(subject: Any) -> Any:
     return resolve_properties(subject).get("enabled")
 
 
+def has_observed_enabled_state(node: Any) -> bool:
+    """Return whether the directory reported this account's enabled state.
+
+    A user read from the directory always carries it (``userAccountControl``).
+    A node without it was not read from the directory: an account ADscan
+    recorded at run time (the account an elevation step creates), or a
+    well-known pseudo-user. Such a node is never part of a client population,
+    whatever ``is_enabled``'s fail-open default would say.
+    """
+    return _resolve_enabled(node) is not None
+
+
 def is_enabled(node: Any) -> bool:
     """Return whether ``userAccountControl`` does NOT mark the account disabled.
 

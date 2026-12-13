@@ -77,6 +77,7 @@ from adscan_core.scan_policy.model import (
     REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT,
     REVERT_RIGHT_MANAGE_CA,
     REVERT_RIGHT_REVOKE_CERTIFICATE,
+    REVERT_RIGHT_RESTORE_OBJECT_OWNER,
     REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     REVERT_RIGHT_WRITE_FOREST_CONFIGURATION,
     REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK,
@@ -185,7 +186,7 @@ _ROLLBACK_BY_CLASS[CHANGE_CLASS_ALWAYS_MANUAL] = _ROLLBACK_MANUAL
 KIND_LABEL_ES: dict[str, str] = {
     "shadow_credentials_added": "Credenciales shadow (msDS-KeyCredentialLink)",
     "keycredentiallink_added": "msDS-KeyCredentialLink",
-    "dacl_ace_added": "ACE en la DACL del objeto (control total)",
+    "dacl_ace_added": "Entrada de control de acceso añadida a la DACL del objeto",
     "owner_changed": "Propietario del objeto",
     "spn_added": "SPN añadido a la cuenta",
     "spn_relocated": "SPN movido entre cuentas",
@@ -215,6 +216,10 @@ KIND_LABEL_ES: dict[str, str] = {
     ),
     "user_created": "Cuenta de usuario creada",
     "scheduled_task_created": "Tarea programada creada en el equipo",
+    "gpo_sysvol_dir_created": "Carpeta creada en SYSVOL para la GPO",
+    "gpo_sysvol_file_created": "Fichero creado en SYSVOL para la GPO",
+    "gpo_gpt_ini_modified": "Versión de la GPO en gpt.ini",
+    "gpo_ldap_attribute_modified": "Número de versión de la GPO en LDAP",
     "logon_script_path_modified": "Script de inicio de sesión del usuario (scriptPath)",
     "upn_changed": "Nombre principal de usuario (userPrincipalName)",
     "computer_account_created": "Cuenta de equipo creada por ADscan",
@@ -226,6 +231,7 @@ KIND_LABEL_ES: dict[str, str] = {
     "mssql_clr_config_changed": "Configuración CLR de SQL Server",
     _tax.KIND_ACCOUNT_ENABLED: "Habilitación de una cuenta que estaba deshabilitada",
     _tax.KIND_OBJECT_RESTORED: "Objeto eliminado restaurado desde la papelera de reciclaje de AD",
+    _tax.KIND_PROTECTED_GROUP_RESIDUE: "Marca de grupo protegido que queda en una cuenta",
     _tax.KIND_CA_OFFICER_ADDED: "Permiso de administrador de certificados (officer) en el CA",
 }
 
@@ -261,6 +267,14 @@ LEDGER_UNSETTLED_WRITES: frozenset[str] = frozenset(
 #: tests/unit/services/test_attack_path_writes_route_through_ledger.py, not by
 #: being listed here.
 LEDGER_UNTRACKED_WRITES: frozenset[str] = frozenset()
+
+#: Relations whose access check signs in to the host interactively (a full
+#: Remote Desktop sign-in, a remote PowerShell runspace), so Windows itself
+#: creates the account's user profile there on the first sign-in. ADscan
+#: registers no ledger change for it (it writes nothing) and removes nothing, so
+#: the residue is declared here, once, for the coverage matrix and the registry
+#: (``check_registry_builder.HOST_SIGN_IN_RESIDUE`` carries the English line).
+HOST_SIGN_IN_PROFILE_RELATIONS: frozenset[str] = frozenset({"canrdp", "canpsremote"})
 
 #: Kinds that exist only to NAME an unregistered write (see above). They are
 #: deliberately absent from ``cleanup_taxonomy.KIND_DISPLAY``, which is the
@@ -352,6 +366,9 @@ VERIFIED_AUTO_REVERT_KINDS: frozenset[str] = frozenset(
         "gpo_sysvol_file_created",
         "gpo_gpt_ini_modified",
         "gpo_ldap_attribute_modified",
+        # The task that forces a Group Policy refresh on the target: removed and
+        # read back from the task list (services/exploitation/gpo_force_refresh.py).
+        "gpo_force_refresh_task",
     }
 )
 
@@ -383,6 +400,10 @@ NEVER_AUTO_REVERT_KINDS: frozenset[str] = frozenset(
         # A deleted object ADscan restored is left for the client to decide:
         # deleting it again is not an action ADscan takes on its own.
         _tax.KIND_OBJECT_RESTORED,
+        # What SDProp leaves on an existing account added to a protected group
+        # (adminCount=1, the AdminSDHolder access list): Windows never restores
+        # it when the membership is removed, so it is always a manual item.
+        _tax.KIND_PROTECTED_GROUP_RESIDUE,
     }
 )
 
@@ -394,6 +415,15 @@ _MODIFIES_SINGLE_SIGN_IN = (
 _MODIFIES_NOT_EXECUTED = (
     "Nada: ADscan no ejecuta esta técnica (la detecta y la mapea)."
 )
+_MODIFIES_SIGN_IN_PROFILE = (
+    "Perfil de usuario en el host (C:\\Users y su clave de registro), creado "
+    "por Windows al primer inicio de sesión interactivo."
+)
+_ROLLBACK_SIGN_IN_PROFILE = (
+    "No se revierte desde la herramienta: el perfil (y, por Escritorio remoto, "
+    "una sesión desconectada) queda en el host para que tu equipo lo elimine."
+)
+_SCOPE_SIGN_IN_PROFILE = "Toca el endpoint: inicia sesión de forma interactiva en el host evaluado."
 
 _SCOPE_DIRECTORY = "Solo directorio (objeto de AD)."
 _SCOPE_DIRECTORY_READ = "Solo lectura: no escribe en el directorio ni en los equipos."
@@ -495,7 +525,7 @@ _BLOCK_NONE = "Sin restricción específica (sujeta al modo de ejecución elegid
 #: follows the policy without asking, attended the prompt is preset to the
 #: policy's answer, and a "decide during the scan" run with no operator refuses.
 _CONSENT_CLAUSE = (
-    "solo si la política de escaneo lo permite. Una ejecución desatendida sigue "
+    "solo si la política de análisis lo permite. Una ejecución desatendida sigue "
     "la política sin preguntar; con un operador, la pregunta viene preseleccionada "
     "con la respuesta de la política; con «decidir durante el escaneo» y sin "
     "operador, no se hace."
@@ -692,6 +722,10 @@ _MIN_PRIV_BY_SENTINEL: dict[str, str] = {
     "share_read": "Una cuenta con lectura en el recurso compartido.",
     "share_full_control": "Una cuenta con control total sobre el recurso compartido.",
     "captured_netntlmv1": "Una respuesta NetNTLMv1 capturada.",
+    "writable_gpo": (
+        "Una cuenta con permisos de escritura sobre un objeto de directiva de "
+        "grupo (GPO) que se aplica al equipo objetivo."
+    ),
 }
 
 
@@ -810,13 +844,14 @@ def _soc_axis(entry: Any) -> tuple[str, str]:
 #: Which Windows log carries each event, for the IDs that are NOT in the
 #: Security log. The cell used to send every ID to "eventos de Windows ... en el
 #: controlador de dominio", which is where a SOC analyst then looks: the Security
-#: log. For seven of the catalog's thirty-three IDs that is the wrong log, so the
+#: log. For five of the catalog's IDs that is the wrong log, so the
 #: analyst finds nothing and concludes the claim is wrong. Naming the log is the
 #: difference between a cell they can act on and one that costs them a search.
 #:
 #: Verified per ID, because an event id in a paid deliverable is checked against
 #: a real SIEM:
-#:   150 / 770 / 771  DNS Server, the plug-in DLL load the DnsAdmins abuse needs
+#:   150              DNS Server, the plug-in DLL that failed to load or
+#:                    initialise (DNS_EVENT_PLUGIN_INIT_FAILED)
 #:   316              PrintService, the spooler driver install
 #:   7045             System, Service Control Manager installing a service
 #:   15457            SQL Server's own error log (severity 0, informational),
@@ -824,8 +859,6 @@ def _soc_axis(entry: Any) -> tuple[str, str]:
 #:   33205            SQL Server Audit, which writes into the Application log
 _EVENT_LOG_ES: dict[str, str] = {
     "150": "del registro del servidor DNS",
-    "770": "del registro del servidor DNS",
-    "771": "del registro del servidor DNS",
     "316": "del registro del servicio de cola de impresión",
     "7045": "del registro del sistema",
     "15457": "del registro de errores de SQL Server",
@@ -975,6 +1008,12 @@ _OPERATOR_CONFIRMED_KINDS: frozenset[str] = frozenset(
 #:   CA, which enrolling never grants. A CA right, resolved per CA by the CA
 #:   itself (``revert_right_probes``), never from a directory group.
 #:
+#: * ``owner_changed``: WriteOwner lets an account take ownership for ITSELF; it
+#:   cannot assign the owner to another principal. Setting the original owner
+#:   back needs SeRestorePrivilege on the domain controllers (the domain's
+#:   Administrators by default), so the account that took ownership cannot undo
+#:   it and ``acl_change_cleanup_service`` does not try it as that account.
+#:
 #: The exit hook and the final retry pass try the client cleanup account FIRST
 #: (``revert_credentials.revert_candidates``), revert as it, and settle the entry
 #: only after a re-read. Locked by tests/unit/services/test_revert_permission.py.
@@ -987,6 +1026,7 @@ CLEANUP_ACCOUNT_REVERT_RIGHTS: dict[str, str] = {
     "rbcd_delegation_added": REVERT_RIGHT_WRITE_RBCD_DELEGATION,
     "keycredentiallink_added": REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK,
     _tax.KIND_ISSUED_CERTIFICATE: REVERT_RIGHT_REVOKE_CERTIFICATE,
+    _tax.KIND_OWNER_CHANGED: REVERT_RIGHT_RESTORE_OBJECT_OWNER,
 }
 
 
@@ -1013,7 +1053,6 @@ BACKSTOP_REVERT_RIGHTS: dict[str, str] = {
     _tax.KIND_CA_OFFICER_ADDED: REVERT_RIGHT_MANAGE_CA,
     "shadow_credentials_added": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     "dacl_ace_added": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
-    "owner_changed": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     "spn_added": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     "group_membership_added": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
     "group_membership_changed": REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
@@ -1111,6 +1150,27 @@ _ROLLBACK_STRICTNESS: dict[str, int] = {
 
 def _writes_axes(relation: str, entry: Any) -> tuple[str, str, str, dict[str, str]]:
     """(modifies, rollback, scope, sources) for axes 1, 2 and 4."""
+    modifies, rollback, scope, sources = _declared_writes_axes(relation, entry)
+    if relation not in HOST_SIGN_IN_PROFILE_RELATIONS or modifies == PENDING:
+        return modifies, rollback, scope, sources
+    # The interactive sign-in leaves the account's profile on the host (see
+    # HOST_SIGN_IN_PROFILE_RELATIONS): never "modifies nothing".
+    sources["modifies"] = "safeguard_profile.HOST_SIGN_IN_PROFILE_RELATIONS"
+    if modifies in {_MODIFIES_NOTHING, _MODIFIES_SINGLE_SIGN_IN}:
+        modifies = _MODIFIES_SIGN_IN_PROFILE
+        rollback = _ROLLBACK_SIGN_IN_PROFILE
+        scope = _SCOPE_SIGN_IN_PROFILE
+    else:
+        # The declared writes keep their own rollback claim (verified reversal of
+        # the files); the profile clause follows it, never replaces it.
+        modifies = f"{_MODIFIES_SIGN_IN_PROFILE} · {modifies}"
+        rollback = f"{rollback} · {_ROLLBACK_SIGN_IN_PROFILE}"
+        scope = f"{_SCOPE_SIGN_IN_PROFILE} {scope}".strip()
+    return modifies, rollback, scope, sources
+
+
+def _declared_writes_axes(relation: str, entry: Any) -> tuple[str, str, str, dict[str, str]]:
+    """The axes from the declared ledger change kinds alone."""
     sources: dict[str, str] = {}
 
     kinds = getattr(entry, "environment_change_kinds", None)
@@ -1333,13 +1393,24 @@ HEADER_SAFEGUARDS: tuple[tuple[str, str], ...] = (
         # cli/smb.py (_resolve_smb_rclone_phase_cache_paths and the run folder),
         # services/smb_sensitive_file_policy.py (extensions), adscan_core/
         # workspace_secret_purge.py + node_link/artifact_classes.py ("**/loot/**"),
-        # workspaces/manager.py (delete = rmtree of the workspace root).
+        # workspaces/manager.py (delete = rmtree of the workspace root),
+        # services/share_content_retention.py (only evidence is kept, the copies
+        # held at once are bounded, a share read in part is a declared gap).
         "Datos copiados de los equipos evaluados",
         "La búsqueda de credenciales en recursos legibles copia al espacio de trabajo "
-        "los ficheros de texto y de documento que busca, según su extensión, bajo "
-        "domains/<dominio>/smb/. Con una política de escaneo activa quedan en "
+        "los ficheros que busca, según su extensión, bajo domains/<dominio>/smb/, y "
+        "los lee allí. Qué conserva al terminar cada fase lo decide la política de "
+        "escaneo, que puede quedarse con todas las copias, con las que una persona "
+        "puede abrir o buscar, solo con las que dieron un hallazgo o una credencial, o "
+        "con ninguna, y entonces cada copia se borra en cuanto acaba su propio "
+        "análisis. Los hallazgos son los mismos en los cuatro casos. Las copias que se "
+        "conservan caducan a los días que fije la política y se borran al abrir el "
+        "espacio de trabajo, al empezar el siguiente escaneo o con workspace "
+        "purge-secrets. Lo que puede tener copiado a la vez está limitado según el "
+        "espacio libre del disco, y un recurso que no se leyó entero por ese límite "
+        "aparece en el informe como hueco de cobertura. Con una política de análisis "
+        "activa, los ficheros conservados quedan en "
         "rclone/cache/<usuario>/<fase>/loot/<equipo>/<recurso>/. No escribe nada en los "
-        "equipos. El comando workspace purge-secrets borra esas carpetas loot, y borrar "
-        "el espacio de trabajo lo borra todo.",
+        "equipos, y borrar el espacio de trabajo lo borra todo.",
     ),
 )

@@ -16,8 +16,8 @@ uploads, or draining a previously-queued telemetry payload.
 The ONE exception is the PRO licence channel (launch check-in, domain
 registration, queued licence requests) of an online PRO licence, decided in
 :mod:`adscan_core.pro_license.channel` (founder decision 2026-11-13). It
-carries licence identifiers, keyed domain codes and size bands (on a partner
-licence, also each run's size counts: counts only), never scan data,
+carries licence identifiers, keyed domain codes and size bands (on a trial or
+partner licence, also each run's size counts: counts only), never scan data,
 and an offline engagement licence and the Enterprise appliance keep it closed.
 Nothing else may treat itself as an exception: read this predicate.
 """

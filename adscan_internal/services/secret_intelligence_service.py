@@ -25,6 +25,7 @@ Designed to be async-friendly, multilingual, and extensible per language pack.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -43,6 +44,8 @@ from adscan_internal.services.secret_scoring import (
     score_finding,
 )
 from adscan_internal.services.secret_stop_words import ALL_STOP_WORDS
+from adscan_core.directory_locale import registry_generation, vocabulary
+from adscan_internal.services.credential_label_engine import decode_text_bytes
 from adscan_core.rich_output import print_exception
 
 
@@ -152,69 +155,83 @@ class SecretIntelligenceResult:
 
 
 # ---------------------------------------------------------------------------
-# Filename pattern packs  (extensible — add language IDs as new keys)
+# Filename pattern packs
 # ---------------------------------------------------------------------------
 
 # STRONG tier: the filename itself is a clear password-bearing signal.
-# Values: list of compiled patterns matched against the bare filename (not path).
-FILENAME_PATTERNS_STRONG: dict[str, list[re.Pattern[str]]] = {
-    "es_password": [
-        re.compile(r"(?i)^pass(words?)?[\d._\-]*\."),  # Pass.txt, Pass131224.xlsx, Pass_2024.xlsx
-        re.compile(r"(?i)^contrase[ñn]as?(\.|_|-|$)"),
-        re.compile(r"(?i)contrasen[yñ]a"),              # Catalan: contrasenya
-        re.compile(r"(?i)credenciales?"),
-        re.compile(r"(?i)^claves?(\.|_|-|$)"),
-    ],
-    "de_password": [
-        re.compile(r"(?i)kennw[oö]rt(?:er)?"),
-        re.compile(r"(?i)passw[oö]rt(?:er)?"),
-    ],
-    "fr_password": [
-        re.compile(r"(?i)mot[\s_-]?de[\s_-]?passe"),
-    ],
-    "pt_password": [
-        re.compile(r"(?i)^senhas?(\.|_|-|$)"),
-    ],
-    "eus_password": [
-        re.compile(r"(?i)pasahitz"),                # Basque
-    ],
-    "en_password": [
-        re.compile(r"(?i)^pwd?(\.|_|-|$)"),
-        re.compile(r"(?i)^logins?(\.|_|-|$)"),
-    ],
-    "en_credentials": [
-        re.compile(r"(?i)^creds?(\.|_|-|$)"),
-        re.compile(r"(?i)secrets?(\.|_|-|$)"),
-    ],
+# English packs live here; every other language's pack comes from the
+# directory-locale registry (``adscan_core/directory_locale/locales/``): a
+# locale's declared patterns (``^contraseñas?``, ``kennw[oö]rt``), or any of its
+# password labels in the name (``密碼.txt``, ``пароли.docx``,
+# ``كلمة_المرور.xlsx``). Values are matched against the bare filename.
+_ENGLISH_FILENAME_PATTERNS: dict[str, tuple[str, ...]] = {
+    "en_password": (
+        r"(?i)^pass(words?)?[\d._\-]*\.",  # Pass.txt, Pass131224.xlsx, Pass_2024.xlsx
+        r"(?i)^pwd?(\.|_|-|$)",
+        r"(?i)^logins?(\.|_|-|$)",
+    ),
+    "en_credentials": (
+        r"(?i)^creds?(\.|_|-|$)",
+        r"(?i)secrets?(\.|_|-|$)",
+    ),
 }
 
 # ---------------------------------------------------------------------------
 # Multilingual narrative keyword regexes (multi-line extraction)
 # ---------------------------------------------------------------------------
 
-# Primary: heading/label keywords that introduce a credential on a following line
-NARRATIVE_KEYWORDS: re.Pattern[str] = re.compile(
-    r"(?i)\b(?:"
-    r"contrase[ñn]a|contrasen[yñ]a|contrasenya|contrasenyes|"
-    r"kennw[oö]rt(?:er)?|passw[oö]rt(?:er)?|"
-    r"mot\s+de\s+passe|"
-    r"senhas?|"
-    r"pasahitza|"
-    r"password|passwd|"
-    r"clau\s+d['']acc[eé]s"
-    r")\b"
-)
+# Primary: heading/label keywords that introduce a credential on a following
+# line. English here; every registered language's password labels and
+# narrative phrases (Catalan ``clau d'accés``) come from the registry.
+_ENGLISH_NARRATIVE_KEYWORDS = r"\b(?:password|passwd)\b"
 
-# Secondary: change-verb anchors (signal that the next non-empty line is the new value)
-NARRATIVE_VERBS: re.Pattern[str] = re.compile(
-    r"(?i)\b(?:"
-    r"cambiada|cambiado|canviada|canviat|nueva|nuevo|nova|nou|"
-    r"changed|new|updated|reset|set|"
-    r"geändert|neue?|"
-    r"chang[eé]e?|nouvelle?|"
-    r"alterada|nova"
-    r")\b"
-)
+# Secondary: change-verb anchors (signal that the next non-empty line is the
+# new value). English here; each language's verbs come from the registry.
+_ENGLISH_NARRATIVE_VERBS = r"\b(?:changed|new|updated|reset|set)\b"
+
+
+@dataclass(frozen=True)
+class _LocalePatterns:
+    filename_patterns_strong: "dict[str, list[re.Pattern[str]]]"
+    narrative_keywords: "re.Pattern[str]"
+    narrative_verbs: "re.Pattern[str]"
+
+
+@functools.lru_cache(maxsize=4)
+def _locale_patterns_for(generation: int) -> _LocalePatterns:
+    """Compile the packs for the registry generation (the cache key)."""
+    del generation
+    vocab = vocabulary()
+    packs: dict[str, list[re.Pattern[str]]] = {}
+    for key, patterns in (*vocab.filename_packs.items(), *_ENGLISH_FILENAME_PATTERNS.items()):
+        packs.setdefault(key, []).extend(re.compile(pattern) for pattern in patterns)
+    keywords = "|".join(part for part in (_ENGLISH_NARRATIVE_KEYWORDS, vocab.narrative_pattern) if part)
+    verbs = "|".join(part for part in (_ENGLISH_NARRATIVE_VERBS, vocab.change_verb_pattern) if part)
+    return _LocalePatterns(
+        filename_patterns_strong=packs,
+        narrative_keywords=re.compile(keywords, re.IGNORECASE),
+        narrative_verbs=re.compile(verbs, re.IGNORECASE),
+    )
+
+
+def _locale_patterns() -> _LocalePatterns:
+    return _locale_patterns_for(registry_generation())
+
+
+def __getattr__(name: str) -> object:
+    """``FILENAME_PATTERNS_STRONG``, ``NARRATIVE_KEYWORDS``, ``NARRATIVE_VERBS``.
+
+    Built from the directory-locale registry on first read, so a language
+    added to the registry needs no change here.
+    """
+    if name == "FILENAME_PATTERNS_STRONG":
+        return _locale_patterns().filename_patterns_strong
+    if name == "NARRATIVE_KEYWORDS":
+        return _locale_patterns().narrative_keywords
+    if name == "NARRATIVE_VERBS":
+        return _locale_patterns().narrative_verbs
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Size limit: STRONG-tier bare-string files must be smaller than this
 _BARE_STRING_MAX_BYTES = 5_000
@@ -224,6 +241,16 @@ _BARE_STRING_MAX_LINES = 30
 _NARRATIVE_LOOKAHEAD = 5
 # Read limit to avoid accidentally slurping large binaries
 _FILE_READ_LIMIT_BYTES = 512_000
+
+#: Leading bytes of binary containers the text reader must never decode: a zip
+#: archive (OOXML documents, odt/ods) in its normal, empty and spanned forms,
+#: and an OLE compound file (legacy .doc/.xls/.ppt, .msg).
+_BINARY_CONTAINER_MAGICS: tuple[bytes, ...] = (
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+)
 
 # Score threshold below which a finding is silenced (replaces the stop-word
 # destructive filter for natural-language vocabulary). Findings below this
@@ -382,7 +409,7 @@ class SecretIntelligenceService:
             if no STRONG-tier pattern matches.
         """
         name = path.name
-        for lang_key, patterns in FILENAME_PATTERNS_STRONG.items():
+        for lang_key, patterns in _locale_patterns().filename_patterns_strong.items():
             for pat in patterns:
                 if pat.search(name):
                     return lang_key
@@ -481,8 +508,11 @@ class SecretIntelligenceService:
         findings: list[SecretFinding] = []
         lines = content.splitlines()
 
+        locale_patterns = _locale_patterns()
         for idx, line in enumerate(lines):
-            if not NARRATIVE_KEYWORDS.search(line) and not NARRATIVE_VERBS.search(line):
+            if not locale_patterns.narrative_keywords.search(
+                line
+            ) and not locale_patterns.narrative_verbs.search(line):
                 continue
 
             # Look ahead up to _NARRATIVE_LOOKAHEAD non-empty lines
@@ -572,24 +602,45 @@ class SecretIntelligenceService:
             UTF-8 / Latin-1 text.
         """
         try:
-            raw = path.read_bytes()
+            # Read at most the analysis limit: the file size is the client's.
+            with path.open("rb") as handle:
+                raw = handle.read(_FILE_READ_LIMIT_BYTES + 1)
         except OSError:
             return None
         if not raw:
             return ""
-        # Hard size guard: skip files exceeding the analysis limit
+        # A document container (xlsx/docx/pptx are zip archives, legacy Office
+        # files are OLE compound files) is binary whatever its first bytes look
+        # like: read as text, its zip headers become "lines" and a header was
+        # once ranked as a direct credential. Its content is the document
+        # pass's to read, not a bare-string file's.
+        if raw.startswith(_BINARY_CONTAINER_MAGICS):
+            return None
+        # Hard size guard: keep the analysis limit, cut at the last line break
+        # so a multi-byte character is never split (that would fail the strict
+        # decode below). UTF-16 keeps an even length.
         if len(raw) > _FILE_READ_LIMIT_BYTES:
             raw = raw[:_FILE_READ_LIMIT_BYTES]
+            last_break = raw.rfind(b"\n")
+            if last_break > 0:
+                raw = raw[: last_break + 1]
+        # UTF-8, UTF-16 (BOM or NUL pattern), then CP950 (Big5) and GB18030, so
+        # a Chinese label in a legacy zh-TW file reads as Chinese, not Latin-1
+        # mojibake. UTF-16 is decided before the binary heuristic, which would
+        # otherwise read its NUL bytes as binary.
+        if b"\x00" in raw[:512] or raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            decoded = decode_text_bytes(raw if len(raw) % 2 == 0 else raw + b"\x00")
+            if decoded is not None and decoded.encoding.startswith("utf-16"):
+                return decoded.text
         # Binary-content heuristic: if more than 30 % of the first 512 bytes are
         # non-printable non-whitespace, treat the file as binary
         sample = raw[:512]
         non_text = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
         if len(sample) > 0 and non_text / len(sample) > 0.30:
             return None
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            pass
+        decoded = decode_text_bytes(raw)
+        if decoded is not None:
+            return decoded.text
         try:
             return raw.decode("latin-1")
         except UnicodeDecodeError:
@@ -651,9 +702,9 @@ __all__ = [
     "FileTier",
     "SecretFinding",
     "SecretIntelligenceService",
-    "FILENAME_PATTERNS_STRONG",
-    "NARRATIVE_KEYWORDS",
-    "NARRATIVE_VERBS",
+    # FILENAME_PATTERNS_STRONG, NARRATIVE_KEYWORDS and NARRATIVE_VERBS are still
+    # module attributes, served by the module ``__getattr__`` from the
+    # directory-locale registry, so they are not star-exported.
     "ScoreBreakdown",
     "ScoringPolicy",
 ]

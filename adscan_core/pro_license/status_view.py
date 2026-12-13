@@ -57,11 +57,13 @@ def status_document(
     enforced: bool | None = None,
     trusted_keys: Mapping[str, str] | None = None,
     check_in: Any = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """The ``license_status`` document (``adscan license status --json``).
 
     ``check_in`` is the check-in this command just made, when it made one; the
     ``licence_notice`` block (:mod:`adscan_core.pro_license.connection`) reads it.
+    ``now`` is the instant the notice is judged at (the current time when omitted).
     """
     from adscan_core.pro_license.connection import licence_notice, notice_block
 
@@ -91,7 +93,7 @@ def status_document(
             "queued_requests": len(store.pending()),
             "last_contact": store.last_contact(),
             "last_check_in_result": store.last_check_in().get("last_result"),
-            "licence_notice": notice_block(licence_notice(store, status, check_in=check_in)),
+            "licence_notice": notice_block(licence_notice(store, status, check_in=check_in, now=now)),
         }
     )
     return data
@@ -211,22 +213,14 @@ def launch_notice(
     return status.notice_level, status.message
 
 
-def print_launch_notice(
-    status: ev.ProLicenseStatus | None,
-    *,
-    interactive: bool,
-    now: datetime | None = None,
-    state_dir: Path | None = None,
-) -> str | None:
-    """Print the launch notice through the shared console helpers; return its level.
+def print_status_notice(
+    level: str, text: str, *, interactive: bool, scans_allowed: bool = True
+) -> None:
+    """Print one licence status message at its level (the terminal's rendering).
 
     Interactive: an urgent notice is a panel. Non-interactive (``adscan ci``):
     the same text once, as a plain line, never a prompt.
     """
-    notice = launch_notice(status, now=now, state_dir=state_dir)
-    if notice is None:
-        return None
-    level, text = notice
     from rich.text import Text
 
     from adscan_core.rich_output import print_error, print_info, print_panel, print_warning
@@ -241,10 +235,27 @@ def print_launch_notice(
         else:
             print_warning(Text(text))
     else:
-        if interactive and status is not None and status.scans_allowed:
+        if interactive and scans_allowed:
             print_panel(Text(text), title="PRO licence", border_style="red", padding=(0, 2))
         else:
             print_error(Text(text))
+
+
+def print_launch_notice(
+    status: ev.ProLicenseStatus | None,
+    *,
+    interactive: bool,
+    now: datetime | None = None,
+    state_dir: Path | None = None,
+) -> str | None:
+    """Print the launch notice through the shared console helpers; return its level."""
+    notice = launch_notice(status, now=now, state_dir=state_dir)
+    if notice is None:
+        return None
+    level, text = notice
+    print_status_notice(
+        level, text, interactive=interactive, scans_allowed=bool(status is not None and status.scans_allowed)
+    )
     return level
 
 

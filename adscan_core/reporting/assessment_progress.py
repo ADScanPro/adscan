@@ -46,6 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Mapping, Optional, Sequence
 
+from adscan_core.reporting.i18n import pgettext, pgettext_noop
 from adscan_core.reporting.execution_status import (
     DOMAIN_COMPROMISED_STATE,
     WEB_PROVEN_PATH_STATUSES,
@@ -55,11 +56,23 @@ __all__ = [
     "Assessment",
     "AssessmentDelta",
     "BUCKET_LABELS",
+    "bucket_label",
     "CADENCES",
     "ComplianceReading",
+    "FrameworkMeasureHistory",
+    "MeasureHistory",
+    "MeasurePoint",
+    "MeasureReading",
+    "VERIFICATION_ASSESSMENT",
+    "VERIFICATION_METHODS",
+    "VERIFICATION_RECHECK",
+    "build_measure_history",
+    "measure_readings_from_requirements",
+    "verification_method_label",
     "DEFAULT_CADENCE",
     "EVIDENCE_LABELS",
     "ExposureReading",
+    "ExposureSeriesPoint",
     "FAILED_ATTEMPT_STATUSES",
     "HeadlineFigures",
     "KindActivity",
@@ -69,15 +82,22 @@ __all__ = [
     "PeriodActivity",
     "PeriodSummary",
     "Regressions",
+    "SEVERITY_ORDER",
+    "SeverityBand",
     "StartHereAction",
     "StatusEvent",
     "TrackedItem",
     "TrendPoint",
+    "build_exposure_series",
     "compute_assessment_delta",
     "evidence_label",
     "previous_period_window",
     "summarize_period",
 ]
+
+#: Severity bands a finding count is split into, worst first. One vocabulary for
+#: the per-scan trend the web charts and any future per-object section read.
+SEVERITY_ORDER: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────
 
@@ -113,33 +133,68 @@ DEFAULT_CADENCE = "monthly"
 #: tried: neither is a comparison, so their success now is "newly validated".
 FAILED_ATTEMPT_STATUSES = frozenset({"attempted", "closed_by_configuration"})
 
+#: How an assessment verified the state it reports. ``assessment`` is a
+#: complete repeat assessment of the domain (a scheduled or on-demand scan);
+#: ``recheck`` a targeted re-check of earlier findings (``adscan recheck``).
+VERIFICATION_ASSESSMENT = "assessment"
+VERIFICATION_RECHECK = "recheck"
+VERIFICATION_METHODS: tuple[str, ...] = (VERIFICATION_ASSESSMENT, VERIFICATION_RECHECK)
+#: The label of each method (drafted by the external writer, adscan-draft run
+#: ``2026-12-01-adscan-private-tool-alcance-cierre-integridad-*``).
+VERIFICATION_METHOD_LABELS: Mapping[str, str] = {
+    VERIFICATION_ASSESSMENT: pgettext_noop("verification method", "full repeat domain assessment"),
+    VERIFICATION_RECHECK: pgettext_noop(
+        "verification method", "targeted finding re-check via adscan recheck"
+    ),
+}
+
+
+def verification_method_label(method: Optional[str]) -> str:
+    """The label of a verification method in the active report language."""
+    label = VERIFICATION_METHOD_LABELS.get(_token(method)) or VERIFICATION_METHOD_LABELS[
+        VERIFICATION_ASSESSMENT
+    ]
+    return pgettext("verification method", label)
+
+
 #: Client-facing bucket names, one wording for every surface (email, Slack,
 #: the platform and the progress PDF).
 BUCKET_LABELS: Mapping[str, str] = {
-    "new": "New",
-    "still_open": "Still open",
-    "closed_verified": "Closed and verified",
-    "closed_by_decision": "Accepted or dismissed by your team",
-    "not_reevaluated": "Not re-checked in this assessment",
+    "new": pgettext_noop("progress bucket", "New"),
+    "still_open": pgettext_noop("progress bucket", "Still open"),
+    "closed_verified": pgettext_noop("progress bucket", "Closed and verified"),
+    "closed_by_decision": pgettext_noop("progress bucket", "Accepted or dismissed by your team"),
+    "not_reevaluated": pgettext_noop("progress bucket", "Not re-checked in this assessment"),
 }
 
 #: What the evidence for one route is, keyed by the stored web execution token
 #: (``adscan_core.reporting.execution_status``). Lower case: it is shown in
 #: parentheses after the route. Anything not listed was mapped, not executed.
 EVIDENCE_LABELS: Mapping[str, str] = {
-    "domain_compromised": "executed end to end",
-    "success": "executed end to end",
-    "partial": "entry step proven",
-    "blocked": "not executed for safety",
-    "attempted": "attempted, not completed",
-    "closed_by_configuration": "closed by configuration",
+    "domain_compromised": pgettext_noop("route evidence", "executed end to end"),
+    "success": pgettext_noop("route evidence", "executed end to end"),
+    "partial": pgettext_noop("route evidence", "proven in part"),
+    "blocked": pgettext_noop("route evidence", "not executed for safety"),
+    "attempted": pgettext_noop("route evidence", "attempted, not completed"),
+    "closed_by_configuration": pgettext_noop("route evidence", "closed by configuration"),
 }
-MAPPED_EVIDENCE_LABEL = "mapped, not executed"
+MAPPED_EVIDENCE_LABEL = pgettext_noop("route evidence", "mapped, not executed")
 
 
 def evidence_label(execution_status: Optional[str]) -> str:
     """Return the client wording of a route's evidence (never stronger than proven)."""
-    return EVIDENCE_LABELS.get(str(execution_status or "").strip().lower(), MAPPED_EVIDENCE_LABEL)
+    label = EVIDENCE_LABELS.get(str(execution_status or "").strip().lower(), MAPPED_EVIDENCE_LABEL)
+    return pgettext("route evidence", label)
+
+
+def bucket_label(bucket: str) -> str:
+    """Return the client name of a progress bucket in the active report language.
+
+    :data:`BUCKET_LABELS` keeps its English (the platform's notifications read
+    it directly); a document reads the bucket name through this function.
+    """
+    label = BUCKET_LABELS.get(str(bucket or "").strip().lower(), "")
+    return pgettext("progress bucket", label) if label else ""
 
 
 # ── Value types (what the adapter hands in) ─────────────────────────────────
@@ -158,6 +213,13 @@ class HeadlineFigures:
     tier0_foothold_routes: Optional[int] = None
     ordinary_accounts_with_path: Optional[int] = None
     ordinary_accounts_total: Optional[int] = None
+    #: ``ordinary_accounts_with_path`` as a share of ``ordinary_accounts_total``,
+    #: as the engine computed it (the Overview hero's numeral).
+    ordinary_accounts_pct: Optional[float] = None
+    #: Of ``ordinary_accounts_with_path``, the accounts whose route ADscan
+    #: executed end to end. ``None`` on an assessment stamped before the count
+    #: existed: a consumer then states the reach alone, never a guessed count.
+    validated_accounts: Optional[int] = None
 
     def get(self, name: str) -> Optional[int]:
         """Return a figure by name (``None`` when unknown or unstamped)."""
@@ -186,28 +248,53 @@ class ExposureReading:
 
 
 @dataclass(frozen=True)
+class MeasureReading:
+    """One framework measure at one assessment: its open findings, or not assessed.
+
+    ``open_findings`` is ``None`` when the assessment did not evaluate the
+    measure (evidence state ``not_assessed``): a consumer prints "not
+    assessed", never ``0``, because not evaluated is not closed. Built by
+    :func:`measure_readings_from_requirements` from the persisted coverage.
+    """
+
+    key: str
+    citation: str
+    name: str = ""
+    evidence_state: str = ""
+    open_findings: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class ComplianceReading:
-    """One framework's stamped coverage at one assessment.
+    """One framework's stamped evidence counts at one assessment.
 
     Only frameworks the engagement selected are stamped, so a reading exists
-    only for those. ``score`` is the conformant share of ASSESSED controls; a
-    framework with no assessed control has no score (see :attr:`display_score`).
+    only for those. There is no score (removed 2026-12-01): a single figure per
+    framework reads as a compliance grade. The trend is the number of measures
+    with open findings (:attr:`open_findings`), the evidence of closure an
+    auditor reads between assessments.
     """
 
     key: str
     label: str
-    score: Optional[int] = None
-    conformant: int = 0
-    assessed: int = 0
-    non_conformant: int = 0
-    partially_conformant: int = 0
+    related_measures: int = 0
+    open_findings: int = 0
+    client_evidence: int = 0
+    no_findings: int = 0
+    not_assessed: int = 0
+    #: Per measure, the open findings this assessment recorded (the history
+    #: by measure reads it). Empty on a reading built before it existed.
+    measures: tuple["MeasureReading", ...] = ()
 
-    @property
-    def display_score(self) -> Optional[int]:
-        """The score, or ``None`` when no control was assessed (never ``0``)."""
-        if self.assessed <= 0 or self.score is None:
-            return None
-        return int(self.score)
+    def evidence_counts(self) -> dict[str, int]:
+        """The counts by evidence state, keyed as the SSOT keys them."""
+        return {
+            "related_measures": self.related_measures,
+            "open_findings": self.open_findings,
+            "client_evidence": self.client_evidence,
+            "no_findings": self.no_findings,
+            "not_assessed": self.not_assessed,
+        }
 
 
 @dataclass(frozen=True)
@@ -225,6 +312,14 @@ class Assessment:
     exposure: Optional[ExposureReading] = None
     compliance: tuple[ComplianceReading, ...] = ()
     start_here_actions: tuple[StartHereAction, ...] = ()
+    #: How the assessment verified what it reports (:data:`VERIFICATION_METHODS`).
+    method: str = "assessment"
+    #: The language-neutral scope facts the assessment stamped
+    #: (``adscan_core.reporting.assessment_scope_block``), or ``None``.
+    scope: Optional[Mapping[str, object]] = None
+    #: The domain whose coverage :attr:`compliance` describes (the one the
+    #: compliance view follows), or ``""`` when not recorded.
+    compliance_domain: str = ""
 
 
 @dataclass(frozen=True)
@@ -378,6 +473,128 @@ class TrendPoint:
 
 
 @dataclass(frozen=True)
+class SeverityBand:
+    """A finding count split by ADscan severity (no CVSS), worst first.
+
+    ``total`` is the sum of the bands, carried explicitly so a reader never has
+    to re-add them.
+    """
+
+    total: int = 0
+    critical: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    info: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        """The band as a plain dict (the API serialises this shape directly)."""
+        return {
+            "total": self.total,
+            "critical": self.critical,
+            "high": self.high,
+            "medium": self.medium,
+            "low": self.low,
+            "info": self.info,
+        }
+
+
+def _band(refs: Iterable[ItemRef]) -> SeverityBand:
+    counts = {s: 0 for s in SEVERITY_ORDER}
+    total = 0
+    for ref in refs:
+        total += 1
+        token = _token(ref.severity)
+        if token in counts:
+            counts[token] += 1
+    return SeverityBand(total=total, **counts)
+
+
+@dataclass(frozen=True)
+class ExposureSeriesPoint:
+    """One assessment on the exposure trend: open/new/closed findings + Tier 0 routes.
+
+    Open, new and closed come from the per-step delta against the preceding
+    assessment (the same :func:`compute_assessment_delta` the digest, the
+    regression alert and the Progress report read), banded by severity. The
+    route figures are the ones the assessment stamped in its own snapshot
+    (``None`` when it stamped none, never ``0``). ``completed_at`` is a label
+    only; the series is ordered by assessment, and the web maps each ``scan_id``
+    to its snapshot number.
+    """
+
+    scan_id: str
+    completed_at: datetime
+    open_findings: SeverityBand
+    new_findings: SeverityBand
+    closed_findings: SeverityBand
+    routes_to_full_compromise: Optional[int] = None
+    routes_tier0_foothold: Optional[int] = None
+
+    @property
+    def routes_to_tier0_total(self) -> Optional[int]:
+        """Full-compromise plus foothold routes, or ``None`` when neither stamped."""
+        parts = [
+            v
+            for v in (self.routes_to_full_compromise, self.routes_tier0_foothold)
+            if v is not None
+        ]
+        return sum(parts) if parts else None
+
+
+def build_exposure_series(
+    assessments: Sequence[Assessment],
+    items: Sequence[TrackedItem],
+    *,
+    latest_scan_id: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> tuple[ExposureSeriesPoint, ...]:
+    """Per-assessment open/new/closed findings (by severity) and Tier 0 routes.
+
+    One point per assessment, oldest to newest. Each point's finding bands are
+    derived from :func:`compute_assessment_delta` against the preceding
+    assessment, so this series and the Progress report cannot disagree: closed
+    means an assessment observed the closure (never "not re-checked"), and the
+    first assessment reports every open finding as new. ``limit`` keeps only the
+    most recent ``limit`` points (``0`` keeps none).
+    """
+    ordered = sorted(assessments, key=lambda a: _utc(a.completed_at))
+    points: list[ExposureSeriesPoint] = []
+    previous: Optional[Assessment] = None
+    for assessment in ordered:
+        delta = compute_assessment_delta(
+            previous,
+            assessment,
+            items,
+            latest_scan_id=latest_scan_id,
+            assessments=ordered,
+        )
+        findings = delta.findings
+        figures = assessment.figures
+        points.append(
+            ExposureSeriesPoint(
+                scan_id=assessment.scan_id,
+                completed_at=_utc(assessment.completed_at),
+                open_findings=_band(
+                    (*findings.new, *findings.still_open, *findings.not_reevaluated)
+                ),
+                new_findings=_band(findings.new),
+                closed_findings=_band(findings.closed_verified),
+                routes_to_full_compromise=(
+                    figures.get("routes_to_full_compromise") if figures is not None else None
+                ),
+                routes_tier0_foothold=(
+                    figures.get("tier0_foothold_routes") if figures is not None else None
+                ),
+            )
+        )
+        previous = assessment
+    if limit is not None and limit >= 0:
+        points = points[-limit:] if limit else []
+    return tuple(points)
+
+
+@dataclass(frozen=True)
 class KindActivity:
     """What happened to one kind of item (Tier 0 routes, or findings) in a period.
 
@@ -397,6 +614,8 @@ class KindActivity:
     * ``open_at_end``: open at the end (new, still open or not re-checked).
     * ``remediation_days``: per verified closure, the days from the item being
       opened to the assessment that observed it closed.
+    * ``remediation_severities``: the severity of each of those closures, in the
+      same order as ``remediation_days`` (``None`` for an item without one).
     """
 
     found: tuple[ItemRef, ...] = ()
@@ -405,6 +624,7 @@ class KindActivity:
     not_reevaluated: tuple[ItemRef, ...] = ()
     open_at_end: int = 0
     remediation_days: tuple[float, ...] = ()
+    remediation_severities: tuple[Optional[str], ...] = ()
 
     @property
     def mean_days_to_remediate(self) -> Optional[float]:
@@ -412,6 +632,20 @@ class KindActivity:
         if not self.remediation_days:
             return None
         return sum(self.remediation_days) / len(self.remediation_days)
+
+    def remediation_days_by_severity(self) -> dict[str, tuple[float, ...]]:
+        """:attr:`remediation_days` grouped by severity band, worst first.
+
+        Only the bands with at least one verified closure appear. A closure
+        reopened later is not here (see :attr:`closed_verified`), so a
+        "remediated" count read from this never includes a finding open again.
+        """
+        grouped: dict[str, list[float]] = {}
+        for days, severity in zip(self.remediation_days, self.remediation_severities):
+            token = _token(severity)
+            if token in SEVERITY_ORDER:
+                grouped.setdefault(token, []).append(days)
+        return {s: tuple(grouped[s]) for s in SEVERITY_ORDER if s in grouped}
 
 
 @dataclass(frozen=True)
@@ -628,6 +862,7 @@ def _kind_activity(
     decided = {k: v for k, v in decided.items() if k not in open_ids}
 
     days: list[float] = []
+    severities: list[Optional[str]] = []
     for item_id, (_ref, closed_at) in sorted(closed.items()):
         item = items_by_id.get(item_id)
         if item is None:
@@ -635,6 +870,7 @@ def _kind_activity(
         opened = _opened_at(item, closed_at, timeline)
         if opened is not None:
             days.append(max(0.0, (closed_at - opened).total_seconds() / 86400.0))
+            severities.append(item.severity)
 
     return KindActivity(
         found=_sort_refs(list(found.values())),
@@ -643,6 +879,7 @@ def _kind_activity(
         not_reevaluated=end.not_reevaluated,
         open_at_end=end.open_count,
         remediation_days=tuple(days),
+        remediation_severities=tuple(severities),
     )
 
 
@@ -927,3 +1164,192 @@ def _add_months(value: datetime, months: int) -> datetime:
     year, month = divmod(index, 12)
     day = min(value.day, calendar.monthrange(year, month + 1)[1])
     return value.replace(year=year, month=month + 1, day=day)
+
+
+# ── History by measure (closure evidence) ───────────────────────────────────
+
+
+def measure_readings_from_requirements(
+    requirements: Iterable[Mapping[str, object]],
+) -> tuple[MeasureReading, ...]:
+    """One :class:`MeasureReading` per persisted requirement of a coverage block.
+
+    Reads the engine's enriched requirements (``compliance_artifact``): the
+    evidence state through the shared SSOT (``control_evidence_state``) and the
+    open findings as the findings plus the contrary-evidence controls the
+    requirement carries. A requirement with open findings only through attack
+    routes counts its routes, so a measure that reads "with open findings" is
+    never counted as zero. A not-assessed requirement has ``None``.
+    """
+    from adscan_core.reporting.control_evidence_state import (  # noqa: PLC0415
+        EVIDENCE_NOT_ASSESSED,
+        EVIDENCE_OPEN_FINDINGS,
+        evidence_state,
+    )
+    from adscan_core.reporting.requirement_citation import (  # noqa: PLC0415
+        requirement_citation,
+        requirement_display_name,
+    )
+
+    out: list[MeasureReading] = []
+    for req in requirements or ():
+        if not isinstance(req, Mapping):
+            continue
+        key = str(req.get("id") or "").strip()
+        if not key:
+            continue
+        state = evidence_state(req.get("conformity_status"))
+        count: Optional[int]
+        if state == EVIDENCE_NOT_ASSESSED:
+            count = None
+        elif state == EVIDENCE_OPEN_FINDINGS:
+            findings = req.get("findings") or ()
+            contrary = req.get("contrary_evidence") or ()
+            count = len(findings) + len(contrary)
+            if count == 0:
+                count = len(req.get("attack_paths") or ()) or 1
+        else:
+            count = 0
+        out.append(
+            MeasureReading(
+                key=key,
+                citation=str(req.get("citation") or requirement_citation(req) or key),
+                name=str(requirement_display_name(req) or ""),
+                evidence_state=state,
+                open_findings=count,
+            )
+        )
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class MeasurePoint:
+    """One measure at one assessment. ``open_findings`` ``None`` = not assessed."""
+
+    scan_id: str
+    completed_at: datetime
+    method: str
+    open_findings: Optional[int]
+    evidence_state: str = ""
+
+
+@dataclass(frozen=True)
+class MeasureHistory:
+    """One framework measure across assessments, with its closure evidence.
+
+    ``closed_at`` / ``closed_scan_id`` / ``closed_method`` name the assessment
+    that observed the measure's open findings drop to zero, when it is still at
+    zero at the last assessment that evaluated it. A later assessment that did
+    not evaluate the measure does not reopen it (not re-checked is not
+    reopened) nor confirm it again; one that finds open findings again clears
+    the closure. Never a percentage.
+    """
+
+    framework_key: str
+    framework_label: str
+    key: str
+    citation: str
+    name: str
+    points: tuple[MeasurePoint, ...]
+    closed_at: Optional[datetime] = None
+    closed_scan_id: Optional[str] = None
+    closed_method: Optional[str] = None
+
+    @property
+    def latest_open(self) -> Optional[int]:
+        """Open findings at the last assessment that evaluated the measure."""
+        for point in reversed(self.points):
+            if point.open_findings is not None:
+                return point.open_findings
+        return None
+
+
+@dataclass(frozen=True)
+class FrameworkMeasureHistory:
+    """The measures of one framework that had open findings at some assessment."""
+
+    key: str
+    label: str
+    measures: tuple[MeasureHistory, ...]
+
+
+def build_measure_history(
+    assessments: Sequence[Assessment],
+) -> tuple[FrameworkMeasureHistory, ...]:
+    """Open findings per framework measure, assessment by assessment (oldest first).
+
+    The evidence of closure an auditor reads between assessments (DORA art.
+    24.5, RTS 2024/1774 art. 10.2.g, CCN-STIC 802 section 33): "op.mon.3: 4 open
+    in March, 0 in June after the repeat assessment". Only measures with open
+    findings at some assessment are listed; frameworks in the order the latest
+    assessment stamped them. Counts only, never a ratio, never summed across
+    frameworks.
+    """
+    ordered = sorted(assessments, key=lambda a: _utc(a.completed_at))
+    frameworks: dict[str, str] = {}
+    order: list[str] = []
+    for assessment in reversed(ordered):
+        for reading in assessment.compliance:
+            if reading.key not in frameworks:
+                frameworks[reading.key] = reading.label
+                order.append(reading.key)
+    result: list[FrameworkMeasureHistory] = []
+    for fw_key in order:
+        measures: dict[str, dict[str, object]] = {}
+        for assessment in ordered:
+            reading = next((c for c in assessment.compliance if c.key == fw_key), None)
+            by_key = {m.key: m for m in (reading.measures if reading is not None else ())}
+            for key in by_key:
+                if key not in measures:
+                    measures[key] = {"meta": by_key[key]}
+        rows: list[MeasureHistory] = []
+        for key, entry in measures.items():
+            meta = entry["meta"]
+            points: list[MeasurePoint] = []
+            for assessment in ordered:
+                reading = next((c for c in assessment.compliance if c.key == fw_key), None)
+                if reading is None:
+                    continue
+                measure = next((m for m in reading.measures if m.key == key), None)
+                points.append(
+                    MeasurePoint(
+                        scan_id=assessment.scan_id,
+                        completed_at=_utc(assessment.completed_at),
+                        method=_token(assessment.method) or VERIFICATION_ASSESSMENT,
+                        open_findings=measure.open_findings if measure is not None else None,
+                        evidence_state=measure.evidence_state if measure is not None else "",
+                    )
+                )
+            if not any((p.open_findings or 0) > 0 for p in points):
+                continue
+            closed: Optional[MeasurePoint] = None
+            previous: Optional[int] = None
+            for point in points:
+                if point.open_findings is None:
+                    continue
+                if point.open_findings > 0:
+                    closed = None
+                elif previous is not None and previous > 0:
+                    closed = point
+                previous = point.open_findings
+            rows.append(
+                MeasureHistory(
+                    framework_key=fw_key,
+                    framework_label=frameworks[fw_key],
+                    key=key,
+                    citation=meta.citation,  # type: ignore[attr-defined]
+                    name=meta.name,  # type: ignore[attr-defined]
+                    points=tuple(points),
+                    closed_at=closed.completed_at if closed else None,
+                    closed_scan_id=closed.scan_id if closed else None,
+                    closed_method=closed.method if closed else None,
+                )
+            )
+        # Still open first (most open findings), then the verified closures.
+        rows.sort(key=lambda r: (r.closed_at is not None, -(r.latest_open or 0), r.citation))
+        if rows:
+            result.append(
+                FrameworkMeasureHistory(key=fw_key, label=frameworks[fw_key], measures=tuple(rows))
+            )
+    return tuple(result)
+

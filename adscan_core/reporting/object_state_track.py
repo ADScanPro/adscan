@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr
 
 #: The stage a held object is in: the object's own box. Every route that holds
 #: an object (it started there, or reached it by a step that controls it) stands
@@ -67,38 +68,38 @@ STAGES: dict[str, StageDefinition] = {
     "access": StageDefinition(
         key="access",
         order=1,
-        label="Access",
-        description=(
+        label=gettext_noop("Access"),
+        description=gettext_noop(
             "A session or administrator access on the object. Control of the "
             "object is not proven until a later step takes it over."
         ),
-        caption="control not proven",
+        caption=gettext_noop("control not proven"),
     ),
     "sql_access": StageDefinition(
         key="sql_access",
         order=1,
-        label="SQL Server login",
-        description=(
+        label=gettext_noop("SQL Server login"),
+        description=gettext_noop(
             "A login on the SQL Server instance. The host it runs on is not "
             "controlled yet."
         ),
-        caption="host not controlled",
+        caption=gettext_noop("host not controlled"),
     ),
     "os_execution": StageDefinition(
         key="os_execution",
         order=2,
-        label="Commands as service account",
-        description=(
+        label=gettext_noop("Commands as service account"),
+        description=gettext_noop(
             "Operating-system commands run on the host as the SQL Server service "
             "account, which is less than control of the host."
         ),
-        caption="not yet SYSTEM",
+        caption=gettext_noop("not yet SYSTEM"),
     ),
     HELD_STAGE: StageDefinition(
         key=HELD_STAGE,
         order=3,
-        label="Compromised",
-        description=(
+        label=gettext_noop("Compromised"),
+        description=gettext_noop(
             "Control of the object is proven: its credentials were read, or the "
             "route acts as it or as SYSTEM on it."
         ),
@@ -132,6 +133,15 @@ RESULTING_STATES: dict[str, str] = {
     "system": HELD_STAGE,
 }
 
+#: Arrival states whose access stages happen ON ANOTHER object (a host), not on
+#: the object itself: a user's logon session is hosted on the computer the route
+#: reached it from. A graph draws such an object INSIDE that host until it is
+#: taken over (the compound host+session node). ``session_access`` /
+#: ``admin_access`` land on the host itself (the host IS the node), and
+#: ``sql_access`` on the SQL instance node, so none of those are hosted
+#: elsewhere — only a user's logon session is.
+SESSION_HOSTED_STATES: frozenset[str] = frozenset({"logon_session"})
+
 
 @dataclass(frozen=True)
 class StateWords:
@@ -149,11 +159,11 @@ class StateWords:
 #: Client words per arrival state, in ONE place. A state on the held stage reads
 #: as the stage itself ("Compromised"); the step that got there says how.
 STATE_WORDS: dict[str, StateWords] = {
-    "admin_access": StateWords("Administrator access", "credentials not yet read"),
-    "session_access": StateWords("Remote session", "control not proven"),
-    "logon_session": StateWords("Logged-on session", "not yet acting as the user"),
-    "sql_access": StateWords("SQL Server login", "host not controlled"),
-    "os_execution_as_service": StateWords("Commands as service account", "not yet SYSTEM"),
+    "admin_access": StateWords(gettext_noop("Administrator access"), gettext_noop("credentials not yet read")),
+    "session_access": StateWords(gettext_noop("Remote session"), gettext_noop("control not proven")),
+    "logon_session": StateWords(gettext_noop("Logged-on session"), gettext_noop("not yet acting as the user")),
+    "sql_access": StateWords(gettext_noop("SQL Server login"), gettext_noop("host not controlled")),
+    "os_execution_as_service": StateWords(gettext_noop("Commands as service account"), gettext_noop("not yet SYSTEM")),
 }
 
 #: The words a stage reads with when several arrival states share it, or none:
@@ -162,8 +172,13 @@ STAGE_WORDS: dict[str, StateWords] = {
     key: StateWords(stage.label, stage.caption) for key, stage in STAGES.items()
 }
 
-#: Suffix a stage carries when no executed step reached it.
+#: Suffix a stage carries when no executed step reached it (the English of
+#: the ``"{label} (mapped)"`` message :func:`stage_words` composes).
 MAPPED_SUFFIX = " (mapped)"
+
+
+def _translated(words: StateWords) -> StateWords:
+    return StateWords(gettext(words.label), gettext(words.caption) if words.caption else "")
 
 
 def stage_words(stage: str, states: Iterable[str] = (), *, proven: bool = True) -> StateWords:
@@ -179,8 +194,9 @@ def stage_words(stage: str, states: Iterable[str] = (), *, proven: bool = True) 
         words = STATE_WORDS[distinct[0]]
     else:
         words = STAGE_WORDS.get(stage, StateWords(stage, ""))
+    words = _translated(words)
     if not proven:
-        return StateWords(words.label + MAPPED_SUFFIX, words.caption)
+        return StateWords(tr("{label} (mapped)", label=words.label), words.caption)
     return words
 
 
@@ -190,8 +206,8 @@ def state_words_payload() -> list[dict[str, str]]:
         {
             "key": key,
             "stage": RESULTING_STATES[key],
-            "label": words.label,
-            "caption": words.caption,
+            "label": gettext(words.label),
+            "caption": gettext(words.caption),
         }
         for key, words in STATE_WORDS.items()
     ]
@@ -350,6 +366,12 @@ class NodeOccurrence:
     source_proven: bool = True
     #: The stages of this visit an executed step reached.
     proven_stages: frozenset[str] = frozenset()
+    #: The object (a host key) that HOSTS this visit's access stages, set only
+    #: when the route arrives as a session hosted on another object (a user's
+    #: logon session on a host; :data:`SESSION_HOSTED_STATES`). ``None`` for an
+    #: object whose access stages are on itself. A compound host+session graph
+    #: node draws this object inside that host until it is taken over.
+    session_host: str | None = None
 
     @property
     def departure_proven(self) -> bool:
@@ -381,6 +403,7 @@ def route_occurrences(
     *,
     statuses: Sequence[object] | None = None,
     resolver: StepStateResolver | None = None,
+    owned_arrivals: Sequence[bool] | None = None,
 ) -> tuple[NodeOccurrence, ...]:
     """Split a route into the visits it makes to each object, with their stages.
 
@@ -391,6 +414,13 @@ def route_occurrences(
     step's access stage when the catalog declares one, else the held stage: a
     route that starts on an object, or reaches it by a step that controls it,
     holds it.
+
+    ``owned_arrivals`` (one flag per step) marks the steps that COMPROMISE
+    their target whatever state their relation declares: a step whose worth
+    depends on its target (a delegation, a GPO immediate task) is local
+    administrator access on a member computer and a compromise on a writable
+    domain controller or a group (``adscan_core.reporting.arrival_class``). Such
+    an arrival is held, never an access stage.
 
     ``statuses`` (one per step) decides which stages are PROVEN
     (:func:`step_proves`): the route's starting object is held, and proof flows
@@ -415,7 +445,13 @@ def route_occurrences(
         arrival_step = position - 1 if position > 0 else None
         arrival_stage = HELD_STAGE
         arrival_state: str | None = None
-        if arrival_step is not None:
+        arrival_owned = bool(
+            arrival_step is not None
+            and owned_arrivals is not None
+            and arrival_step < len(owned_arrivals)
+            and owned_arrivals[arrival_step]
+        )
+        if arrival_step is not None and not arrival_owned:
             semantics = step_semantics(str(relations[arrival_step] or ""), resolver)
             state = semantics.resulting_state if semantics else None
             stage = stage_of_state(state)
@@ -457,6 +493,14 @@ def route_occurrences(
             current_proven = reached or (stage in proven)
             if reached:
                 proven.add(stage)
+        # A user's logon session is hosted on the object the route reached it
+        # from (the arrival step's source). That host carries the session's
+        # access stages in a compound graph node.
+        session_host = (
+            keys[arrival_step]
+            if arrival_step is not None and arrival_state in SESSION_HOSTED_STATES
+            else None
+        )
         occurrences.append(
             NodeOccurrence(
                 key=keys[position],
@@ -470,6 +514,7 @@ def route_occurrences(
                 arrival_state=arrival_state,
                 source_proven=source_proven,
                 proven_stages=frozenset(proven),
+                session_host=session_host,
             )
         )
         previous_departure_proven = current in proven
@@ -522,9 +567,9 @@ def stage_payload() -> list[dict[str, object]]:
         {
             "key": stage.key,
             "order": stage.order,
-            "label": stage.label,
-            "description": stage.description,
-            "caption": stage.caption,
+            "label": gettext(stage.label),
+            "description": gettext(stage.description),
+            "caption": gettext(stage.caption) if stage.caption else "",
             "held": stage.held,
         }
         for stage in sorted(STAGES.values(), key=lambda s: (s.order, s.key))

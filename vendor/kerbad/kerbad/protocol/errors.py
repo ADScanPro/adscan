@@ -67,7 +67,7 @@ class KerberosErrorCode(enum.Enum):
 	KDC_ERR_NULL_KEY = 0x9 #The client or server has a null key (master key)
 	KDC_ERR_CANNOT_POSTDATE = 0xA # Ticket (TGT) not eligible for postdating
 	KDC_ERR_NEVER_VALID = 0xB # Requested start time is later than end time
-	KDC_ERR_POLICY = 0xC #Requested start time is later than end time
+	KDC_ERR_POLICY = 0xC #KDC policy rejects request
 	KDC_ERR_BADOPTION = 0xD #KDC cannot accommodate requested option
 	KDC_ERR_ETYPE_NOTSUPP = 0xE # KDC has no support for encryption type
 	KDC_ERR_SUMTYPE_NOSUPP = 0xF # KDC has no support for checksum type
@@ -82,7 +82,12 @@ class KerberosErrorCode(enum.Enum):
 	KDC_ERR_PREAUTH_FAILED = 0x18 #Pre-authentication information was invalid
 	KDC_ERR_PREAUTH_REQUIRED = 0x19 # Additional preauthentication required
 	KDC_ERR_SERVER_NOMATCH = 0x1A #KDC does not know about the requested server
-	KDC_ERR_SVC_UNAVAILABLE = 0x1B # KDC is unavailable
+	# ADscan vendor fix: 27-29 follow RFC 4120 7.5.9. Code 27 was named
+	# KDC_ERR_SVC_UNAVAILABLE and 29 (the real "service not available", what a
+	# domain controller still starting answers) decoded as ERR_NOT_FOUND.
+	KDC_ERR_MUST_USE_USER2USER = 0x1B # Server principal valid for user2user only
+	KDC_ERR_PATH_NOT_ACCEPTED = 0x1C # KDC policy rejects transited path
+	KDC_ERR_SVC_UNAVAILABLE = 0x1D # A service is not available
 	KRB_AP_ERR_BAD_INTEGRITY = 0x1F # Integrity check on decrypted field failed
 	KRB_AP_ERR_TKT_EXPIRED = 0x20 # The ticket has expired
 	KRB_AP_ERR_TKT_NYV = 0x21 #The ticket is not yet valid
@@ -110,19 +115,29 @@ class KerberosErrorCode(enum.Enum):
 	KDC_ERR_KDC_NOT_TRUSTED = 0x3F # The KDC server trust failed or could not be verified
 	KDC_ERR_INVALID_SIG = 0x40 # The signature is invalid
 	KDC_ERR_KEY_TOO_WEAK = 0x41 #A higher encryption level is needed, in PKINIT it's KDC_ERR_DH_KEY_PARAMETERS_NOT_ACCEPTED
-	KRB_AP_ERR_USER_TO_USER_REQUIRED = 0x42# User-to-user authorization is required
-	KRB_AP_ERR_NO_TGT  = 0x43 # No TGT was presented or available
+	# ADscan vendor fix: 66, 67 and 69 follow RFC 4120 7.5.9 (66 was decoded as
+	# KRB_AP_ERR_USER_TO_USER_REQUIRED, so a PKINIT certificate-binding refusal
+	# read as a user-to-user error, and a real 69 had no name at all).
+	KDC_ERR_CERTIFICATE_MISMATCH = 0x42 # Reserved for PKINIT (RFC 4556)
+	KRB_AP_ERR_NO_TGT  = 0x43 # No TGT available to validate USER-TO-USER
 	KDC_ERR_WRONG_REALM = 0x44 #Incorrect domain or principal
+	KRB_AP_ERR_USER_TO_USER_REQUIRED = 0x45 # Ticket must be for USER-TO-USER
 	KDC_ERR_CANT_VERIFY_CERTIFICATE = 0x46
 	KDC_ERR_INVALID_CERTIFICATE = 0x47
 	KDC_ERR_REVOKED_CERTIFICATE = 0x48
 	KDC_ERR_REVOCATION_STATUS_UNKNOWN = 0x49
+	KDC_ERR_REVOCATION_STATUS_UNAVAILABLE = 0x4A
 	KDC_ERR_CLIENT_NAME_MISMATCH = 0x4B
+	KDC_ERR_KDC_NAME_MISMATCH = 0x4C
 	KDC_ERR_INCONSISTENT_KEY_PURPOSE = 0x4D
 	KDC_ERR_DIGEST_IN_CERT_NOT_ACCEPTED = 0x4E
 	KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED = 0x4F
 	KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED = 0x50
 	KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED = 0x51
+	KDC_ERR_PREAUTH_EXPIRED = 0x5A # RFC 6113
+	KDC_ERR_MORE_PREAUTH_DATA_REQUIRED = 0x5B # RFC 6113
+	KDC_ERR_PREAUTH_BAD_AUTHENTICATION_SET = 0x5C # RFC 6113
+	KDC_ERR_UNKNOWN_CRITICAL_FAST_OPTIONS = 0x5D # RFC 6113
 	KRB_AP_ERR_IAKERB_KDC_NOT_FOUND = 0x55 #https://datatracker.ietf.org/doc/html/draft-ietf-kitten-iakerb
 	KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE = 0x56 #https://datatracker.ietf.org/doc/html/draft-ietf-kitten-iakerb
 	
@@ -139,7 +154,7 @@ class KerberosErrorMessage(enum.Enum):
 	KDC_ERR_NULL_KEY = 'The client or server has a null key (master key)'
 	KDC_ERR_CANNOT_POSTDATE =  'Ticket (TGT) not eligible for postdating'
 	KDC_ERR_NEVER_VALID = 'Requested start time is later than end time'
-	KDC_ERR_POLICY = 'Requested start time is later than end time'
+	KDC_ERR_POLICY = 'KDC policy rejects request'
 	KDC_ERR_BADOPTION = 'KDC cannot accommodate requested option'
 	KDC_ERR_ETYPE_NOTSUPP =  'KDC has no support for encryption type'
 	KDC_ERR_SUMTYPE_NOSUPP = 'KDC has no support for checksum type'
@@ -154,7 +169,9 @@ class KerberosErrorMessage(enum.Enum):
 	KDC_ERR_PREAUTH_FAILED = 'Pre-authentication information was invalid'
 	KDC_ERR_PREAUTH_REQUIRED =  'Additional preauthentication required'
 	KDC_ERR_SERVER_NOMATCH = 'KDC does not know about the requested server'
-	KDC_ERR_SVC_UNAVAILABLE = 'KDC is unavailable'
+	KDC_ERR_MUST_USE_USER2USER = 'Server principal valid for user2user only'
+	KDC_ERR_PATH_NOT_ACCEPTED = 'KDC policy rejects transited path'
+	KDC_ERR_SVC_UNAVAILABLE = 'A service is not available'
 	KRB_AP_ERR_BAD_INTEGRITY =  'Integrity check on decrypted field failed'
 	KRB_AP_ERR_TKT_EXPIRED =  'The ticket has expired'
 	KRB_AP_ERR_TKT_NYV = 'The ticket is not yet valid'
@@ -182,8 +199,25 @@ class KerberosErrorMessage(enum.Enum):
 	KDC_ERR_KDC_NOT_TRUSTED =  'The KDC server trust failed or could not be verified'
 	KDC_ERR_INVALID_SIG = 'The signature is invalid'
 	KDC_ERR_KEY_TOO_WEAK = 'A higher encryption level is needed'
-	KRB_AP_ERR_USER_TO_USER_REQUIRED ='User-to-user authorization is required'
+	KDC_ERR_CERTIFICATE_MISMATCH = 'Certificate mismatch'
 	KRB_AP_ERR_NO_TGT  ='No TGT was presented or available'
 	KDC_ERR_WRONG_REALM = 'Incorrect domain or principal'
+	KRB_AP_ERR_USER_TO_USER_REQUIRED ='User-to-user authorization is required'
+	KDC_ERR_CANT_VERIFY_CERTIFICATE = 'The certificate could not be verified'
+	KDC_ERR_INVALID_CERTIFICATE = 'The certificate is invalid'
+	KDC_ERR_REVOKED_CERTIFICATE = 'The certificate has been revoked'
+	KDC_ERR_REVOCATION_STATUS_UNKNOWN = 'The certificate revocation status is unknown'
+	KDC_ERR_REVOCATION_STATUS_UNAVAILABLE = 'The certificate revocation status is not available'
+	KDC_ERR_CLIENT_NAME_MISMATCH = 'The client name does not match the certificate'
+	KDC_ERR_KDC_NAME_MISMATCH = 'The KDC name does not match the certificate'
+	KDC_ERR_INCONSISTENT_KEY_PURPOSE = 'The certificate key purpose is not valid for this use'
+	KDC_ERR_DIGEST_IN_CERT_NOT_ACCEPTED = 'The certificate signature digest is not accepted'
+	KDC_ERR_PA_CHECKSUM_MUST_BE_INCLUDED = 'The PA checksum must be included'
+	KDC_ERR_DIGEST_IN_SIGNED_DATA_NOT_ACCEPTED = 'The signed data digest is not accepted'
+	KDC_ERR_PUBLIC_KEY_ENCRYPTION_NOT_SUPPORTED = 'Public key encryption is not supported'
+	KDC_ERR_PREAUTH_EXPIRED = 'Pre-authentication has expired'
+	KDC_ERR_MORE_PREAUTH_DATA_REQUIRED = 'Additional pre-authentication data is required'
+	KDC_ERR_PREAUTH_BAD_AUTHENTICATION_SET = 'KDC cannot accommodate the requested pre-authentication data'
+	KDC_ERR_UNKNOWN_CRITICAL_FAST_OPTIONS = 'Unknown critical FAST options'
 	KRB_AP_ERR_IAKERB_KDC_NOT_FOUND = 'The IAKERB proxy could not find a KDC'
 	KRB_AP_ERR_IAKERB_KDC_NO_RESPONSE = 'The KDC did not respond to the IAKERB proxy'

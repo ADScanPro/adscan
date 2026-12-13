@@ -25,28 +25,20 @@ Rules:
 * It honours the automatic-reversion switch: off means nothing is retried.
 * One pass, best effort, never raises; runs before ``ledger.finalize()``.
 
-Changes inherited from a session that ended
--------------------------------------------
-A run that is killed leaves its records on disk with no exit cleanup: still
-``pending`` (or mid-revert), or ``manual_required(session_died)`` when the
-dying process got as far as ``finalize()``. The next run of the workspace (a
-resume) loads them, and they are still ADscan's changes. The services that undo
-a change during a run hold what they need in memory, so nothing in the new run
-owns those records, and ``finalize()`` used to settle them as
-``manual_required(session_died)`` without one attempt, although the run held
-the same credentials and the same cleanup account (release gate R32: an
-``xp_cmdshell`` enable was left on a SQL Server while the same run revoked the
-certificates the killed run had issued, because their record happened to be
-``manual_required`` already).
-
-So this pass also takes every inherited record whose revert never settled and
-sends it through the same dispatcher and the same precedence as a change of its
-own. It becomes ``manual_required`` only when no dispatcher exists for its
-kind, no account is available, or the attempt fails, each with its real reason.
-A record this process registered is never taken that way: its own service
-still owns it. ``RESUMABLE_REVERT_KINDS`` (``adscan_core``) names the kinds a
-dispatcher exists for, and is what the platform reads to tell a client which
-changes a resumed scan undoes.
+Changes inherited from a session that ended are NEVER touched here
+------------------------------------------------------------------
+Founder decision 2026-11-25 (feedback-never-auto-revert-leftover-changes):
+ADscan never reverts leftover (interrupted-run) changes on its own. A run that
+is killed leaves its records on disk; the next run of the workspace loads them,
+but this pass acts ONLY on the records THIS process registered. An inherited
+record (``change_is_inherited``) is detected and reported, never reverted here,
+at worker boot, at CLI session start, or by the next scan. The operator reviews
+and reverts leftover changes deliberately through the ``revert_interrupted``
+verb and the platform's pending-changes page
+(``services/interrupted_change_review``), off the scan flow, with the target
+domain's DC probed for reachability first. ``RESUMABLE_REVERT_KINDS``
+(``adscan_core``) still names the kinds a dispatcher exists for, and is what the
+platform reads to tell a client which leftover changes a review can undo.
 """
 
 from __future__ import annotations
@@ -58,6 +50,7 @@ from adscan_core.rich_output import print_exception, print_info, print_info_debu
 
 __all__ = [
     "run_final_revert_retry_pass",
+    "revert_one_entry",
     "RETRYABLE_MANUAL_REASONS",
     "entry_is_retryable",
     "scheduled_reverter",
@@ -102,11 +95,23 @@ _ACL_KINDS = frozenset(
 )
 _CERTIFICATE_KINDS = frozenset({"issued_certificate"})
 _MSSQL_XP_CMDSHELL_KINDS = frozenset({"mssql_xp_cmdshell_enabled"})
+#: The Group Policy plant, the account its task creates and the forced-refresh
+#: task, rebuilt from their records (``services/gpo_ledger_reverters``).
+_GPO_KINDS = frozenset(
+    {
+        "gpo_sysvol_dir_created",
+        "gpo_sysvol_file_created",
+        "gpo_gpt_ini_modified",
+        "gpo_ldap_attribute_modified",
+        "user_created",
+        "gpo_force_refresh_task",
+    }
+)
 
 #: Every kind this pass can undo from the ledger record alone. Equal to
 #: ``adscan_core.reporting.cleanup_outcome.RESUMABLE_REVERT_KINDS`` (tested).
 DISPATCHED_KINDS: frozenset[str] = (
-    _RELAY_KINDS | _ACL_KINDS | _CERTIFICATE_KINDS | _MSSQL_XP_CMDSHELL_KINDS
+    _RELAY_KINDS | _ACL_KINDS | _CERTIFICATE_KINDS | _MSSQL_XP_CMDSHELL_KINDS | _GPO_KINDS
 )
 
 
@@ -127,11 +132,11 @@ NOT_DISPATCHED_KINDS: dict[str, str] = {
     "password_changed": NOT_DISPATCHED_OWN_EXIT_CLEANUP,
     "mssql_admin_account_created": NOT_DISPATCHED_OWN_EXIT_CLEANUP,
     "dns_record_added": NOT_DISPATCHED_NO_LEDGER_REVERTER,
-    "user_created": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "scheduled_task_created": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "logon_script_path_modified": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "rodc_prp_modified": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "object_restored": NOT_DISPATCHED_NO_LEDGER_REVERTER,
+    "protected_group_residue": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "ca_officer_added": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "ca_private_key_exfiltrated": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "forged_certificate": NOT_DISPATCHED_NO_LEDGER_REVERTER,
@@ -148,10 +153,6 @@ NOT_DISPATCHED_KINDS: dict[str, str] = {
     "altsecurityidentities_written": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "victim_attribute_written": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "dacl_grant_dcsync": NOT_DISPATCHED_NO_LEDGER_REVERTER,
-    "gpo_ldap_attribute_modified": NOT_DISPATCHED_NO_LEDGER_REVERTER,
-    "gpo_gpt_ini_modified": NOT_DISPATCHED_NO_LEDGER_REVERTER,
-    "gpo_sysvol_dir_created": NOT_DISPATCHED_NO_LEDGER_REVERTER,
-    "gpo_sysvol_file_created": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "mssql_postex_account": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "mssql_clr_assembly_loaded": NOT_DISPATCHED_NO_LEDGER_REVERTER,
     "mssql_clr_config_changed": NOT_DISPATCHED_NO_LEDGER_REVERTER,
@@ -188,7 +189,22 @@ def entry_is_retryable(entry: dict[str, Any]) -> bool:
     if kind in _CERTIFICATE_KINDS:
         # Revocation is attempted only when the CA identifiers were recorded.
         return reason in RETRYABLE_MANUAL_REASONS | {"not_attempted"} and has_ca_identifiers
+    if entry.get("revert_scheduled") and kind in DISPATCHED_KINDS and _inherited(entry):
+        # A revert the run SCHEDULED (``mark_revert_scheduled``: the manual floor
+        # on disk, the revert still owed) and never reached because the session
+        # died, e.g. the GPOImmediateTask administrator kept until the route's end.
+        # Nothing in this run owns it, so this pass is its one attempt. A record
+        # this process scheduled stays with the service that scheduled it.
+        return True
     return reason in RETRYABLE_MANUAL_REASONS
+
+
+def _inherited(entry: dict[str, Any]) -> bool:
+    from adscan_internal.services.environment_change_ledger import (  # noqa: PLC0415
+        change_is_inherited,
+    )
+
+    return change_is_inherited(entry)
 
 
 def _dispatcher_for(kind: str) -> Optional[Callable[..., bool]]:
@@ -216,7 +232,25 @@ def _dispatcher_for(kind: str) -> Optional[Callable[..., bool]]:
         )
 
         return revert_ledger_xp_cmdshell_entry
+    if kind in _GPO_KINDS:
+        from adscan_internal.services.gpo_ledger_reverters import (  # noqa: PLC0415
+            revert_gpo_ledger_entry,
+        )
+
+        return revert_gpo_ledger_entry
     return None
+
+
+def _revert_domain(shell: Any, entry: dict[str, Any]) -> str:
+    """The domain a revert of ``entry`` authenticates in (a CA's, for a certificate)."""
+    detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
+    if str(entry.get("kind") or "") in _CERTIFICATE_KINDS:
+        from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+            ca_change_domain,
+        )
+
+        return ca_change_domain(shell, entry)
+    return str((detail or {}).get("target_domain") or entry.get("domain") or "")
 
 
 def _has_untried_candidate(shell: Any, entry: dict[str, Any], tried: set[str]) -> bool:
@@ -225,7 +259,7 @@ def _has_untried_candidate(shell: Any, entry: dict[str, Any], tried: set[str]) -
     )
 
     detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
-    domain = str((detail or {}).get("target_domain") or entry.get("domain") or "")
+    domain = _revert_domain(shell, entry)
     candidates = revert_candidates(
         shell,
         domain=domain,
@@ -264,7 +298,7 @@ def scheduled_reverter(shell: Any, entry: dict[str, Any]) -> str:
         detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
         candidates = revert_candidates(
             shell,
-            domain=str((detail or {}).get("target_domain") or entry.get("domain") or ""),
+            domain=_revert_domain(shell, entry),
             purpose=str(entry.get("kind") or ""),
             creator_username=str(
                 (detail or {}).get("executor_username") or (detail or {}).get("exec_username") or ""
@@ -306,6 +340,43 @@ def _settle_scheduled(shell: Any) -> None:
         print_exception(exception=exc)
 
 
+def revert_one_entry(
+    shell: Any,
+    *,
+    ledger: Any,
+    entry: dict[str, Any],
+    settle_without_candidate: bool = True,
+) -> bool:
+    """Revert ONE ledger entry through its dispatcher, with an untried credential.
+
+    Shared by the end-of-run pass (its own records) and the operator-initiated
+    review of leftover changes (``services/interrupted_change_review``). Returns
+    True only when the dispatcher CONFIRMED the revert. When no untried account
+    can attempt it, the entry is settled ``manual_required`` with its real reason
+    (``settle_without_candidate``) and False is returned. Never raises.
+    """
+    from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
+        tried_principals,
+    )
+
+    kind = str(entry.get("kind") or "")
+    dispatch = _dispatcher_for(kind)
+    if dispatch is None:
+        return False
+    try:
+        tried = tried_principals(entry)
+        if not _has_untried_candidate(shell, entry, tried):
+            print_info_debug(f"revert skip kind={kind}: no untried credential")
+            if settle_without_candidate:
+                _settle_inherited_without_candidate(shell, ledger, entry, tried)
+            return False
+        return bool(dispatch(shell, ledger=ledger, entry=entry, exclude=tuple(tried)))
+    except Exception as exc:  # noqa: BLE001 - one entry never blocks the rest
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
 def _settle_inherited_without_candidate(
     shell: Any, ledger: Any, entry: dict[str, Any], tried: set[str]
 ) -> None:
@@ -343,23 +414,58 @@ def _settle_inherited_without_candidate(
     )
 
 
+def ordered_for_revert(
+    entries: list[dict[str, Any]], all_changes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """``entries`` newest first, by their position in the ledger (the ONE revert order).
+
+    A change is undone before the ones it was built on: a membership before the
+    account it names, a file before its directory, the plant's version before
+    its files. The ledger is append-only in the order the changes were made, so
+    "newest first" is that dependency order for every kind, with no per-kind
+    rule. Every revert entry point (the end-of-run pass and the review of
+    leftover changes, which the CLI and the platform both reach) uses this.
+    """
+    position = {str(c.get("change_id") or ""): i for i, c in enumerate(all_changes)}
+    return sorted(
+        entries,
+        key=lambda e: position.get(str(e.get("change_id") or ""), -1),
+        reverse=True,
+    )
+
+
 def _run_final_revert_retry_pass(shell: Any) -> int:
     try:
         from adscan_internal.services.durable_change_policy import (  # noqa: PLC0415
             resolve_auto_revert,
         )
         from adscan_internal.services.ledger_guard import active_ledger  # noqa: PLC0415
-        from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
-            tried_principals,
-        )
 
-        if not resolve_auto_revert(shell).enabled:
-            return 0
         ledger = active_ledger(shell)
         get_changes = getattr(ledger, "get_changes", None)
         if not callable(get_changes):
             return 0
-        pending = [e for e in get_changes() if entry_is_retryable(e)]
+        # A write of THIS run whose outcome was never proven: read the directory
+        # before anything else, so a write that did land is reverted below and
+        # one that did not is never reported. The read changes nothing, so it
+        # runs even with automatic reversion off. An inherited (leftover) intent
+        # is left untouched here: the operator settles it through the review.
+        from adscan_internal.services.interrupted_change_recovery import (  # noqa: PLC0415
+            resolve_open_intents,
+        )
+
+        resolve_open_intents(shell, ledger, own_only=True)
+        if not resolve_auto_revert(shell).enabled:
+            return 0
+        # Newest first: a change is undone before the ones it was built on (the
+        # plant's gpt.ini and version before its files, a file before its
+        # directory, a membership before the grant that allowed it). Only THIS
+        # run's own records: a change an interrupted run left is never reverted
+        # automatically (founder decision; the operator reviews it deliberately).
+        pending = ordered_for_revert(
+            [e for e in get_changes() if entry_is_retryable(e) and not _inherited(e)],
+            get_changes(),
+        )
     except Exception as exc:  # noqa: BLE001 - never block shutdown
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -370,27 +476,16 @@ def _run_final_revert_retry_pass(shell: Any) -> int:
     confirmed = 0
     announced = False
     for entry in pending:
-        kind = str(entry.get("kind") or "")
-        dispatch = _dispatcher_for(kind)
-        if dispatch is None:
+        if _dispatcher_for(str(entry.get("kind") or "")) is None:
             continue
-        try:
-            tried = tried_principals(entry)
-            if not _has_untried_candidate(shell, entry, tried):
-                print_info_debug(f"final-revert-pass skip kind={kind}: no untried credential")
-                _settle_inherited_without_candidate(shell, ledger, entry, tried)
-                continue
-            if not announced:
-                print_info(
-                    "Final cleanup pass: retrying outstanding reverts with the best "
-                    "credential available now."
-                )
-                announced = True
-            if dispatch(shell, ledger=ledger, entry=entry, exclude=tuple(tried)):
-                confirmed += 1
-        except Exception as exc:  # noqa: BLE001 - one entry never blocks the rest
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
+        if not announced:
+            print_info(
+                "Final cleanup pass: retrying outstanding reverts with the best "
+                "credential available now."
+            )
+            announced = True
+        if revert_one_entry(shell, ledger=ledger, entry=entry):
+            confirmed += 1
     if announced:
         print_info(f"Final cleanup pass: {confirmed} change(s) reverted on retry.")
     return confirmed

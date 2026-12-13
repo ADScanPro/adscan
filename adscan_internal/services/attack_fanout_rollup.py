@@ -61,9 +61,11 @@ from adscan_internal.services.severity import (
     EdgeSeverityInput,
     Severity,
     compute_edge_severity,
+    edge_credential_recovered,
     edge_proven_unauthenticated_reachable,
     severity_rank,
 )
+from adscan_core.cvss.roasting import roasting_finding_key_for_relation
 
 # Default fan-out collapse floor. A bucket collapses for DISPLAY only once it
 # holds this many distinct targets; below it, the caller renders per-target as
@@ -294,6 +296,10 @@ class FanoutInput:
             was PROVEN over the unauthenticated (null-session) phase (read from
             the edge's ``notes.unauthenticated_reachable``). Fed to the severity
             SSOT so a proven no-credential path into Tier 0 uplifts to CRITICAL.
+        credential_recovered: True when the terminal edge's status proves its
+            credential was recovered (a roasting step whose ticket was cracked).
+            Fed to the severity SSOT, which grades a roasting step by the
+            roasted account's tier and its own crack evidence.
     """
 
     source_principal_id: str
@@ -306,6 +312,7 @@ class FanoutInput:
     path_compromise_class: CompromiseClass | None = None
     target_is_domain: bool = False
     proven_unauthenticated_reachable: bool = False
+    credential_recovered: bool = False
 
 
 @dataclass(frozen=True)
@@ -541,8 +548,11 @@ def fanout_input_from_path(
     target_tier = resolve_fanout_target_tier(
         target_node, is_tier0_asset=_node_is_tier0_asset(target_node)
     )
+    steps = path.get("steps")
+    terminal_step = steps[-1] if isinstance(steps, list) and steps else None
 
     return FanoutInput(
+        credential_recovered=edge_credential_recovered(terminal_step),
         source_principal_id=source_principal_id,
         source_label=source_principal_id,
         edge_relation=edge_relation,
@@ -646,6 +656,7 @@ def fanout_input_from_edge(
         path_compromise_class=_spoke_reach_class(edge, to_node),
         target_is_domain=target_is_domain,
         proven_unauthenticated_reachable=edge_proven_unauthenticated_reachable(edge),
+        credential_recovered=edge_credential_recovered(edge),
     )
 
 
@@ -694,8 +705,24 @@ def _severity_for_input(inp: FanoutInput, kind: EdgeKind) -> Severity:
             target_is_tier0_asset=inp.target_tier.is_tier0,
             target_is_domain=inp.target_is_domain,
             proven_unauthenticated_reachable=inp.proven_unauthenticated_reachable,
+            relation=inp.edge_relation,
+            credential_recovered=inp.credential_recovered,
         )
     )
+
+
+def _graded_severity(inp: FanoutInput, kind: EdgeKind, tier: PrivilegeTier) -> Severity:
+    """One input's severity, floored by the target tier unless it is a roasting step.
+
+    A roasting step is already graded by the roasted account's tier and its own
+    crack evidence (High on Tier 0 until cracked). Raising it to the tier floor
+    would print Critical on an uncracked Domain Admin and contradict the
+    roasting finding for the same account.
+    """
+    severity = _severity_for_input(inp, kind)
+    if roasting_finding_key_for_relation(inp.edge_relation) is not None:
+        return severity
+    return _apply_target_tier_floor(severity, tier)
 
 
 def _build_step(bucket: _Bucket) -> FanoutStep:
@@ -704,20 +731,18 @@ def _build_step(bucket: _Bucket) -> FanoutStep:
     inputs = bucket.inputs
     representative = inputs[0]
 
-    # Most-severe over the bucket — never understate a blast radius.
+    # Most-severe over the bucket — never understate a blast radius. Each input
+    # is graded by the TARGET tier floor so a Tier-0-reaching blast radius is
+    # never ranked below a Tier-2 one (the tier-boundary inversion the
+    # blast-radius table must not show). The floor raises only, never lowers,
+    # never touches the INFO/STRUCTURAL Domain-Breaker-source tautologies, and
+    # never applies to a roasting step (see :func:`_graded_severity`).
     best_input = inputs[0]
-    best_sev = _severity_for_input(inputs[0], kind)
+    best_sev = _graded_severity(inputs[0], kind, tier)
     for inp in inputs[1:]:
-        sev = _severity_for_input(inp, kind)
+        sev = _graded_severity(inp, kind, tier)
         if severity_rank(sev) < severity_rank(best_sev):
             best_sev, best_input = sev, inp
-
-    # Grade the bucket's severity by the TARGET tier so a Tier-0-reaching blast
-    # radius is never ranked below a Tier-2 one (the tier-boundary inversion the
-    # blast-radius table must not show). Raises up to the tier floor only; never
-    # lowers, and never touches the INFO/STRUCTURAL Domain-Breaker-source
-    # tautologies the genuine-fan-out filter drops.
-    best_sev = _apply_target_tier_floor(best_sev, tier)
 
     # Distinct target labels, first-seen order. A Tier-0-direct bucket names
     # every target (headline); other tiers cap the evidence sample.

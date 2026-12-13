@@ -11,4 +11,4 @@ Participants are expected to:
 
 Maintainers may edit, hide, or remove comments and issues that violate these rules. Serious or repeated abuse may lead to a ban from project spaces.
 
-Report conduct problems or sensitive concerns to hello@adscanpro.com.
+Report conduct problems or sensitive concerns to hello@adscan.eu.

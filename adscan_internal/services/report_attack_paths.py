@@ -30,6 +30,7 @@ import os
 from typing import Any
 
 from adscan_core import telemetry
+from adscan_core.reporting.i18n.runtime import trn
 from adscan_core.engagement.identity import stamp_attack_path_ids
 from adscan_core.reporting.attack_path_memory_gate import (
     _AttackPathMemoryBudgetExceeded,
@@ -182,6 +183,7 @@ def compute_report_attack_paths(
             return []
         bounded = [path for path in paths if isinstance(path, dict)]
         annotate_report_policy_exclusions(workspace_dir, domain, bounded)
+        annotate_report_held_passwords(workspace_dir, domain, bounded)
         stamp_attack_path_ids(bounded, domain)
         return bounded
     except Exception as exc:  # noqa: BLE001 - a report never crashes on paths
@@ -197,6 +199,7 @@ def compute_report_attack_paths(
         return []
     shaped = as_report_attack_paths(paths)
     annotate_report_policy_exclusions(workspace_dir, domain, shaped)
+    annotate_report_held_passwords(workspace_dir, domain, shaped)
     # The public path id (the route fingerprint) every surface prints, keys on
     # and resolves: the report card, report_model.json, the web CTEM and
     # ``recheck --path``.
@@ -228,6 +231,34 @@ def report_policy_excluded_relations(workspace_dir: str, domain: str) -> dict[st
     except Exception as exc:  # noqa: BLE001 - annotation never breaks a report
         telemetry.capture_exception(exc)
         return {}
+
+
+def annotate_report_held_passwords(workspace_dir: str, domain: str, paths: list[dict[str, Any]]) -> int:
+    """Mark the collapsed-route members whose password the assessment holds another way.
+
+    Display metadata only, at the shared report seam (the PRO report, the LITE
+    report; the web CTEM calls ``mark_held_route_members`` with the same block):
+    a member whose step in the route did not recover the password, but whose
+    password is in the recovered set, is never worded "not recovered". The set is
+    the persisted credential-testing block (``held_accounts_for_domain``). Never
+    raises; returns how many members were marked.
+    """
+    try:
+        from adscan_core.reporting.collapsed_route_members import (  # noqa: PLC0415
+            mark_held_route_members,
+        )
+        from adscan_core.reporting.credential_testing import (  # noqa: PLC0415
+            held_accounts_for_domain,
+        )
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            _load_technical_report,
+        )
+
+        report = _load_technical_report(_ReportShell(workspace_dir))
+        return mark_held_route_members(paths, held_accounts_for_domain(report, domain))
+    except Exception as exc:  # noqa: BLE001 - annotation never breaks a report
+        telemetry.capture_exception(exc)
+        return 0
 
 
 def annotate_report_policy_exclusions(
@@ -388,8 +419,14 @@ def build_origin_footholds_summary(
         if not raw:
             continue
         try:
+            # The directory's own name and object class, when the fold carried
+            # them: without them a group (CastelblackAdmins) read as a user and
+            # was lower-cased in the same card that names it properly elsewhere.
             display = humanize_principal_for_prose(
-                label=raw, report_domain=str(report_domain or "")
+                label=raw,
+                samaccountname=str(origin.get("source_samaccountname") or ""),
+                kind=str(origin.get("source_kind") or ""),
+                report_domain=str(report_domain or ""),
             )
         except Exception:  # noqa: BLE001 - a label never breaks the render
             display = raw
@@ -404,10 +441,21 @@ def build_origin_footholds_summary(
         return None
     if distinct <= max_named:
         named = ", ".join(names)
-        return f"Reachable from {distinct} footholds: {named}."
+        return trn(
+            "Reachable from {n} foothold: {names}.",
+            "Reachable from {n} footholds: {names}.",
+            distinct,
+            names=named,
+        )
     shown = ", ".join(names[:max_named])
     remaining = distinct - max_named
-    return f"Reachable from {distinct} footholds: {shown}, and {remaining} more."
+    return trn(
+        "Reachable from {n} foothold: {names}, and {remaining} more.",
+        "Reachable from {n} footholds: {names}, and {remaining} more.",
+        distinct,
+        names=shown,
+        remaining=remaining,
+    )
 
 
 def stamp_adcs_finding_views(path: Any) -> None:
@@ -421,9 +469,10 @@ def stamp_adcs_finding_views(path: Any) -> None:
     raises, so a report renders even if a step dict is malformed.
 
     * ``adcs_finding_state_view`` — the three honest states (validated / data gap /
-      hygiene). Derived from the step status; ``hygiene`` requires a collector
-      ``is_orphaned_ca`` signal on the step details (absent today, wired when the
-      collector emits it — validated + data-gap render now).
+      hygiene), from ``derive_adcs_edge_state_block``: the step status, the
+      collector's ``is_orphaned_ca`` signal and the template's
+      ``publishing_cas`` with their reach, all lifted to the edge's top-level
+      notes by the AD CS derivation pass.
     * ``esc8_transport_view`` — the ESC8 observed transport + EPA-conditional
       remediation, present only when the ESC8 relay stamped ``esc8_transport``.
     """
@@ -435,8 +484,7 @@ def stamp_adcs_finding_views(path: Any) -> None:
     from adscan_core.reporting.adcs_finding_state import (
         ADCS_FINDING_STATE_KEY,
         adcs_finding_state_view,
-        build_adcs_finding_state,
-        classify_adcs_edge_state,
+        derive_adcs_edge_state_block,
         is_adcs_esc_relation,
     )
 
@@ -459,30 +507,17 @@ def stamp_adcs_finding_views(path: Any) -> None:
         if isinstance(transport_block, dict):
             details["esc8_transport_view"] = esc8_transport_view(transport_block)
 
-        # Three honest states. Prefer a state a previous stage already stamped;
-        # otherwise derive from the step status + a collector orphaned-CA signal.
-        state_block = details.get(ADCS_FINDING_STATE_KEY)
-        if not isinstance(state_block, dict) or not state_block.get("state"):
-            state_name = classify_adcs_edge_state(
-                status=step.get("status"),
-                is_orphaned_ca=bool(details.get("is_orphaned_ca")),
-            )
-            if state_name:
-                # ``ca_host`` must be a HOSTNAME. ``details["to"]`` is the
-                # step's humanised TARGET label, which for an ADCS ESC edge is
-                # the principal the escalation lands on (``user@domain``), never
-                # the certificate authority, so it is deliberately NOT a
-                # fallback here: it fed a principal into a field named for a
-                # host and the leak reached a client PDF.
-                state_block = build_adcs_finding_state(
-                    state=state_name,
-                    ca_host=str(
-                        details.get("ca_host")
-                        or details.get("target_dnshostname")
-                        or ""
-                    ),
-                )
-                details[ADCS_FINDING_STATE_KEY] = state_block
+        # Three honest states, derived once for the report and the web
+        # (``derive_adcs_edge_state_block``): the step status, the orphaned-CA
+        # signal and the template's publishing authorities, all read from the
+        # edge notes this step's details carry at the top level.
+        state_block = derive_adcs_edge_state_block(
+            relation=step.get("action"),
+            status=step.get("status"),
+            notes=details,
+        )
+        if isinstance(state_block, dict) and state_block.get("state"):
+            details[ADCS_FINDING_STATE_KEY] = state_block
         if isinstance(state_block, dict) and state_block.get("state"):
             details["adcs_finding_state_view"] = adcs_finding_state_view(state_block)
 

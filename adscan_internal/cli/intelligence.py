@@ -39,6 +39,7 @@ from adscan_internal.services.graph_queries import (
     get_enabled_computers,
     get_enabled_users,
 )
+from adscan_core.credential_origins import normalize_account_name
 from adscan_core.rich_output import print_exception
 
 if TYPE_CHECKING:
@@ -878,7 +879,6 @@ def run_native_collection(
         _print_collection_summary_from_graph(
             shell, target_domain, elapsed, unread_parts=unread_parts
         )
-        _print_collector_enrichment_panel(collector_result, target_domain, shell=shell)
         # The posture inventory is merged into BEFORE the findings persist,
         # because the anti-malware control reading emitted there is derived
         # from the merged inventory (every host any run examined), not from
@@ -887,6 +887,9 @@ def run_native_collection(
             shell, target_domain, collector_result, _workspace_root
         )
         _persist_collector_findings(shell, target_domain, collector_result)
+        # Drawn AFTER the findings are recorded: the hygiene panel shows each
+        # row's stamped finding rating, so the finding must exist first.
+        _print_collector_enrichment_panel(collector_result, target_domain, shell=shell)
         # Record the client-facing endpoint-defense block from what collection
         # just observed. The dump paths record it again after each attempt;
         # this call is what makes a collection-only scan (no credential dump
@@ -942,6 +945,21 @@ def run_native_collection(
             mssql_collection_s=mssql_collection_s,
             elapsed_full_collection_s=time.monotonic() - started,
         )
+        # Collection has now resolved the enabled computers to IPs, so an AD
+        # segment with no domain controller (a workstation VLAN — where LLMNR
+        # victims are) is routable for the first time. Re-run the poisoning
+        # launch so a newly found segment gets a background job while the rest
+        # of the scan runs. Idempotent per interface; primary domain only (the
+        # trust-enum loop must not add a seam); best-effort.
+        try:
+            from adscan_internal.services.background_jobs import (  # noqa: PLC0415
+                reevaluate_poisoning_after_collection,
+            )
+
+            reevaluate_poisoning_after_collection(shell, target_domain)
+        except Exception as exc:  # noqa: BLE001 — never break collection
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -1081,6 +1099,33 @@ def _run_phase2_mssql_collection(
             username=username,
             password=secret,
         )
+
+        # Post-compromise: the collection credential is often a domain admin,
+        # which is NOT a SQL sysadmin by default (since SQL Server 2008) and reads
+        # only the narrow roster its own login can see. The first pass above
+        # already surfaced the sysadmin role members (resolved read-only), so now
+        # re-collect as a sysadmin we actually hold a credential for — that login
+        # reads the FULL roster. Keep-richest guards against the narrower passes
+        # overwriting it. Bounded to a couple of extra passes.
+        from adscan_internal.services.mssql_sysadmin import select_owned_mssql_sysadmin
+
+        tried: set[str] = {username}
+        for _ in range(2):
+            picked = select_owned_mssql_sysadmin(shell, target_domain, exclude=tuple(tried))
+            if not picked:
+                break
+            sysadmin_user, sysadmin_secret = picked
+            tried.add(sysadmin_user)
+            print_info_debug(
+                "[mssql-collector] re-collecting as held SQL sysadmin "
+                f"{mark_sensitive(sysadmin_user, 'user')} for the full roster"
+            )
+            run_mssql_authorization_collection(
+                shell,
+                domain=target_domain,
+                username=sysadmin_user,
+                password=sysadmin_secret,
+            )
     except Exception as exc:  # noqa: BLE001 — MSSQL collection must not abort the phase
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -1426,6 +1471,55 @@ def _persist_defensive_posture_inventory(
         print_info_debug(f"[intelligence] defensive posture inventory write failed: {exc}")
 
 
+#: The finding for a password an earlier scan recovered and nobody changed.
+KNOWN_UNROTATED_PASSWORD_FINDING_KEY = "password_known_not_rotated"
+
+
+def _record_known_unrotated_password_finding(
+    shell: Any,
+    domain: str,
+    result: Any,
+    safe_record: Any,
+) -> None:
+    """Record the accounts that still have a password an earlier scan recovered.
+
+    The collection just read each account's key version (``kvno``) and
+    ``pwdLastSet``; the credential testing ledger holds when an earlier scan of
+    this workspace recovered which account's password, per password epoch. An
+    account whose epoch is unchanged since that recovery still authenticates
+    with a password that was reported. The epochs are also recorded in the
+    ledger here (for the accounts it holds), which is what dates a password
+    change between two scans. Names and dates only: never the password.
+    """
+    from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+        epochs_from_collected_users,
+        known_unrotated_passwords,
+        observe_collected_epochs,
+    )
+
+    epochs = epochs_from_collected_users(getattr(result, "nodes", {}).values())
+    if not epochs:
+        return
+    rows = known_unrotated_passwords(shell, domain, epochs=epochs)
+    observe_collected_epochs(shell, domain, epochs)
+    if not rows:
+        return
+    safe_record(
+        key=KNOWN_UNROTATED_PASSWORD_FINDING_KEY,
+        details={
+            "count": len(rows),
+            "oldest_known_since": rows[0]["known_since"],
+            # One record per account, oldest first, with the date its password
+            # was first recovered: the affected-assets qualifier shows it.
+            "accounts": [
+                {"samaccountname": row["account"], "known_since": row["known_since"][:10]}
+                for row in rows
+            ],
+            "username": rows[0]["account"],
+        },
+    )
+
+
 def _record_recovered_password_finding(
     shell: Any,
     domain: str,
@@ -1434,129 +1528,220 @@ def _record_recovered_password_finding(
 ) -> None:
     """Record the measured password-recovery outcome as a client finding.
 
-    Intersects the accounts whose plaintext password this run holds with the
-    ENABLED-user population, through the pure derivation in
-    ``collector.audit_analyzer``. The ratio is against enabled users because that
-    is the population the client can act on and the only denominator they can
-    check against their own directory, and the severity keys on the admin-like
-    count rather than the volume.
+    Intersects the ONE recovered set (``services.recovered_password_finding``:
+    the credential store's client-side recoveries and the credential-testing
+    derivation) with the ENABLED-user population. The ratio is against enabled
+    users because that is the population the client can act on and the only
+    denominator they can check against their own directory, and the severity
+    keys on the admin-like count rather than the volume. The same derivation
+    refreshes the finding whenever the recovery picture changes later
+    (``credential_testing_state.record_credential_testing_for_domain``).
 
-    Method-neutral by design: a password resolved by a public breach-corpus
-    lookup and one resolved by a local wordlist attack are the same exposure to
-    the client. Which method ran is declared once, separately, by the cracking
-    coverage block.
+    Method-neutral by design: which method ran is declared once, separately, by
+    the cracking coverage block.
     """
     from adscan_internal.services.collector.audit_analyzer import (  # noqa: PLC0415
         RECOVERED_PASSWORD_FINDING_KEY,
-        build_recovered_password_summary,
     )
-    from adscan_internal.services.credential_routing import (  # noqa: PLC0415
-        looks_like_ntlm_hash,
+    from adscan_internal.services.recovered_password_finding import (  # noqa: PLC0415
+        recovered_password_finding_details,
     )
-
-    domain_data = (getattr(shell, "domains_data", None) or {}).get(domain) or {}
-    credentials = domain_data.get("credentials")
-    if not isinstance(credentials, dict) or not credentials:
-        return
-
-    from adscan_core.credential_origins import (  # noqa: PLC0415
-        is_client_recovered_credential,
-    )
-    from adscan_internal.services.session_compromise_state_service import (  # noqa: PLC0415
-        adscan_created_accounts_for_shell,
-    )
-
-    created_accounts = adscan_created_accounts_for_shell(shell)
-
-    meta_map = domain_data.get("credentials_meta")
-    meta_map = meta_map if isinstance(meta_map, dict) else {}
-
-    # A recovered PLAINTEXT only. A stored NT hash is not a recovered password,
-    # and a ccache path is a ticket rather than a secret the user types. The
-    # password the scan started with, a hand-entered one and the password of an
-    # account ADscan created were never recovered: the same predicate the
-    # compromised-credentials table uses keeps them out.
-    recovered: set[str] = set()
-    for username, secret in credentials.items():
-        value = str(secret or "").strip()
-        if not value or looks_like_ntlm_hash(value):
-            continue
-        user_meta = meta_map.get(username)
-        origin = user_meta.get("credential_origin") if isinstance(user_meta, dict) else None
-        if not is_client_recovered_credential(
-            domain=domain,
-            account=str(username or ""),
-            origin=origin,
-            created=created_accounts,
-        ):
-            continue
-        if value.endswith(".ccache") or "/" in value or "\\" in value:
-            continue
-        name = str(username or "").strip()
-        if name:
-            recovered.add(name)
-    if not recovered:
-        return
 
     compliance = getattr(result, "password_compliance", None)
     entries = list(getattr(compliance, "entries", None) or ())
-    enabled = {
+    enabled = [
         str(getattr(entry, "samaccountname", "") or "").strip()
         for entry in entries
         if str(getattr(entry, "samaccountname", "") or "").strip()
-    }
-    admin_like = {
+    ]
+    admin_like = [
         str(getattr(entry, "samaccountname", "") or "").strip()
         for entry in entries
         if getattr(entry, "is_admin_like", False)
         and str(getattr(entry, "samaccountname", "") or "").strip()
-    }
-    if not enabled:
-        # No enabled-user population read, so there is no denominator the client
-        # could verify. Reporting a bare count against an unknown population is
-        # the kind of unanchored figure this finding exists to replace.
-        return
+    ]
+    extra: list[str] = []
+    try:
+        from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+            recovered_account_set,
+        )
 
-    summary = build_recovered_password_summary(
+        extra = list(recovered_account_set(shell, domain))
+    except Exception as exc:  # noqa: BLE001 - the store alone still reports
+        print_exception(exception=exc)
+    details = recovered_password_finding_details(
+        shell,
+        domain,
         enabled_usernames=enabled,
         admin_like_usernames=admin_like,
-        recovered_usernames=recovered,
+        extra_recovered=extra,
     )
-    if not summary.should_report:
+    if details is None:
         return
+    safe_record(key=RECOVERED_PASSWORD_FINDING_KEY, details=details)
 
-    safe_record(
-        key=RECOVERED_PASSWORD_FINDING_KEY,
-        details={
-            "enabled_recovered": summary.enabled_recovered,
-            "enabled_total": summary.enabled_total,
-            "enabled_pct": summary.enabled_pct,
-            # Drives the contextual elevation to critical.
-            "admin_like_recovered": summary.admin_like_recovered,
-            "recovered_total": summary.recovered_total,
-            # The recovered accounts outside the enabled population, named so
-            # the finding states which population it counts and the Password
-            # Hygiene Report (every extracted account) reconciles with it.
-            "not_enabled_recovered": list(summary.not_enabled_recovered_usernames),
-            # The accounts themselves, so the affected-assets block names real
-            # objects and the remediation commands fill with them. Administrative
-            # accounts first: they are the ones that make this an incident.
-            "accounts": [
-                {"samaccountname": name, "is_admin_like": True}
-                for name in summary.admin_like_recovered_usernames
-            ]
-            + [
-                {"samaccountname": name, "is_admin_like": False}
-                for name in summary.enabled_recovered_usernames
-                if name not in set(summary.admin_like_recovered_usernames)
-            ],
-            "username": (
-                summary.admin_like_recovered_usernames[0]
-                if summary.admin_like_recovered_usernames
-                else summary.enabled_recovered_usernames[0]
-            ),
-        },
+
+def _latent_template_write_findings(
+    shell: Any, domain: str, result: Any
+) -> list[dict[str, Any]]:
+    """Templates no live authority publishes that a principal outside Tier 0 can rewrite.
+
+    One entry per template: ``{"template", "template_dn", "holders"}``. The
+    holders pass the SAME finding gate as every tier-gated right
+    (``attack_graph_findings.edge_qualifies_as_finding``): a Tier 0 holder,
+    a group that is Tier 0 by delegation and a machine identity are not
+    findings here either.
+    """
+    from adscan_internal.services import attack_graph_service  # noqa: PLC0415
+    from adscan_internal.services.attack_graph_findings import (  # noqa: PLC0415
+        edge_qualifies_as_finding,
     )
+
+    nodes = getattr(result, "nodes", {}) or {}
+    latent_edges = [
+        edge
+        for edge in getattr(result, "edges", []) or []
+        if str(getattr(edge, "relation", "")) == "ADCSESC4"
+        and (getattr(edge, "notes", None) or {}).get("template_published") is False
+    ]
+    if not latent_edges:
+        return []
+    graph = attack_graph_service.load_attack_graph(shell, domain) or {}
+    graph_nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
+    id_by_sid: dict[str, str] = {}
+    for node_id, node in graph_nodes.items():
+        if not isinstance(node, dict):
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        sid = str(props.get("objectid") or node.get("objectId") or "").strip().upper()
+        if sid:
+            id_by_sid.setdefault(sid, str(node_id))
+    domains_data = getattr(shell, "domains_data", {}) or {}
+
+    by_template: dict[str, dict[str, Any]] = {}
+    for edge in latent_edges:
+        template_id = str(edge.target_object_id or "").upper()
+        template = nodes.get(template_id)
+        source_id = id_by_sid.get(str(edge.source_object_id or "").upper())
+        target_id = id_by_sid.get(template_id) or source_id
+        if not source_id or not target_id:
+            continue
+        probe_edge = {"from": source_id, "to": target_id, "relation": "ADCSESC4"}
+        if not edge_qualifies_as_finding(probe_edge, graph_nodes, domains_data):
+            continue
+        source_node = graph_nodes.get(source_id) or {}
+        holder = str(source_node.get("label") or source_node.get("name") or source_id)
+        name = str(
+            (getattr(template, "properties", {}) or {}).get("cn")
+            or str(getattr(template, "name", "") or "").split("@", 1)[0]
+            or template_id
+        )
+        slot = by_template.setdefault(
+            template_id,
+            {
+                "template": name,
+                "template_dn": str(getattr(template, "distinguished_name", "") or ""),
+                "holders": [],
+            },
+        )
+        if holder not in slot["holders"]:
+            slot["holders"].append(holder)
+    return sorted(by_template.values(), key=lambda entry: entry["template"].casefold())
+
+
+#: Rights over a GPO that let the holder change what the GPO does.
+_GPO_CONTROL_RELATIONS = frozenset(
+    {"GenericAll", "GenericWrite", "WriteDACL", "WriteDacl", "WriteOwner", "Owns", "AllExtendedRights"}
+)
+
+
+def _latent_gpo_control_findings(shell: Any, domain: str, result: Any) -> list[dict[str, Any]]:
+    """GPOs that apply to nobody, with the holders outside Tier 0 that control them.
+
+    One entry per GPO: ``{"gpo", "gpo_dn", "holders", "links", "enabled_links"}``.
+    Holders pass ``attack_graph_findings.holder_qualifies_for_latent_finding``.
+    """
+    from adscan_internal.services import attack_graph_service  # noqa: PLC0415
+    from adscan_internal.services.attack_graph_findings import (  # noqa: PLC0415
+        holder_qualifies_for_latent_finding,
+    )
+    from adscan_internal.services.graph_build.passes.prunes import (  # noqa: PLC0415
+        gpo_is_latent,
+    )
+
+    nodes = getattr(result, "nodes", {}) or {}
+    latent_ids = {oid for oid, node in nodes.items() if gpo_is_latent(node)}
+    if not latent_ids:
+        return []
+    edges = [
+        edge
+        for edge in getattr(result, "edges", []) or []
+        if str(getattr(edge, "target_object_id", "")).upper() in latent_ids
+        and str(getattr(edge, "relation", "")) in _GPO_CONTROL_RELATIONS
+    ]
+    if not edges:
+        return []
+    graph = attack_graph_service.load_attack_graph(shell, domain) or {}
+    graph_nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
+    node_by_sid: dict[str, dict[str, Any]] = {}
+    for node in graph_nodes.values():
+        if not isinstance(node, dict):
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        sid = str(props.get("objectid") or node.get("objectId") or "").strip().upper()
+        if sid:
+            node_by_sid.setdefault(sid, node)
+
+    by_gpo: dict[str, dict[str, Any]] = {}
+    for edge in edges:
+        source = node_by_sid.get(str(edge.source_object_id or "").upper())
+        if source is None or not holder_qualifies_for_latent_finding(source):
+            continue
+        gpo_id = str(edge.target_object_id or "").upper()
+        gpo = nodes.get(gpo_id)
+        effect = (getattr(gpo, "properties", {}) or {}).get("gpo_effect") or {}
+        slot = by_gpo.setdefault(
+            gpo_id,
+            {
+                "gpo": str(getattr(gpo, "name", "") or gpo_id),
+                "gpo_dn": str(getattr(gpo, "distinguished_name", "") or ""),
+                "links": int(effect.get("links") or 0),
+                "enabled_links": int(effect.get("enabled_links") or 0),
+                "holders": [],
+            },
+        )
+        holder = str(source.get("label") or source.get("name") or "")
+        if holder and holder not in slot["holders"]:
+            slot["holders"].append(holder)
+    return sorted(
+        (entry for entry in by_gpo.values() if entry["holders"]),
+        key=lambda entry: entry["gpo"].casefold(),
+    )
+
+
+def _scan_own_names(shell: Any, domain: str) -> frozenset[str]:
+    """Names of the accounts that belong to the assessment itself (empty without a shell)."""
+    if shell is None:
+        return frozenset()
+    from adscan_internal.services.scan_own_accounts import scan_own_account_names  # noqa: PLC0415
+
+    return scan_own_account_names(shell, domain)
+
+
+def _client_audit_findings(shell: Any, domain: str, result: Any) -> list[Any]:
+    """The audit findings about the CLIENT's directory: ADscan's own accounts are not among them.
+
+    The scan account and the accounts the assessment created are real objects
+    in the directory, so every account-hygiene check (password never expires,
+    stale, RC4-only, password not required...) sees them. They are filtered
+    here, once, for every category. The client's cleanup account is NOT
+    filtered: it is the client's account and its hygiene is reported.
+    """
+    findings = list(getattr(result, "audit_findings", None) or [])
+    own = _scan_own_names(shell, domain)
+    if not own:
+        return findings
+    return [f for f in findings if normalize_account_name(getattr(f, "samaccountname", "")) not in own]
 
 
 def _persist_collector_findings(
@@ -1731,6 +1916,19 @@ def _persist_collector_findings(
         print_exception(exception=exc)
         print_info_debug(f"[intelligence] recovered-password finding failed: {exc}")
 
+    # ── Passwords an earlier scan recovered and nobody changed ──
+    # Recorded HERE for the same reason: the collection holds the key versions
+    # just read, and the credential testing ledger holds what earlier scans
+    # recovered. The finding is the date gap between the two.
+    try:
+        _record_known_unrotated_password_finding(shell, domain, result, _safe_record)
+    except Exception as exc:  # noqa: BLE001 — a finding never breaks persistence
+        from adscan_internal import telemetry as _tel
+
+        _tel.capture_exception(exc)
+        print_exception(exception=exc)
+        print_info_debug(f"[intelligence] known-unrotated-password finding failed: {exc}")
+
     # ── Shadow credentials ────────────────────────────────────────────────
     shadow = getattr(result, "shadow_credential_findings", None) or []
     if shadow:
@@ -1866,8 +2064,111 @@ def _persist_collector_findings(
             },
         )
 
+    # ── Decommissioned CA object still registered (NOT in NTAuth) ─────────
+    # The low-severity hygiene sibling of the finding above: an orphaned CA
+    # (host gone, no computer object) whose certificate is no longer trusted
+    # for authentication. It still advertises an enrollment service and lists
+    # templates as published, and the collector's publication gate already
+    # stops it from publishing anything for the escalations. Same orphan
+    # decision (``adcs_collector.ca_reach_by_id``), same emit seam.
+    orphaned_plain_cas = [
+        node
+        for node in getattr(result, "nodes", {}).values()
+        if str(getattr(node, "kind", "")) == "EnterpriseCA"
+        and getattr(node, "properties", {}).get("is_orphaned_ca")
+        and not getattr(node, "properties", {}).get("in_ntauth_store")
+    ]
+    if orphaned_plain_cas:
+        plain_evidence: list[dict[str, Any]] = []
+        for ca in orphaned_plain_cas:
+            props = getattr(ca, "properties", {}) or {}
+            published = props.get("certificate_templates") or []
+            if not isinstance(published, (list, tuple)):
+                published = [published]
+            plain_evidence.append(
+                {
+                    "ca_name": str(getattr(ca, "name", "") or "").split("@", 1)[0],
+                    "ca_host": str(props.get("dns_hostname") or ""),
+                    "ca_object_dn": str(getattr(ca, "distinguished_name", "") or ""),
+                    "published_templates": sorted(
+                        {str(t).strip() for t in published if str(t).strip()},
+                        key=str.casefold,
+                    ),
+                }
+            )
+        _safe_record(
+            key="adcs_orphaned_ca",
+            details={
+                "count": len(plain_evidence),
+                "certificate_authorities": plain_evidence,
+                "ca_hosts": [c["ca_host"] for c in plain_evidence if c["ca_host"]],
+            },
+        )
+
+    # ── Write access to a template no live authority publishes (latent) ──
+    # Not an attack step: the template cannot be requested from anyone, so
+    # the collector's ESC4 edge on it is never derived into a route
+    # (``passes.adcs.template_is_latent``). It is still a finding, low, because
+    # the moment an administrator publishes the template it is exploitable.
+    try:
+        latent = _latent_template_write_findings(shell, domain, result)
+    except Exception as exc:  # noqa: BLE001 - one finding never breaks persistence
+        from adscan_internal import telemetry as _tel
+
+        _tel.capture_exception(exc)
+        print_exception(exception=exc)
+        latent = []
+    if latent:
+        _safe_record(
+            key="adcs_unpublished_template_write_acl",
+            details={
+                "count": len(latent),
+                "templates": latent,
+                "grants": [
+                    {"principal": holder, "template": entry["template"]}
+                    for entry in latent
+                    for holder in entry["holders"]
+                ],
+                "principals": sorted(
+                    {holder for entry in latent for holder in entry["holders"]},
+                    key=str.casefold,
+                ),
+            },
+        )
+
+    # ── Control over a GPO that applies to nobody (latent) ────────────────
+    # Not an attack step: the GPO has no enabled link to the domain, a site or
+    # an OU with users or computers, so editing it changes nothing until it is
+    # linked (``passes.prunes.gpo_is_latent``). Low, because linking it is one
+    # administrative action away.
+    try:
+        latent_gpos = _latent_gpo_control_findings(shell, domain, result)
+    except Exception as exc:  # noqa: BLE001 - one finding never breaks persistence
+        from adscan_internal import telemetry as _tel
+
+        _tel.capture_exception(exc)
+        print_exception(exception=exc)
+        latent_gpos = []
+    if latent_gpos:
+        _safe_record(
+            key="gpo_latent_control",
+            details={
+                "count": len(latent_gpos),
+                "gpos": latent_gpos,
+                "grants": [
+                    {"principal": holder, "gpo": entry["gpo"]}
+                    for entry in latent_gpos
+                    for holder in entry["holders"]
+                ],
+                "principals": sorted(
+                    {holder for entry in latent_gpos for holder in entry["holders"]},
+                    key=str.casefold,
+                ),
+            },
+        )
+
     # ── Audit findings (audit scope only) ─────────────────────────────────
-    audit = getattr(result, "audit_findings", None) or []
+    audit = _client_audit_findings(shell, domain, result)
     if not audit:
         return
 
@@ -1875,40 +2176,14 @@ def _persist_collector_findings(
     for f in audit:
         by_cat.setdefault(f.category, []).append(f)
 
-    # Map audit-finding categories to canonical vuln_catalog keys.
-    # Note: prior aliases (stale_user_accounts, pwd_never_expires_accounts,
-    # obsolete_operating_systems) were duplicates of canonical keys with
-    # divergent CVSS scores — collapsed to a single source of truth here.
-    _CAT_KEY = {
-        "stale_user": "stale_enabled_users",
-        "pwd_never_expires": "password_never_expires",
-        "pwd_predates_policy": "stale_passwords",
-        "passwd_notreqd": "password_not_required",
-        "krbtgt_age": "krbtgt_password_age",
-        "machine_quota_risk": "machine_account_quota_risk",
-        "obsolete_os": "obsolete_computers",
-        "stale_computer": "stale_enabled_computers",
-        "duplicate_dns_fqdn": "duplicate_computer_dns",
-        "machine_pwd_rotation_disabled": "machine_password_rotation_disabled",
-        "machine_pwd_rotation_relaxed": "machine_password_rotation_relaxed",
-        "smb_v1_enabled": "smb_v1_enabled",
-        "smb_signing_disabled": "smb_signing_disabled",
-        "rc4_only": "rc4_only_accounts",
-        "weak_password_policy": "weak_password_policy",
-        "reversible_encryption_enabled": "reversible_encryption_enabled",
-        # Host-local registry credential-protection posture (admin-gated \winreg
-        # reads; audit_analyzer._registry_hardening_findings). Identity maps — the
-        # AuditFinding category equals the canonical vuln_catalog key.
-        "lsa_protection_disabled": "lsa_protection_disabled",
-        "wdigest_enabled": "wdigest_enabled",
-        "lm_hash_storage_enabled": "lm_hash_storage_enabled",
-        "weak_lm_compatibility_level": "weak_lm_compatibility_level",
-        "ntlm_min_session_security_weak": "ntlm_min_session_security_weak",
-        "lsass_custom_ssp_allowed": "lsass_custom_ssp_allowed",
-    }
+    # Map audit-finding categories to canonical vuln_catalog keys (one map,
+    # shared with the hygiene widget, which reads each row's stamped rating).
+    from adscan_internal.services.collector.hygiene_finding_keys import (  # noqa: PLC0415
+        HYGIENE_CATEGORY_FINDING_KEYS,
+    )
 
     for category, findings in by_cat.items():
-        vuln_key = _CAT_KEY.get(category)
+        vuln_key = HYGIENE_CATEGORY_FINDING_KEYS.get(category)
         if not vuln_key:
             continue
         details: dict[str, Any] = {
@@ -2258,6 +2533,15 @@ _NOISY_EXTENDED_RIGHTS_SOURCES: frozenset[str] = frozenset(
     }
 )
 
+# The same sources by SID (authoritative; the names above are additions for a
+# node that carries no SID).
+_NOISY_WELL_KNOWN_CONTROL_SOURCE_SIDS: frozenset[str] = frozenset(
+    {"S-1-3-0", "S-1-5-10"}  # Creator Owner, Principal Self
+)
+_NOISY_EXTENDED_RIGHTS_SOURCE_SIDS: frozenset[str] = frozenset(
+    {"S-1-5-11", "S-1-1-0", "S-1-5-10"}  # Authenticated Users, Everyone, Principal Self
+)
+
 # High-value target kinds — findings targeting these always float to the top
 _HIGH_VALUE_KINDS: frozenset[str] = frozenset({"Domain", "Group", "Computer", "User"})
 
@@ -2580,7 +2864,7 @@ def _print_collector_enrichment_panel(
     # premium component renders the identical contract. A third panel of an
     # existing widget type would need only a builder + a ``publish_widget``
     # call; no new render code on either side.
-    audit_findings = list(result.audit_findings or [])
+    audit_findings = _client_audit_findings(shell, domain, result)
     domain_policy = result.domain_policy
 
     if result.collection_scope == COLLECTION_SCOPE_FULL_ASSESSMENT and (audit_findings or domain_policy):
@@ -2591,11 +2875,32 @@ def _print_collector_enrichment_panel(
         )
         from adscan_internal.cli.widgets.widget_render import render_widget
 
-        total_enabled_users = sum(
-            1
-            for n in result.nodes.values()
-            if n.kind == "User" and n.enabled and not str(n.samaccountname).endswith("$")
+        from adscan_internal.services.graph_queries.inventories import (
+            count_account_population,
         )
+        from adscan_internal.cli.widgets.widget_builders import stamped_finding_ratings
+
+        # The domain's enabled-account population: the one definition behind
+        # every "N enabled users" figure, scoped to this domain, so the panel
+        # divides by the figure the exposure KPIs show beside it. Counting every
+        # collected User object read "20/28" next to "ENABLED ACCOUNTS 22": the
+        # synthetic well-known principals (SYSTEM, Anonymous Logon...) carry no
+        # enabled flag, and no domain was required. ADscan's own accounts stay
+        # out of every numerator (``_client_audit_findings``), so a hygiene
+        # count is always a part of this population.
+        total_enabled_users = count_account_population(result.nodes.values(), domain)
+        # Each row that is reported as a finding shows that finding's stamped
+        # rating (recorded just before this panel), never the audit's own.
+        try:
+            from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+                _load_technical_report,
+            )
+
+            finding_ratings = stamped_finding_ratings(_load_technical_report(shell), domain)
+        except Exception as exc:  # noqa: BLE001 - the panel falls back to the audit severity
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            finding_ratings = {}
         total_computers = sum(1 for n in result.nodes.values() if n.kind == "Computer")
         pwd_last_changed = (
             getattr(domain_policy, "pwd_policy_last_changed", None)
@@ -2615,6 +2920,7 @@ def _print_collector_enrichment_panel(
             total_enabled_users=total_enabled_users,
             total_computers=total_computers,
             pwd_policy_last_changed=pwd_last_changed,
+            finding_ratings=finding_ratings,
         )
 
         # Render ONCE via the generic renderer (defined as data, drawn here).
@@ -2684,9 +2990,33 @@ def _node_is_high_value(node: dict[str, Any]) -> bool:
     if kind == "Domain":
         return True
     if kind == "Group":
+        # The built-in group's SID decides (its name is localized on a domain
+        # created in another language); the English fragments only add to it.
+        if _node_is_builtin_privileged_group_sid(node):
+            return True
         name = _node_display_name(node).casefold()
         return any(frag in name for frag in _PRIVILEGED_GROUP_FRAGMENTS)
     return False
+
+
+def _node_is_builtin_privileged_group_sid(node: dict[str, Any]) -> bool:
+    """True when a group node's SID is a built-in privileged or protected group."""
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        PROTECTED_USERS_RID,
+        node_sid,
+        sid_has_domain_rid,
+        sid_rid,
+    )
+    from adscan_internal.services.privileged_group_classifier import (  # noqa: PLC0415
+        is_tier_zero_target_sid,
+    )
+
+    sid = node_sid(node)
+    rid = sid_rid(sid)
+    if not sid or rid is None or rid >= 1000:
+        # RIDs from 1000 up are created objects, never a built-in group.
+        return False
+    return is_tier_zero_target_sid(sid) or sid_has_domain_rid(sid, PROTECTED_USERS_RID)
 
 
 def _normalized_tactical_principal_name(value: str) -> str:
@@ -2707,12 +3037,20 @@ def _is_noisy_tactical_control_edge(
     if relation not in _CONTROL_ACL_RELATIONS:
         return False
 
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        node_sid,
+    )
+
     source_name = _normalized_tactical_principal_name(_node_display_name(source_node))
-    if source_name in _NOISY_WELL_KNOWN_CONTROL_SOURCES:
-        return True
+    source_sid = node_sid(source_node)
     if (
-        relation == "AllExtendedRights"
-        and source_name in _NOISY_EXTENDED_RIGHTS_SOURCES
+        source_sid in _NOISY_WELL_KNOWN_CONTROL_SOURCE_SIDS
+        or source_name in _NOISY_WELL_KNOWN_CONTROL_SOURCES
+    ):
+        return True
+    if relation == "AllExtendedRights" and (
+        source_sid in _NOISY_EXTENDED_RIGHTS_SOURCE_SIDS
+        or source_name in _NOISY_EXTENDED_RIGHTS_SOURCES
     ):
         return True
 
@@ -2843,7 +3181,24 @@ def _node_object_id(node: dict[str, Any]) -> str:
 
 
 def _is_unauthenticated_principal(node: dict[str, Any]) -> bool:
-    """Return True for Anonymous Logon / Network / Everyone-style nodes."""
+    """Return True for Anonymous Logon / Network / Everyone-style nodes.
+
+    Also True for the stored ``Unauthenticated (<origin>)`` entry node (a
+    position on the network, such as a broadcast-poisoning origin): it holds no
+    credential either.
+    """
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        UNAUTHENTICATED_ENTRY_KIND,
+        is_unauthenticated_entry_label,
+    )
+
+    kind = node.get("kind")
+    if isinstance(kind, list):
+        kind = kind[0] if kind else ""
+    if str(kind or "") == UNAUTHENTICATED_ENTRY_KIND or is_unauthenticated_entry_label(
+        node.get("label")
+    ):
+        return True
     sid = _node_object_id(node)
     if sid:
         # Some collectors suffix SIDs with the domain (S-1-5-7@DOMAIN).
@@ -3051,6 +3406,7 @@ def _compute_finding_severity(
     from adscan_internal.services.severity import (
         EdgeSeverityInput,
         compute_edge_severity,
+        edge_credential_recovered,
         edge_proven_unauthenticated_reachable,
     )
 
@@ -3072,6 +3428,8 @@ def _compute_finding_severity(
             target_is_tier0_asset=target_is_t0_asset,
             target_is_domain=target_is_domain,
             proven_unauthenticated_reachable=edge_proven_unauthenticated_reachable(edge),
+            relation=relation,
+            credential_recovered=edge_credential_recovered(edge),
         )
     )
     src_unauth = src_cls is CompromiseClass.UNAUTHENTICATED_PRINCIPAL
@@ -3399,9 +3757,6 @@ def run_native_identity_inventory(shell: Any, target_domain: str) -> None:
     """Populate enabled_users.txt from the native attack graph."""
     try:
         from adscan_internal.cli.ci_events import emit_event
-        from adscan_internal.services.identity_choke_point_service import (
-            build_identity_choke_point_snapshot,
-        )
         from adscan_internal.services.identity_risk_service import (
             build_identity_risk_snapshot,
         )
@@ -3418,7 +3773,6 @@ def run_native_identity_inventory(shell: Any, target_domain: str) -> None:
             source="native_graph_enabled_users",
         )
         build_identity_risk_snapshot(shell, target_domain)
-        build_identity_choke_point_snapshot(shell, target_domain)
         emit_event(
             "coverage",
             phase="domain_analysis",

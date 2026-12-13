@@ -51,7 +51,11 @@ from adscan_internal.services.auth_error_classification import (
     is_native_kerberos_infra_error,
     is_unreachable_foreign_realm_error,
 )
-from adscan_internal.services.async_bridge import run_async_sync, run_sync_off_loop
+from adscan_internal.services.async_bridge import (
+    drive_private_loop,
+    run_async_sync,
+    run_sync_off_loop,
+)
 from adscan_core.pal import auth as pal_auth
 from adscan_core.scan_pacing import active_pacing, component_pacing
 from adscan_core.rich_output import print_exception, print_info_verbose
@@ -432,10 +436,23 @@ def resolve_configuration_nc(
     return ""
 
 
+# Every spelling of an LDAP search scope a caller may use: the RFC 4511 names,
+# the ldap3 / badldap constants (``LEVEL``) and the short forms. A spelling that
+# is not here falls back to SUBTREE, which reads MORE than a one-level search
+# asked for, so a new alias belongs in this map, never at the call site.
 _LDAP_SCOPE_MAP: dict[Any, int] = {
     "BASE": 0,
+    "BASEOBJECT": 0,
     "ONELEVEL": 1,
+    "LEVEL": 1,
+    "ONE": 1,
+    "ONE_LEVEL": 1,
+    "SINGLELEVEL": 1,
+    "SINGLE_LEVEL": 1,
     "SUBTREE": 2,
+    "SUB": 2,
+    "WHOLESUBTREE": 2,
+    "WHOLE_SUBTREE": 2,
     0: 0,
     1: 1,
     2: 2,
@@ -481,6 +498,24 @@ def _build_sd_flags_control(flags: int) -> list[Any]:
     modules = _load_badldap_modules()
     request_value = modules["SDFlagsRequestValue"]({"Flags": flags})
     return [("1.2.840.113556.1.4.801", True, request_value.dump())]
+
+
+def sd_flags_dacl_client_controls() -> list[dict[str, Any]]:
+    """The DACL-only SD_FLAGS control in the form ``MSLDAPClient.modify`` takes.
+
+    For a write over an already bound badldap client (the Schannel certificate
+    bind), so only the DACL of the security descriptor is replaced.
+    """
+    modules = _load_badldap_modules()
+    flags = int(modules["SDFlagsRequest"].DACL_SECURITY_INFORMATION)
+    request_value = modules["SDFlagsRequestValue"]({"Flags": flags})
+    return [
+        {
+            "controlType": b"1.2.840.113556.1.4.801",
+            "controlValue": request_value.dump(),
+            "criticality": False,
+        }
+    ]
 
 
 # LDAP_SERVER_SHOW_DELETED_OID — required to enumerate/modify tombstoned objects in
@@ -868,11 +903,20 @@ class ADscanLDAPConnection:
     def __enter__(self) -> "ADscanLDAPConnection":
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
-        result = self._loop.run_until_complete(
-            async_connect_with_ldap_fallback(
-                self.config, connect_timeout=self.connect_timeout
+        # Driven through the bridge: this connection is used from sync code that
+        # may itself run inside a loop (a revert reached from a signal handler
+        # that interrupted a coroutine), where ``run_until_complete`` on this
+        # thread would raise and leave the connect coroutine un-awaited.
+        try:
+            result = drive_private_loop(
+                self._loop,
+                async_connect_with_ldap_fallback(
+                    self.config, connect_timeout=self.connect_timeout
+                ),
             )
-        )
+        except BaseException:
+            self._close_private_loop()
+            raise
         # ``async_connect_with_ldap_fallback`` returns an
         # ``LDAPConnectResult``; read the live client and the
         # confidentiality mechanism that sealed it (instead of
@@ -885,14 +929,10 @@ class ADscanLDAPConnection:
     def __exit__(self, *_args: Any) -> None:
         if self._conn is not None and self._loop is not None:
             try:
-                self._loop.run_until_complete(self._conn.disconnect())
+                drive_private_loop(self._loop, self._conn.disconnect())
             except Exception:  # noqa: BLE001
                 pass
-        if self._loop is not None:
-            try:
-                self._loop.close()
-            except Exception:  # noqa: BLE001
-                pass
+        self._close_private_loop()
         self._conn = None
         self._factory = None
         self._loop = None
@@ -900,13 +940,22 @@ class ADscanLDAPConnection:
         self._entries = []
         self._server_info = {}
 
+    def _close_private_loop(self) -> None:
+        """Close the connection's private loop (best effort) and forget it."""
+        if self._loop is not None:
+            try:
+                self._loop.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._loop = None
+
     def _run_coroutine(self, awaitable: Any) -> Any:
-        """Run one coroutine on the private connection loop."""
+        """Run one coroutine on the private connection loop, from any thread."""
         if self._loop is None:
             raise RuntimeError(
                 "ADscanLDAPConnection: connection loop is not initialized"
             )
-        return self._loop.run_until_complete(awaitable)
+        return drive_private_loop(self._loop, awaitable)
 
     def _coerce_raw_attribute_values(self, raw_value: Any) -> list[bytes]:
         """Normalize one backend attribute value into a list of raw bytes."""

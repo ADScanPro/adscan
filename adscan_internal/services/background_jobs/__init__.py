@@ -22,6 +22,8 @@ from adscan_internal.services.background_jobs.cracking_enqueue import enqueue_cr
 from adscan_internal.services.background_jobs.scan_seam import (
     maybe_launch_poisoning_job,
     reconcile_jobs_at_scan_end,
+    reevaluate_poisoning_after_collection,
+    settle_and_apply_background_cracks,
     writeshare_bait_enabled,
 )
 from adscan_internal.services.background_jobs.jobs_view import (
@@ -43,6 +45,8 @@ __all__ = [
     "enqueue_cracking_job",
     "maybe_launch_poisoning_job",
     "reconcile_jobs_at_scan_end",
+    "reevaluate_poisoning_after_collection",
+    "settle_and_apply_background_cracks",
     "writeshare_bait_enabled",
     "format_cracking_summary",
     "format_jobs_table",

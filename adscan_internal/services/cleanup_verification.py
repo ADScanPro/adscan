@@ -92,7 +92,20 @@ def _resolve_object_dn(conn: Any, identity: str, *, group: bool = False) -> str 
     base = _domain_dn(conn)
     if not base:
         return None
-    if group:
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        sid_to_ldap_filter_value,
+    )
+
+    # A SID addresses the object whatever it is called in the domain's language
+    # (a localized built-in group), in the binary form every directory honours.
+    sid_filter = sid_to_ldap_filter_value(value) if value.upper().startswith("S-1-") else ""
+    if sid_filter:
+        ldap_filter = (
+            f"(&(objectClass=group)(objectSid={sid_filter}))"
+            if group
+            else f"(objectSid={sid_filter})"
+        )
+    elif group:
         ldap_filter = (
             f"(&(objectClass=group)(|(sAMAccountName={escaped})(cn={escaped})(name={escaped})))"
         )
@@ -181,23 +194,57 @@ def verify_group_membership_removed(conn: Any, *, group: str, member: str) -> bo
         return False
 
 
-def verify_dacl_ace_removed(conn: Any, *, target: str, trustee_sid: str) -> bool:
-    """Confirm no DACL ACE for ``trustee_sid`` remains on ``target``'s SD.
+def verify_dacl_ace_removed(
+    conn: Any,
+    *,
+    target: str,
+    trustee_sid: str,
+    added_aces: Any = None,
+    pre_trustee_aces: Any = None,
+    rights_type: str = "",
+) -> bool:
+    """Confirm the entries ADscan added are gone and the trustee's own survive.
 
-    Re-reads ``nTSecurityDescriptor`` with the DACL SD-flags control and asserts
-    no ACE's trustee matches ``trustee_sid``. Fail-closed.
+    Re-reads ``nTSecurityDescriptor`` with the DACL SD-flags control and applies
+    ``dacl_ace_identity.exact_removal_confirmed``: each recorded entry
+    (``added_aces``) is no more present than before the step, and every
+    explicit entry the trustee held before the step (``pre_trustee_aces``) is
+    still there. Any OTHER entry the trustee holds is the client's and does not
+    fail the check (it used to: a trustee with any entry left read as "not
+    reverted").
+
+    A record written before entries were recorded carries no ``added_aces``:
+    the exact entries of ``rights_type`` are checked absent instead, with no
+    pre-step baseline. ``target`` may be a DN (preferred: the recorded
+    ``target_dn``) or an account name. Fail-closed.
     """
     try:
+        from adscan_internal.services import dacl_ace_identity as _ident  # noqa: PLC0415
         from adscan_internal.services.ldap_transport_service import (  # noqa: PLC0415
             SD_FLAGS_DACL_CONTROL,
         )
         from winacl.dtyp.security_descriptor import SECURITY_DESCRIPTOR  # noqa: PLC0415
 
-        target_dn = _resolve_object_dn(conn, target, group=False)
-        if not target_dn:
-            return False
         wanted = str(trustee_sid or "").strip().upper()
-        if not wanted:
+        added = _ident.identities_from_records(added_aces)
+        if added:
+            wanted = wanted or added[0].trustee_sid
+            added = [a for a in added if a.trustee_sid == wanted]
+        elif wanted:
+            added = _ident.wanted_identities(rights_type or "genericAll", wanted)
+        if not wanted or not added:
+            return False
+        pre = (
+            [p for p in _ident.identities_from_records(pre_trustee_aces) if p.trustee_sid == wanted]
+            if isinstance(pre_trustee_aces, (list, tuple))
+            else None
+        )
+        target_dn = _resolve_object_dn(conn, target, group=False)
+        if not target_dn and str(rights_type or "").strip().lower() == "dcsync":
+            # Replication rights live on the domain head; an older record names
+            # the domain by its label, which no account lookup resolves.
+            target_dn = _domain_dn(conn)
+        if not target_dn:
             return False
         raw = _read_attr_values(
             conn, target_dn, "nTSecurityDescriptor", controls=SD_FLAGS_DACL_CONTROL
@@ -206,13 +253,8 @@ def verify_dacl_ace_removed(conn: Any, *, target: str, trustee_sid: str) -> bool
             # No SD returned — cannot confirm removal. Fail-closed.
             return False
         sd = SECURITY_DESCRIPTOR.from_bytes(raw[0])
-        if sd.Dacl is None:
-            return True
-        for ace in sd.Dacl.aces:
-            ace_sid = str(getattr(ace, "Sid", "") or "").strip().upper()
-            if ace_sid and ace_sid == wanted:
-                return False
-        return True
+        aces = list(sd.Dacl.aces) if sd.Dacl is not None else []
+        return _ident.exact_removal_confirmed(aces, added=added, pre_trustee_aces=pre)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

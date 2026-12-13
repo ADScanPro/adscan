@@ -16,6 +16,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from adscan_core.reporting.i18n import format_list, trn
+
 __all__ = ["also_reaches_domain_names", "also_reaches_domains_line"]
 
 
@@ -41,13 +43,10 @@ def also_reaches_domains_line(value: Any) -> str:
     names = also_reaches_domain_names(value)
     if not names:
         return ""
-    if len(names) == 1:
-        listed = names[0]
-        closes = "closes both"
-    else:
-        listed = ", ".join(names[:-1]) + f" and {names[-1]}"
-        closes = "closes all of them"
-    return (
-        f"This route also reaches {listed}. Fixing any step up to the Tier 0 "
-        f"asset it passes through {closes}."
+    return trn(
+        "This route also reaches {domains}. Fixing any step up to the Tier 0 asset it passes through closes both.",
+        "This route also reaches {domains}. Fixing any step up to the Tier 0 asset it passes through closes all "
+        "of them.",
+        len(names),
+        domains=format_list(names),
     )

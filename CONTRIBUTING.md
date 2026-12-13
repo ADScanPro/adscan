@@ -30,4 +30,4 @@ Keep PRs small and tied to one behavior change. Include a short test note explai
 
 ## Security Reports
 
-For vulnerabilities or sensitive findings, do not open a public issue. Email hello@adscanpro.com with a minimal reproduction and impact summary.
+For vulnerabilities or sensitive findings, do not open a public issue. Email hello@adscan.eu with a minimal reproduction and impact summary.

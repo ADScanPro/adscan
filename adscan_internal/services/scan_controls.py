@@ -290,10 +290,66 @@ def _write_record(workspace_dir: str | os.PathLike[str], payload: Mapping[str, A
         # A frozen workspace (a recheck) keeps the scan's policy byte-identical.
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
+    if LIVE_CHANGES_KEY not in payload:
+        # The operator's live policy answers are this workspace's history: a
+        # later save (another policy, a clear) keeps them.
+        previous = _read_live_changes(path)
+        if previous:
+            payload = {**payload, LIVE_CHANGES_KEY: previous}
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
+
+
+#: Key of the operator's live policy answers in ``scan_policy.json``: each turn
+#: on or "keep it off" given when a route reached a step that was off by default
+#: (``adscan_core.scan_policy.live_enable``), with who and when.
+LIVE_CHANGES_KEY = "live_changes"
+
+
+def _read_live_changes(path: Path) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    changes = data.get(LIVE_CHANGES_KEY) if isinstance(data, Mapping) else None
+    return [dict(c) for c in changes if isinstance(c, Mapping)] if isinstance(changes, list) else []
+
+
+def load_live_policy_changes(workspace_dir: str | os.PathLike[str] | None) -> list[dict[str, Any]]:
+    """The workspace's recorded live policy answers, oldest first."""
+    if not workspace_dir:
+        return []
+    return _read_live_changes(policy_file(workspace_dir))
+
+
+def record_live_policy_change(
+    workspace_dir: str | os.PathLike[str] | None, entry: Mapping[str, Any]
+) -> bool:
+    """Append one live policy answer to the workspace's policy record.
+
+    Called after the policy itself was saved (:func:`set_policy`), so the entry
+    lands in the same file as the definition it changed. Best-effort: returns
+    False when there is no workspace file to write.
+    """
+    if not workspace_dir:
+        return False
+    path = policy_file(workspace_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    changes = _read_live_changes(path)
+    changes.append(dict(entry))
+    data[LIVE_CHANGES_KEY] = changes
+    try:
+        _write_record(workspace_dir, data)
+    except OSError:
+        return False
+    return True
 
 
 def save_workspace_policy(
@@ -926,8 +982,15 @@ def print_execution_decision(shell: Any) -> None:
         execution_decision,
     )
 
+    from adscan_core.scan_policy.execution import scheduled_unattended  # noqa: PLC0415
+
     decision = execution_decision(shell)
-    if decision == DECISION_UNATTENDED:
+    if decision == DECISION_UNATTENDED and scheduled_unattended(shell):
+        print_info(
+            "Attack steps: this scheduled run executes the policy's enabled steps "
+            "unattended, as its schedule is set to."
+        )
+    elif decision == DECISION_UNATTENDED:
         print_info("Attack steps: the policy's enabled steps run unattended.")
     elif decision == DECISION_ATTENDED:
         print_info("Attack steps: the operator decides each step from the console.")
@@ -991,7 +1054,10 @@ __all__ = [
     "cli_pacing_request",
     "format_knob_value",
     "is_unlimited",
+    "LIVE_CHANGES_KEY",
+    "load_live_policy_changes",
     "load_workspace_policy",
+    "record_live_policy_change",
     "mark_policy_clear_disclosed",
     "pacing_ceiling_for_policy",
     "pacing_request_for_save",

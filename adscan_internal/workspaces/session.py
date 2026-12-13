@@ -33,6 +33,11 @@ def activate_workspace(shell: Any, *, workspaces_dir: str, workspace_name: str) 
         print_exception(exception=exc)
     shell.current_workspace = workspace_name
     shell.current_workspace_dir = paths.root
+    # A workspace of this name that a run retired earlier in this process is
+    # being used again: its writers must work (see workspace_freeze).
+    from adscan_core.workspace_freeze import reinstate_workspace  # noqa: PLC0415
+
+    reinstate_workspace(paths.root)
     # The memory sentinel's marker follows the active workspace.
     try:
         from adscan_internal.services.memory_sentinel_wiring import (

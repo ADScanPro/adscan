@@ -259,8 +259,9 @@ RUN set -eux; \
 # engine for kerberoast(13100)/asrep(18200)/timeroast(31300)/NetNTLMv1(5500)/
 # NetNTLMv2(5600)/NTLM(1000) — John only cracks file artifacts (office/keepass/
 # zip/pfx), so an arm64 image without hashcat loses ALL online-hash cracking.
-# hashcat 7.x ports SSE2->NEON via deps/sse2neon and builds cleanly from source
-# with build-essential (~343s under QEMU), so we compile it for the target arch.
+# hashcat 7.x/8.x ports SSE2->NEON via deps/sse2neon and builds from source with
+# build-essential (7.1.2: ~343s under QEMU; 8.0.0: 45s natively on amd64 with the
+# same commands), so we compile it for the target arch.
 #
 # amd64 CARVE-OUT: the runtime layer keeps the official .7z on amd64 (faster,
 # known-good), so this stage produces an EMPTY install tree on amd64 (no compile)
@@ -271,7 +272,7 @@ RUN set -eux; \
 ###############################################################################
 FROM debian:trixie-slim AS hashcat_builder
 ARG DEBIAN_FRONTEND=noninteractive
-ARG HASHCAT_VERSION=7.1.2
+ARG HASHCAT_VERSION=8.0.0
 ARG TARGETARCH
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN set -eux; \
@@ -477,7 +478,7 @@ FROM debian:trixie-slim AS runtime-common
 ARG DEBIAN_FRONTEND=noninteractive
 ARG JOHN_BLEEDING_JUMBO_COMMIT=d8f5b0138e6f9fe24ab453f886dcaa2abb2e5407
 ARG CREDSWEEPER_VERSION=1.18.3
-ARG HASHCAT_VERSION=7.1.2
+ARG HASHCAT_VERSION=8.0.0
 ARG LIGOLO_NG_VERSION=0.8.3
 ARG FREERDP_VERSION
 ARG FREERDP_COMMIT
@@ -672,7 +673,11 @@ RUN mkdir -p /opt/adscan/{bin,tools,tool_venvs,wordlists,logs,fonts} /workspaces
   && fc-cache -f \
   && chmod -R 0777 /opt/adscan /workspaces
 
-COPY wordlists/ /opt/adscan/wordlists/
+# The wordlists land world-writable (0777, as the Wordlists RUN below used to set
+# with chmod -R). Setting the mode here, not in a later RUN, keeps a single copy:
+# a chmod in a later layer re-copied every file of this layer (about 1 GB per
+# image, docs/superpowers/specs/2026-11-18-appliance-offline-update-size-design.md).
+COPY --chmod=0777 wordlists/ /opt/adscan/wordlists/
 # C# sources for Windows tool compilation (pss-dumper, rtlcp-dumper)
 COPY src/windows_tools/ /workspace_build/src/windows_tools/
 
@@ -774,6 +779,11 @@ RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
   chmod -R 0777 /opt/adscan/tool_venvs
 
 # External tools (git/curl)
+# sha256 of the official hashcat-${HASHCAT_VERSION}.7z (identical on hashcat.net,
+# the SourceForge mirror and the GitHub release). Bump together with
+# HASHCAT_VERSION. Declared here, not at the top of the stage, so it keys only
+# this layer.
+ARG HASHCAT_SHA256=9fa86e1bfd5dd898d3c83aa38a67b08db1ba5d2f5252dffa2af44a8c62585f49
 # Harden every git clone below against GitHub's intermittent HTTP/2 stream
 # CANCEL / CDN throttling (same failure class as the John builder): force
 # HTTP/1.1 and abort a genuinely stalled transfer in ~60s so it can retry.
@@ -798,6 +808,7 @@ RUN set -eux; \
       wget --max-redirect=10 --no-check-certificate -O /tmp/hashcat.7z \
         "https://sourceforge.net/projects/hashcat.mirror/files/v${HASHCAT_VERSION}/hashcat-${HASHCAT_VERSION}.7z/download"; \
     fi; \
+    echo "${HASHCAT_SHA256}  /tmp/hashcat.7z" | sha256sum -c -; \
     7z x /tmp/hashcat.7z -o/opt/adscan/tools >/dev/null; \
     test -x "/opt/adscan/tools/hashcat-${HASHCAT_VERSION}/hashcat.bin"; \
     ln -sf "/opt/adscan/tools/hashcat-${HASHCAT_VERSION}/hashcat.bin" /opt/adscan/bin/hashcat; \
@@ -1231,7 +1242,11 @@ RUN set -eux; \
     done; \
     [ "${slu_fetched}" = "1" ] || { echo "statistically-likely-usernames: giving up after retries" >&2; exit 1; }; \
   fi; \
-  chmod -R 0777 /opt/adscan/wordlists /usr/share/wordlists/statistically-likely-usernames
+  # Only what this layer created or must re-mode: the directory and the file
+  # downloaded above. The files COPYed from the build context already carry 0777
+  # (COPY --chmod above); a recursive chmod here would copy them up again.
+  chmod 0777 /opt/adscan/wordlists /opt/adscan/wordlists/rockyou.txt; \
+  chmod -R 0777 /usr/share/wordlists/statistically-likely-usernames
 
 COPY adscan_internal/assets/wordlists/kerberos-format-inference.txt /opt/adscan/wordlists/kerberos-format-inference.txt
 COPY adscan_internal/assets/wordlists/kerberos-format-inference.json /opt/adscan/wordlists/kerberos-format-inference.json
@@ -1260,7 +1275,9 @@ FROM runtime-common AS runtime-pro
 
 ENV ADSCAN_RUNTIME_LICENSE_MODE=PRO
 
-COPY dist/adscan /usr/local/bin/adscan
+# Executable at the COPY: a chmod in a later RUN copied the whole binary (about
+# 0.41 GB) into a second layer.
+COPY --chmod=0755 dist/adscan /usr/local/bin/adscan
 
 # ADSCAN_RUNTIME_VERSION enters scope HERE — narrowest possible.
 ARG ADSCAN_RUNTIME_VERSION=""
@@ -1291,7 +1308,6 @@ ARG ADSCAN_BINARY_EXPIRES=""
 # Enterprise marker, so `docker run -e` cannot remove the requirement.
 ARG ADSCAN_PRO_LICENSE_REQUIRED=""
 RUN set -eux; \
-  chmod +x /usr/local/bin/adscan; \
   if [[ -n "${ADSCAN_RUNTIME_VERSION}" ]]; then \
     printf '%s\n' "${ADSCAN_RUNTIME_VERSION}" > /opt/adscan/version; \
   fi; \
@@ -1315,6 +1331,13 @@ ENV ADSCAN_BUILD_DESCRIBE=${ADSCAN_BUILD_DESCRIBE}
 ENV ADSCAN_BUILD_TIMESTAMP=${ADSCAN_BUILD_TIMESTAMP}
 ENV ADSCAN_IMAGE_CHANNEL=${ADSCAN_IMAGE_CHANNEL}
 ENV ADSCAN_BINARY_EXPIRES=${ADSCAN_BINARY_EXPIRES}
+
+# Capabilities the launcher checks before a run (adscan_core/secret_handoff.py
+# ENGINE_CAPABILITY_LABEL). "secret-handoff": this engine resolves the
+# @adscan-secret: references and the read-only secret files, so the launcher may
+# keep credentials off the command line. An image without it is refused when a
+# run carries a secret. Metadata only, after every expensive layer.
+LABEL com.adscanpro.engine-capabilities="secret-handoff"
 
 ENTRYPOINT ["/usr/local/bin/adscan-entrypoint"]
 
@@ -1491,5 +1514,12 @@ ENV ADSCAN_BUILD_COMMIT=${ADSCAN_BUILD_COMMIT}
 ENV ADSCAN_BUILD_DESCRIBE=${ADSCAN_BUILD_DESCRIBE}
 ENV ADSCAN_BUILD_TIMESTAMP=${ADSCAN_BUILD_TIMESTAMP}
 ENV ADSCAN_IMAGE_CHANNEL=${ADSCAN_IMAGE_CHANNEL}
+
+# Capabilities the launcher checks before a run (adscan_core/secret_handoff.py
+# ENGINE_CAPABILITY_LABEL). "secret-handoff": this engine resolves the
+# @adscan-secret: references and the read-only secret files, so the launcher may
+# keep credentials off the command line. An image without it is refused when a
+# run carries a secret. Metadata only, after every expensive layer.
+LABEL com.adscanpro.engine-capabilities="secret-handoff"
 
 ENTRYPOINT ["/usr/local/bin/adscan-entrypoint"]

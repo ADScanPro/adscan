@@ -43,6 +43,10 @@ class ControlAction(str, Enum):
     SKIP_PHASE = "skip_phase"
     #: Stop the scan cleanly and return to the prompt (``ci``: non-success exit).
     ABORT_SCAN = "abort_scan"
+    #: Finish the scan now: skip every phase left except the closing ones
+    #: (revert, settle, re-materialize, report), and deliver the report with
+    #: what was found. ``ci`` renders the report and exits "incomplete".
+    FINISH_SCAN = "finish_scan"
     #: Nothing changes (the menu's "Keep going").
     CONTINUE = "continue"
 
@@ -56,7 +60,12 @@ SOURCE_LEGACY_SENTINEL = "legacy_sentinel"
 #: Actions the platform may write into the control file. ``continue`` is a menu
 #: answer, never a request worth sending across processes.
 PLATFORM_ACTIONS = frozenset(
-    {ControlAction.SKIP_STEP, ControlAction.SKIP_PHASE, ControlAction.ABORT_SCAN}
+    {
+        ControlAction.SKIP_STEP,
+        ControlAction.SKIP_PHASE,
+        ControlAction.ABORT_SCAN,
+        ControlAction.FINISH_SCAN,
+    }
 )
 
 
@@ -82,6 +91,10 @@ class ControlRequest:
         request_id: Unique id, for logs and idempotency.
         created_at: Wall-clock creation time (epoch seconds). Only ever compared
             within one process, never used as a duration.
+        requested_by: Who asked (the console user for a platform request), ``""``
+            when unknown. Recorded beside the routes and steps a stop left unrun,
+            the same "declined by" the step gate records. Additive field: an
+            older reader ignores it.
     """
 
     action: ControlAction
@@ -90,6 +103,7 @@ class ControlRequest:
     target_phase: str = ""
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     created_at: float = field(default_factory=time.time)
+    requested_by: str = ""
 
     def to_document(self) -> dict[str, Any]:
         """Serialize for the control file."""
@@ -117,7 +131,60 @@ class ControlRequest:
             target_phase=str(doc.get("target_phase") or "")[:128],
             request_id=str(doc.get("request_id") or uuid.uuid4().hex[:16])[:64],
             created_at=created_at,
+            requested_by=str(doc.get("requested_by") or "")[:128],
         )
+
+
+# ── The platform's control queue (console backend -> the run's own worker) ──
+#
+# A control request used to travel as a Celery task on the scan worker's queue.
+# That worker runs at concurrency 1 and is busy with the scan itself for the
+# whole run, so the task waited behind the scan it was meant to steer and only
+# ran after the scan ended (2026-11-30: two "Skip phase" clicks reached nothing,
+# with no trace anywhere). The request now goes into a per-scan Redis list that
+# the executor of THAT run already polls every tick (the same loop that reads
+# the cancel and stop keys), and the executor writes it into the execution
+# workspace. Both sides import these names, so they cannot drift.
+
+#: Redis list holding a running scan's pending control requests (one JSON each).
+CONTROL_QUEUE_KEY_PREFIX = "adscan:scan:control:"
+#: Seconds an unread queue survives (a scan that died never reads it).
+CONTROL_QUEUE_TTL_SECONDS = 3600
+#: Kind of a queued item: a scan control request (``skip_step`` / ``skip_phase``).
+CONTROL_QUEUE_KIND_SCAN_CONTROL = "scan_control"
+#: Kind of a queued item: stop the per-host SMB enrichment sweep early.
+CONTROL_QUEUE_KIND_HOST_ENRICHMENT_STOP = "host_enrichment_stop"
+
+
+def control_queue_key(scan_id: str) -> str:
+    """Redis key of one scan's control queue."""
+    return f"{CONTROL_QUEUE_KEY_PREFIX}{scan_id}"
+
+
+def control_queue_item(kind: str, request: "ControlRequest | None" = None) -> str:
+    """JSON of one queued item: ``{"kind": ..., "request": {...}}``."""
+    item: dict[str, Any] = {"kind": str(kind)}
+    if request is not None:
+        item["request"] = request.to_document()
+    return json.dumps(item)
+
+
+def parse_control_queue_item(raw: Any) -> tuple[str, "ControlRequest | None"]:
+    """``(kind, request)`` of one queued item; ``("", None)`` when unreadable."""
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        doc = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return "", None
+    if not isinstance(doc, Mapping):
+        return "", None
+    kind = str(doc.get("kind") or "").strip()
+    request_doc = doc.get("request")
+    request = (
+        ControlRequest.from_document(request_doc) if isinstance(request_doc, Mapping) else None
+    )
+    return kind, request
 
 
 def control_request_path(workspace_dir: str | os.PathLike[str]) -> str:
@@ -182,6 +249,10 @@ def consume_control_request(
 
 
 __all__ = [
+    "CONTROL_QUEUE_KEY_PREFIX",
+    "CONTROL_QUEUE_KIND_HOST_ENRICHMENT_STOP",
+    "CONTROL_QUEUE_KIND_SCAN_CONTROL",
+    "CONTROL_QUEUE_TTL_SECONDS",
     "CONTROL_REQUEST_FILENAME",
     "CONTROL_REQUEST_SCHEMA",
     "ControlAction",
@@ -192,6 +263,9 @@ __all__ = [
     "SOURCE_PLATFORM",
     "SOURCE_SIGNAL",
     "consume_control_request",
+    "control_queue_item",
+    "control_queue_key",
+    "parse_control_queue_item",
     "control_request_path",
     "parse_action",
     "write_control_request",

@@ -68,8 +68,8 @@ from adscan_internal.services.graph_queries.filters import is_tombstoned
 # Node kinds that can plausibly originate an attack (an enabled principal).
 _PRINCIPAL_KINDS: frozenset[str] = frozenset({"User", "Computer", "Group"})
 
-#: Key of the derivation marker that records whether the two path-derived
-#: sub-blocks (``remediation_start_here``, ``user_exposure``) were ever DERIVED
+#: Key of the derivation marker that records whether the path-derived
+#: sub-blocks (``user_exposure``, ``attack_path_overview``) were ever DERIVED
 #: for a stamped choke block, and from how many attack paths.
 #:
 #: It exists because those two sub-blocks are legitimately absent in two
@@ -85,11 +85,17 @@ PATH_DERIVED_BLOCKS_KEY = _PATH_DERIVED_BLOCKS_KEY
 
 #: Set (``True``) on a stamped block whose choke-point analysis was stopped, by
 #: the memory guard or by the operator, before it finished. Such a block carries
-#: no cardinality, no ranking and no KPI card (a partial count is never shown as
+#: no cardinality (a partial count is never shown as
 #: complete), and its gap is declared in the domain's ``resource_coverage`` or
 #: ``operator_stop_coverage`` block. Absent on a completed block, which keeps a
 #: completed block byte-identical to what it always was.
 CARDINALITY_STOPPED_KEY = "cardinality_stopped"
+
+#: Keys an older engine stamped into the block and no surface reads any more: a
+#: block carrying one is re-stamped once, which drops it.
+_RETIRED_BLOCK_KEYS: frozenset[str] = frozenset(
+    {"remediation_start_here", "ranked_chokepoints", "chokepoint_kpi"}
+)
 
 
 def chokepoint_block_is_derived(block: Any) -> bool:
@@ -100,11 +106,12 @@ def chokepoint_block_is_derived(block: Any) -> bool:
     the stamp's own guard can never disagree about what counts as "already
     stamped" — they were two hand-copied conditions before.
 
-    "Already stamped" means ranked AND carrying the path-derivation marker
-    (:data:`PATH_DERIVED_BLOCKS_KEY`). Requiring the marker is what makes the
-    stamp self-healing for a block written before the attack paths reached this
-    seam: such a block is ranked but can never have derived
-    ``remediation_start_here`` / ``user_exposure``, so it is re-stamped ONCE and
+    "Already stamped" means the analysis completed (``top_chokepoints``) AND the
+    block carries the path-derivation marker (:data:`PATH_DERIVED_BLOCKS_KEY`).
+    Requiring the marker is what makes the stamp self-healing for a block
+    written before the attack paths reached this seam: such a block can never
+    have derived
+    ``user_exposure`` / ``attack_path_overview``, so it is re-stamped ONCE and
     then carries the marker forever. Recomputation is therefore bounded at one
     pass per workspace even for a domain with zero attack paths, whose marker
     records that honest emptiness rather than looking uncomputed.
@@ -112,15 +119,37 @@ def chokepoint_block_is_derived(block: Any) -> bool:
     Args:
         block: The value at ``domains[<domain>]["chokepoint_cardinality"]``.
 
+    A block an older engine stamped with a ``remediation_start_here`` fix
+    ranking, a ``ranked_chokepoints`` / ``chokepoint_kpi`` choke ranking (no
+    surface read them; removed 2026-12-01), or an attack-path overview from
+    before the overview became diagnosis-only, is NOT reusable: it is re-stamped
+    once, which drops the ranking (no scan-time surface ranks fixes any more)
+    and rebuilds the overview. The same one-pass self-healing as the marker.
+
     Returns:
         ``True`` when the block may be reused untouched.
     """
-    return (
+    if not (
         isinstance(block, dict)
         and bool(block.get("schema_version"))
-        and isinstance(block.get("ranked_chokepoints"), list)
+        and isinstance(block.get("top_chokepoints"), list)
         and isinstance(block.get(PATH_DERIVED_BLOCKS_KEY), dict)
-    )
+    ):
+        return False
+    if _RETIRED_BLOCK_KEYS.intersection(block):
+        return False
+    overview = block.get("attack_path_overview")
+    if isinstance(overview, dict):
+        from adscan_core.reporting.attack_path_overview import (  # noqa: PLC0415
+            OVERVIEW_VERSION,
+        )
+
+        try:
+            if int(overview.get("version") or 0) < OVERVIEW_VERSION:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 def _iter_nodes(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1076,101 +1105,6 @@ def build_chokepoint_summary(
     }
 
 
-def derive_chokepoint_kpi(summary: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Derive the three-line choke-point KPI headline card from a persisted block.
-
-    This is the CISO-first summary the report leads with: a tiny fix against a
-    large, measured blast radius. It is derived ENTIRELY from the
-    already-persisted ``chokepoint_cardinality`` block (the same source the
-    "Start here" section renders from), so it never re-loads or recomputes over
-    the graph, and the wording comes from the copy SSOT
-    (:func:`adscan_core.reporting.chokepoint_copy.chokepoint_kpi_lines`) — never
-    hand-authored here.
-
-    The blast-radius / percentage semantics:
-
-    * ``routes_severed`` = the TOP single choke's OWN cardinality
-      (``ranked_chokepoints[0]["cardinality"]``), because the copy says "fixing 1
-      object" — it is that one object's blast radius, never the aggregate of the
-      shown rows.
-    * ``validated_exposure_pct`` = ``round(100 * routes_severed /
-      exposure_source_count)`` when ``exposure_source_count > 0``, else ``None``.
-      The DENOMINATOR is ``exposure_source_count`` — the count of principals that
-      hold a validated path to a value (Tier 0) target, i.e. *validated reach*.
-      It is NOT the total domain user/account population; using that would inflate
-      the share and mislabel it. This is the "% of validated exposure" the copy
-      SSOT renders, and it appears ONLY in the ``context`` line.
-    * ``bounded`` (from the persisted block) drives the "among the routes we
-      evaluated" caveat, handled inside ``chokepoint_kpi_lines``.
-
-    Args:
-        summary: The persisted ``domain_data["chokepoint_cardinality"]`` dict
-            (must carry ``ranked_chokepoints``), or ``None``.
-
-    Returns:
-        A JSON-safe dict ``{big, ratio, context, top_object_count,
-        routes_severed, validated_exposure_pct}``, or ``None`` when the block is
-        absent or carries no ranked rows (older scans render unchanged).
-    """
-    if not isinstance(summary, dict):
-        return None
-    ranked = summary.get("ranked_chokepoints")
-    if not isinstance(ranked, list) or not ranked:
-        return None
-    top = ranked[0]
-    if not isinstance(top, dict):
-        return None
-
-    # The "fixing 1 object" number is the top choke's OWN blast radius, never the
-    # aggregate of the rows.
-    routes_severed = int(top.get("cardinality") or 0)
-    # The KPI card headlines the SINGLE top choke — the copy's ``big`` is
-    # "…cut by fixing 1 object" and ``routes_severed`` is that one object's own
-    # blast radius, so ``top_object_count`` is 1 to keep the "N objects → M
-    # routes" ratio internally consistent (pairing >1 objects with the top-1
-    # object's route count would misread). The full ranked list is the detail the
-    # "Start here" section renders below the card.
-    top_object_count = 1
-
-    # Denominator = validated reach (principals with a proven path to a value
-    # target), NEVER the total domain population.
-    exposure_source_count = int(summary.get("exposure_source_count") or 0)
-    if exposure_source_count > 0:
-        # Clamp to [0, 100]: routes_severed (a choke's cardinality) and
-        # exposure_source_count (source principals with validated reach) are
-        # different counts whose co-domain is not guaranteed, so a persisted block
-        # could yield >100. A "112% of validated exposure removed" headline is
-        # client-visible nonsense in the paid deliverable; the clamp can never turn
-        # a valid percentage wrong, it only bounds an out-of-range one.
-        validated_exposure_pct: int | None = min(
-            100, max(0, round(100 * routes_severed / exposure_source_count))
-        )
-    else:
-        validated_exposure_pct = None
-
-    bounded = bool(summary.get("bounded"))
-
-    from adscan_core.reporting.chokepoint_copy import (  # noqa: PLC0415
-        chokepoint_kpi_lines,
-    )
-
-    lines = chokepoint_kpi_lines(
-        top_object_count=top_object_count,
-        routes_severed=routes_severed,
-        validated_exposure_pct=validated_exposure_pct,
-        bounded=bounded,
-    )
-
-    return {
-        "big": lines["big"],
-        "ratio": lines["ratio"],
-        "context": lines["context"],
-        "top_object_count": int(top_object_count),
-        "routes_severed": int(routes_severed),
-        "validated_exposure_pct": validated_exposure_pct,
-    }
-
-
 def record_chokepoint_cardinality(
     shell: Any,
     domain: str,
@@ -1259,76 +1193,90 @@ def resolve_choke_bounded(
     return bool(engine_marker_bounded)
 
 
-def _node_cardinality_map_from_summary(summary: dict[str, Any]) -> dict[str, int]:
-    """Build the node total-cut map used only for the structural-choke badge.
+def _stamped_domain_entry(shell: Any, domain: str) -> dict[str, Any]:
+    """This domain's persisted ``technical_report.json`` entry, or ``{}``.
 
-    Keys the persisted cardinality by BOTH node id (from ``top_node_chokepoints``)
-    AND node label (from the enriched ``ranked_chokepoints``), so a priority row
-    whose ``top_choke_point`` is a label OR an id resolves either way. This mirrors
-    the PDF's ``_node_cardinality`` construction exactly, so the badge decision the
-    web reads matches the deliverable. Only positive cardinalities are kept.
+    Best-effort: a missing or unreadable report yields an empty entry, so the
+    caller falls back to what it holds in memory.
     """
-    card_map: dict[str, int] = {}
-    for _n in summary.get("top_node_chokepoints") or []:
-        if not isinstance(_n, dict):
-            continue
-        _nid = str(_n.get("node_id") or "").strip()
-        try:
-            _card = int(_n.get("cardinality") or 0)
-        except (TypeError, ValueError):
-            _card = 0
-        if _nid and _card > 0:
-            card_map[_nid] = max(card_map.get(_nid, 0), _card)
-    for _r in summary.get("ranked_chokepoints") or []:
-        if not isinstance(_r, dict):
-            continue
-        try:
-            _card = int(_r.get("cardinality") or 0)
-        except (TypeError, ValueError):
-            _card = 0
-        if _card <= 0:
-            continue
-        for _idk in ("node_id", "node_label"):
-            _idv = str(_r.get(_idk) or "").strip()
-            if _idv:
-                card_map[_idv] = max(card_map.get(_idv, 0), _card)
-    return card_map
+    if shell is None or not domain:
+        return {}
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            _load_technical_report,
+        )
+
+        report = _load_technical_report(shell)
+        domains = report.get("domains") if isinstance(report, dict) else None
+        entry = domains.get(domain) if isinstance(domains, dict) else None
+        return entry if isinstance(entry, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - the stamped entry is optional input
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
 
 
-def _build_remediation_start_here_for_domain(
-    *,
-    domain: str,
-    domain_data: dict[str, Any],
-    summary: dict[str, Any],
-    bounded: bool,
-) -> dict[str, Any] | None:
-    """Build the persisted "Start here" remediation LEAD for one domain.
+def resolve_account_population_keys(shell: Any, domain: str) -> list[str] | None:
+    """The domain's account-population sAMAccountNames, or ``None`` if unreadable.
 
-    Reuses the ONE tier-shared model-builder
-    (:func:`adscan_internal.services.remediation_start_here.build_remediation_start_here`)
-    fed the SAME impact-score ranking the PRO PDF renders
-    (:func:`~adscan_internal.services.remediation_start_here.compute_remediation_priorities`),
-    so the persisted block the web reads carries the exact ranking, counts and
-    copy the deliverable shows. Executed / mapped counts are scoped to this
-    domain's paths (executed = the proven bucket ``_PROVEN_STATUSES``; mapped =
-    all statuses), so the "validated / executed" wording is literally true.
-
-    Returns the JSON/Jinja-safe render model, or ``None`` when the domain has no
-    attack paths or no technique carries client exposure.
+    The remediation reach filters to the SAME population the exposure KPI counts
+    (``services/account_population``: live, enabled, no inter-domain trust account,
+    no managed service account), so a cross-domain route touching a trust account
+    does not over-count the reach above the headline. Best-effort: ``None`` means
+    the reach degrades to its unfiltered union (an older/graph-less workspace),
+    never a crash.
     """
-    from adscan_internal.services.remediation_start_here import (  # noqa: PLC0415
-        build_start_here_for_domains,
-    )
+    if shell is None or not domain:
+        return None
+    try:
+        from adscan_internal.services.account_population import (  # noqa: PLC0415
+            resolve_account_population,
+        )
 
-    raw_paths = domain_data.get("attack_paths")
-    if not isinstance(raw_paths, list) or not raw_paths:
+        population = resolve_account_population(shell, domain)
+        if population.available:
+            return population.sorted_accounts()
+        return None
+    except Exception as exc:  # noqa: BLE001 - a reach input is never worth a crash
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
         return None
 
-    return build_start_here_for_domains(
-        [{"name": domain, "attack_paths": raw_paths}],
-        node_cardinality=_node_cardinality_map_from_summary(summary),
-        bounded=bounded,
-    )
+
+def _derive_overview(*, domain: str, domain_data: dict[str, Any], summary: dict[str, Any]) -> None:
+    """Set (or clear) ``attack_path_overview`` on ``summary``.
+
+    The overview is diagnosis only (where routes start, what they reach). It
+    also clears any ``remediation_start_here`` an older engine stamped on this
+    block: no scan-time surface ranks fixes by the routes they close any more
+    (founder decision 2026-11-28), so a re-stamp must not keep one. Best-effort:
+    a failure leaves the overview absent, never a stale one.
+    """
+    from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+    summary.pop("remediation_start_here", None)
+    summary.pop("attack_path_overview", None)
+    try:
+        from adscan_internal.services.attack_path_overview import (  # noqa: PLC0415
+            build_overview,
+        )
+
+        _ov_paths = domain_data.get("attack_paths")
+        if isinstance(_ov_paths, list) and _ov_paths:
+            _overview = build_overview(
+                [_p for _p in _ov_paths if isinstance(_p, dict)],
+                domain=str(domain or ""),
+            )
+            if _overview:
+                summary["attack_path_overview"] = _overview
+    except Exception as _ov_exc:  # noqa: BLE001 - block is best-effort
+        print_exception(exception=_ov_exc)
 
 
 def _ranking_population_exclusions(
@@ -1418,7 +1366,11 @@ def _summary_or_stop(
 
 
 def _clear_previous_chokepoint_stop(shell: Any, domain: str) -> None:
-    """Forget an earlier stop of this analysis: it has just completed. Never raises."""
+    """Forget a stop of this analysis an older run recorded: it has just completed.
+
+    Runs no longer record one (no client surface depends on the analysis); a
+    workspace written before still carries the entry. Never raises.
+    """
     try:
         from adscan_core.reporting.resource_coverage import (  # noqa: PLC0415
             STAGE_CHOKEPOINT_ANALYSIS,
@@ -1461,9 +1413,10 @@ def build_chokepoint_summary_bounded(
     The computation is a long step the operator can stop and a memory-bounded
     stage (``chokepoint_analysis``). Either stop discards everything it computed:
     a partial cardinality is never returned as if it were complete. A memory stop
-    is declared in the domain's ``resource_coverage`` block (the analysis maps to
-    no scan phase: the paths and their figures are whole without it); an operator
-    stop is declared by the scan control as a stopped step.
+    is told to the operator on the terminal and is NOT recorded in the domain's
+    ``resource_coverage`` block: nothing a client reads depends on the analysis
+    (``resource_coverage.STAGES_WITHOUT_CLIENT_GAP``), so there is no gap to
+    declare. An operator stop is declared by the scan control as a stopped step.
 
     Returns:
         The summary, or ``None`` when the analysis was stopped.
@@ -1473,12 +1426,6 @@ def build_chokepoint_summary_bounded(
         STAGE_CHOKEPOINT_ANALYSIS,
     )
     from adscan_core.scan_control import scan_control  # noqa: PLC0415
-    from adscan_internal.services.resource_coverage_recorder import (  # noqa: PLC0415
-        record_stage_coverage,
-    )
-
-    def _record(block: dict[str, Any]) -> None:
-        record_stage_coverage(shell, domain, block)
 
     summary: dict[str, Any] | None = None
     with scan_control().step(
@@ -1488,9 +1435,7 @@ def build_chokepoint_summary_bounded(
         unit=CHOKEPOINT_UNIT,
         domain=domain,
     ) as step:
-        with memory_bounded(
-            STAGE_CHOKEPOINT_ANALYSIS, unit=CHOKEPOINT_UNIT, record=_record
-        ) as stage:
+        with memory_bounded(STAGE_CHOKEPOINT_ANALYSIS, unit=CHOKEPOINT_UNIT) as stage:
             summary = _summary_or_stop(graph, value_terminals, stage, step)
     if stage.outcome != OUTCOME_COMPLETE or summary is None:
         return None
@@ -1535,8 +1480,8 @@ def stamp_chokepoint_cardinality_for_domain(
     ``domain_data`` and the technical-report file) exactly the way the exposure
     KPIs are recorded.
 
-    The two path-derived sub-blocks (``remediation_start_here`` and
-    ``user_exposure``) come from ``domain_data["attack_paths"]``, so a caller
+    The path-derived sub-blocks (``user_exposure`` and
+    ``attack_path_overview``) come from ``domain_data["attack_paths"]``, so a caller
     that wants them must seed that list before calling — the persisted
     ``technical_report.json`` carries ``attack_paths: []`` by design (paths are
     derived on demand, never persisted).
@@ -1607,15 +1552,13 @@ def stamp_chokepoint_cardinality_for_domain(
             graph=norm_graph,
             value_terminals=value_terminals,
         )
-        cardinality_complete = summary is not None
         if summary is None:
-            # Stopped (memory or operator) and already declared. No cardinality,
-            # no ranking and no KPI card are written: a partial count must never
-            # read as complete, so the badge and the choke summary are simply
-            # absent. The path-derived sub-blocks below do not depend on the
-            # cardinality and are still derived. Without ``ranked_chokepoints``
-            # the block is not "derived" (``chokepoint_block_is_derived``), so the
-            # next stamp retries the analysis.
+            # Stopped (memory: told on the terminal; operator: a stopped step). No
+            # cardinality is written: a partial count must never read as complete.
+            # The path-derived sub-blocks below do not depend on the cardinality
+            # and are still derived. Without ``top_chokepoints`` the block is not
+            # "derived" (``chokepoint_block_is_derived``), so the next stamp
+            # retries the analysis.
             summary = {
                 "schema_version": 1,
                 "value_terminal_count": len(
@@ -1624,86 +1567,11 @@ def stamp_chokepoint_cardinality_for_domain(
                 CARDINALITY_STOPPED_KEY: True,
             }
         summary["bounded"] = bool(bounded)
-        if cardinality_complete:
-            # Rank + severity-enrich HERE, at the one seam that HAS the graph, so
-            # every downstream render (PRO PDF, LITE, web) inherits the two-axis
-            # order (severity leads cardinality) with real labels, WITHOUT re-loading
-            # the ~194MB graph in each renderer. The persisted rows are kept JSON-safe:
-            # the severity SSOT returns a ``Severity`` enum, coerced to its string
-            # value; the shared ``ranked_edges`` back-reference each row carries is
-            # dropped (identical on every row, not needed by the render). Best-effort —
-            # a ranking failure must never break the summary.
-            try:
-                from adscan_internal.services.chokepoint_scoring import (  # noqa: PLC0415
-                    rank_chokepoints,
-                )
-
-                _choke_nodes = (
-                    norm_graph.get("nodes") if isinstance(norm_graph, dict) else None
-                )
-                _nodes_map: dict[str, Any] = {}
-                if isinstance(_choke_nodes, dict):
-                    for _nid, _node in _choke_nodes.items():
-                        if isinstance(_node, dict):
-                            _nodes_map[str(_node.get("id") or _nid)] = _node
-                elif isinstance(_choke_nodes, list):
-                    for _node in _choke_nodes:
-                        if isinstance(_node, dict) and _node.get("id"):
-                            _nodes_map[str(_node["id"])] = _node
-
-                _ranked = rank_chokepoints(summary, nodes_map=_nodes_map, graph=norm_graph)
-                summary["ranked_chokepoints"] = [
-                    {
-                        "node_id": str(_r.get("node_id") or ""),
-                        "node_label": str(_r.get("node_label") or _r.get("node_id") or ""),
-                        "cardinality": int(_r.get("cardinality") or 0),
-                        # Severity is a ``str, Enum`` — store its plain string value.
-                        "severity": str(getattr(_r.get("severity"), "value", "") or ""),
-                        "severity_rank": int(_r.get("severity_rank") or 0),
-                        "protected_terminal_label": str(
-                            _r.get("protected_terminal_label") or ""
-                        ),
-                    }
-                    for _r in _ranked
-                ]
-            except Exception as _rank_exc:  # noqa: BLE001 - ranking is best-effort
-                if print_exception is not None:
-                    print_exception(exception=_rank_exc)
-
-            # Derive + persist the KPI headline card HERE, at the stamp seam, so every
-            # downstream render (PRO PDF, LITE, web T6) reads the SAME card without
-            # recomputing. It is derived from the ranked rows + exposure_source_count
-            # already on the summary; JSON-safe; best-effort (a failure just omits the
-            # card, older scans render unchanged).
-            try:
-                _kpi = derive_chokepoint_kpi(summary)
-                if _kpi is not None:
-                    summary["chokepoint_kpi"] = _kpi
-            except Exception as _kpi_exc:  # noqa: BLE001 - card is best-effort
-                if print_exception is not None:
-                    print_exception(exception=_kpi_exc)
-
-        # Derive + persist the "Start here" remediation LEAD (E4) HERE, at the one
-        # seam that already has the domain's attack paths + the choke cardinality,
-        # so every downstream render reads the SAME lead without recomputing. This
-        # calls the ONE tier-shared model-builder the PRO PDF and LITE report use
-        # (``services.remediation_start_here``): the validated-paths-broken ranking
-        # (executed-over-theoretical), the executed/mapped count framing, the
-        # structural-choke badge, and the KPI card. The paid web CTEM inherits it
-        # verbatim (T6). JSON-safe; best-effort (a failure just omits the lead,
-        # older scans render unchanged).
-        try:
-            _start_here = _build_remediation_start_here_for_domain(
-                domain=domain,
-                domain_data=domain_data,
-                summary=summary,
-                bounded=bool(bounded),
-            )
-            if _start_here is not None:
-                summary["remediation_start_here"] = _start_here
-        except Exception as _sh_exc:  # noqa: BLE001 - lead is best-effort
-            if print_exception is not None:
-                print_exception(exception=_sh_exc)
+        # The attack-path overview (diagnosis only), derived HERE from this
+        # domain's listing so every surface reads the same block. No fix ranking
+        # is stamped any more: a "closes N routes" figure comes only from a
+        # generated remediation plan.
+        _derive_overview(domain=domain, domain_data=domain_data, summary=summary)
 
         # Persist the "Most Exposed Accounts" per-user exposure (IA v2) HERE, at the
         # same seam, so the web CTEM renders the SAME sub-block the PDF/LITE report
@@ -1723,6 +1591,8 @@ def stamp_chokepoint_cardinality_for_domain(
                     excluded_users=_ranking_population_exclusions(
                         shell, domain, domain_data
                     ),
+                    # This domain's untagged list: its own accounts read bare.
+                    report_domain=str(domain or ""),
                 )
                 if _user_exposure.get("top_users"):
                     summary["user_exposure"] = _user_exposure
@@ -1744,8 +1614,8 @@ def stamp_chokepoint_cardinality_for_domain(
                 if isinstance(_considered, list)
                 else 0
             ),
-            "remediation_start_here": "remediation_start_here" in summary,
             "user_exposure": "user_exposure" in summary,
+            "attack_path_overview": "attack_path_overview" in summary,
         }
 
         domain_data["chokepoint_cardinality"] = summary

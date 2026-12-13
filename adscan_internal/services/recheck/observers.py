@@ -47,6 +47,10 @@ from adscan_core.engagement.model import CheckStatus
 from adscan_core.engagement.recheck import ReadOutcome
 from adscan_internal.services.recheck.acl_observers import ACL_OBSERVERS, ACL_SCAN_GRADERS
 from adscan_internal.services.recheck.adcs_observers import ADCS_OBSERVERS, ADCS_SCAN_GRADERS
+from adscan_internal.services.recheck.credential_observers import (
+    CREDENTIAL_OBSERVERS,
+    CREDENTIAL_SCAN_GRADERS,
+)
 from adscan_internal.services.recheck.not_recheckable import (
     NOT_RECHECKABLE,
     NOT_RECHECKABLE_KEYS,
@@ -244,6 +248,8 @@ OBSERVERS: Mapping[str, Observer] = {
     # The domain controller's posture (LDAP signing / channel binding, SMB
     # signing, NTLM, LDAPS, Kerberos RC4 / AES), re-probed by the scan's probe.
     **POSTURE_OBSERVERS,
+    # An unrotated recovered password: the account's epoch, re-read.
+    **CREDENTIAL_OBSERVERS,
 }
 
 
@@ -263,6 +269,7 @@ SCAN_GRADERS: Mapping[str, tuple[str, ...]] = {
     **ADCS_SCAN_GRADERS,
     **ACL_SCAN_GRADERS,
     **POSTURE_SCAN_GRADERS,
+    **CREDENTIAL_SCAN_GRADERS,
 }
 
 

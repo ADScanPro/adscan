@@ -22,26 +22,41 @@ from adscan_internal.services.loot_credential_analysis_service import (
     ENGINE_CREDSWEEPER,
     run_loot_credential_analysis,
 )
+from adscan_internal.services.share_content_retention import split_artifact_records
 from adscan_internal.services.spidering_service import ArtifactProcessingRecord
 
 
 @dataclass(frozen=True, slots=True)
 class WindowsCredentialLootAnalysisSummary:
-    """Normalized summary for one credential-oriented local loot phase."""
+    """Normalized summary for one credential-oriented local loot phase.
+
+    ``evidence_sources`` and ``review_sources`` carry what the analysis found so
+    the caller can keep only the copies that yielded evidence (or that the
+    operator must open) and delete the rest: any string in them that resolves to
+    a fetched file is kept. See :func:`share_content_retention.retain_share_evidence`.
+    """
 
     total_findings: int
     files_with_findings: int
     structured_files_with_findings: int
     loot_rel: str
+    evidence_sources: tuple[Any, ...] = ()
+    review_sources: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class WindowsArtifactLootAnalysisSummary:
-    """Normalized summary for one artifact-oriented local loot phase."""
+    """Normalized summary for one artifact-oriented local loot phase.
+
+    ``evidence_sources`` / ``review_sources``: see
+    :class:`WindowsCredentialLootAnalysisSummary`.
+    """
 
     artifact_hits: int
     report_path: str | None = None
     loot_rel: str | None = None
+    evidence_sources: tuple[Any, ...] = ()
+    review_sources: tuple[Any, ...] = ()
 
 
 def count_grouped_credential_findings(
@@ -147,20 +162,37 @@ class WindowsLootAnalysisService:
                 fallback_source_hosts=[host],
                 fallback_source_shares=[source_share],
             )
+        preview_review_paths: list[str] = []
         if not findings and structured_files_with_findings == 0:
-            render_no_extracted_findings_preview(
-                loot_dir=loot_dir,
-                loot_rel=loot_rel,
-                analyzed_count=len(list_files_under_path(loot_dir)),
-                category="credential",
-                phase_label=phase_label,
-                preview_limit=5,
+            preview_review_paths = list(
+                render_no_extracted_findings_preview(
+                    loot_dir=loot_dir,
+                    loot_rel=loot_rel,
+                    analyzed_count=len(list_files_under_path(loot_dir)),
+                    category="credential",
+                    phase_label=phase_label,
+                    preview_limit=5,
+                )
+                or ()
             )
         return WindowsCredentialLootAnalysisSummary(
             total_findings=total_findings,
             files_with_findings=files_with_findings,
             structured_files_with_findings=structured_files_with_findings,
             loot_rel=loot_rel,
+            evidence_sources=(
+                findings,
+                {
+                    "evidence_paths": list(structured_stats.get("evidence_paths") or []),
+                    "ntlm_hash_findings": list(
+                        structured_stats.get("ntlm_hash_findings") or []
+                    ),
+                },
+            ),
+            review_sources=(
+                list(structured_stats.get("review_paths") or []),
+                preview_review_paths,
+            ),
         )
 
     def analyze_artifact_phase(
@@ -179,10 +211,18 @@ class WindowsLootAnalysisService:
         from adscan_core.tui.progress_dashboard import ProgressDashboardConfig
         from adscan_internal.services.loot_progress import live_progress
 
+        from adscan_internal.services.share_content_retention import (
+            discard_analysed_copy,
+            retention_plan_for_shell,
+        )
+
         spidering_service = shell._get_spidering_service()
         artifact_records: list[ArtifactProcessingRecord] = []
         candidate_files = list_files_under_path(loot_dir)
         total_files = len(candidate_files)
+        # One file at a time, so a policy that keeps no copy drops each one as
+        # its own analysis ends rather than at the end of the phase.
+        retention_plan = retention_plan_for_shell(shell)
         # Live per-file analysis progress: an X / N files bar + ETA over the
         # artifact loop. DISPLAY-ONLY and fail-open — every file is processed
         # identically whether or not the live surface builds.
@@ -207,6 +247,7 @@ class WindowsLootAnalysisService:
                         apply_actions=True,
                     )
                 )
+                discard_analysed_copy(file_path, loot_dir=loot_dir, plan=retention_plan)
                 if analysis_dashboard is not None:
                     try:
                         analysis_dashboard.update(done=index, last=file_path)
@@ -214,6 +255,7 @@ class WindowsLootAnalysisService:
                         pass
         loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
         report_path: str | None = None
+        preview_review_paths: list[str] = []
         if artifact_records:
             report_path = persist_artifact_processing_report(
                 phase_root_abs=phase_root_abs,
@@ -225,7 +267,24 @@ class WindowsLootAnalysisService:
                 records=artifact_records,
                 report_path=report_path,
             )
-            if artifact_records_extracted_nothing(artifact_records):
+            if artifact_records_extracted_nothing(artifact_records) and not (
+                # The preview exists so the operator can decide which copies to
+                # open by hand. A policy that keeps none has said it will not.
+                retention_plan.discards_immediately
+            ):
+                preview_review_paths = list(
+                    render_no_extracted_findings_preview(
+                        loot_dir=loot_dir,
+                        loot_rel=loot_rel,
+                        analyzed_count=len(list_files_under_path(loot_dir)),
+                        category="artifact",
+                        phase_label=phase_label,
+                        preview_limit=5,
+                    )
+                    or ()
+                )
+        elif list_files_under_path(loot_dir) and not retention_plan.discards_immediately:
+            preview_review_paths = list(
                 render_no_extracted_findings_preview(
                     loot_dir=loot_dir,
                     loot_rel=loot_rel,
@@ -234,19 +293,15 @@ class WindowsLootAnalysisService:
                     phase_label=phase_label,
                     preview_limit=5,
                 )
-        elif list_files_under_path(loot_dir):
-            render_no_extracted_findings_preview(
-                loot_dir=loot_dir,
-                loot_rel=loot_rel,
-                analyzed_count=len(list_files_under_path(loot_dir)),
-                category="artifact",
-                phase_label=phase_label,
-                preview_limit=5,
+                or ()
             )
+        evidence_paths, review_paths = split_artifact_records(artifact_records)
         return WindowsArtifactLootAnalysisSummary(
             artifact_hits=len(artifact_records),
             report_path=report_path,
             loot_rel=loot_rel,
+            evidence_sources=(evidence_paths,),
+            review_sources=(review_paths, preview_review_paths),
         )
 
 

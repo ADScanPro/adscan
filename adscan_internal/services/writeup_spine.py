@@ -262,6 +262,8 @@ _TECHNIQUE_NAMES: dict[str, str] = {
     "localcredtodomainreuse": "Local to domain credential reuse",
     "managerodcprp": "RODC password-replication policy write",
     "memberof": "Group membership",
+    "gplink": "Group Policy link",
+    "gpoimmediatetask": "Group Policy code execution",
     "ms17010": "MS17-010 (EternalBlue)",
     "mseven": "MS-EVEN coercion",
     "mssqlimpersonatelogin": "MSSQL login impersonation (EXECUTE AS)",
@@ -2251,7 +2253,7 @@ def _share_broad_readers(read_set: Any) -> tuple[str, ...]:
     present = {
         str((entry or {}).get("sid") or "").strip().upper()
         for entry in read_set
-        if isinstance(entry, dict)
+        if isinstance(entry, dict) and not entry.get("deny")
     }
     names: list[str] = []
     for sid in _BROAD_READER_SIDS:
@@ -2811,8 +2813,14 @@ def _chain_from_graph(
         from_node = nodes.get(from_id)
         to_label = _label(to_id, str(notes.get("to") or ""))
         from_label = _label(from_id, str(notes.get("from") or ""))
-        source_kind = str(notes.get("source_kind") or "")
-        target_kind = str(notes.get("target_kind") or "")
+        # The endpoint node's own class, unless a producer stamped one on the
+        # edge (the AD CS display contract): edge notes carry no kind otherwise.
+        source_kind = str(
+            notes.get("source_kind") or (from_node or {}).get("kind") or ""
+        ).strip().lower()
+        target_kind = str(
+            notes.get("target_kind") or (to_node or {}).get("kind") or ""
+        ).strip().lower()
         candidates.append(
             {
                 "relation": relation,
@@ -3931,13 +3939,14 @@ def _render_step_command_block(
 
 
 #: The one extra sentence a Kerberoasting step earns when its roasted account is
-#: itself a domain-admin-equivalent (``to_control_level == "direct_domain_control"``).
+#: itself a domain-admin-equivalent: the step enters Tier 0 at a Tier 0 direct
+#: account (``choke_point_directness == "direct"``, the one choke-point verdict).
 #: Kerberoasting normally lands on a low-privileged service account that then needs
 #: further pivoting, so roasting straight onto the control plane with no intermediate
 #: hop is the unusual, quotable part of the chain, and a reader learns why it matters.
 #: Two phrasings, because the gate is broader than the built-in Administrator: ANY
-#: Tier-0 account (a Domain-Admin-member service account included) trips
-#: direct_domain_control, so the SPECIFIC "built-in Administrator" claim is only true
+#: Tier-0 direct account (a Domain-Admin-member service account included) trips
+#: it, so the SPECIFIC "built-in Administrator" claim is only true
 #: when the roasted target really is RID 500. For any other Tier-0 target use the
 #: honest generic phrasing — either way the no-intermediate-pivot point stays.
 _KERBEROAST_BUILTIN_ADMIN_TWIST: str = (
@@ -3960,8 +3969,7 @@ def _roasted_target_is_builtin_administrator(
     Checks, dependency-free, both signals available on the step: a target SID
     ending in ``-500`` (the canonical built-in Administrator RID), or the target
     account name resolving to ``administrator`` (its reserved sAMAccountName).
-    A DA-member SERVICE account (Tier 0, so it trips the direct-domain-control
-    gate) is NOT the built-in Administrator, so it returns ``False`` and the
+    A DA-member SERVICE account (Tier 0 direct, so it trips the gate) is NOT the built-in Administrator, so it returns ``False`` and the
     caller uses the honest generic phrasing.
     """
     for key in ("target_sid", "to_sid", "objectid", "object_id", "sid"):
@@ -3984,8 +3992,9 @@ def _roasted_target_is_builtin_administrator(
 def _kerberoast_direct_domain_twist(step: SpineStep) -> str:
     """Return the twist sentence for a Kerberoast that lands on the control plane.
 
-    Gated to a Kerberoasting step whose roasted target directly controls the
-    domain (``to_control_level == "direct_domain_control"``). That gate is
+    Gated to a Kerberoasting step that enters Tier 0 at a Tier 0 direct account
+    (``choke_point_directness == "direct"``: the stamped tier of the roasted
+    account, read through the one choke-point verdict). That gate is
     broader than the built-in Administrator — any Tier-0 account (a Domain-Admin
     member service account included) trips it — so the SPECIFIC "built-in
     Administrator" wording is used only when the target really is RID 500;
@@ -3998,9 +4007,8 @@ def _kerberoast_direct_domain_twist(step: SpineStep) -> str:
     details = (step.catalog_step or {}).get("details")
     if not isinstance(details, dict):
         return ""
-    if (
-        str(details.get("to_control_level") or "").strip().lower()
-        != "direct_domain_control"
+    if not details.get("enters_tier0") or (
+        str(details.get("choke_point_directness") or "").strip().lower() != "direct"
     ):
         return ""
     if _roasted_target_is_builtin_administrator(step, details):

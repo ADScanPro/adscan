@@ -685,12 +685,25 @@ def _render_tgt_mint_failure(config: "KerberosConfig", exc: Exception) -> None:
     from adscan_core.auth_attempt_guard import refusal_in_chain  # noqa: PLC0415
     from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
         is_credential_rejection_error,
+        is_kdc_service_unavailable,
     )
 
     if refusal_in_chain(exc) is not None:
         # Deliberate lockout-safety skip: the guard already told the operator.
         # Not a fault to report and not a rejection to explain.
         print_exception(exception=exc, visible=False)
+        return
+
+    if is_kdc_service_unavailable(exc):
+        # The KDC answered that its service is not available (a domain
+        # controller still starting): an expected condition of the target, not
+        # an ADscan fault and not a verdict on the credential.
+        print_exception(exception=exc, visible=False)
+        print_info_debug(
+            "[kerberos_transport] TGT pre-mint: the KDC answered "
+            "KDC_ERR_SVC_UNAVAILABLE (service not available yet); the credential "
+            "was not judged."
+        )
         return
 
     if not is_credential_rejection_error(exc):
@@ -988,6 +1001,14 @@ async def s4u2self(
     Raises:
         KerberosTransportError and subclasses.
     """
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        acting_identity_refusal,
+    )
+
+    _identity_refusal = acting_identity_refusal(config.domain, target_user)
+    if _identity_refusal is not None:
+        raise PermissionError(_identity_refusal)
+
     from kerbad.common.factory import KerberosClientFactory  # noqa: PLC0415
     from kerbad.common.spn import KerberosSPN  # noqa: PLC0415
 
@@ -1045,6 +1066,14 @@ async def s4u2proxy(
     Raises:
         KerberosTransportError and subclasses.
     """
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        acting_identity_refusal,
+    )
+
+    _identity_refusal = acting_identity_refusal(config.domain, target_user)
+    if _identity_refusal is not None:
+        raise PermissionError(_identity_refusal)
+
     from kerbad.common.factory import KerberosClientFactory  # noqa: PLC0415
     from kerbad.common.spn import KerberosSPN  # noqa: PLC0415
 

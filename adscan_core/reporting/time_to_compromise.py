@@ -27,13 +27,17 @@ reason this is a resolver rather than a formatter:
   engagement ran from. It is not a claim about how fast any attacker would be,
   and the qualifier says exactly that in one sentence rather than a paragraph of
   hedging.
-* **The zero-credential framing is asserted only when it was proven.** "Starting
-  with no credentials" is what makes the number land, and it is also a factual
-  claim about the entry point. It is taken from the engine's own
-  unauthenticated-domain-breaker signal (the shared
-  :mod:`~adscan_core.reporting.unauthenticated_reach` SSOT), never assumed from
-  the scan mode. Without that proof the sentence states the time and nothing
-  about the starting position.
+* **The zero-credential framing is asserted only when it was proven, and only
+  for the route it was proven on.** "Starting with no credentials" is what makes
+  the number land, and it is also a factual claim about the entry point. A run
+  can prove two starting positions (the supplied account, and the network
+  alone), each with its own clock, stamped per position in
+  ``time_to_compromise_by_start`` (scan_summary 1.4). Each figure is worded for
+  its own position and never borrows the other's time: a 15.1.0 cover paired
+  "no credentials" with the supplied account's time because the unauthenticated
+  signal and the scan's single figure came from two different routes. The
+  network figure leads when there is one. A record without the per-position
+  block makes no claim about the starting position.
 
 The SECOND figure this module owns answers a different question and therefore
 gets a different slot. ``duration_minutes`` is how long the whole assessment
@@ -63,6 +67,8 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr, trn
+
 #: The persisted record the figure is read from, written at every scan-completion
 #: seam by ``adscan_internal.services.scan_outcome_telemetry.write_scan_summary``.
 SCAN_SUMMARY_FILENAME = "scan_summary.json"
@@ -74,35 +80,71 @@ COMPROMISE_STATUS_DOMAIN = "domain"
 
 #: The card's key line. Identical on both tiers, so a reader who meets the free
 #: report first and the paid kit later sees one label for one number.
-CARD_LABEL = "Time to domain compromise"
+CARD_LABEL = gettext_noop("Time to domain compromise")
 
 #: The one qualifier. States the measurement's boundary without hedging the
 #: result, and without implying a prediction about other attackers.
-QUALIFIER = (
+QUALIFIER = gettext_noop(
     "Measured from the start of this scan to proven domain compromise, on the "
     "network position this engagement ran from."
 )
 
 #: Sub-line under the figure when the entry point was proven credential-free.
-CARD_SUB_UNAUTHENTICATED = "From scan start, holding no credentials"
+CARD_SUB_UNAUTHENTICATED = gettext_noop("From scan start, holding no credentials")
 #: Sub-line otherwise.
-CARD_SUB_DEFAULT = "From the start of this scan"
+CARD_SUB_DEFAULT = gettext_noop("From the start of this scan")
+
+#: Per-starting-position wording (scan_summary 1.4). Drafted by the writer and
+#: judged; the network sentence names how the route was reached because that
+#: is what made the time possible, and says "in this assessment" because the
+#: route depends on someone signing in while ADscan listens.
+HEADLINE_NETWORK_POISONING = gettext_noop(
+    "With no account, ADscan answered network broadcast name lookups in this "
+    "assessment, captured administrator authentication, recovered the password, "
+    "and held full control of {target} in {duration}."
+)
+HEADLINE_SUPPLIED_ACCOUNT = gettext_noop(
+    "From the domain account you provided, ADscan held full control of {target} in {duration}."
+)
+CARD_SUB_NETWORK = gettext_noop("From the network, with no account")
+CARD_SUB_SUPPLIED_ACCOUNT = gettext_noop("From the domain account you provided")
+QUALIFIER_NETWORK = gettext_noop(
+    "Timing ran from when ADscan began listening on the network to proven domain "
+    "compromise in this assessment. This route depended on someone signing in "
+    "while ADscan was listening, so the time varies by network and day."
+)
+
+#: Starting positions of ``time_to_compromise_by_start`` (scan_summary 1.4),
+#: in the order the figures are stated: the network route leads, because
+#: holding the domain with no account is the larger result.
+START_NETWORK_POSITION = "network_position"
+START_SUPPLIED_ACCOUNT = "supplied_account"
+BY_START_KEY = "time_to_compromise_by_start"
+SCAN_ENTRY_KEY = "scan_entry"
+SCAN_ENTRY_UNAUTHENTICATED = "unauthenticated"
+VIA_BROADCAST_POISONING = "broadcast_poisoning"
 
 #: The whole assessment's elapsed-time label. Deliberately unlike
 #: :data:`CARD_LABEL`: the two figures sit in different parts of the deliverable
 #: and the LABELS, not the position, are what keep a reader from reading one as
 #: the other.
-ASSESSMENT_DURATION_LABEL = "Assessment duration"
+ASSESSMENT_DURATION_LABEL = gettext_noop("Assessment duration")
 
 #: Sub-line under the assessment duration. Says which interval was measured,
 #: without implying anything about what the assessment reached.
-ASSESSMENT_DURATION_SUB = "Elapsed time, start to finish"
+ASSESSMENT_DURATION_SUB = gettext_noop("Elapsed time, start to finish")
 
 
-def _plural(count: int, noun: str) -> str:
-    """Return ``"1 minute"`` / ``"2 minutes"``."""
+def _hours(count: int) -> str:
+    return trn("{n} hour", "{n} hours", count)
 
-    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+def _minutes(count: int) -> str:
+    return trn("{n} minute", "{n} minutes", count)
+
+
+def _seconds(count: int) -> str:
+    return trn("{n} second", "{n} seconds", count)
 
 
 def format_duration_prose(seconds: int) -> str:
@@ -127,15 +169,15 @@ def format_duration_prose(seconds: int) -> str:
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     if hours:
-        parts = [_plural(hours, "hour")]
+        parts = [_hours(hours)]
         if minutes:
-            parts.append(_plural(minutes, "minute"))
+            parts.append(_minutes(minutes))
         return " ".join(parts)
     parts = []
     if minutes:
-        parts.append(_plural(minutes, "minute"))
+        parts.append(_minutes(minutes))
     if secs or not parts:
-        parts.append(_plural(secs, "second"))
+        parts.append(_seconds(secs))
     return " ".join(parts)
 
 
@@ -194,6 +236,9 @@ class TimeToCompromise:
     headline_after: str = ""
     #: The measurement's boundary, in one sentence.
     qualifier: str = QUALIFIER
+    #: The starting position this figure measures (``network_position``,
+    #: ``supplied_account``), or empty for a record that does not say.
+    start: str = ""
 
 
 def _positive_minutes(value: Any) -> Optional[float]:
@@ -220,71 +265,24 @@ def _domain_compromise_proven(summary: Mapping[str, Any]) -> bool:
     return status == COMPROMISE_STATUS_DOMAIN
 
 
-def _compose_headline(
-    *, duration_text: str, domain_label: str, unauthenticated_start: bool
-) -> str:
-    """Compose the forwardable sentence.
-
-    The zero-credential opening is what makes the duration land, so it leads when
-    it is true. When it is not proven the sentence states the time and claims
-    nothing about the starting position.
-    """
-
-    target = domain_label.strip() or "the domain"
-    if unauthenticated_start:
-        return (
-            "Starting with no credentials and only the IP of your domain "
-            f"controller, ADscan held full control of {target} in {duration_text}."
-        )
-    return f"ADscan held full control of {target} in {duration_text}."
-
-
-def time_to_compromise_from_summary(
-    summary: Any,
+def _figure(
     *,
-    unauthenticated_start: bool = False,
-    domain_label: str = "",
+    minutes: float,
+    label: str,
+    headline_message: str,
+    card_sub: str,
+    qualifier: str,
+    unauthenticated_start: bool,
+    start: str,
 ) -> Optional[TimeToCompromise]:
-    """Resolve the figure from a loaded scan-summary record. Pure, never raises.
-
-    Args:
-        summary: The parsed ``scan_summary.json`` mapping. Anything else returns
-            ``None``.
-        unauthenticated_start: Whether the engine PROVED a route to full domain
-            compromise that began with no credential. Resolved by the caller
-            through :func:`adscan_core.reporting.unauthenticated_reach.unauthenticated_domain_breaker_present`,
-            because that signal lives per-domain in the technical report and this
-            record does not carry it.
-        domain_label: Overrides the record's own ``domain``. For a caller that
-            already resolved the client-facing domain label.
-
-    Returns:
-        The resolved figure, or ``None`` when this engagement has no time to
-        compromise to state (compromise unproven, or the duration absent or not a
-        positive number). ``None`` means OMIT the card. Never substitute a zero.
-    """
-
-    if not isinstance(summary, Mapping):
-        return None
-    if not _domain_compromise_proven(summary):
-        return None
-    minutes = _positive_minutes(summary.get("time_to_compromise_minutes"))
-    if minutes is None:
-        return None
     seconds = int(round(minutes * 60))
     if seconds < 1:
         # A sub-second compromise is a measurement artifact, not a result worth
         # printing: "0 seconds" reads as a broken number rather than a fast one.
         return None
-
     duration_text = format_duration_prose(seconds)
-    label = str(domain_label or summary.get("domain") or "").strip()
-    unauth = bool(unauthenticated_start)
-    headline = _compose_headline(
-        duration_text=duration_text,
-        domain_label=label,
-        unauthenticated_start=unauth,
-    )
+    target = label.strip() or gettext("the domain")
+    headline = tr(headline_message, target=target, duration=duration_text)
     # Split on the LAST occurrence: the duration is the sentence's closing clause,
     # and a domain whose name happened to contain the duration text would
     # otherwise move the emphasis onto the wrong token.
@@ -293,14 +291,153 @@ def time_to_compromise_from_summary(
         seconds=seconds,
         minutes=minutes,
         domain_label=label,
-        unauthenticated_start=unauth,
+        unauthenticated_start=unauthenticated_start,
         duration_text=duration_text,
         card_value=format_duration_compact(seconds),
-        card_sub=CARD_SUB_UNAUTHENTICATED if unauth else CARD_SUB_DEFAULT,
+        card_label=gettext(CARD_LABEL),
+        card_sub=gettext(card_sub),
         headline=headline,
         headline_before=before,
         headline_after=after,
+        qualifier=gettext(qualifier),
+        start=start,
     )
+
+
+_HEADLINE_UNAUTHENTICATED = gettext_noop(
+    "Starting with no credentials and only the IP of your domain "
+    "controller, ADscan held full control of {target} in {duration}."
+)
+_HEADLINE_NEUTRAL = gettext_noop("ADscan held full control of {target} in {duration}.")
+
+
+def _by_start_minutes(by_start: Mapping[str, Any], start: str) -> tuple[Optional[float], str]:
+    entry = by_start.get(start)
+    if not isinstance(entry, Mapping):
+        return None, ""
+    return _positive_minutes(entry.get("minutes")), str(entry.get("via") or "").strip()
+
+
+def time_to_compromise_figures(
+    summary: Any,
+    *,
+    unauthenticated_start: bool = False,
+    domain_label: str = "",
+) -> list[TimeToCompromise]:
+    """Every time-to-compromise figure this record supports, the network route first.
+
+    Pure, never raises. A record stamped with ``time_to_compromise_by_start``
+    (scan_summary 1.4) yields one figure per proven starting position, each
+    worded for its own position:
+
+    * ``network_position`` with ``via: broadcast_poisoning``: the poisoning
+      sentence, measured from the listener (an authenticated scan that also
+      proved the no-account route);
+    * ``network_position`` without it (an unauthenticated scan): the
+      zero-credential sentence when ``unauthenticated_start`` proves it, else
+      the neutral one;
+    * ``supplied_account``: the supplied-account sentence.
+
+    A record without the block (written before 1.4, or a run with no scan
+    entry) yields the single legacy figure, which claims no starting position
+    unless the record says the scan started unauthenticated.
+
+    Args:
+        summary: The parsed ``scan_summary.json`` mapping.
+        unauthenticated_start: Whether the engine PROVED a no-credential route to
+            full domain compromise (:mod:`~adscan_core.reporting.unauthenticated_reach`).
+            It never makes a supplied-account figure read as credential-free.
+        domain_label: Overrides the record's own ``domain``.
+
+    Returns:
+        The figures, or an empty list when compromise is unproven or no duration
+        is usable. Empty means OMIT the card. Never substitute a zero.
+    """
+
+    if not isinstance(summary, Mapping) or not _domain_compromise_proven(summary):
+        return []
+    label = str(domain_label or summary.get("domain") or "").strip()
+    unauth = bool(unauthenticated_start)
+    scan_started_unauthenticated = (
+        str(summary.get(SCAN_ENTRY_KEY) or "").strip().lower() == SCAN_ENTRY_UNAUTHENTICATED
+    )
+    by_start = summary.get(BY_START_KEY)
+    figures: list[Optional[TimeToCompromise]] = []
+    if isinstance(by_start, Mapping) and by_start:
+        net_minutes, via = _by_start_minutes(by_start, START_NETWORK_POSITION)
+        if net_minutes is not None:
+            if via == VIA_BROADCAST_POISONING:
+                figures.append(
+                    _figure(
+                        minutes=net_minutes,
+                        label=label,
+                        headline_message=HEADLINE_NETWORK_POISONING,
+                        card_sub=CARD_SUB_NETWORK,
+                        qualifier=QUALIFIER_NETWORK,
+                        unauthenticated_start=True,
+                        start=START_NETWORK_POSITION,
+                    )
+                )
+            else:
+                proven = unauth and scan_started_unauthenticated
+                figures.append(
+                    _figure(
+                        minutes=net_minutes,
+                        label=label,
+                        headline_message=_HEADLINE_UNAUTHENTICATED if proven else _HEADLINE_NEUTRAL,
+                        card_sub=CARD_SUB_UNAUTHENTICATED if proven else CARD_SUB_DEFAULT,
+                        qualifier=QUALIFIER,
+                        unauthenticated_start=proven,
+                        start=START_NETWORK_POSITION,
+                    )
+                )
+        acct_minutes, _via = _by_start_minutes(by_start, START_SUPPLIED_ACCOUNT)
+        if acct_minutes is not None:
+            figures.append(
+                _figure(
+                    minutes=acct_minutes,
+                    label=label,
+                    headline_message=HEADLINE_SUPPLIED_ACCOUNT,
+                    card_sub=CARD_SUB_SUPPLIED_ACCOUNT,
+                    qualifier=QUALIFIER,
+                    unauthenticated_start=False,
+                    start=START_SUPPLIED_ACCOUNT,
+                )
+            )
+    else:
+        minutes = _positive_minutes(summary.get("time_to_compromise_minutes"))
+        if minutes is not None:
+            proven = unauth and scan_started_unauthenticated
+            figures.append(
+                _figure(
+                    minutes=minutes,
+                    label=label,
+                    headline_message=_HEADLINE_UNAUTHENTICATED if proven else _HEADLINE_NEUTRAL,
+                    card_sub=CARD_SUB_UNAUTHENTICATED if proven else CARD_SUB_DEFAULT,
+                    qualifier=QUALIFIER,
+                    unauthenticated_start=proven,
+                    start="",
+                )
+            )
+    return [f for f in figures if f is not None]
+
+
+def time_to_compromise_from_summary(
+    summary: Any,
+    *,
+    unauthenticated_start: bool = False,
+    domain_label: str = "",
+) -> Optional[TimeToCompromise]:
+    """The LEAD figure (:func:`time_to_compromise_figures`), or ``None``.
+
+    Kept for a surface with room for one figure. ``None`` means OMIT the card.
+    Never substitute a zero.
+    """
+
+    figures = time_to_compromise_figures(
+        summary, unauthenticated_start=unauthenticated_start, domain_label=domain_label
+    )
+    return figures[0] if figures else None
 
 
 def load_scan_summary(workspace_dir: Any) -> Optional[dict[str, Any]]:
@@ -332,6 +469,21 @@ def load_time_to_compromise(
     """Convenience: load the record and resolve the figure in one call."""
 
     return time_to_compromise_from_summary(
+        load_scan_summary(workspace_dir),
+        unauthenticated_start=unauthenticated_start,
+        domain_label=domain_label,
+    )
+
+
+def load_time_to_compromise_figures(
+    workspace_dir: Any,
+    *,
+    unauthenticated_start: bool = False,
+    domain_label: str = "",
+) -> list[TimeToCompromise]:
+    """Convenience: load the record and resolve every figure in one call."""
+
+    return time_to_compromise_figures(
         load_scan_summary(workspace_dir),
         unauthenticated_start=unauthenticated_start,
         domain_label=domain_label,
@@ -377,9 +529,10 @@ def _compose_duration_statement(duration_text: str) -> str:
     true on a run that compromised the domain and on one that did not.
     """
 
-    return (
-        f"This assessment ran for {duration_text}, start to finish. That is the "
-        "elapsed time to budget for repeating it on the same estate."
+    return tr(
+        "This assessment ran for {duration}, start to finish. That is the "
+        "elapsed time to budget for repeating it on the same estate.",
+        duration=duration_text,
     )
 
 
@@ -415,6 +568,8 @@ def assessment_duration_from_summary(summary: Any) -> Optional[AssessmentDuratio
         minutes=minutes,
         duration_text=duration_text,
         card_value=format_duration_compact(seconds),
+        card_label=gettext(ASSESSMENT_DURATION_LABEL),
+        card_sub=gettext(ASSESSMENT_DURATION_SUB),
         statement=_compose_duration_statement(duration_text),
     )
 
@@ -423,6 +578,22 @@ def load_assessment_duration(workspace_dir: Any) -> Optional[AssessmentDuration]
     """Convenience: load the record and resolve the assessment's runtime."""
 
     return assessment_duration_from_summary(load_scan_summary(workspace_dir))
+
+
+def _figure_payload(ttc: TimeToCompromise) -> dict[str, Any]:
+    return {
+        "seconds": ttc.seconds,
+        "minutes": ttc.minutes,
+        "domain_label": ttc.domain_label,
+        "unauthenticated_start": ttc.unauthenticated_start,
+        "start": ttc.start,
+        "duration_text": ttc.duration_text,
+        "card_value": ttc.card_value,
+        "card_label": ttc.card_label,
+        "card_sub": ttc.card_sub,
+        "headline": ttc.headline,
+        "qualifier": ttc.qualifier,
+    }
 
 
 def scan_timing_payload(
@@ -448,34 +619,28 @@ def scan_timing_payload(
         domain_label: Overrides the record's own ``domain``.
 
     Returns:
-        ``{"time_to_compromise": {...}?, "assessment_duration": {...}?}`` with
+        ``{"time_to_compromise": {...}?, "time_to_compromise_by_start": [...]?,
+        "assessment_duration": {...}?}`` with
         each half present only when it resolved, or ``None`` when NEITHER did.
         ``None`` means persist nothing, so a row carrying no timing is
         distinguishable from one whose scan produced no compromise.
     """
 
-    ttc = time_to_compromise_from_summary(
+    figures = time_to_compromise_figures(
         summary,
         unauthenticated_start=unauthenticated_start,
         domain_label=domain_label,
     )
     duration = assessment_duration_from_summary(summary)
-    if ttc is None and duration is None:
+    if not figures and duration is None:
         return None
     payload: dict[str, Any] = {}
-    if ttc is not None:
-        payload["time_to_compromise"] = {
-            "seconds": ttc.seconds,
-            "minutes": ttc.minutes,
-            "domain_label": ttc.domain_label,
-            "unauthenticated_start": ttc.unauthenticated_start,
-            "duration_text": ttc.duration_text,
-            "card_value": ttc.card_value,
-            "card_label": ttc.card_label,
-            "card_sub": ttc.card_sub,
-            "headline": ttc.headline,
-            "qualifier": ttc.qualifier,
-        }
+    if figures:
+        items = [_figure_payload(ttc) for ttc in figures]
+        # The lead figure, kept under its 1.x key for an older reader.
+        payload["time_to_compromise"] = items[0]
+        # Every figure, the network route first (each with its own position).
+        payload["time_to_compromise_by_start"] = items
     if duration is not None:
         payload["assessment_duration"] = {
             "seconds": duration.seconds,

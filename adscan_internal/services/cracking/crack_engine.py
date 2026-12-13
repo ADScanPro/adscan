@@ -10,7 +10,7 @@ concrete cracker, and keeps the two implementations honest against one contract.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -53,6 +53,29 @@ BOUNDED_BY_DECLINED_STAGE = "operator_declined_stage"
 #: The operator handed the remaining work to the background job, so the blocking
 #: lane's own answer is bounded and the real one arrives later.
 BOUNDED_BY_HANDED_OFF = "handed_to_background"
+#: The scan control plane stopped the walk (the operator's "Stop this step",
+#: a platform skip-step, a skipped phase or a stopped scan). What was recovered
+#: before the stop is kept; the stages not reached were never tested.
+BOUNDED_BY_OPERATOR_STOP = "operator_stopped"
+#: The cracker ended the attempt in an error instead of an orderly exit (a file it
+#: could not use, a wrong command, a crash). Nothing about its candidate set was
+#: proven, so it is a boundary like the others, never an empty "nothing found".
+BOUNDED_BY_ENGINE_FAILURE = "engine_failure"
+#: The one cracking device was held by another crack and this attempt's bounded
+#: wait for it expired, so nothing ran. Distinct from an engine failure, which
+#: would blame a cracker that in fact worked, and from the budget, which would
+#: claim the candidate set was walked for as long as the attempt was given.
+BOUNDED_BY_DEVICE_BUSY = "device_busy"
+
+
+#: ``wide_candidates_untried`` causes: why the wide-character candidates (3- and
+#: 4-byte UTF-8: CJK, the euro sign) were not tried on a hashcat release that
+#: drops them (``hashcat_wide_char``). The operator line names the cause; the
+#: client sentence never does.
+WIDE_UNTRIED_NO_CAPABILITY = "no_cpu_cracking_capability"
+WIDE_UNTRIED_NO_BINARY = "no_cracker_binary"
+#: John has no format for this hash family (the Windows time-service hash).
+WIDE_UNTRIED_NO_FORMAT = "no_cracker_format"
 
 
 @dataclass(frozen=True)
@@ -83,6 +106,27 @@ class CrackResult:
             only with :data:`BOUNDED_BY_DECLINED_STAGE`. Carried so a surface can
             name what was skipped rather than implying the stage that DID run was
             everything the ladder set out to do.
+        wide_candidates_untried: Why the candidates written with 3- or 4-byte
+            UTF-8 characters (CJK, the euro sign, emoji) were NOT tried, from the
+            ``WIDE_UNTRIED_*`` vocabulary, or ``""`` when they were tried or the
+            wordlist holds none. A coverage boundary the caller declares.
+        recovered_tiers: For a multi-stage walk, the ``tier_name`` of the stage
+            that recovered each key of ``recovered``. Empty for a single stage
+            (``tier_name`` says it then). Read by the context-candidate
+            attribution, which credits only the context tiers.
+        tiers_ran: The ``tier_name`` of every stage of a multi-stage walk that ran
+            its own course, in order. Lets a caller tell "this tier ran and found
+            nothing" from "this tier never ran". Empty for a single stage.
+        recovered_sources: For the keys of ``recovered`` the engine could trace,
+            the published list the password came from and whether it was the
+            list's word as written or a variant
+            (``recovery_sources.source_record``; tokens only, never a word or a
+            password). Read by ``context_crack_attribution.record_crack_sources``.
+        carried_over: The keys of ``recovered`` this attempt read back from the
+            pot but did NOT recover itself: an earlier stage, an earlier run on
+            the same workspace or the achieved-rate probe put them there. They
+            are harvested like any recovery and credited to no tier of this
+            attempt (``potfile.accounts_potted_since``). Casefolded.
     """
 
     recovered: dict[str, str]
@@ -92,6 +136,15 @@ class CrackResult:
     truncated: bool = False
     bounded_by: str = ""
     declined_stage: str = ""
+    wide_candidates_untried: str = ""
+    recovered_tiers: dict[str, str] = field(default_factory=dict)
+    tiers_ran: tuple[str, ...] = ()
+    recovered_sources: dict[str, dict] = field(default_factory=dict)
+    carried_over: frozenset[str] = frozenset()
+
+    def credits(self, key: str) -> bool:
+        """Whether ``key`` of ``recovered`` may be credited to this attempt."""
+        return str(key or "").strip().casefold() not in self.carried_over
 
 
 @runtime_checkable

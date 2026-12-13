@@ -154,6 +154,19 @@ def ensure_lab_policy_allowed(shell: Any) -> bool:
     return False
 
 
+def _assert_licence_code_intact() -> None:
+    """In the PRO binary, raise when the licence code was replaced after the build.
+
+    A no-op in source and LITE (the ``# pyarmor:`` line is a comment there). The
+    callers run it inside their ``try``, so a failure refuses exactly like a
+    verifier crash. See :mod:`adscan_internal.cli.licence_integrity`.
+    """
+    from adscan_internal.cli.licence_integrity import assert_licence_closure_armored
+
+    # pyarmor: __assert_armored__(assert_licence_closure_armored)
+    assert_licence_closure_armored()
+
+
 def ensure_license_allows_new_scan(command_name: str, *, workspace_dir: str | None = None) -> bool:
     """Return True when a new assessment may start; print why when it may not.
 
@@ -171,6 +184,7 @@ def ensure_license_allows_new_scan(command_name: str, *, workspace_dir: str | No
     """
     status: LicenseStatus
     try:
+        _assert_licence_code_intact()
         status = scan_launch_status(record=False)
         if not status.required:
             # Not Enterprise: the PRO licence decides (dormant until required).
@@ -206,6 +220,16 @@ def ensure_license_allows_new_scan(command_name: str, *, workspace_dir: str | No
         print_error(status.display_message)
         if status.error_code == ERROR_LICENSE_UNREADABLE:
             _write_refusal_marker_in(workspace_dir, REASON_LICENSE_STORAGE_UNAVAILABLE, status.message)
+        elif status.clock_problem is not None:
+            # The clock is the cause (or may be): the worker stores this exact
+            # sentence, with the reading and the console option that fixes it,
+            # instead of the generic "missing, expired, not yet active" one.
+            _write_refusal_marker_in(
+                workspace_dir,
+                status.clock_problem.code,
+                status.display_message,
+                clock=status.clock_problem.to_dict(),
+            )
         return False
     if status.warning:
         print_warning(status.display_message)
@@ -246,7 +270,15 @@ def _domain_dc_ip(shell: Any, domain: str) -> str | None:
 
 
 def _root_dc_locator(shell: Any):
-    """``(forest, resolver_ip) -> PDC ip`` through the shell's DNS service."""
+    """``(forest, resolver_ip) -> PDC ip`` through the shell's DNS service.
+
+    Only a controller the engagement scope admits is returned: the forest root's
+    PDC is often outside a client's asset scope (a child-domain assessment), and
+    the licence lookup must never be the contact that crosses it. An excluded
+    root reads as "not reachable", so the identity stays provisional (it still
+    counts: ``forest_identity``), which is the declared outcome for a root that
+    does not answer.
+    """
     service_factory = getattr(shell, "_get_dns_discovery_service", None)
     if not callable(service_factory):
         return None
@@ -254,10 +286,29 @@ def _root_dc_locator(shell: Any):
     async def _locate(forest: str, resolver_ip: str) -> str | None:
         service = service_factory()
         return await asyncio.to_thread(
-            service.find_pdc_via_resolver, domain=forest, resolver_ip=resolver_ip
+            service.find_pdc_in_scope_via_resolver, domain=forest, resolver_ip=resolver_ip
         )
 
     return _locate
+
+
+def _forest_lookup_dc_in_scope(shell: Any, domain_norm: str, dc_ip: str | None) -> str | None:
+    """``dc_ip`` when the engagement scope admits a directory contact to it, else None.
+
+    The first CLDAP ping goes to the assessed domain's own controller. It asks
+    the same DC-selection scope decision every controller contact asks, so a
+    controller the scope keeps out is never pinged (the identity is then
+    name-only, which counts like any other). Without a DNS service on the
+    session (no scope can be recorded) the address is used as given.
+    """
+    address = str(dc_ip or "").strip()
+    if not address:
+        return None
+    service_factory = getattr(shell, "_get_dns_discovery_service", None)
+    if not callable(service_factory):
+        return address
+    allowed = service_factory().dc_addresses_in_scope([address], domain=domain_norm)
+    return address if address in allowed else None
 
 
 def resolve_identity_for_admission(
@@ -274,7 +325,9 @@ def resolve_identity_for_admission(
     if isinstance(known, ForestIdentity) and not known.provisional:
         identity = known
     else:
-        target_dc = dc_ip or _domain_dc_ip(shell, domain_norm)
+        target_dc = _forest_lookup_dc_in_scope(
+            shell, domain_norm, dc_ip or _domain_dc_ip(shell, domain_norm)
+        )
         from adscan_internal.services.forest_identity import resolve_forest_identity
 
         identity = _run_blocking(
@@ -293,14 +346,23 @@ def _write_refusal_marker(shell: Any, reason_code: str, message: str) -> None:
     _write_refusal_marker_in(getattr(shell, "current_workspace_dir", ""), reason_code, message)
 
 
-def _write_refusal_marker_in(workspace_dir: Any, reason_code: str, message: str) -> None:
-    """Record why this run was refused, for the appliance worker (best-effort)."""
+def _write_refusal_marker_in(
+    workspace_dir: Any, reason_code: str, message: str, *, clock: dict[str, Any] | None = None
+) -> None:
+    """Record why this run was refused, for the appliance worker (best-effort).
+
+    ``clock`` is the structured clock reason (``LicenseClockProblem.to_dict``)
+    when the refusal reads the machine clock; the worker stores ``message``.
+    """
     workspace_dir = str(workspace_dir or "").strip()
     if not workspace_dir or not os.path.isdir(workspace_dir):
         return
+    record: dict[str, Any] = {"reason_code": reason_code, "message": message}
+    if clock is not None:
+        record["clock"] = clock
     try:
         Path(workspace_dir, LICENSE_REFUSAL_FILENAME).write_text(
-            json.dumps({"reason_code": reason_code, "message": message}),
+            json.dumps(record),
             encoding="utf-8",
         )
     except OSError:
@@ -493,6 +555,7 @@ def ensure_environment_admitted(
     if not domain_norm:
         return True
     try:
+        _assert_licence_code_intact()
         status = scan_launch_status(record=False)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)

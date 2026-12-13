@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from adscan_core.enterprise_license import LicenseError
-from adscan_core.outbound_links import ADSCAN_SITE_HOST
+from adscan_core.outbound_links import ADSCAN_LICENSE_HOST
 from adscan_core.pro_license import documents as docs
 from adscan_core.pro_license._io import atomic_write
 from adscan_core.pro_license.model import ProLicense
@@ -57,6 +57,16 @@ SERVER_URL_ENV = "ADSCAN_LICENSE_SERVER_URL"
 #: forwarded into it, and ``adscan license check`` suggests it when the host
 #: reaches ADscan only through a proxy.
 LICENCE_PROXY_ENV = "ADSCAN_LICENSE_PROXY"
+
+
+def _count_point_fields(licence: ProLicense) -> dict[str, str]:
+    """``count_point`` for a band report of a licence that counts at collection, else nothing.
+
+    The server then charges a paid code only once a run collected it.
+    """
+    from adscan_core.pro_license.billable_engagements import COUNT_AT_COLLECTION, COUNT_POINT_KEY
+
+    return {COUNT_POINT_KEY: COUNT_AT_COLLECTION} if licence.counts_at_collection else {}
 
 
 def licence_proxy() -> str:
@@ -84,10 +94,10 @@ def open_url(request: urllib.request.Request, *, timeout: float):
     if proxy:
         handlers.insert(0, urllib.request.ProxyHandler({"https": proxy, "http": proxy}))
     return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
-#: Placeholder until the production hostname is decided (spec open question Q7).
-#: An API endpoint, not a marketing link, so it is composed from the site host
-#: rather than a CTA placement (no UTM parameters on an API call).
-DEFAULT_SERVER_URL = f"https://license.{ADSCAN_SITE_HOST}"
+#: The licence server. An API endpoint, not a marketing link: it comes from the
+#: pinned infrastructure host, never from the website host, so moving the
+#: website (adscanpro.com -> adscan.eu) cannot move it.
+DEFAULT_SERVER_URL = f"https://{ADSCAN_LICENSE_HOST}"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 #: Network budget of the launch check-in: an unreachable server costs a launch
 #: at most this long (the caller also bounds the wait on its side).
@@ -331,6 +341,7 @@ def queue_band_report(store: ProLicenseStore, licence: ProLicense, domain_code: 
             license_id=licence.license_id,
             domain_code=domain_code,
             band=band,
+            **_count_point_fields(licence),
         )
     )
     return True
@@ -362,16 +373,17 @@ def queue_run_size_report(
     run_status: str | None,
     domain_sizes: Any,
 ) -> bool:
-    """Queue the size report of one run of one code (partner licences only).
+    """Queue the size report of one run of one code (trial and partner licences only).
 
     It travels as a band report (``/v1/band``) carrying the band, the run id,
     the run status and the counts of each domain of the code the run assessed
     (:mod:`adscan_core.pro_license.run_size`): counts only, never a name. A
     licence server that predates the counts records the band and ignores the
-    rest. Any other edition keeps its counts in the local register and this
-    queues nothing. Needs a counted band (never ``pending``), because the
-    server updates the code's band from the same report. Returns True when
-    queued.
+    rest. Whether a licence sends them is :attr:`ProLicense.reports_run_sizes`
+    (:data:`adscan_core.pro_license.model.RUN_SIZE_EDITIONS`); any other
+    edition keeps its counts in the local register and this queues nothing.
+    Needs a counted band (never ``pending``), because the server updates the
+    code's band from the same report. Returns True when queued.
     """
     from adscan_core.pro_license.run_size import normalize_domain_sizes, normalize_run_status
 
@@ -396,6 +408,7 @@ def queue_run_size_report(
             run_id=run_id,
             run_status=normalize_run_status(run_status),
             domain_sizes=sizes,
+            **_count_point_fields(licence),
         )
     )
     return True

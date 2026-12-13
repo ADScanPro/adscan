@@ -139,6 +139,10 @@ _ESC_AGGREGATED_RELATIONS: frozenset[str] = (
 _ESC9_BFS_MAX_DEPTH = 8
 
 
+#: The per-template finding state a collector edge carries (``adcs_finding_state``).
+_ADCS_FINDING_STATE_NOTE = "adcs_finding_state"
+
+
 def _result_has_enterprise_ca(result: CollectionResult) -> bool:
     """Return True when the collection found at least one EnterpriseCA node."""
     return any(str(n.kind) == "EnterpriseCA" for n in result.nodes.values())
@@ -224,6 +228,14 @@ def _persist_esc_compromise_steps(
 
     template_lookup = {oid.upper(): node for oid, node in result.nodes.items()}
     dn_to_graph_id = _build_dn_to_graph_id_map(result, sid_to_graph_id)
+    # The certification authorities by name, once: the steps a CA setting
+    # produces read the setting stored on the CA object.
+    cas_by_name: dict[str, Any] = {}
+    for node in result.nodes.values():
+        if str(node.kind) == "EnterpriseCA":
+            # ``ESSOS-CA@CORP.EXAMPLE`` and a publishing record's ``ESSOS-CA``
+            # name the same authority.
+            cas_by_name.setdefault(_authority_name_key(node.name), node)
 
     # ── Pre-pass A: index (writer_sid -> [puppet_sid]) for ESC9/10 ────────────
     # A writer must have one of _ESC9_USER_WRITE_RELATIONS on a User account
@@ -312,6 +324,22 @@ def _persist_esc_compromise_steps(
         relation = edge.relation
         impersonation_method = ""
         impersonated_principal_hint = ""
+
+        # Only an escalation that can run now is an attack step. A template no
+        # live authority publishes cannot be requested, so a right over it
+        # (ESC4, or any template escalation the collector still recorded) is
+        # latent: reported as a low hygiene finding, never as a route to
+        # compromise (``template_is_latent``).
+        if template_is_latent(edge, result):
+            continue
+
+        # A step a CA setting produces (ESC6, ESC8, ESC11) is derived only
+        # while the setting stored on that CA is not the corrected one. The
+        # collector raises the relationship only on an exposed reading, so a
+        # real build never drops one here; a simulated correction of the
+        # setting does, which is how the remediation planner measures the fix.
+        if _ca_setting_closes_step(edge, template_lookup, cas_by_name):
+            continue
 
         # ESC9/10 special path: derive edges from writers, not from enrollers.
         # (ESC14 variant A is handled separately by
@@ -427,7 +455,7 @@ def _persist_esc_compromise_steps(
             continue
 
         vulnerable = _build_esc_vulnerable_resource_entry(
-            edge=edge, template_lookup=template_lookup
+            edge=edge, template_lookup=template_lookup, cas_by_name=cas_by_name
         )
         aggregated[(from_id, relation, target_id)].append(
             {
@@ -467,7 +495,13 @@ def _persist_esc_compromise_steps(
                     vulnerable_resources.append(extra)
             for note_key, note_value in entry["raw_notes"].items():
                 # Preserve any unique raw-edge note fields (e.g. ESC8 web/RPC
-                # endpoint hints) alongside the aggregated resources.
+                # endpoint hints) alongside the aggregated resources. A template's
+                # own finding state is not merged when several templates give the
+                # step: first-wins would pin one template's state on all of them.
+                # It stays on that template's resource entry, and the edge-level
+                # state is lifted from every template by ``_lift_authority_notes``.
+                if len(entries) > 1 and note_key == _ADCS_FINDING_STATE_NOTE:
+                    continue
                 merged_raw_notes.setdefault(note_key, note_value)
             for note_key, note_value in (entry.get("raw_notes_extra") or {}).items():
                 merged_extra_notes.setdefault(note_key, note_value)
@@ -484,6 +518,27 @@ def _persist_esc_compromise_steps(
             notes["raw_collector_notes"] = merged_raw_notes
         if merged_extra_notes:
             notes.update(merged_extra_notes)
+        notes.update(
+            _lift_authority_notes([entry["raw_notes"] for entry in entries])
+        )
+        # A step a CA setting produces states what was read of that setting on
+        # each CA it concerns, from the readings stored on the CA objects (one
+        # derivation, ``adcs_ca_settings``): the finding and the report name the
+        # actual misconfiguration, or say it was not read, from this record.
+        observations = _ca_setting_observation_notes(relation, notes, cas_by_name)
+        if observations:
+            notes.update(observations)
+        # The step is the vulnerability; the templates and authorities that give
+        # it are its instances, each read later with its own state
+        # (``adscan_core.reporting.adcs_step_instances``).
+        from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+            INSTANCES_KEY,
+            build_step_instances,
+        )
+
+        instances = build_step_instances(vulnerable_resources, notes.get("publishing_cas"))
+        if instances:
+            notes[INSTANCES_KEY] = instances
 
         created += _upsert_derived_edge(
             graph,
@@ -678,6 +733,7 @@ def _emit_esc14a_write_access_edges(
     )
     if not can_enroll:
         return 0
+    vehicle_authority = _enrollment_vehicle_authority_notes(result, enroll_templates)
     created = 0
     for writer_sid, puppets in user_writers.items():
         writer_graph_id = sid_to_graph_id.get(writer_sid)
@@ -740,6 +796,10 @@ def _emit_esc14a_write_access_edges(
             # a guess.
             if enroll_templates:
                 notes["esc14a_enroll_templates"] = list(enroll_templates)
+            # The authority the attacker would request the certificate from,
+            # with its reach, so the finding states a data gap when that
+            # authority belongs to a domain this collection did not contact.
+            notes.update(vehicle_authority)
             created += _upsert_derived_edge(
                 graph,
                 edge_index=edge_index,
@@ -751,10 +811,223 @@ def _emit_esc14a_write_access_edges(
     return created
 
 
+def _enrollment_vehicle_authority_notes(
+    result: CollectionResult, enroll_templates: list[str]
+) -> dict[str, Any]:
+    """The authority facts for the template an ESC14-A attacker enrolls itself.
+
+    ESC14-A terminates at the victim account, so no collector edge targets its
+    enrollment vehicle (the ``Machine`` template usually carries no escalation
+    of its own) and the derived edge would otherwise say nothing about the
+    authority it depends on. This resolves the authorities that publish the
+    vehicle (each Enterprise CA's ``certificate_templates``) and reads the reach
+    the collection already recorded for each of them on the template
+    escalations it probed, then lifts them through :func:`_lift_authority_notes`
+    (one rule for the data gap). Returns ``{}`` unless EVERY publishing
+    authority has a recorded reach, so the edge never declares a gap the
+    collection did not observe.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        ADCS_ESC_RELATIONS,
+        PUBLISHING_CAS_KEY,
+        normalize_publishing_cas,
+        publishing_ca_entry,
+    )
+
+    wanted = {str(cn).strip().casefold() for cn in enroll_templates if str(cn).strip()}
+    if not wanted:
+        return {}
+    reach_by_host: dict[str, str] = {}
+    # Only the AD CS escalations carry a reach record; a filtered read keeps the
+    # build at one full scan of the inventory.
+    for edge in edges_of(result.edges, ADCS_ESC_RELATIONS):
+        for entry in normalize_publishing_cas((edge.notes or {}).get(PUBLISHING_CAS_KEY)):
+            if entry["dns_hostname"]:
+                reach_by_host.setdefault(entry["dns_hostname"], entry["reach"])
+    entries: list[dict[str, str]] = []
+    for node in result.nodes.values():
+        if str(node.kind) != "EnterpriseCA":
+            continue
+        published = node.properties.get("certificate_templates") or []
+        if not isinstance(published, (list, tuple)):
+            published = [published]
+        if not wanted & {str(t).strip().casefold() for t in published}:
+            continue
+        host = str(node.properties.get("dns_hostname") or "").strip().rstrip(".").lower()
+        reach = reach_by_host.get(host)
+        if not reach:
+            return {}
+        entries.append(publishing_ca_entry(name=node.name, dns_hostname=host, reach=reach))
+    if not entries:
+        return {}
+    return _lift_authority_notes([{PUBLISHING_CAS_KEY: entries}])
+
+
+def template_is_latent(edge: CollectorEdge, result: CollectionResult) -> bool:
+    """Whether a template escalation's template is published by no live authority.
+
+    Reads the collector's own answer (``template_published``, stamped by the
+    live-CA publication gate). An edge with no answer, or whose target is not a
+    template, is never latent: the absence of a record never removes a step.
+    """
+    notes = edge.notes or {}
+    if notes.get("template_published") is not False:
+        return False
+    target = result.nodes.get(str(edge.target_object_id or "").upper())
+    return target is not None and str(target.kind) == "CertTemplate"
+
+
+def _lift_authority_notes(raw_notes: list[dict[str, Any]]) -> dict[str, Any]:
+    """The authority facts a derived AD CS edge carries at the top of its notes.
+
+    The derived edge aggregates several collector edges (one per template or
+    CA); their notes are kept whole under ``raw_collector_notes``, where no
+    reader looks. This lifts the facts the report and the web read, each
+    aggregated honestly across the contributing edges:
+
+    * ``is_orphaned_ca`` — only when EVERY contributing authority is orphaned;
+    * ``template_published`` — whether any contributing template is published
+      by an authority that is not decommissioned;
+    * ``publishing_cas`` / the collection's
+      ``adcs_finding_state`` — only when every contributing template carries a
+      complete reach record; the state is re-derived from the merged list with
+      the one rule (``template_publication_state``), so the edge is in full as
+      soon as ONE of its templates has an authority that answered;
+    * ``ca_host`` — the authority a reader should look at first.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        ADCS_FINDING_STATE_KEY,
+        AUTHORITY_ROLE_KEY,
+        PUBLISHING_CAS_KEY,
+        build_adcs_finding_state,
+        first_live_ca_host,
+        merge_publishing_cas,
+        publication_gap_reason,
+        template_publication_state,
+    )
+
+    notes_list = [n for n in raw_notes if isinstance(n, dict)]
+    if not notes_list:
+        return {}
+    lifted: dict[str, Any] = {}
+    if all(bool(n.get("is_orphaned_ca")) for n in notes_list):
+        lifted["is_orphaned_ca"] = True
+    published_flags = [n["template_published"] for n in notes_list if "template_published" in n]
+    if published_flags:
+        lifted["template_published"] = any(bool(flag) for flag in published_flags)
+    ca_host = ""
+    if all(isinstance(n.get(PUBLISHING_CAS_KEY), list) for n in notes_list):
+        merged = merge_publishing_cas(*(n.get(PUBLISHING_CAS_KEY) for n in notes_list))
+        lifted[PUBLISHING_CAS_KEY] = merged
+        role = next(
+            (str(n.get(AUTHORITY_ROLE_KEY)) for n in notes_list if n.get(AUTHORITY_ROLE_KEY)),
+            "",
+        )
+        if role:
+            lifted[AUTHORITY_ROLE_KEY] = role
+        ca_host = first_live_ca_host(merged)
+        state = template_publication_state(merged)
+        if state:
+            lifted[ADCS_FINDING_STATE_KEY] = build_adcs_finding_state(
+                state=state,
+                ca_host=ca_host,
+                reason=publication_gap_reason(merged),
+                publishing_cas=merged,
+                authority_role=role,
+            )
+    if not ca_host:
+        ca_host = next(
+            (str(n.get("ca_host") or "").strip() for n in notes_list if n.get("ca_host")),
+            "",
+        )
+    if ca_host:
+        lifted["ca_host"] = ca_host
+    return lifted
+
+
+def _ca_setting_observation_notes(
+    relation: str, notes: dict[str, Any], cas_by_name: dict[str, Any]
+) -> dict[str, Any]:
+    """``{ca_setting_observations: [...]}`` for a CA-setting step, ``{}`` otherwise."""
+    from adscan_core.reporting.adcs_ca_settings import (  # noqa: PLC0415
+        CA_SETTING_BY_RELATION,
+        CA_SETTING_OBSERVATIONS_KEY,
+        build_ca_setting_observations,
+    )
+
+    if str(relation or "").upper() not in CA_SETTING_BY_RELATION:
+        return {}
+    observations = build_ca_setting_observations(
+        relation,
+        notes,
+        {key: getattr(node, "properties", None) for key, node in cas_by_name.items()},
+    )
+    return {CA_SETTING_OBSERVATIONS_KEY: observations} if observations else {}
+
+
+def _authority_name_key(name: Any) -> str:
+    """A certification authority's name as a comparison key (realm suffix dropped)."""
+    return str(name or "").split("@", 1)[0].strip().casefold()
+
+
+def _live_publishing_authorities(edge: CollectorEdge) -> list[dict[str, str]]:
+    """The authorities an escalation's notes say publish it, decommissioned ones left out."""
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_ORPHANED,
+        PUBLISHING_CAS_KEY,
+        normalize_publishing_cas,
+    )
+
+    return [
+        entry
+        for entry in normalize_publishing_cas((edge.notes or {}).get(PUBLISHING_CAS_KEY))
+        if entry.get("reach") != CA_REACH_ORPHANED
+    ]
+
+
+def _ca_setting_closes_step(
+    edge: CollectorEdge, nodes_by_id: dict[str, Any], cas_by_name: dict[str, Any]
+) -> bool:
+    """Whether the CA setting a collected escalation rests on is stored as corrected.
+
+    ``True`` only on a STORED corrected reading
+    (:data:`adscan_core.reporting.adcs_ca_settings.CA_SETTING_SAFE_STATE`): for
+    the two CA escalations, of the CA the relationship targets; for ESC6, of
+    EVERY live authority that publishes the template. No record, a setting that
+    was not read, or one CA still exposed keeps the step, so a collection made
+    before the readings were stored builds exactly as before.
+    """
+    from adscan_core.reporting.adcs_ca_settings import (  # noqa: PLC0415
+        CA_SETTING_BY_RELATION,
+        CA_SETTING_SAFE_STATE,
+        ca_setting_state,
+    )
+
+    setting = CA_SETTING_BY_RELATION.get(str(edge.relation or "").upper())
+    if setting is None:
+        return False
+    safe = CA_SETTING_SAFE_STATE[setting]
+    if str(edge.relation).upper() != "ADCSESC6":
+        node = nodes_by_id.get(str(edge.target_object_id or "").upper())
+        return (
+            node is not None
+            and ca_setting_state(getattr(node, "properties", None), setting) == safe
+        )
+    authorities = _live_publishing_authorities(edge)
+    if not authorities:
+        return False
+    for authority in authorities:
+        node = cas_by_name.get(_authority_name_key(authority.get("name")))
+        if node is None or ca_setting_state(getattr(node, "properties", None), setting) != safe:
+            return False
+    return True
+
+
 def _build_esc_vulnerable_resource_entry(
     *,
     edge: CollectorEdge,
     template_lookup: dict[str, Any],
+    cas_by_name: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a vulnerable-resource entry for one raw ESC edge."""
     object_id = str(edge.target_object_id or "").upper()
@@ -773,7 +1046,77 @@ def _build_esc_vulnerable_resource_entry(
     distinguished = str(getattr(node, "distinguished_name", None) or "")
     if distinguished:
         entry["distinguished_name"] = distinguished
+    # Per template: its own publishing authorities and the state they give it.
+    # A derived step aggregates several templates, so the edge-level record is
+    # their union; this keeps which authority serves which template.
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        PUBLISHING_CAS_KEY,
+        normalize_publishing_cas,
+        template_publication_state,
+    )
+
+    authorities = normalize_publishing_cas((edge.notes or {}).get(PUBLISHING_CAS_KEY))
+    if authorities and str(kind).lower() == "certtemplate":
+        entry[PUBLISHING_CAS_KEY] = authorities
+        state = template_publication_state(authorities)
+        if state:
+            entry["adcs_finding_state"] = state
+        if str(edge.relation or "").upper() == "ADCSESC6" and cas_by_name:
+            entry.update(_san_setting_authority_notes(authorities, cas_by_name))
     return entry
+
+
+def _san_setting_authority_notes(
+    authorities: list[dict[str, str]], cas_by_name: dict[str, Any]
+) -> dict[str, Any]:
+    """Which publishing CAs carry an ESC6 step for one template, from stored facts.
+
+    ESC6 exists on a template because a certification authority that publishes it
+    accepts a subject alternative name in a request attribute. The collector
+    stores that setting on each CA object
+    (:mod:`adscan_core.reporting.adcs_ca_settings`); this names the CAs whose
+    setting is ``enabled`` and says whether the list is complete. It is NOT
+    complete when another CA that publishes the template had its setting not
+    read: that CA may carry the step too, so correcting the listed ones cannot be
+    shown to remove it. Returns ``{}`` when no publishing CA stores a reading (a
+    collection made before the readings were stored): the step then carries no
+    such record, and a reader falls back to what the step itself names.
+    """
+    from adscan_core.reporting.adcs_ca_settings import (  # noqa: PLC0415
+        SAN_DISABLED,
+        SAN_ENABLED,
+        SAN_SETTING_CAS_COMPLETE_KEY,
+        SAN_SETTING_CAS_KEY,
+        SETTING_REQUEST_SUPPLIED_SAN,
+        ca_setting_state,
+    )
+    from adscan_core.reporting.adcs_finding_state import CA_REACH_ORPHANED  # noqa: PLC0415
+
+    enabled: list[str] = []
+    complete = True
+    any_record = False
+    for authority in authorities:
+        if authority.get("reach") == CA_REACH_ORPHANED:
+            continue  # a decommissioned authority issues nothing
+        name = str(authority.get("name") or "").strip()
+        node = cas_by_name.get(_authority_name_key(name))
+        state = (
+            ca_setting_state(getattr(node, "properties", None), SETTING_REQUEST_SUPPLIED_SAN)
+            if node is not None
+            else None
+        )
+        if state is None:
+            complete = False
+            continue
+        any_record = True
+        if state == SAN_ENABLED:
+            if name not in enabled:
+                enabled.append(name)
+        elif state != SAN_DISABLED:
+            complete = False
+    if not any_record or not enabled:
+        return {}
+    return {SAN_SETTING_CAS_KEY: enabled, SAN_SETTING_CAS_COMPLETE_KEY: complete}
 
 
 def _build_dn_to_graph_id_map(

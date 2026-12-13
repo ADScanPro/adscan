@@ -45,12 +45,17 @@ quality gain.
 
 from __future__ import annotations
 
+from adscan_core.rendered_reports import KIT_POINTER_FILENAME
+from adscan_core.workspace_retention import DELIVERABLES_DIRNAME
 from adscan_core.async_bridge import run_on_new_loop
+from adscan_core.license_clock import display_now
 from adscan_core.memory_guard import MemoryCeilingReached, current_guard
 from adscan_core.report_options import (
     REPORT_DEFAULT_EMIT,
+    REPORT_DEFAULT_LANGUAGE,
     REPORT_DEFAULT_THEME,
     REPORT_EMIT_VALUES,
+    REPORT_LANGUAGES,
     REPORT_ONLY_ALIASES,
     RETIRED_REPORT_ONLY_NOTICE,
     retired_only_requested,
@@ -61,18 +66,19 @@ from adscan_core.report_options import (
     report_theme_telemetry_value,
     resolve_report_theme,
 )
+from adscan_core.reporting.i18n import SOURCE_LANGUAGE, format_date, report_language_scope
+from adscan_core.reporting.report_documents import output_filename
 from adscan_core.version import get_version
 
 import argparse
 import asyncio
 import json
 import os
-import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from adscan_core import telemetry, tier
 from adscan_core.rich_output import (
@@ -84,6 +90,7 @@ from adscan_core.rich_output import (
     print_warning,
 )
 from adscan_core.rich_output import print_exception
+from adscan_core.sensitive import mark_sensitive
 from adscan_internal.cli.common import (
     _FRAMEWORK_KEY_MAP,  # noqa: F401 - re-exported (tests read deliver._FRAMEWORK_KEY_MAP)
     _VALID_FRAMEWORK_KEYS,  # noqa: F401 - re-exported (tests read deliver._VALID_FRAMEWORK_KEYS)
@@ -139,6 +146,11 @@ class _KitItem:
     bonus_key: str | None  # None → executive assessment (separate generator).
     cover_title: str = ""
     cover_subtitle: str = ""
+    #: The language THIS document renders in. A kit requested in a language a
+    #: document cannot yet render completely still renders that document, whole,
+    #: in the source language (``_localize_items``), so this can differ from the
+    #: language the kit was requested in.
+    language: str = REPORT_DEFAULT_LANGUAGE
 
 
 _KIT: tuple[_KitItem, ...] = (
@@ -438,27 +450,33 @@ def _prefill_client_logo(args: argparse.Namespace) -> None:
     Like the client/engagement/theme prompts, the host GUI picker and the
     questionary fallback spin their own prompt_toolkit ``Application`` and must
     run OUTSIDE ``asyncio.run``'s loop (see :func:`_prefill_interactive_inputs`).
-    Runs only when no ``--client-logo`` flag was given, nothing is persisted yet,
-    and the session is interactive; the chosen container path is written back to
+    Runs only when no ``--client-logo`` flag was given, the workspace holds no
+    logo yet, and the session is interactive; the chosen container path is written back to
     ``args.client_logo`` so :func:`_resolve_and_persist_client_logo` persists it.
     Best-effort: a cosmetic logo never blocks a delivery.
     """
     from adscan_internal.interaction import is_non_interactive as _is_non_interactive
-    from adscan_internal.services.client_logo import resolve_client_logo_path
+    from adscan_internal.services.client_logo import (
+        offer_legacy_client_logo,
+        workspace_client_logo_path,
+    )
 
     if (getattr(args, "client_logo", None) or "").strip():
         return
     if _is_non_interactive():
         return
-    if resolve_client_logo_path():
-        return
     try:
+        workspace = _resolve_workspace(args)
+        if workspace is None or not workspace.is_dir():
+            return
+        if workspace_client_logo_path(workspace):
+            return
+        # The pre-workspace install-wide logo is offered, never applied silently.
+        if offer_legacy_client_logo(workspace):
+            return
         from adscan_core.rich_output import confirm_ask
 
         if not confirm_ask("Add a client logo to the report cover?", default=False):
-            return
-        workspace = _resolve_workspace(args)
-        if workspace is None or not workspace.is_dir():
             return
         picked = _pick_client_logo_host_path(workspace)
         if picked:
@@ -468,20 +486,21 @@ def _prefill_client_logo(args: argparse.Namespace) -> None:
         print_exception(exception=exc)
 
 
-def _resolve_and_persist_client_logo(args: argparse.Namespace) -> None:
-    """Persist the resolved client logo for the report cover and later reuse.
+def _resolve_and_persist_client_logo(
+    args: argparse.Namespace, workspace_dir: Path
+) -> None:
+    """Store the client logo in ``workspace_dir`` for this workspace's report cover.
 
     The value comes from the ``--client-logo`` flag (the launcher already staged
     the file into the mounted volume and forwards a container-visible path) or
-    from :func:`_prefill_client_logo`. It is written to ``config.json`` via the
-    shared SSOT so later ``deliver`` / ``ci`` runs reuse it without re-selecting.
-    This is non-interactive and safe to call from the async delivery path.
+    from :func:`_prefill_client_logo`. It is stored in the workspace's own
+    ``branding/`` through the shared SSOT, so only later reports of THIS
+    workspace reuse it; another workspace never inherits it. This is non-interactive and safe to call from the async delivery path.
     """
     from adscan_internal.services.client_logo import (
         SUPPORTED_LOGO_SUFFIXES,
         is_supported_logo_suffix,
-        resolve_client_logo_path,
-        save_client_logo_setting,
+        store_workspace_client_logo,
     )
 
     explicit = (getattr(args, "client_logo", None) or "").strip()
@@ -493,8 +512,7 @@ def _resolve_and_persist_client_logo(args: argparse.Namespace) -> None:
             f"Supported: {', '.join(SUPPORTED_LOGO_SUFFIXES)}."
         )
         return
-    save_client_logo_setting(explicit)
-    if resolve_client_logo_path(explicit):
+    if store_workspace_client_logo(workspace_dir, explicit):
         print_info("Client logo applied to the report cover.")
     else:
         print_warning(
@@ -520,6 +538,58 @@ def _parse_only(raw: str | None) -> tuple[_KitItem, ...]:
     # parser. ``_KIT`` stays the definition of what each slug renders.
     selected_slugs = set(parse_only_slugs(raw))
     return tuple(item for item in _KIT if item.slug in selected_slugs)
+
+
+def resolve_language(
+    args: argparse.Namespace,
+    shell: Any | None = None,
+    *,
+    workspace_dir: Path | None = None,
+) -> str:
+    """The language this run renders in: ``--lang``, then the workspace variable, then English.
+
+    The decision itself lives in :func:`adscan_internal.services.report_language.resolve_run_language`,
+    shared with ``adscan report`` and ``ci``.
+
+    Raises:
+        ValueError: ``--lang`` names a language that is not registered (the
+            argparse type already rejects it; this covers a hand-built namespace).
+    """
+    from adscan_internal.services.report_language import resolve_run_language
+
+    if shell is None:
+        shell = getattr(args, "_shell", None)
+    if workspace_dir is None:
+        workspace_arg = getattr(args, "workspace", None)
+        if workspace_arg and Path(str(workspace_arg)).is_dir():
+            workspace_dir = Path(str(workspace_arg))
+    return resolve_run_language(
+        getattr(args, "language", None), shell=shell, workspace_dir=workspace_dir
+    )
+
+
+def _localize_items(
+    items: tuple[_KitItem, ...], language: str
+) -> tuple[_KitItem, ...]:
+    """Give each kit document the language and output filename it renders with.
+
+    A document the registry does not yet list in ``language`` renders whole in
+    the source language, under its source filename, and the operator gets one
+    notice line for it (never a document half in each language).
+    """
+    from adscan_internal.services.report_language import document_language
+
+    localized: list[_KitItem] = []
+    for item in items:
+        item_language = document_language(item.slug, language)
+        localized.append(
+            replace(
+                item,
+                language=item_language,
+                filename=output_filename(item.slug, item_language),
+            )
+        )
+    return tuple(localized)
 
 
 def _deliver_in_repl(args: argparse.Namespace) -> bool:
@@ -715,11 +785,11 @@ def _resolve_deliverables(
     return ",".join(chosen)
 
 
-def _drop_unsupportable_items(
+def _partition_unsupportable_items(
     items: tuple[_KitItem, ...],
     workspace_dir: Path,
-) -> tuple[_KitItem, ...]:
-    """Remove kit artefacts this workspace has no data to fill.
+) -> tuple[tuple[_KitItem, ...], tuple[dict[str, str], ...]]:
+    """Split the selection into what this workspace can fill and what it cannot.
 
     A paid deliverable that arrives empty is worse than one that is absent: it
     costs the reader the time to open it, and the only thing it can say is that
@@ -744,10 +814,20 @@ def _drop_unsupportable_items(
         workspace_dir: Source workspace carrying ``technical_report.json``.
 
     Returns:
-        ``items`` minus anything unsupportable. Best-effort: on any single
-        check's failure that one check leaves its artefact in place.
+        ``(kept, skipped)``: ``items`` minus anything unsupportable, and one
+        record per dropped artefact (``slug``, ``title``, ``reason``) in the
+        engine's own words, which the manifest and the kit progress carry so the
+        platform names the document that was not produced and why. Best-effort:
+        on any single check's failure that one check leaves its artefact in place.
     """
+    from adscan_core.reporting.kit_documents import (  # noqa: PLC0415
+        COVERAGE_NOT_PRODUCED_REASON,
+        PASSWORD_HYGIENE_NOT_PRODUCED_REASON,
+        kit_skip_record,
+    )
+
     kept = items
+    skipped: list[dict[str, str]] = []
 
     # Coverage Report — dropped when the scan mapped no control AREA at all
     # (``has_coverage_data`` is "verified or needs-attention", not "verified").
@@ -762,6 +842,11 @@ def _drop_unsupportable_items(
                 print_info(
                     "Skipping the AD Control Coverage Report: this scan mapped "
                     "no control area to report on."
+                )
+                skipped.extend(
+                    kit_skip_record(it.slug, it.title, COVERAGE_NOT_PRODUCED_REASON)
+                    for it in kept
+                    if it.slug == "coverage-matrix"
                 )
                 kept = tuple(it for it in kept if it.slug != "coverage-matrix")
         except Exception as exc:  # noqa: BLE001
@@ -783,12 +868,25 @@ def _drop_unsupportable_items(
                 # recovered: "no credential recovery" was printed on a run that
                 # had recovered one by Kerberoasting (release gate 14.0.0).
                 print_info(password_hygiene_skip_reason(workspace_dir))
+                skipped.extend(
+                    kit_skip_record(it.slug, it.title, PASSWORD_HYGIENE_NOT_PRODUCED_REASON)
+                    for it in kept
+                    if it.slug == "password-hygiene"
+                )
                 kept = tuple(it for it in kept if it.slug != "password-hygiene")
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
 
-    return kept
+    return kept, tuple(skipped)
+
+
+def _drop_unsupportable_items(
+    items: tuple[_KitItem, ...],
+    workspace_dir: Path,
+) -> tuple[_KitItem, ...]:
+    """``items`` minus what this workspace has no data to fill (see the partition)."""
+    return _partition_unsupportable_items(items, workspace_dir)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -811,6 +909,7 @@ async def _render_bonus_async(
     cover_subtitle: str = "",
     is_sample: bool = False,
     gap_sink: dict[str, Any] | None = None,
+    language: str = REPORT_DEFAULT_LANGUAGE,
 ) -> int:
     """Render a single bonus PDF in a worker thread.
 
@@ -843,6 +942,9 @@ async def _render_bonus_async(
 
     ``gap_sink`` is filled with this document's client-section gap view so the
     kit manifest can declare the document incomplete. See ``render_bonus``.
+
+    ``language`` is the language this document renders in (the kit already
+    resolved it per document); ``render_bonus`` scopes the render to it.
     """
     from adscan_internal.cli.bonuses import render_bonus
 
@@ -862,6 +964,7 @@ async def _render_bonus_async(
         cover_title=cover_title,
         cover_subtitle=cover_subtitle,
         gap_sink=gap_sink,
+        language=language,
     )
 
 
@@ -968,6 +1071,12 @@ def _capture_report_theme_choice(args: argparse.Namespace, report_theme: str) ->
                 "entry": entry if entry in REPORT_RENDER_ENTRIES else "deliver",
                 "retired_theme_requested": bool(
                     getattr(args, "_retired_theme_notice_shown", False)
+                ),
+                # A closed vocabulary (REPORT_LANGUAGE_TELEMETRY_VALUES).
+                "report_language": (
+                    getattr(args, "_report_language", None)
+                    if getattr(args, "_report_language", None) in REPORT_LANGUAGES
+                    else "default"
                 ),
                 "interactive": not is_non_interactive(),
             },
@@ -1127,8 +1236,13 @@ async def _render_assessment_async(
     cover_title: str = "",
     cover_subtitle: str = "",
     is_sample: bool = False,
+    language: str = REPORT_DEFAULT_LANGUAGE,
 ) -> int:
     """Render the Security Assessment Report PDF in a worker thread.
+
+    ``language`` is the language the report renders in; the whole render (PDF,
+    HTML twin, data export) runs inside that language's scope. Scan artifacts
+    the render reads are never translated.
 
     Reads ``technical_report.json`` from the workspace and feeds it
     through the canonical PRO orchestrator with the **full** profile —
@@ -1323,7 +1437,72 @@ async def _render_assessment_async(
                 )
         return len(pdf_bytes)
 
-    return await asyncio.to_thread(_run)
+    def _run_in_language() -> int:
+        with report_language_scope(language):
+            return _run()
+
+    return await asyncio.to_thread(_run_in_language)
+
+
+def _finalize_report_ssot_before_render(
+    workspace_dir: Path, frameworks: list[str] | None
+) -> None:
+    """Persist the canonical route-derived SSOT ONCE, before any component renders.
+
+    A deliverable kit must render every component from ONE finalized SSOT. The
+    route-count headline a client reads reaches the components two different
+    ways: the Security Assessment Report RECOMPUTES the canonical attack paths
+    and re-stamps ``exposure_kpis`` on disk (``ensure_report_attack_paths``,
+    inside its own render), while the AD Hardening Playbook READS the stamped
+    ``exposure_kpis`` block verbatim (``attack_path_counts.client_path_totals_from_kpis``
+    -> ``render_headline``). ``_render_kit`` runs the components in PARALLEL, so
+    the Playbook read the ``exposure_kpis`` the SCAN left on disk, which can be
+    stale relative to the report's recompute — a scan run on an earlier engine
+    version, a 14.0.x workspace, or any state computed before an attack-path
+    engine fix. The two then disagree on the same headline inside one kit (a
+    GOAD north Audit kit shipped "59 reachable routes" in the Playbook next to
+    "56 reaching full domain compromise" in the SAR, both from one ``deliver``).
+
+    The fix is to finalize the on-disk SSOT UP FRONT, through the SAME shared
+    report finalization the SAR uses (``ensure_report_attack_paths`` ->
+    ``compute_report_attack_paths`` -> the canonical ``compute_display_paths_for_domain``
+    collapse, then ``stamp_exposure_kpis_for_domain`` /
+    ``record_exposure_score`` / the choke-point stamp). After this call the
+    stamped ``exposure_kpis`` is the canonical ("report wins") figure, so the
+    Playbook reads the same number the SAR renders, and the SAR's own re-stamp
+    during parallel render is a byte-identical no-op over the same graph. No
+    second collapse is forked: this consumes the one shared engine derivation.
+
+    Best-effort: a failure here must never abort the kit (the SAR still runs its
+    own ``ensure_report_attack_paths`` as before, so the worst case degrades to
+    the prior behaviour, never worse). Never raises.
+    """
+    try:
+        import json as _json
+
+        from adscan_internal.pro.reporting.report_builder import (
+            build_report_data_from_raw,
+        )
+        from adscan_internal.pro.services.report_service import (
+            ensure_report_attack_paths,
+        )
+
+        report_json = workspace_dir / "technical_report.json"
+        if not report_json.is_file():
+            return
+        raw = _json.loads(report_json.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        report_data = build_report_data_from_raw(raw, workspace_dir=workspace_dir)
+        fw: list[str] = list(frameworks) if frameworks else list(_DEFAULT_FRAMEWORKS)
+        ensure_report_attack_paths(report_data, workspace_dir, frameworks=fw)
+    except Exception as exc:  # noqa: BLE001 - finalization never aborts the kit
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_info_debug(
+            "[deliver] pre-render SSOT finalization skipped: "
+            f"{mark_sensitive(str(workspace_dir), 'path')}: {exc}"
+        )
 
 
 async def _render_kit(
@@ -1343,6 +1522,7 @@ async def _render_kit(
     composition_seams_enabled: bool = False,
     is_sample: bool = False,
     gap_sinks: dict[str, dict[str, Any]] | None = None,
+    on_item_done: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Render the selected kit artefacts in parallel.
 
@@ -1390,6 +1570,10 @@ async def _render_kit(
             writes no manifest, and a document with no client-specific section
             records an empty view, which the manifest writer reads as complete.
 
+        on_item_done: Called with a document's slug as soon as it has
+            rendered, so the platform's kit view moves while the others still
+            render. Best-effort: a failing callback never fails the kit.
+
     Returns:
         Mapping ``{filename: byte_size}`` for the rendered artefacts.
     """
@@ -1424,6 +1608,7 @@ async def _render_kit(
                     cover_title=item.cover_title,
                     cover_subtitle=item.cover_subtitle,
                     is_sample=is_sample,
+                    language=item.language,
                 )
             )
         else:
@@ -1446,6 +1631,7 @@ async def _render_kit(
                     cover_subtitle=item.cover_subtitle,
                     is_sample=is_sample,
                     gap_sink=item_gap_sink,
+                    language=item.language,
                 )
             )
     # ``return_exceptions=True`` so one broken renderer cannot mask the others:
@@ -1454,7 +1640,11 @@ async def _render_kit(
     # kit — a requested deliverable is never quietly dropped, and with a staging
     # directory per run there is no earlier copy to fall back on anyway.
     outcomes = await asyncio.gather(
-        *(_counted_render(task) for task in tasks), return_exceptions=True
+        *(
+            _counted_render(task, on_done=_item_done_callback(on_item_done, item.slug))
+            for item, task in zip(items, tasks)
+        ),
+        return_exceptions=True,
     )
     # A render stopped at the memory ceiling is not a failed renderer: it is the
     # report stage's stop, raised to its boundary (``run_deliver_sync``) so it is
@@ -1484,12 +1674,13 @@ async def _render_kit(
     }
 
 
-async def _counted_render(task: Any) -> Any:
+async def _counted_render(task: Any, on_done: Callable[[], None] | None = None) -> Any:
     """Await one document's render, then account it to the report stage.
 
     One finished document is one unit of the ``report`` memory stage; the check
     runs on the event loop's thread, the stage boundary's thread. Without an
-    enclosing stage (a direct caller) it only awaits.
+    enclosing stage (a direct caller) it only awaits. ``on_done`` runs once the
+    document rendered (never for a failed one).
     """
     guard = current_guard()
     if guard is not None:
@@ -1501,7 +1692,69 @@ async def _counted_render(task: Any) -> Any:
     result = await task
     if guard is not None:
         guard.tick()
+    if on_done is not None:
+        on_done()
     return result
+
+
+def _item_done_callback(
+    on_item_done: Callable[[str], None] | None, slug: str
+) -> Callable[[], None] | None:
+    """Bind one document's slug to the per-document completion hook (best-effort)."""
+    if on_item_done is None:
+        return None
+
+    def _done() -> None:
+        try:
+            on_item_done(slug)
+        except Exception as exc:  # noqa: BLE001 - progress never fails a kit
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
+    return _done
+
+
+class _KitProgress:
+    """The kit's progress record for the platform (no-op without a kit id).
+
+    Written when the platform names the kit it renders
+    (``kit_documents.KIT_PROGRESS_ENV``): the documents that will be produced,
+    the ones left out with the reason, and each document as it finishes.
+    """
+
+    def __init__(
+        self,
+        workspace_dir: Path,
+        *,
+        items: tuple["_KitItem", ...],
+        skipped: tuple[Mapping[str, str], ...],
+    ) -> None:
+        from adscan_core.reporting.kit_documents import (  # noqa: PLC0415
+            kit_progress_id_from_env,
+        )
+
+        self._workspace_dir = workspace_dir
+        self._kit_id = kit_progress_id_from_env()
+        self._planned = [{"slug": item.slug, "title": item.title} for item in items]
+        self._skipped = list(skipped)
+        self._ready: set[str] = set()
+
+    def publish(self) -> None:
+        if not self._kit_id:
+            return
+        from adscan_core.reporting.kit_documents import write_kit_progress  # noqa: PLC0415
+
+        write_kit_progress(
+            self._workspace_dir,
+            self._kit_id,
+            planned=self._planned,
+            skipped=self._skipped,
+            ready=self._ready,
+        )
+
+    def mark_ready(self, slug: str) -> None:
+        self._ready.add(str(slug))
+        self.publish()
 
 
 def _generate_affected_assets_appendix(
@@ -1557,6 +1810,41 @@ def _generate_affected_assets_appendix(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         print_warning(f"Affected-assets appendix skipped: {exc}")
+        return ()
+
+
+def _generate_control_evidence_exports(
+    *,
+    staging_dir: Path,
+    workspace_dir: Path,
+    frameworks: list[str] | None,
+    language: str | None,
+) -> tuple[str, ...]:
+    """Write the export by control ID and the corrective-plan CSV into ``staging_dir``.
+
+    ``control_evidence.json`` (versioned output contract ``control_evidence``),
+    ``control_evidence.csv`` and ``corrective_plan.csv``, built by
+    ``corrective_plan_databinding`` from the SAME coverage and findings the
+    AD Control Coverage Report renders. Best-effort: a failure never aborts
+    the kit. Returns the bundled filenames, or ``()``.
+    """
+    try:
+        from adscan_core.reporting.i18n import report_language_scope
+        from adscan_internal.pro.reporting.corrective_plan_databinding import (
+            write_control_evidence_exports,
+        )
+
+        with report_language_scope(language):
+            return write_control_evidence_exports(
+                workspace_dir=workspace_dir,
+                frameworks=list(frameworks or []),
+                output_dir=staging_dir,
+                engine_version=get_version(),
+            )
+    except Exception as exc:  # noqa: BLE001 — the export is best-effort but logged
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_warning(f"Control-evidence export skipped: {exc}")
         return ()
 
 
@@ -1936,6 +2224,9 @@ def collect_kit_bundle(
     engagement: str | None = None,
     include_navigator: bool = True,
     branding: str = "cobrand",
+    report_stem: str = "Security_Assessment_Report",
+    frameworks: list[str] | None = None,
+    language: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Produce the kit's non-PDF companions and confirm what the run wrote.
 
@@ -1962,6 +2253,11 @@ def collect_kit_bundle(
             --no-navigator``).
         branding: The resolved ``BrandingPosture`` value. Under
             ``"whitelabel"`` the Navigator layer and page carry no product name.
+        report_stem: The report PDF's filename without its extension, which the
+            HTML twin shares (it follows the report's language).
+        frameworks: The selected compliance frameworks, for the export by
+            control ID (``control_evidence.*``, ``corrective_plan.csv``).
+        language: The kit language the export's labels are written in.
 
     Returns:
         ``(extras, flat_bundle)`` — the Navigator filenames, which go into the
@@ -1996,6 +2292,17 @@ def collect_kit_bundle(
         workspace_dir=workspace_dir,
     )
 
+    # The export by control ID for the client's GRC tool (control_evidence.json
+    # and .csv) and the corrective action plan as a CSV the client fills in
+    # (corrective_plan.csv): the same data as the Coverage Report's evidence
+    # index and plan section, flat beside the PDFs.
+    appendix += _generate_control_evidence_exports(
+        staging_dir=stage.root,
+        workspace_dir=workspace_dir,
+        frameworks=frameworks,
+        language=language,
+    )
+
     # The main report's first-class HTML and the optional derived-data export
     # (report_model.json) are written beside the report PDF inside the stage.
     # Bundle them FLAT (top-level, like the appendix) so the kit ZIP carries
@@ -2007,7 +2314,7 @@ def collect_kit_bundle(
     # describing another scan ended up in every kit.
     report_outputs = tuple(
         name
-        for name in ("Security_Assessment_Report.html", "report_model.json")
+        for name in (f"{report_stem}.html", "report_model.json")
         if stage.produced(name)
     )
     # Verify the best-effort channels ONCE, here, so the ZIP and the manifest
@@ -2018,6 +2325,77 @@ def collect_kit_bundle(
         appendix + report_outputs, channel="Kit appendix"
     )
     return extras, flat_bundle
+
+
+def _kit_id(workspace_dir: Path, stage: _KitStage) -> str:
+    """The kit's id, one per deliver run (the manifest and the integrity file share it)."""
+    return f"{workspace_dir.name}-{stage.stamp}"
+
+
+def _kit_members(
+    items: tuple[_KitItem, ...], extras: tuple[str, ...], appendix: tuple[str, ...]
+) -> list[tuple[str, str]]:
+    """``(filename in the stage, path inside the ZIP)`` for every kit member.
+
+    The one list :func:`_package_zip` and the integrity record agree on.
+    """
+    members = [(item.filename, item.filename) for item in items]
+    members += [(name, name) for name in appendix]
+    members += [(extra, f"mitre/{extra}") for extra in extras]
+    return members
+
+
+def write_kit_integrity_files(
+    *,
+    stage: _KitStage,
+    workspace_dir: Path,
+    items: tuple[_KitItem, ...],
+    extras: tuple[str, ...] = (),
+    appendix: tuple[str, ...] = (),
+    source_data: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str, ...]:
+    """Write ``kit-integrity.json`` and ``SHA256SUMS.txt`` into the stage.
+
+    Hashes every member the ZIP will carry plus the assessment data the
+    documents were built from (``adscan_core.reporting.kit_integrity``).
+    ``source_data`` is the snapshot the documents cited (``deliver`` passes the
+    frozen one); without it the files are hashed now.
+    Returns the two filenames to bundle flat beside the PDFs, or ``()`` when the
+    record could not be written (logged, never a silent success; the manifest
+    then carries no digests either, so nothing claims an integrity record the
+    kit does not hold).
+    """
+    from adscan_core.reporting.kit_integrity import (  # noqa: PLC0415
+        INTEGRITY_MANIFEST_NAME,
+        SHA256SUMS_NAME,
+        build_kit_integrity,
+        file_entry,
+        source_data_digests,
+        write_kit_integrity,
+    )
+
+    try:
+        files = [
+            file_entry(stage.require(name), name=name, arcname=arcname)
+            for name, arcname in _kit_members(items, extras, appendix)
+        ]
+        document = build_kit_integrity(
+            kit_id=_kit_id(workspace_dir, stage),
+            generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            files=files,
+            source_data=(
+                list(source_data) if source_data is not None
+                else source_data_digests(workspace_dir)
+            ),
+            adscan_version=get_version(),
+        )
+        write_kit_integrity(stage.root, document)
+    except Exception as exc:  # noqa: BLE001 - the kit still ships, declared without it
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_warning(f"The kit integrity manifest could not be written: {exc}")
+        return ()
+    return (INTEGRITY_MANIFEST_NAME, SHA256SUMS_NAME)
 
 
 def _package_zip(
@@ -2051,10 +2429,9 @@ def _package_zip(
             stage.
     """
     members: list[tuple[Path, str]] = [
-        (stage.require(item.filename), item.filename) for item in items
+        (stage.require(name), arcname)
+        for name, arcname in _kit_members(items, extras, appendix)
     ]
-    members += [(stage.require(name), name) for name in appendix]
-    members += [(stage.require(extra), f"mitre/{extra}") for extra in extras]
 
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -2072,8 +2449,15 @@ def _write_manifest(
     extras: tuple[str, ...] = (),
     appendix: tuple[str, ...] = (),
     gaps: Mapping[str, Mapping[str, Any]] | None = None,
+    language: str = REPORT_DEFAULT_LANGUAGE,
+    skipped: tuple[Mapping[str, str], ...] = (),
 ) -> dict[str, Any]:
     """Write ``manifest.json`` next to the ZIP describing the deliverable.
+
+    ``language`` is the language the kit was requested in; each file entry also
+    records the language that document actually rendered in (``item.language``),
+    which differs when a document cannot yet render the requested one. Both are
+    additive keys: a reader that ignores them is unaffected.
 
     The manifest is the contract consumed by the web/Celery task in the
     next batch — keep its shape stable. Returns the dict that was written
@@ -2098,65 +2482,124 @@ def _write_manifest(
     that reason: a v2 manifest predates the record and nothing can be concluded
     from its silence. Nothing branches on the version; a reader decides on the
     presence of the field.
+
+    ``manifest_version`` 4 adds the integrity record: each file and extra
+    carries the ``sha256`` the kit's ``kit-integrity.json`` recorded, the ZIP
+    its ``zip_sha256``, and ``integrity`` names the in-kit manifest and the
+    signature state (``unsigned`` until the electronic seal exists).
     """
     from adscan_core.reporting.deliverable_section_gap import manifest_completeness
+    from adscan_core.reporting.kit_integrity import (  # noqa: PLC0415
+        INTEGRITY_MANIFEST_NAME,
+        SHA256SUMS_NAME,
+        sha256_file,
+    )
 
     selection = {slug: (slug in {it.slug for it in items}) for slug in _VALID_SLUGS}
+
+    # v4: each entry carries the SHA-256 the kit's integrity manifest recorded
+    # (one record, read back rather than hashed twice), and the ZIP its own.
+    digests: dict[str, str] = {}
+    integrity_path = stage.root / INTEGRITY_MANIFEST_NAME
+    if integrity_path.is_file():
+        try:
+            integrity_doc = json.loads(integrity_path.read_text(encoding="utf-8"))
+            digests = {
+                str(f.get("arcname")): str(f.get("sha256"))
+                for f in integrity_doc.get("files") or ()
+                if isinstance(f, dict) and f.get("sha256")
+            }
+            # The two integrity files cannot list themselves; their own
+            # digests live here, in the manifest kept beside the ZIP.
+            digests[INTEGRITY_MANIFEST_NAME] = sha256_file(integrity_path)
+            sums_path = stage.root / SHA256SUMS_NAME
+            if sums_path.is_file():
+                digests[SHA256SUMS_NAME] = sha256_file(sums_path)
+        except (OSError, ValueError) as exc:
+            telemetry.capture_exception(exc)
+            digests = {}
+
+    def _with_digest(entry: dict[str, Any], arcname: str) -> dict[str, Any]:
+        if arcname in digests:
+            entry["sha256"] = digests[arcname]
+        return entry
 
     files: list[dict[str, Any]] = []
     for item in items:
         path = stage.path_for(item.filename)
-        files.append(
+        files.append(_with_digest(
             {
                 "slug": item.slug,
                 "name": item.filename,
                 "title": item.title,
+                "language": item.language,
                 "size": stage.size_of(item.filename),
                 "path": str(path),
                 **manifest_completeness(
                     (gaps or {}).get(item.filename),
                 ),
-            }
-        )
+            },
+            item.filename,
+        ))
 
     extra_files: list[dict[str, Any]] = []
     for name in appendix:
-        extra_files.append(
+        extra_files.append(_with_digest(
             {
                 "name": name,
                 "size": stage.size_of(name),
                 "path": str(stage.path_for(name)),
                 "arcname": name,
-            }
-        )
+            },
+            name,
+        ))
     for extra in extras:
-        extra_files.append(
+        extra_files.append(_with_digest(
             {
                 "name": extra,
                 "size": stage.size_of(extra),
                 "path": str(stage.path_for(extra)),
                 "arcname": f"mitre/{extra}",
-            }
-        )
+            },
+            f"mitre/{extra}",
+        ))
 
     manifest: dict[str, Any] = {
         # v3 added the per-file completeness record (see the ``gaps`` note
         # above). The bump is the only way a reader can tell "this kit recorded
         # nothing because it predates the field" from "this kit recorded
         # complete".
-        "manifest_version": 3,
+        # v4 added the per-file ``sha256`` (from the kit's integrity manifest),
+        # ``zip_sha256`` and the ``integrity`` block. Additive: nothing branches
+        # on the version, a reader decides on the presence of the field.
+        "manifest_version": 4,
         # Per RUN, not per day: two kits built the same day are two different
         # kits, and a day-granular id made two manifests claim to describe the
         # same one. The DB keys kit rows on their own UUID, so nothing breaks;
         # what this buys is that a manifest and a row can be correlated.
-        "kit_id": f"{workspace_dir.name}-{stage.stamp}",
+        "kit_id": _kit_id(workspace_dir, stage),
         "workspace": workspace_dir.name,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "language": language,
         "selection": selection,
         "zip": str(zip_path),
         "files": files,
         "extras": extra_files,
+        # The selected documents this workspace had no data for, each with the
+        # engine's reason (``_partition_unsupportable_items``). Additive: a
+        # reader that predates it sees the same files as before.
+        "skipped": [dict(entry) for entry in skipped],
     }
+    if digests:
+        manifest["integrity"] = {
+            "manifest": INTEGRITY_MANIFEST_NAME,
+            "algorithm": "sha256",
+            # The electronic seal is planned for when the issuing company
+            # exists; the slot is stated rather than left to be inferred.
+            "signature": "unsigned",
+        }
+        if zip_path.is_file():
+            manifest["zip_sha256"] = sha256_file(zip_path)
     payload = json.dumps(manifest, indent=2)
 
     # Written twice from ONE dict, so the two copies cannot disagree:
@@ -2249,7 +2692,15 @@ def run_progress_report_from_model(args: argparse.Namespace) -> int:
 
     output_dir = Path(str(args.output)).expanduser() if getattr(args, "output", None) else model_path.parent
     try:
-        pdf_path = render.write_progress_report_pdf(document, output_dir)
+        from adscan_internal.services.report_language import document_language
+
+        progress_language = document_language("progress", resolve_language(args))
+    except ValueError as exc:
+        print_error(str(exc))
+        return 2
+    try:
+        with report_language_scope(progress_language):
+            pdf_path = render.write_progress_report_pdf(document, output_dir)
     except Exception as exc:  # noqa: BLE001 - surfaced as a failed render, never a crash
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -2648,17 +3099,43 @@ async def _run_deliver_in_workspace(
 
     client, engagement = _resolve_client_meta(args)
 
-    # Persist the client logo (flag or picked in the sync prefill) so the report
-    # cover co-brands and later runs reuse it. Best-effort; never blocks delivery.
-    _resolve_and_persist_client_logo(args)
+    # Store the client logo (flag or picked in the sync prefill) in this workspace so
+    # the report cover co-brands; no other workspace reuses it. Best-effort; never blocks delivery.
+    _resolve_and_persist_client_logo(args, workspace_dir)
 
-    items = _drop_unsupportable_items(items, workspace_dir)
+    items, skipped_items = _partition_unsupportable_items(items, workspace_dir)
+    # The platform's kit view counts and names what is produced from this, while
+    # the render runs (``adscan_core/reporting/kit_documents.py``).
+    progress = _KitProgress(workspace_dir, items=items, skipped=skipped_items)
+    progress.publish()
     if not items:
         print_error(
             "This workspace carries no data for the selected deliverables. "
             "Widen the selection with --only, or run a scan against the domain first."
         )
         return 2
+
+    # The language of the kit: --lang, then the workspace's report_language
+    # variable, then English. Each document then takes the language it can
+    # render completely (a document not yet translated renders whole in English
+    # with one notice), so the manifest records both.
+    try:
+        language = resolve_language(args, workspace_dir=workspace_dir)
+    except ValueError as exc:
+        print_error(str(exc))
+        return 2
+    setattr(args, "_report_language", language)
+    items = _localize_items(items, language)
+    # The report's own language (the date on its cover is written in it).
+    report_language = next(
+        (item.language for item in items if item.bonus_key is None), language
+    )
+    # The headline artefact is the Security Assessment Report under the name
+    # its language gives it (``manifest.json`` stays the published contract).
+    headline_name = next(
+        (item.filename for item in items if item.slug == "executive"),
+        output_filename("executive", report_language),
+    )
 
     try:
         compliance_scope = _resolve_compliance_scope(args, workspace_dir=workspace_dir)
@@ -2670,9 +3147,11 @@ async def _run_deliver_in_workspace(
     # cover title reads "Acme Corp Security Report" rather than the internal
     # workspace directory name (e.g. "Goad-example").
     display_name = client or workspace_dir.name
+    with report_language_scope(report_language):
+        report_date = format_date(display_now())
     metadata: dict[str, str] = {
         "workspace_name": display_name,
-        "report_date": time.strftime("%B %d, %Y"),
+        "report_date": report_date,
         "report_type": "Active Directory Security Assessment",
         "report_version": get_version(),
         "client_name": client or "",
@@ -2686,7 +3165,7 @@ async def _run_deliver_in_workspace(
     if any(item.slug == "password-hygiene" for item in items):
         metadata["password_hygiene_companion"] = "1"
 
-    deliverables_dir = workspace_dir / "deliverables"
+    deliverables_dir = workspace_dir / DELIVERABLES_DIRNAME
     output_override = getattr(args, "output", None)
     if output_override:
         deliverables_dir = Path(output_override).expanduser().resolve()
@@ -2695,7 +3174,7 @@ async def _run_deliver_in_workspace(
     # below) so two delivers on one day are two kits. ``manifest.json`` at the
     # root stays exactly where it is: the Celery worker reads that path to find
     # its own output, so it is a contract, not a convenience.
-    manifest_path = deliverables_dir / "manifest.json"
+    manifest_path = deliverables_dir / KIT_POINTER_FILENAME
 
     # Resolve the report theme via the canonical precedence chain — flags
     # → env var → questionary picker (TTY only) → default. Keeping this in
@@ -2754,7 +3233,7 @@ async def _run_deliver_in_workspace(
     from adscan_internal.services.client_logo import resolve_client_logo_data_uri
 
     client_logo_data_uri = resolve_client_logo_data_uri(
-        getattr(args, "client_logo", None)
+        workspace_dir=workspace_dir
     )
 
     # Resolve the branding posture ONCE for every kit artefact, and say so out
@@ -2792,108 +3271,164 @@ async def _run_deliver_in_workspace(
         return 1
     zip_path = stage.zip_path
 
-    # Collected during the render and handed to the manifest, so the platform's
-    # download list can say which document is incomplete.
-    kit_gaps: dict[str, dict[str, Any]] = {}
-    try:
-        sizes = await _render_kit(
-            staging_dir=stage.root,
-            workspace_dir=workspace_dir,
-            metadata=metadata,
-            items=items,
-            report_theme=report_theme,
-            bonus_theme=bonus_theme,
-            frameworks=frameworks,
-            branding=branding,
-            emit=emit,
-            client_cover_raw=client_cover_raw,
-            client_back_raw=client_back_raw,
-            client_logo_data_uri=client_logo_data_uri,
-            composition_seams_enabled=composition_seams_enabled,
-            gap_sinks=kit_gaps,
-        )
-    except KitArtifactError as exc:
-        # Each failing deliverable was already reported individually inside
-        # ``_render_kit``; this is the summary line and the non-zero exit.
-        print_error(str(exc))
-        return 1
-    except Exception as exc:
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_error(f"Kit generation failed: {exc}")
-        return 1
+    # Finalize the route-derived SSOT ONCE, before any component renders. The
+    # kit renders its documents in PARALLEL and they read the headline route
+    # count two different ways (the SAR recomputes + re-stamps exposure_kpis;
+    # the Playbook reads the stamped block verbatim), so a stale scan-stamped
+    # exposure_kpis made the two disagree inside one kit. Persisting the
+    # canonical figure here — through the same shared report finalization the
+    # SAR uses — means every component reads the one finalized SSOT.
+    # ... in the SOURCE language, whatever language the kit renders in:
+    # ``technical_report.json`` is a versioned contract the web platform and
+    # integrators read in English, and every document translates its stamped
+    # prose on read. A translated render never writes the file (the save SSOT
+    # refuses it), so this pass is the one the file keeps.
+    with report_language_scope(SOURCE_LANGUAGE):
+        _finalize_report_ssot_before_render(workspace_dir, frameworks)
 
-    extras, flat_bundle = collect_kit_bundle(
-        stage=stage,
-        workspace_dir=workspace_dir,
-        client=client,
-        engagement=engagement,
-        include_navigator=not getattr(args, "no_navigator", False),
-        branding=branding,
-    )
+    # Freeze the assessment data every document cites a digest of, from here to
+    # the packaged ZIP. The report pipeline re-stamps ``technical_report.json``
+    # while each document renders (timestamps; an English render also re-stamps
+    # its blocks, a translated one never writes), so without the freeze the Coverage Report, the SAR and
+    # ``kit-integrity.json`` cited three different digests for one file
+    # (``adscan_core.reporting.kit_integrity``).
+    from adscan_core.reporting.kit_integrity import frozen_source_data  # noqa: PLC0415
 
-    try:
-        _package_zip(stage, zip_path, items, extras, flat_bundle)
-    except KitArtifactError as exc:
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_error(str(exc))
-        return 1
-    except Exception as exc:
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_error(f"Could not package ZIP: {exc}")
-        return 1
+    with frozen_source_data(workspace_dir) as source_snapshot:
 
-    try:
-        _write_manifest(
-            manifest_path=manifest_path,
-            zip_path=zip_path,
+        # Collected during the render and handed to the manifest, so the platform's
+        # download list can say which document is incomplete.
+        kit_gaps: dict[str, dict[str, Any]] = {}
+        from adscan_core.reporting.kit_integrity import kit_integrity_scope  # noqa: PLC0415
+
+        try:
+            with kit_integrity_scope(_kit_id(workspace_dir, stage)):
+                sizes = await _render_kit(
+                    staging_dir=stage.root,
+                    workspace_dir=workspace_dir,
+                    metadata=metadata,
+                    items=items,
+                    report_theme=report_theme,
+                    bonus_theme=bonus_theme,
+                    frameworks=frameworks,
+                    branding=branding,
+                    emit=emit,
+                    client_cover_raw=client_cover_raw,
+                    client_back_raw=client_back_raw,
+                    client_logo_data_uri=client_logo_data_uri,
+                    composition_seams_enabled=composition_seams_enabled,
+                    gap_sinks=kit_gaps,
+                    on_item_done=progress.mark_ready,
+                )
+        except KitArtifactError as exc:
+            # Each failing deliverable was already reported individually inside
+            # ``_render_kit``; this is the summary line and the non-zero exit.
+            print_error(str(exc))
+            return 1
+        except Exception as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_error(f"Kit generation failed: {exc}")
+            return 1
+
+        extras, flat_bundle = collect_kit_bundle(
             stage=stage,
-            items=items,
             workspace_dir=workspace_dir,
+            client=client,
+            engagement=engagement,
+            include_navigator=not getattr(args, "no_navigator", False),
+            branding=branding,
+            report_stem=Path(headline_name).stem,
+            frameworks=frameworks,
+            language=language,
+        )
+
+        # The integrity manifest goes in last, over the final set of files, so it
+        # lists every document and companion the ZIP carries (kit_integrity SSOT).
+        # The documents cited the frozen snapshot; the record carries the same
+        # one, and refuses to when another process changed the files meanwhile.
+        from adscan_core.reporting.kit_integrity import (  # noqa: PLC0415
+            SourceDataChangedError,
+            verify_source_data_unchanged,
+        )
+
+        try:
+            verify_source_data_unchanged(workspace_dir, source_snapshot)
+        except SourceDataChangedError as exc:
+            print_error(str(exc))
+            return 1
+        flat_bundle = flat_bundle + write_kit_integrity_files(
+            stage=stage,
+            workspace_dir=workspace_dir,
+            items=items,
             extras=extras,
             appendix=flat_bundle,
-            gaps=kit_gaps,
+            source_data=source_snapshot,
         )
-        _announce_kit_manifest(stage)
-    except Exception as exc:  # noqa: BLE001 — manifest is best-effort but logged
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning(f"Manifest could not be written: {exc}")
 
-    _render_closing_panel(
-        sizes=sizes,
-        zip_path=zip_path,
-        items=items,
-        extras=extras,
-        stage=stage,
-    )
-    print_success(f"Kit packaged at {zip_path}")
+        try:
+            _package_zip(stage, zip_path, items, extras, flat_bundle)
+        except KitArtifactError as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_error(str(exc))
+            return 1
+        except Exception as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_error(f"Could not package ZIP: {exc}")
+            return 1
 
-    # Stash the headline artefact (the Security Assessment Report — full
-    # profile). The "open it now?" prompt is fired by ``run_deliver_sync``
-    # AFTER the event loop exits: ``prompt_and_open`` spins a
-    # prompt_toolkit Application that leaks a coroutine if run inside
-    # ``asyncio.run``'s running loop.
-    # ``adscan ci`` reads this back off the namespace for its single-PDF
-    # artifact plumbing, so it never has to reconstruct a staging path (the
-    # path is per-run now). On-disk consumers resolve the same artefact
-    # through ``manifest.json``, which is the published contract.
-    headline_name = "Security_Assessment_Report.pdf"
-    if stage.produced(headline_name):
-        setattr(args, "_headline_pdf", str(stage.path_for(headline_name)))
-    # What "save a copy to another folder" copies: the kit ZIP and the PDFs
-    # this run produced (the ZIP carries the appendices and extras too).
-    setattr(
-        args,
-        "_kit_copy_files",
-        [str(zip_path)]
-        + [str(stage.path_for(item.filename)) for item in items if stage.produced(item.filename)],
-    )
-    setattr(args, "_kit_workspace", str(workspace_dir))
+        try:
+            _write_manifest(
+                manifest_path=manifest_path,
+                zip_path=zip_path,
+                stage=stage,
+                items=items,
+                workspace_dir=workspace_dir,
+                extras=extras,
+                appendix=flat_bundle,
+                gaps=kit_gaps,
+                language=language,
+                skipped=skipped_items,
+            )
+            _announce_kit_manifest(stage)
+        except Exception as exc:  # noqa: BLE001 — manifest is best-effort but logged
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_warning(f"Manifest could not be written: {exc}")
 
-    return 0
+        _render_closing_panel(
+            sizes=sizes,
+            zip_path=zip_path,
+            items=items,
+            extras=extras,
+            stage=stage,
+        )
+        print_success(f"Kit packaged at {zip_path}")
+
+        # Stash the headline artefact (the Security Assessment Report — full
+        # profile). The "open it now?" prompt is fired by ``run_deliver_sync``
+        # AFTER the event loop exits: ``prompt_and_open`` spins a
+        # prompt_toolkit Application that leaks a coroutine if run inside
+        # ``asyncio.run``'s running loop.
+        # ``adscan ci`` reads this back off the namespace for its single-PDF
+        # artifact plumbing, so it never has to reconstruct a staging path (the
+        # path is per-run now). On-disk consumers resolve the same artefact
+        # through ``manifest.json``, which is the published contract.
+        if stage.produced(headline_name):
+            setattr(args, "_headline_pdf", str(stage.path_for(headline_name)))
+        # What "save a copy to another folder" copies: the kit ZIP and the PDFs
+        # this run produced (the ZIP carries the appendices and extras too).
+        setattr(
+            args,
+            "_kit_copy_files",
+            [str(zip_path)]
+            + [str(stage.path_for(item.filename)) for item in items if stage.produced(item.filename)],
+        )
+        setattr(args, "_kit_workspace", str(workspace_dir))
+
+        return 0
 
 
 def add_deliver_subparser(
@@ -2902,9 +3437,9 @@ def add_deliver_subparser(
     """Register the ``deliver`` subparser on the main argparse tree."""
     parser = subparsers.add_parser(
         "deliver",
-        help="Generate the full Client Deliverable Kit (4 PDFs + ZIP).",
+        help="Generate the full Client Deliverable Kit (up to 4 PDFs + ZIP).",
         description=(
-            "Render the four PRO PDFs in parallel and package them into a "
+            "Render up to four PRO PDFs in parallel and package them into a "
             "single ZIP under <workspace>/deliverables/. PRO only."
         ),
     )

@@ -45,6 +45,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n import gettext, gettext_noop, tr, trn
+
 __all__ = [
     "CLOCK_SYNC_KEY",
     "CLOCK_SYNC_SCHEMA_VERSION",
@@ -97,8 +99,8 @@ FRAME_MIXED = "mixed"
 #: instruction, the per-host endpoint-defense export. A second copy is how two
 #: renders of one instant end up naming different clocks.
 FRAME_LABELS: dict[str, str] = {
-    FRAME_TARGET_AGREED: "target domain controller clock",
-    FRAME_UNVERIFIED: "assessment host clock, agreement with the target unconfirmed",
+    FRAME_TARGET_AGREED: gettext_noop("target domain controller clock"),
+    FRAME_UNVERIFIED: gettext_noop("assessment host clock, agreement with the target unconfirmed"),
 }
 
 #: Client-facing name for the frame of a SPAN: a window, or one run across
@@ -106,7 +108,7 @@ FRAME_LABELS: dict[str, str] = {
 #: be, so a renderer cannot label one stamp with a frame no stamp can have.
 FRAME_SUMMARY_LABELS: dict[str, str] = {
     **FRAME_LABELS,
-    FRAME_MIXED: "two clocks, so treat the day rather than the second as the boundary",
+    FRAME_MIXED: gettext_noop("two clocks, so treat the day rather than the second as the boundary"),
 }
 
 
@@ -116,12 +118,14 @@ def frame_label(frame: Any) -> str:
     ``""`` for anything that is not a frame a single instant can have, including
     :data:`FRAME_MIXED`: an unnamed clock prints nothing rather than a guess.
     """
-    return FRAME_LABELS.get(str(frame or ""), "")
+    label = FRAME_LABELS.get(str(frame or ""), "")
+    return gettext(label) if label else ""
 
 
 def summary_frame_label(frame: Any) -> str:
     """Client-facing name for the frame of a window or a whole run, or ``""``."""
-    return FRAME_SUMMARY_LABELS.get(str(frame or ""), "")
+    label = FRAME_SUMMARY_LABELS.get(str(frame or ""), "")
+    return gettext(label) if label else ""
 
 
 def combine_window_frame(first: Any, second: Any) -> str:
@@ -372,14 +376,13 @@ def clock_offset_phrase(offset_seconds: float | None) -> str:
         return ""
     hours, remainder = divmod(total, 3600)
     minutes = remainder // 60
+    hours_text = trn("{n} hour", "{n} hours", hours)
+    minutes_text = trn("{n} minute", "{n} minutes", minutes)
     if hours and minutes:
-        return (
-            f"{hours} {'hour' if hours == 1 else 'hours'} "
-            f"{minutes} {'minute' if minutes == 1 else 'minutes'}"
-        )
+        return tr("{hours} {minutes}", hours=hours_text, minutes=minutes_text)
     if hours:
-        return f"{hours} {'hour' if hours == 1 else 'hours'}"
-    return f"{minutes} {'minute' if minutes == 1 else 'minutes'}"
+        return hours_text
+    return minutes_text
 
 
 def summarize_stamp_frame(

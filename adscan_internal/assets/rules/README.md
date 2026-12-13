@@ -10,6 +10,8 @@ hashcat attack. ADscan resolves them through
    (`~/.adscan/wordlists/rules/` on the host ↔ `/opt/adscan/wordlists/rules/`
    in the container) — where large rules are placed by the operator or a
    wordlist installer.
+3. **The John the Ripper rules directory** the runtime ships
+   (`<tools>/john/run/rules/`), where the images carry the full OneRule.
 
 ## Bundled
 
@@ -24,13 +26,16 @@ hashcat attack. ADscan resolves them through
   `best64`. Small (~81 KB) and always available. See
   `adscan_internal/services/cracking_wordlist_policy.py` `_RULE_LADDER`.
 
-## Managed (not bundled — resolved from `~/.adscan/wordlists/rules/`)
+## Managed or shipped with John (not bundled)
 
 - `OneRuleToRuleThemStill.rule` — the large community rule set (~49.5k rules,
   ~1.6 MB). Too large to commit; it is the effort-ladder's `thorough` **top
-  rung** (index 3) — used when the measured hardware can traverse it inside the
-  tier's time budget, and falls back to the bundled
-  `OneRuleToRuleThemStill-10k.rule` (then `best64.rule`) when it is not present.
-  Install it by dropping the file into
-  `~/.adscan/wordlists/rules/OneRuleToRuleThemStill.rule`. Upstream:
-  https://github.com/stealthsploit/OneRuleToRuleThemStill
+  rung** (index 3) and the custom-targeted tier's rule set. The resolver
+  (`cracking_wordlist_policy._resolve_rule_asset_path`, the one resolver; the
+  cli's `resolve_rules_path` delegates to it) looks for it in
+  `~/.adscan/wordlists/rules/` and then in the rules directory of the John the
+  Ripper build the runtime ships (`<tools>/john/run/rules/`), which is where the
+  PRO and LITE images carry it: the launcher does not mount `wordlists/` from
+  the host. When it is absent a tier steps down to the bundled
+  `OneRuleToRuleThemStill-10k.rule` (then `best64.rule`), never to a run with no
+  rules. Upstream: https://github.com/stealthsploit/OneRuleToRuleThemStill

@@ -29,6 +29,11 @@ EXTENDED_RIGHT_GUID_TO_RELATION: dict[str, str] = {
     "1131f6aa-9c07-11d1-f79f-00c04fc2dcd2": "GetChanges",
     "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2": "GetChangesAll",
     "89e95b76-444d-4c62-991a-0facbeda640c": "GetChangesInFilteredSet",
+    # Reanimate-Tombstones, granted on the domain head: what lets a principal
+    # restore a deleted object from the AD Recycle Bin. Evidence only, never a
+    # path step: the graph build reads it to decide which rights over a deleted
+    # object are a real restore route (``passes/deleted_objects.py``).
+    "45ec5156-db7e-47bb-b53f-dbeb2d03c40f": "ReanimateTombstones",
 }
 
 # Validated-write GUIDs for DS_SELF (0x8) ACEs.

@@ -285,6 +285,43 @@ def declare_collection_integrity(
         return ()
 
 
+#: The stages whose failure means the domain's directory was not read: the
+#: connection, the domain object, and a collector that produced nothing. The
+#: object pass (``objects_acls``) is NOT here: a pass cut mid-pagination that
+#: still returned user objects has read most of the directory, and the user
+#: object test below decides (coordinator ruling 2026-11-23). A failure on a
+#: later stage (certificate services, trusts, GPO links, deleted objects, the
+#: host sweep) leaves a directory that was read.
+DIRECTORY_READ_STAGES = frozenset({"connect", "domain_node", "collector"})
+
+
+def directory_read_succeeded(result: Any) -> bool:
+    """True when ``result`` holds a completed read of the domain's directory.
+
+    The licence's count point for paid PRO and partner/OEM (founder decision
+    2026-11-23): a full scan counts once this holds for the domain and the
+    result was persisted. It holds when the collector produced a result, none
+    of :data:`DIRECTORY_READ_STAGES` failed, and the read returned at least one
+    user object, even when the object pass was cut part-way. Independent of the
+    later stages on purpose: an operator who stops the host sweep, or a
+    certificate-services read that is refused, leaves the directory read, which
+    is what the assessment is built on.
+    Never raises.
+    """
+    try:
+        if result is None:
+            return False
+        failures = list(getattr(result, "stage_failures", None) or [])
+        if any(str(getattr(f, "stage", "")).split(".")[0] in DIRECTORY_READ_STAGES for f in failures):
+            return False
+        if any(getattr(f, "reason", "") in (REASON_NO_OBJECTS, REASON_NO_RESULT) for f in failures):
+            return False
+        nodes = getattr(result, "nodes", None) or {}
+        return any(getattr(node, "kind", "") == "User" for node in nodes.values())
+    except Exception:  # noqa: BLE001 - "not read" is the safe answer for a count point
+        return False
+
+
 def begin_mssql_collection_attempt(shell: Any, domain: str) -> None:
     """Forget an earlier SQL Server pass's incomplete mark before a new pass."""
     try:
@@ -372,7 +409,9 @@ __all__ = [
     "REASON_TRANSPORT_LOST",
     "begin_collection_attempt",
     "declare_collection_integrity",
+    "DIRECTORY_READ_STAGES",
     "describe_incomplete",
+    "directory_read_succeeded",
     "failure_tokens",
     "incomplete_parts",
     "note_stage_exception",

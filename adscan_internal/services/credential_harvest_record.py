@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from adscan_internal.services.cracking.kerberos_hash_shapes import current_hashcat_mode
+
 # The four harvest surfaces this design standardizes across (spec:
 # docs/superpowers/specs/2026-07-07-cracking-job-and-credential-harvest-design.md
 # § Sub-project B).
@@ -30,7 +32,32 @@ HARVEST_SOURCES: tuple[str, ...] = (
     # straight to ``add_credential`` on activation, and which is already
     # classified DERIVED rather than EXECUTED.
     "offline_crack",
+    # Where a background crack's hash came from when it is not one of the
+    # above. A NetNTLM response is captured by broadcast poisoning, by a bait
+    # file planted on a writable share, or by an authentication ADscan coerced
+    # (``coercion_capture``); a timeroast hash comes from the NTP service of a
+    # domain controller. Before these existed every NetNTLM crack and every
+    # unknown mode was filed as broadcast poisoning.
+    "share_capture",
+    "coercion_capture",
+    "timeroasting",
+    # A NetNTLM response the shared capture listener received with no poisoned
+    # answer, bait or coercion of ADscan behind it that this capture can name.
+    "network_capture",
 )
+
+#: The capture origins a background crack job declares (``enqueue_cracking_job``
+#: ``capture_origin``). They are harvest sources too, one vocabulary for "where
+#: this hash came from", read by the harvest record, the attack-graph writer the
+#: crack outcome seam picks, and the credential origin an activation records.
+CAPTURE_POISONING = "poisoning"
+CAPTURE_SHARE = "share_capture"
+CAPTURE_COERCION = "coercion_capture"
+CAPTURE_NETWORK = "network_capture"
+CAPTURE_KERBEROAST = "kerberoasting"
+CAPTURE_ASREPROAST = "asreproasting"
+CAPTURE_TIMEROAST = "timeroasting"
+CAPTURE_HELD_HASH = "offline_crack"
 
 # Mirrors captured_credential_policy.CrackPolicy's status vocabulary plus the
 # two states a policy alone cannot express: "captured" (not yet classified /
@@ -70,7 +97,8 @@ class HarvestedPrincipal:
             non-NTLM sources (spraying, kerberoast, AS-REP roast).
         crack_status: ``"captured"`` (spraying — no crack step),
             ``"cracked"``, ``"cracking"`` (a background crack holds the hashcat
-            slot — hashcat running), ``"queued"`` (a background crack is alive
+            slot — hashcat running), ``"paused"`` (a background crack gave the
+            cracking device to a crack the scan flow is waiting on), ``"queued"`` (a background crack is alive
             but waiting behind another crack for the single-instance slot),
             ``"rainbow_pending"``, ``"uncrackable_machine"`` (a machine NTLMv2 —
             not wordlist- or rainbow-recoverable, relay-only), or ``"uncracked"``.
@@ -168,7 +196,9 @@ class HarvestedPrincipal:
             compromise_reach=_optional_str(data.get("compromise_reach")),
             hash_file=str(data.get("hash_file") or ""),
             captured_at=str(data.get("captured_at") or ""),
-            mode=str(data.get("mode") or ""),
+            # A record saved before 15.0.1 may carry a retired AS-REP AES mode
+            # (hashcat pre-auth, loads no AS-REP): read it as the real one.
+            mode=current_hashcat_mode(str(data.get("mode") or "")),
             max_effort=str(data.get("max_effort") or ""),
             secret=str(data.get("secret") or ""),
             method=str(data.get("method") or ""),

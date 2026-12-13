@@ -225,6 +225,16 @@ def emit_mssql_access_edges(
             continue
         fact.matched_object_id = fact.sid
         fact.matched_label = str(principal_node.get("label") or principal_node.get("name") or "")
+        # A principal resolved via SUSER_NAME (a role member the connecting login
+        # could not read in sys.server_principals) carries no MSSQL type, so the
+        # authoritative user-vs-group signal is the SID-matched node's kind: a
+        # group login attaches to the group node so membership carries the blast
+        # radius. The full-roster path keeps the MSSQL type unchanged.
+        if getattr(fact, "resolution", None) == "low_privilege_suser_name":
+            node_kinds = principal_node.get("kind") or []
+            if isinstance(node_kinds, str):
+                node_kinds = [node_kinds]
+            fact.is_group = any(str(kind).strip().lower() == "group" for kind in node_kinds)
         relation = "SQLAdmin" if fact.effective_sysadmin else "SQLAccess"
         notes: dict[str, Any] = {
             "source": "mssql_collector",
@@ -239,6 +249,27 @@ def emit_mssql_access_edges(
             # MssqlOpenRowsetBulkRead overlay reads for a below-sysadmin login.
             "bulk_ops_capable": fact.effective_bulk_admin,
         }
+        # Whether this principal reaches OS command execution on the instance
+        # (xp_cmdshell): the per-ARRIVAL verdict the engine admits the
+        # XpCmdshell self-loop on, and the coverage gap / positive control read.
+        if getattr(fact, "xp_cmdshell_reach", ""):
+            from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+                MssqlRceReach,
+                reach_notes,
+            )
+
+            notes.update(
+                reach_notes(
+                    MssqlRceReach(
+                        fact.xp_cmdshell_reach,
+                        fact.xp_cmdshell_reach_reason,
+                        fact.xp_cmdshell_os_identity,
+                        fact.xp_cmdshell_os_account,
+                        fact.xp_cmdshell_enabled,
+                        fact.xp_cmdshell_facts,
+                    )
+                )
+            )
         upsert_edge(
             graph,
             index=edge_index,

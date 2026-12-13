@@ -46,22 +46,46 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+from adscan_core.cvss.roasting import CRACK_STATUS_CRACKED as _CORE_CRACK_STATUS_CRACKED
+from adscan_core.cvss.roasting import CRACKED_STEP_STATUSES
 from adscan_core.graph_secret_refs import note_has_recovered_secret
+from adscan_core.reporting.adcs_finding_locations import certificate_authorities
 from adscan_core.reporting.affected_asset_roles import broad_scope_note
+from adscan_core.reporting.gpo_reach_presentation import reach_view_from_details
+from adscan_core.reporting.poisoning_coverage import (
+    BROADCASTING_HOSTS_DETAIL_KEY,
+    POISONING_COVERAGE_KEY,
+    POISONING_FINDING_KEY,
+    broadcasting_host_addresses,
+)
+from adscan_core.reporting.i18n import (
+    active_report_language,
+    format_int,
+    format_iso_date,
+    gettext,
+    gettext_noop,
+    trn,
+)
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.stored import localized_stored_text
 from adscan_core.reporting.affected_assets_contract import (
     AFFECTED_ASSETS_DISPLAY_ONLY_KEY,
 )
 from adscan_core.reporting.tier_basis import describe_tier_basis
+from adscan_core.reporting.unauthenticated_entry import is_unauthenticated_entry_label
 
 from adscan_internal.services.affected_asset_rules import (
+    AssetRule,
     Extra,
     Representation,
     Scope,
     TargetMode,
     extract_adcs_ca_names,
+    is_ca_setting_finding,
     rule_for,
 )
 from adscan_internal.services.attack_relation_labels import business_relation_phrase
@@ -98,6 +122,10 @@ TYPE_TEMPLATE = "template"
 TYPE_CA = "ca"
 TYPE_SHARE = "share"
 TYPE_ARTIFACT = "artifact"
+# A Group Policy object. It is a directory object a right can be held over, and
+# it is not an account: filed as its own type so it never reaches the client's
+# user inventory.
+TYPE_GPO = "gpo"
 TYPE_CREDENTIAL = "credential"
 # A pre-authentication ACCESS VECTOR (e.g. a null/guest session that reached the
 # affected file with no credential). Not a directory principal — it is how the
@@ -117,14 +145,16 @@ ROLE_AFFECTED = "affected"
 # Validation): a roastable account ADscan actually CRACKED, one it ATTEMPTED but
 # did not recover, and one merely EXPOSED (roastable, never attempted). Derived
 # from the account's attack-graph edge STEP status, never guessed.
-CRACK_STATUS_CRACKED = "cracked"
+# The cracked token and the proving step statuses are shared with the grade
+# (``adscan_core.cvss.roasting``), which reads this status back per account.
+CRACK_STATUS_CRACKED = _CORE_CRACK_STATUS_CRACKED
 CRACK_STATUS_ATTEMPTED = "attempted"
 CRACK_STATUS_EXPOSED = "exposed"
 
 # STEP-status tokens that prove the account's secret was recovered / was tried.
 # Mirrors the step-status vocabulary (success/succeeded == proven; failed/error
 # == attempted) — never a bare literal at a call site.
-_CRACKED_STEP_STATUSES = frozenset({"success", "succeeded"})
+_CRACKED_STEP_STATUSES = CRACKED_STEP_STATUSES
 _ATTEMPTED_STEP_STATUSES = frozenset({"attempted", "failed", "error"})
 
 # CRACKED leads, then attempted, then merely exposed — the proven recovery first.
@@ -137,7 +167,9 @@ _CRACK_STATUS_SORT_RANK: dict[str, int] = {
 # The roasting finding family. A roasting finding surfaces its roastable
 # accounts (the CRACKED one included — it is the most valuable result, never
 # dropped as a domain breaker) each with a per-account ``crack_status`` badge.
-ROASTING_FINDING_KEYS = frozenset({"kerberoast", "asreproast", "timeroast"})
+ROASTING_FINDING_KEYS = frozenset(
+    {"kerberoast", "asreproast", "timeroast", "llmnr_nbtns_poisoning"}
+)
 
 # Reserved key under a finding's ``details`` that carries the serialized
 # structured entities into ``technical_report.json``. The web ingestion reads
@@ -258,6 +290,15 @@ class AffectedAssetEntity:
     # assessment holds its credential (it is then the account a reproduced
     # command runs as first). ``None`` when not stamped.
     controlled: bool | None = None
+    # For a controlled GROUP POLICY OBJECT (the target of a cross-tier control
+    # right): the language-neutral reach view (``total_computers``, the split by
+    # kind, ``linked_soms``) from the GPO node's reach summary. Rendered as a
+    # sentence at read time in the report's language; never a computer list.
+    gpo_reach: dict[str, Any] | None = None
+    # For a FILE (an artifact found on a share): where it lives, as the UNC of
+    # the share that holds it (``\\host\share``). The file is the object to
+    # correct; the share and its host are its location. ``None`` otherwise.
+    location: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to the JSON contract (omitting empty optional fields)."""
@@ -299,6 +340,8 @@ class AffectedAssetEntity:
             payload["secret_status"] = self.secret_status
         if self.scope_note:
             payload["scope_note"] = self.scope_note
+        if self.gpo_reach:
+            payload["gpo_reach"] = dict(self.gpo_reach)
         if self.member_example:
             payload["member_example"] = self.member_example
             payload["member_controlled"] = bool(self.member_controlled)
@@ -308,6 +351,8 @@ class AffectedAssetEntity:
             payload["dn"] = self.dn
         if self.spn:
             payload["spn"] = self.spn
+        if self.location:
+            payload["location"] = self.location
         return payload
 
 
@@ -391,6 +436,16 @@ class _ResolvedTemplate:
 
 
 @dataclass
+class _ResolvedAuthority:
+    """A certification authority resolved from an ``EnterpriseCA`` graph node."""
+
+    object_id: str = ""
+    name: str = ""  # the CA's common name, realm stripped, as the directory spells it
+    host: str = ""  # DNS name of the host its service runs on
+    dn: str = ""
+
+
+@dataclass
 class AssetIndex:
     """Lookup from any principal token to a resolved directory object.
 
@@ -409,6 +464,29 @@ class AssetIndex:
     #: that names a DOMAIN (the forest root a child escalates into) resolves to
     #: a domain entity from this directory data, never to an account by default.
     domain_names: set[str] = field(default_factory=set)
+    #: Certification authorities by object id and common name, so a CA a finding
+    #: names is filed as a CA (with its host) and never as a certificate template.
+    _authorities_by_token: dict[str, _ResolvedAuthority] = field(default_factory=dict)
+
+    def _register_authority(self, authority: _ResolvedAuthority) -> None:
+        for raw in (authority.object_id, authority.name):
+            token = _norm_key(raw)
+            if token:
+                self._authorities_by_token.setdefault(token, authority)
+                self._authorities_by_token.setdefault(_strip_realm(token), authority)
+
+    def lookup_authority(self, *candidates: Any) -> _ResolvedAuthority | None:
+        """Return the certification authority a name or object id resolves to."""
+        for candidate in candidates:
+            token = _norm_key(candidate)
+            if not token:
+                continue
+            authority = self._authorities_by_token.get(
+                token
+            ) or self._authorities_by_token.get(_strip_realm(token))
+            if authority is not None:
+                return authority
+        return None
 
     def is_domain_name(self, value: Any) -> bool:
         """True when ``value`` names a domain object of this graph."""
@@ -598,6 +676,31 @@ def build_asset_index_from_graph(graph: Mapping[str, Any]) -> AssetIndex:
                 text = str(raw or "").strip().rstrip(".").lower()
                 if text and "@" not in text:
                     index.domain_names.add(text)
+            continue
+        if kind == "enterpriseca":
+            props = _node_props(node)
+            index._register_authority(
+                _ResolvedAuthority(
+                    object_id=str(node.get("objectId") or node.get("id") or "").strip(),
+                    name=_strip_realm(str(node.get("label") or props.get("name") or "").strip()),
+                    host=str(props.get("dns_hostname") or props.get("dnshostname") or "").strip(),
+                    dn=_node_dn(props),
+                )
+            )
+            continue
+        if kind == "gpo":
+            # A Group Policy object is indexed under its display name and node
+            # id, so a right held over it resolves to a GPO and not, by default,
+            # to an account named after it.
+            props = _node_props(node)
+            index._register(
+                _ResolvedNode(
+                    kind=TYPE_GPO,
+                    name=str(node.get("label") or props.get("name") or "").strip(),
+                    node_id=str(node.get("id") or "").strip(),
+                    dn=_node_dn(props),
+                )
+            )
             continue
         if kind not in ("computer", "user", "group"):
             continue
@@ -813,19 +916,19 @@ _METRIC_OS = "os"  # the concrete operating-system string
 # finding carries.
 _STALENESS_METRIC: dict[str, tuple[str, str]] = {
     # krbtgt rotation — the single most consequential staleness value.
-    "krbtgt_password_age": (_METRIC_PWD_DATE, "Last rotated"),
-    "krbtgt_age": (_METRIC_PWD_DATE, "Last rotated"),
+    "krbtgt_password_age": (_METRIC_PWD_DATE, gettext_noop("Last rotated")),
+    "krbtgt_age": (_METRIC_PWD_DATE, gettext_noop("Last rotated")),
     # Per-account password age.
-    "stale_passwords": (_METRIC_PWD_DATE, "Password set"),
-    "pwd_predates_policy": (_METRIC_PWD_DATE, "Password set"),
+    "stale_passwords": (_METRIC_PWD_DATE, gettext_noop("Password set")),
+    "pwd_predates_policy": (_METRIC_PWD_DATE, gettext_noop("Password set")),
     # Machine-account password rotation — the machine's own pwdLastSet.
-    "machine_password_rotation_disabled": (_METRIC_PWD_DATE, "Machine password set"),
-    "machine_password_rotation_relaxed": (_METRIC_PWD_DATE, "Machine password set"),
+    "machine_password_rotation_disabled": (_METRIC_PWD_DATE, gettext_noop("Machine password set")),
+    "machine_password_rotation_relaxed": (_METRIC_PWD_DATE, gettext_noop("Machine password set")),
     # Stale accounts / computers — keyed off real authentication activity.
-    "stale_enabled_users": (_METRIC_LOGON_DATE, "Last logon"),
-    "stale_user": (_METRIC_LOGON_DATE, "Last logon"),
-    "stale_enabled_computers": (_METRIC_LOGON_DATE, "Last logon"),
-    "stale_computer": (_METRIC_LOGON_DATE, "Last logon"),
+    "stale_enabled_users": (_METRIC_LOGON_DATE, gettext_noop("Last logon")),
+    "stale_user": (_METRIC_LOGON_DATE, gettext_noop("Last logon")),
+    "stale_enabled_computers": (_METRIC_LOGON_DATE, gettext_noop("Last logon")),
+    "stale_computer": (_METRIC_LOGON_DATE, gettext_noop("Last logon")),
     # Obsolete operating system — the concrete OS string per host.
     "obsolete_computers": (_METRIC_OS, ""),
     "obsolete_os": (_METRIC_OS, ""),
@@ -882,13 +985,50 @@ def _format_age_metric(filetime: int | None, label: str) -> str | None:
         age_days = (datetime.now(tz=timezone.utc) - moment).days
         if age_days < 0:
             age_days = 0
-        date_str = moment.strftime("%Y-%m-%d")
-        lead = str(label or "").strip()
-        day_word = "day" if age_days == 1 else "days"
-        age_phrase = f"~{age_days:,} {day_word} ago"
+        date_str = format_iso_date(moment)
+        lead = gettext(str(label or "").strip()) if str(label or "").strip() else ""
+        age_phrase = trn(
+            "~{days} day ago", "~{days} days ago", age_days, days=format_int(age_days)
+        )
         return f"{lead} {date_str} ({age_phrase})" if lead else f"{date_str} ({age_phrase})"
     except Exception:  # noqa: BLE001 - metric is best-effort, never fatal
         return None
+
+
+#: The source-language form :func:`_format_age_metric` writes, so a STORED metric
+#: can be recognised and rebuilt in another language. Anchored to that exact
+#: shape: a metric this does not match (one composed in another language, an OS
+#: string) is never reworded.
+_STORED_AGE_METRIC = re.compile(
+    r"^(?:(?P<lead>.+?) )?(?P<date>\d{4}-\d{2}-\d{2}) "
+    r"\(~(?P<days>\d{1,3}(?:,\d{3})*) days? ago\)$"
+)
+
+
+def localized_age_metric(text: Any) -> str:
+    """A stored staleness metric in the active report language.
+
+    The metric is stamped onto the affected-asset entity when the scan writes
+    its findings, in the source language, and a reader that prints the stored
+    entity (rather than re-deriving it in the render) would print English in a
+    translated document. Rebuilt here from its own parts, through the
+    stored-text SSOT, so it only changes when the rebuild reproduces the stored
+    text exactly. The day count is the one the scan measured.
+    """
+    stored = str(text or "").strip()
+    if not stored or active_report_language() == SOURCE_LANGUAGE:
+        return stored
+    match = _STORED_AGE_METRIC.match(stored)
+    if match is None:
+        return stored
+
+    def rebuild() -> str:
+        days = int(match["days"].replace(",", ""))
+        phrase = trn("~{days} day ago", "~{days} days ago", days, days=format_int(days))
+        lead = gettext(match["lead"]) if match["lead"] else ""
+        return f"{lead} {match['date']} ({phrase})" if lead else f"{match['date']} ({phrase})"
+
+    return localized_stored_text(stored, rebuild)
 
 
 def _metric_for_node(
@@ -940,6 +1080,11 @@ def _entity_for_principal(
     text = str(raw or "").strip()
     if not text or _norm_key(text) in _PLACEHOLDER_TOKENS:
         return None
+    # The synthetic step-0 node of a no-credential route ("Unauthenticated
+    # (network segment)") names how the route started, not an account or a host
+    # of the client: it is never an affected asset on any surface.
+    if is_unauthenticated_entry_label(text):
+        return None
 
     role_label = role_label or None
     pairing_id = pairing_id or None
@@ -958,6 +1103,23 @@ def _entity_for_principal(
         entity = _domain_entity(text.lower(), role_label=role_label, pairing_id=pairing_id)
         return _qualified_entity(
             replace(entity, role=role, pair_relation=pair_relation), qualifier
+        )
+    if node is not None and node.kind == TYPE_GPO:
+        # The directory says this is a Group Policy object: named as the
+        # directory names it, never humanised as an account.
+        return _qualified_entity(
+            AffectedAssetEntity(
+                type=TYPE_GPO,
+                identifier=node.name or text,
+                display=node.name or text,
+                role=role,
+                node_id=node.node_id or None,
+                role_label=role_label,
+                pairing_id=pairing_id,
+                pair_relation=pair_relation,
+                dn=node.dn or None,
+            ),
+            qualifier,
         )
     tier, tier_label = _tier_fields(node.tier if node else "")
     tier_confidence, tier_basis = _tier_basis_fields(node)
@@ -1165,7 +1327,7 @@ def _edge_principals(
 def _edge_pairs(
     details: Mapping[str, Any],
     relation_aliases: set[str],
-) -> list[tuple[list[str], list[str], str]]:
+) -> list[tuple[list[str], list[str], str, dict[str, Any] | None]]:
     """Return per-edge ``(sources, targets, relation)`` tuples from matching edges.
 
     PAIRING findings (HasSession, ForceChangePassword, shadow-creds, LAPS, gMSA,
@@ -1177,11 +1339,15 @@ def _edge_pairs(
     The RAW edge relation travels with each pair so a grouped multi-relation
     finding (``excessive_cross_tier_rights``) can surface the specific right per
     pair; single-relation PAIRING findings ignore it.
+
+    The fourth element is the full reach view of a controlled Group Policy
+    object (``gpo_reach`` on the edge entry, stamped by the finding sync from
+    the GPO node's reach summary), or ``None`` for any other target.
     """
     edges = details.get("attack_graph_edges")
     if not isinstance(edges, list):
         return []
-    pairs: list[tuple[list[str], list[str], str]] = []
+    pairs: list[tuple[list[str], list[str], str, dict[str, Any] | None]] = []
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -1197,7 +1363,14 @@ def _edge_pairs(
             if not _is_direct_domain_breaker_asset(value)
         ]
         if srcs or tgts:
-            pairs.append((srcs, tgts, str(edge.get("relation") or "")))
+            pairs.append(
+                (
+                    srcs,
+                    tgts,
+                    str(edge.get("relation") or ""),
+                    reach_view_from_details(edge),
+                )
+            )
     return pairs
 
 
@@ -1312,14 +1485,10 @@ def _prefer_precise_share_entities(
     side, so the platform and the PDF list the same shares.
     """
     values = list(entities)
-    shares = [entity for entity in values if entity.type == TYPE_SHARE]
-    if not any(is_precise_share_locator(entity.identifier) for entity in shares):
+    # A file found on a share is an artifact carrying its ``location``.
+    if not any(entity.type == TYPE_ARTIFACT and entity.location for entity in values):
         return values
-    return [
-        entity
-        for entity in values
-        if entity.type != TYPE_SHARE or is_precise_share_locator(entity.identifier)
-    ]
+    return [entity for entity in values if entity.type != TYPE_SHARE]
 
 
 def _dedupe(entities: Iterable[AffectedAssetEntity]) -> list[AffectedAssetEntity]:
@@ -1363,10 +1532,36 @@ def _resolve_template_fields(
         localized = template.label or bare
         return (
             template.cn or localized,
-            deshout_display_label(localized),
+            _template_display_name(localized, template.cn),
             template.object_id,
         )
     return bare or str(name or "").strip(), deshout_display_label(bare), ""
+
+
+def _template_display_name(label: str, cn: str) -> str:
+    """A certificate template's name in the directory's own casing.
+
+    The graph stores the template's display name upper-cased. A multi-word name
+    is restored by :func:`deshout_display_label`. A single-word name it leaves
+    alone, so ``USER`` and ``COMPUTER`` printed shouting beside ``Web Server``:
+
+    * when the display name is the common name in another case (``USER`` and
+      ``User``, ``ESC1`` and ``ESC1``), the common name is the directory's own
+      spelling and is used as it is;
+    * otherwise a single all-capitals word of letters is cased like every word
+      of a multi-word name (``COMPUTER`` reads ``Computer``). A name carrying a
+      digit or a symbol is an identifier and stays as stored.
+
+    Never a translation: only the case changes.
+    """
+    text = str(label or "").strip()
+    common = str(cn or "").strip()
+    if common and common.casefold() == text.casefold():
+        return common
+    restored = deshout_display_label(text)
+    if restored == text and text.isupper() and text.isalpha() and len(text) > 1:
+        return text[:1] + text[1:].lower()
+    return restored
 
 
 # --------------------------------------------------------------------------- #
@@ -1568,7 +1763,7 @@ def _attribute_secret_status_by_principal(view: Mapping[str, Any]) -> dict[str, 
 _VERIFICATION_NOT_TRIED_BY_POLICY = "not_verified_scan_policy"
 #: What the affected account says when its value was never tried. Rendered as
 #: the entity's ``scope_note`` on every surface (both reports and the web).
-POLICY_UNTRIED_SECRET_NOTE = (
+POLICY_UNTRIED_SECRET_NOTE = gettext_noop(
     "value never tried, because the scan policy excludes signing in with harvested values"
 )
 
@@ -1605,7 +1800,7 @@ def _stamp_attribute_secret_status(
     untried = _policy_untried_principals(view)
     if untried:
         entities = [
-            replace(entity, scope_note=entity.scope_note or POLICY_UNTRIED_SECRET_NOTE)
+            replace(entity, scope_note=entity.scope_note or gettext(POLICY_UNTRIED_SECRET_NOTE))
             if (
                 _norm_key(_strip_realm(entity.identifier)) in untried
                 or _norm_key(_strip_realm(entity.display)) in untried
@@ -1631,6 +1826,75 @@ def _stamp_attribute_secret_status(
 # --------------------------------------------------------------------------- #
 # Public composition                                                           #
 # --------------------------------------------------------------------------- #
+
+
+def _authority_entity(
+    name: str,
+    object_id: str,
+    *,
+    index: AssetIndex | None,
+    host_hint: str = "",
+    role_label: str | None = None,
+) -> AffectedAssetEntity:
+    """The certification-authority entity: its name, its object and its host.
+
+    The CA's common name is the directory's own (``ESSOS-CA``), never de-shouted
+    or anglicised. Its object id is its graph node's object id, so the web joins
+    the entity to the node. ``fqdn`` is the host its service runs on, which is
+    where a CA setting is changed; it comes from the CA object, or from the
+    step's own record of the publishing authority when the CA was not collected.
+    """
+    authority = index.lookup_authority(object_id, name) if index is not None else None
+    resolved_name = str(name or "").strip() or (authority.name if authority else "")
+    resolved_id = str(object_id or "").strip() or (authority.object_id if authority else "")
+    host = (authority.host if authority else "") or str(host_hint or "").strip()
+    return AffectedAssetEntity(
+        type=TYPE_CA,
+        identifier=resolved_name or resolved_id,
+        display=resolved_name or resolved_id,
+        role=ROLE_AFFECTED,
+        role_label=role_label or None,
+        node_id=resolved_id or None,
+        fqdn=host.lower() or None,
+        dn=(authority.dn if authority else "") or None,
+    )
+
+
+def _share_location_entity(location: str) -> AffectedAssetEntity:
+    """One share-borne location as the object it names.
+
+    A locator that names a FILE (a UNC path below a share) is the file: an
+    artifact, with the share that holds it as its ``location`` and the host as
+    ``fqdn``. A bare share stays a share. Filing a file path as a share told the
+    reader to act on a share named after a file.
+    """
+    text = str(location or "").strip()
+    if not is_precise_share_locator(text):
+        return AffectedAssetEntity(
+            type=TYPE_SHARE, identifier=text, display=text, role=ROLE_AFFECTED
+        )
+    host, share = _unc_host_and_share(text)
+    return AffectedAssetEntity(
+        type=TYPE_ARTIFACT,
+        identifier=text,
+        display=text,
+        role=ROLE_AFFECTED,
+        fqdn=(host.lower() or None) if not _looks_like_ip(host) else None,
+        ip=host if _looks_like_ip(host) else None,
+        location=f"\\\\{host}\\{share}" if host and share else None,
+    )
+
+
+def _unc_host_and_share(path: str) -> tuple[str, str]:
+    """``(host, share)`` of a UNC path; ``("", "")`` when it is not one."""
+    text = str(path or "").strip().replace("/", "\\")
+    if not text.startswith("\\\\"):
+        return "", ""
+    parts = [part for part in text[2:].split("\\") if part]
+    if len(parts) < 3:
+        # ``\\host\share`` with no file below it is the share itself.
+        return "", ""
+    return parts[0], parts[1]
 
 
 def build_affected_asset_entities(
@@ -1693,6 +1957,9 @@ def build_affected_asset_entities(
                 index=index,
                 domain_hint=domain_hint,
                 role_label=source_label,
+            )
+            + _broadcasting_host_entities(
+                view, rule=rule, index=index, domain_hint=domain_hint, role_label=affected_label
             )
         )
 
@@ -1784,7 +2051,12 @@ def build_affected_asset_entities(
     # (which still drive the flat extractor). For ADCS the edge/detail TARGET is
     # the abused template, surfaced as a typed TEMPLATE entity, so target-
     # principal extraction is suppressed to avoid a template leaking in as a user.
-    is_adcs = Extra.TEMPLATES in rule.extras
+    # An AD CS finding: its edge target is a PKI object or the principal the
+    # escalation lands on, never a plain account to list from the target keys.
+    is_adcs = Extra.TEMPLATES in rule.extras or Extra.CA in rule.extras
+    # A finding whose weakness is a setting of the certification authority
+    # itself (ESC6, ESC8, ESC11) has no template to correct.
+    ca_setting = is_ca_setting_finding(finding_key)
     # Targets are represented by the scope base for an isolated finding (the
     # domain for DCSync, the host list for a posture finding), so the target
     # overlay reads to/target keys only for PER_PRINCIPAL findings.
@@ -1799,7 +2071,7 @@ def build_affected_asset_entities(
         # ``pairing_id``, so the renderer can show ``user @ host`` instead of two
         # flat lists. The edges ARE the representation here, so the flat detail-key
         # reads below only fire as a fallback when no edge pair was found.
-        for pair_index, (pair_sources, pair_targets, pair_rel) in enumerate(
+        for pair_index, (pair_sources, pair_targets, pair_rel, pair_reach) in enumerate(
             _edge_pairs(view, aliases)
         ):
             pairing_id = f"pair-{pair_index}"
@@ -1836,6 +2108,11 @@ def build_affected_asset_entities(
                         pairing_id=pairing_id,
                         pair_relation=pair_relation,
                     )
+                    if entity is not None and pair_reach is not None:
+                        # A controlled Group Policy object: carry its full reach
+                        # (counts and link sites, never a computer list) so every
+                        # surface states how many computers the right reaches.
+                        entity = replace(entity, gpo_reach=pair_reach)
                     if entity is not None:
                         entities.append(entity)
                         pairs_emitted = True
@@ -1927,7 +2204,42 @@ def build_affected_asset_entities(
         )
 
     # ---- Typed extras (ADCS templates + CA, shares, artifacts) --------------
-    if Extra.TEMPLATES in rule.extras:
+    # The certificate authority a finding lives in is recorded in the linked
+    # edges' notes (an EnterpriseCA vulnerable_resource carrying its object id, or
+    # a bare ``ca_name``), NOT at the finding's top level, so a top-level
+    # ``extract_adcs_ca_names`` reading alone shows the CA nowhere for the
+    # enrollment / ACL ESCs. Resolve it once from those notes
+    # (``adcs_finding_locations.certificate_authorities``) and merge the legacy
+    # top-level name. Every known CA name (lower) also fences the template
+    # fallback below so a CA target is never mislabelled as a template.
+    adcs_ca_entries: list[dict[str, str]] = certificate_authorities(
+        view.get("attack_graph_edges") or ()
+    )
+    adcs_ca_lower: set[str] = {
+        str(entry.get("name") or "").strip().lower()
+        for entry in adcs_ca_entries
+        if str(entry.get("name") or "").strip()
+    }
+    for name in extract_adcs_ca_names(view):
+        if name.strip() and name.strip().lower() not in adcs_ca_lower:
+            adcs_ca_entries.append({"name": name.strip()})
+            adcs_ca_lower.add(name.strip().lower())
+    # An edge TARGET the directory resolves to a certification authority is the
+    # CA the finding lives in (the CA-level steps point straight at it).
+    if Extra.CA in rule.extras:
+        _, ca_object_targets = _adcs_edge_target_split(view, aliases, index)
+        for target in ca_object_targets:
+            authority = index.lookup_authority(target) if index is not None else None
+            name = authority.name if authority is not None else ""
+            if not name and Extra.TEMPLATES not in rule.extras:
+                # The rule asks for the CA alone: its object target is the CA.
+                name = _strip_realm(target).strip()
+            if name and name.lower() not in adcs_ca_lower:
+                adcs_ca_entries.append(
+                    {"name": name, "object_id": authority.object_id if authority else ""}
+                )
+                adcs_ca_lower.add(name.lower())
+    if Extra.TEMPLATES in rule.extras and not ca_setting:
         template_names = list(_adcs_template_names(view))
         if not template_names:
             # The ADCS edge TARGET is the abused template object (e.g.
@@ -1936,7 +2248,7 @@ def build_affected_asset_entities(
             # surfaces. CA targets are handled by the CA extra below, and a
             # PRINCIPAL target (the ESC14 mapped account) is never a template.
             _, object_targets = _adcs_edge_target_split(view, aliases, index)
-            ca_lower = {ca.strip().lower() for ca in extract_adcs_ca_names(view)}
+            ca_lower = adcs_ca_lower
             for target in object_targets:
                 name = _strip_realm(target).strip()
                 if (
@@ -1965,26 +2277,21 @@ def build_affected_asset_entities(
             )
     if Extra.CA in rule.extras:
         ca_label = rule.role_label_for("ca") or None
-        for ca in extract_adcs_ca_names(view):
+        for entry in adcs_ca_entries:
+            name = str(entry.get("name") or "").strip()
+            object_id = str(entry.get("object_id") or "").strip()
+            identifier = name or object_id
+            if not identifier:
+                continue
             entities.append(
-                AffectedAssetEntity(
-                    type=TYPE_CA,
-                    identifier=ca,
-                    display=ca,
-                    role=ROLE_AFFECTED,
+                _authority_entity(
+                    name, object_id, index=index, host_hint=str(entry.get("host") or ""),
                     role_label=ca_label,
                 )
             )
     if Extra.SHARE_PATH in rule.extras:
         for location in extract_share_locations(view):
-            entities.append(
-                AffectedAssetEntity(
-                    type=TYPE_SHARE,
-                    identifier=location,
-                    display=location,
-                    role=ROLE_AFFECTED,
-                )
-            )
+            entities.append(_share_location_entity(location))
     if Extra.ARTIFACT in rule.extras:
         for key in ("artifact", "source_xml", "unc_path"):
             for value in _extract_strings(view.get(key)):
@@ -2003,7 +2310,7 @@ def build_affected_asset_entities(
                     AffectedAssetEntity(
                         type=TYPE_CREDENTIAL,
                         identifier="recovered-credential",
-                        display="Recovered credential (redacted)",
+                        display=gettext("Recovered credential (redacted)"),
                         role=ROLE_AFFECTED,
                     )
                 )
@@ -2050,9 +2357,46 @@ def build_affected_asset_entities(
                 )
             )
 
+    entities.extend(
+        _broadcasting_host_entities(
+            view, rule=rule, index=index, domain_hint=domain_hint, role_label=affected_label
+        )
+    )
+
     if finding_key in _ATTRIBUTE_SECRET_FINDING_KEYS:
         return _stamp_attribute_secret_status(_dedupe(entities), view)
     return _dedupe(entities)
+
+
+def _broadcasting_host_entities(
+    view: Mapping[str, Any],
+    *,
+    rule: AssetRule,
+    index: AssetIndex | None,
+    domain_hint: str,
+    role_label: str,
+) -> list[AffectedAssetEntity]:
+    """The hosts that broadcast the lookups broadcast poisoning answered.
+
+    Read from :data:`BROADCASTING_HOSTS_DETAIL_KEY`, which the stamp fills from
+    the domain's ``poisoning_coverage`` block, and resolved through the asset
+    index (alias-aware, stamped tier). An address the inventory does not hold
+    stays an address, never a guessed name. ``[]`` unless the rule asks for them.
+    """
+    if Extra.BROADCASTING_HOSTS not in rule.extras:
+        return []
+    out: list[AffectedAssetEntity] = []
+    for address in _extract_strings(view.get(BROADCASTING_HOSTS_DETAIL_KEY)):
+        entity = _entity_for_principal(
+            address,
+            role=ROLE_AFFECTED,
+            index=index,
+            domain_hint=domain_hint,
+            role_label=role_label,
+        )
+        if entity is not None:
+            out.append(entity)
+    return out
 
 
 def build_display_only_exposures(
@@ -2152,6 +2496,8 @@ def _view_is_unauthenticated_reachable(details: Mapping[str, Any]) -> bool:
 def _typed_entities_from_flat_strings(
     flat_assets: Iterable[str],
     index: AssetIndex | None = None,
+    *,
+    finding_key: str = "",
 ) -> list[AffectedAssetEntity]:
     """Lift the flat extractor's typed ``Template:`` / ``CA:`` / ``Share:`` /
     ``Artifact:`` strings into structured entities.
@@ -2174,6 +2520,15 @@ def _typed_entities_from_flat_strings(
         lower = text.lower()
         if lower.startswith("template: "):
             name = text[len("template: ") :].strip()
+            if name and index is not None and index.lookup_template(name) is None:
+                authority = index.lookup_authority(name)
+                if authority is not None:
+                    # The directory says this name is a certification authority.
+                    out.append(_authority_entity(authority.name, authority.object_id, index=index))
+                    continue
+            if name and is_ca_setting_finding(finding_key):
+                # The weakness is a CA setting: no template is the object to fix.
+                continue
             if name:
                 # Resolve to ONE template identity so a localized-name entry from
                 # the builder and this CN entry from the flat extractor collapse.
@@ -2191,15 +2546,11 @@ def _typed_entities_from_flat_strings(
         elif lower.startswith("ca: "):
             name = text[len("ca: ") :].strip()
             if name:
-                out.append(
-                    AffectedAssetEntity(type=TYPE_CA, identifier=name, display=name)
-                )
+                out.append(_authority_entity(name, "", index=index))
         elif lower.startswith("share: "):
             name = text[len("share: ") :].strip()
             if name:
-                out.append(
-                    AffectedAssetEntity(type=TYPE_SHARE, identifier=name, display=name)
-                )
+                out.append(_share_location_entity(name))
         elif lower.startswith("artifact: "):
             name = text[len("artifact: ") :].strip()
             if name:
@@ -2243,7 +2594,10 @@ def serialize_affected_asset_entities(
     )
     if flat_assets is not None:
         entities = _dedupe(
-            [*entities, *_typed_entities_from_flat_strings(flat_assets, index)]
+            [
+                *entities,
+                *_typed_entities_from_flat_strings(flat_assets, index, finding_key=finding_key),
+            ]
         )
     entities = _prefer_precise_share_entities(entities)
     if member_example_for is not None:
@@ -2503,6 +2857,64 @@ def resolve_serialized_entity(
     return index.get(text) or index.get(_strip_realm(text))
 
 
+#: Affected-asset entity fields an AD CS template or authority carries: its
+#: state as an instance of the finding's steps (``adcs_step_instances``).
+ADCS_STATE_FIELD = "adcs_state"
+ADCS_STATE_LABEL_FIELD = "adcs_state_label"
+
+
+def annotate_adcs_instance_states(
+    entities: list[dict[str, Any]] | None, details: Mapping[str, Any] | None
+) -> None:
+    """Stamp each template and authority entity with its state as a step instance.
+
+    Read through the ONE reader of AD CS step instances
+    (``adcs_step_instances.finding_step_instances``) over the finding's own
+    steps, so the finding page, the reports and the remediation screen say
+    which template on which authority the step was proven with, and what each
+    other one is. Entities of a finding with no AD CS step are left alone. In
+    place; never raises.
+    """
+    if not entities or not isinstance(details, Mapping):
+        return
+    try:
+        from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+            INSTANCE_STATES,
+            finding_step_instances,
+            instance_state_label,
+            object_instance_state,
+        )
+
+        instances = finding_step_instances(details)
+        if not instances:
+            return
+        for entity in entities:
+            if not isinstance(entity, dict):
+                continue
+            kind = str(entity.get("type") or "")
+            if kind not in (TYPE_TEMPLATE, "ca"):
+                continue
+            names = [entity.get("identifier"), entity.get("display")]
+            state = ""
+            for name in names:
+                state = object_instance_state(
+                    instances,
+                    template=name if kind == TYPE_TEMPLATE else "",
+                    ca=name if kind != TYPE_TEMPLATE else "",
+                )
+                if state:
+                    break
+            if state in INSTANCE_STATES:
+                entity[ADCS_STATE_FIELD] = state
+                entity[ADCS_STATE_LABEL_FIELD] = instance_state_label(state)
+    except Exception as exc:  # noqa: BLE001 - a state never breaks the affected assets
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def stamp_structured_affected_assets(
     findings: list[dict[str, Any]],
     *,
@@ -2511,8 +2923,13 @@ def stamp_structured_affected_assets(
     attack_paths: list[dict[str, Any]] | None = None,
     member_example_for: GroupMemberExampleResolver | None = None,
     workspace_dir: str | Path | None = None,
+    poisoning_coverage: Mapping[str, Any] | None = None,
 ) -> bool:
     """Stamp every finding's ``details[SERIALIZED_KEY]`` with structured entities.
+
+    ``poisoning_coverage`` is the domain's broadcast-poisoning block; the
+    poisoning finding names the hosts it lists. Read from
+    ``technical_report.json`` under ``workspace_dir`` when not passed.
 
     ``workspace_dir`` (or an explicit ``member_example_for``) lets the stamp
     record who can act for each source principal: a known member of a group,
@@ -2541,6 +2958,9 @@ def stamp_structured_affected_assets(
 
     if member_example_for is None and workspace_dir:
         member_example_for = _safe_member_example_resolver(workspace_dir, domain_name)
+    broadcasting_hosts = _broadcasting_hosts_for(
+        findings, domain_name, poisoning_coverage, workspace_dir
+    )
     changed = False
     for finding in findings:
         if not isinstance(finding, dict):
@@ -2563,6 +2983,8 @@ def stamp_structured_affected_assets(
                 for key_name, value in details.items()
                 if key_name not in (SERIALIZED_KEY, AFFECTED_ASSETS_DISPLAY_ONLY_KEY)
             }
+            if key == POISONING_FINDING_KEY and broadcasting_hosts:
+                source_details[BROADCASTING_HOSTS_DETAIL_KEY] = list(broadcasting_hosts)
             flat = extract_affected_assets(
                 key,
                 source_details,
@@ -2590,6 +3012,7 @@ def stamp_structured_affected_assets(
             ]
         except Exception:  # noqa: BLE001 - one bad finding never breaks the pass
             continue
+        annotate_adcs_instance_states(serialized, source_details)
         if (details.get(AFFECTED_ASSETS_DISPLAY_ONLY_KEY) or []) != display_only:
             if display_only:
                 details[AFFECTED_ASSETS_DISPLAY_ONLY_KEY] = display_only
@@ -2603,6 +3026,39 @@ def stamp_structured_affected_assets(
                 del details[SERIALIZED_KEY]
             changed = True
     return changed
+
+
+def _broadcasting_hosts_for(
+    findings: list[dict[str, Any]],
+    domain_name: str,
+    block: Mapping[str, Any] | None,
+    workspace_dir: str | Path | None,
+) -> list[str]:
+    """The broadcasting-host addresses the poisoning finding names, or ``[]``.
+
+    Only read when the poisoning finding is among ``findings``. The block is
+    the one ``technical_report.json`` carries for the domain; it is read from
+    disk only when the caller did not pass it. Never raises.
+    """
+    if not any(
+        isinstance(f, dict) and str(f.get("key") or "").strip() == POISONING_FINDING_KEY
+        for f in findings
+    ):
+        return []
+    if block is None and workspace_dir:
+        try:
+            from types import SimpleNamespace  # noqa: PLC0415
+
+            from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+                _load_technical_report,
+            )
+
+            report = _load_technical_report(SimpleNamespace(current_workspace_dir=str(workspace_dir)))
+            entry = (report.get("domains") or {}).get(domain_name) if isinstance(report, dict) else None
+            block = entry.get(POISONING_COVERAGE_KEY) if isinstance(entry, dict) else None
+        except Exception:  # noqa: BLE001 - no report means no hosts to name
+            block = None
+    return broadcasting_host_addresses(block if isinstance(block, Mapping) else None)
 
 
 def stamp_report_vulnerabilities(
@@ -2731,6 +3187,9 @@ def stamp_workspace_affected_assets(
             else load_asset_index(workspace_dir, domain_name),
             attack_paths=attack_paths,
             workspace_dir=workspace_dir,
+            poisoning_coverage=entry.get(POISONING_COVERAGE_KEY)
+            if isinstance(entry.get(POISONING_COVERAGE_KEY), Mapping)
+            else {},
         )
         # The ADscan rating is derived from the entities above, so the two have
         # to be settled together. A workspace whose entities did NOT move can
@@ -2746,3 +3205,195 @@ def stamp_workspace_affected_assets(
         return False
     except Exception:  # noqa: BLE001 - a report must never break on enrichment
         return False
+
+
+# --------------------------------------------------------------------------- #
+# The same derivation for ONE attack step                                      #
+# --------------------------------------------------------------------------- #
+
+#: Share-access steps: the share is where the grant is stored.
+#: The steps that are a SQL Server login of their source on the target's instance.
+_SQL_LOGIN_STEP_RELATIONS: frozenset[str] = frozenset({"sqladmin", "sqlaccess"})
+#: Where such a login lives: the host, then the product name (never translated).
+_SQL_INSTANCE_LOCATION = "{} (SQL Server)"
+_SHARE_STEP_RELATIONS: frozenset[str] = frozenset({"readshare", "writeshare", "fullcontrolshare"})
+
+#: Steps that read a credential stored in a file, a share or a policy.
+_STORED_CREDENTIAL_STEP_RELATIONS: frozenset[str] = frozenset(
+    {"passwordinshare", "passwordinfile", "gpppassword"}
+)
+
+#: Note keys that name the computer a step runs on when it is not an endpoint.
+_STEP_HOST_NOTE_KEYS: tuple[str, ...] = ("target_host_node_id", "target_host")
+
+
+def _step_finding_key(relation: str) -> str:
+    """The finding an attack-step relation belongs to, or ``""`` when it has none."""
+    try:
+        from adscan_internal.services.attack_step_catalog import (  # noqa: PLC0415
+            get_attack_step_entry,
+        )
+
+        entry = get_attack_step_entry(relation)
+    except Exception:  # noqa: BLE001 - an unknown relation simply has no finding
+        return ""
+    return str(getattr(entry, "vuln_key", "") or "").strip()
+
+
+#: A step that is one HALF of a finding's step and carries no finding key of its
+#: own: read through that finding, as the relation the finding is keyed on.
+_STEP_FINDING_ALIASES: dict[str, tuple[str, str]] = {
+    "getchanges": ("dcsync", "DCSync"),
+    "getchangesall": ("dcsync", "DCSync"),
+}
+
+
+def build_step_asset_entities(
+    relation: str,
+    source: str,
+    target: str,
+    notes: Mapping[str, Any] | None = None,
+    *,
+    status: str = "",
+    domain_name: str | None = None,
+    index: AssetIndex | None = None,
+) -> list[dict[str, Any]]:
+    """The affected-asset entities of ONE attack step, in the finding's own shape.
+
+    The role derivation of a finding (who can exploit it, what it exposes, where
+    the weakness lives) run on a single edge: ``source`` and ``target`` are the
+    edge's endpoint labels, ``notes`` its notes. A caller that needs the objects
+    of one step instance (the remediation screen: the object a method changes,
+    the principal whose grant it removes) reads them here instead of resolving
+    them from the notes a second time.
+
+    * A step that belongs to a finding goes through that finding's own stamp
+      (:func:`stamp_structured_affected_assets`) with the one edge, so the
+      entities, roles, labels and types are exactly the finding's. Because the
+      input is one edge, the result IS the pair the finding may list flat: the
+      holder and the object of one grant, the delegating account and the host,
+      and for a captured sign-in the hosts THIS account's lookups came from.
+    * A step with no finding of its own (a group membership, a host-access
+      grant, a SQL Server login, a share grant, a memory read) gets the same
+      roles from the edge: the source can exploit it, the target is what it
+      exposes, and the object the grant is stored on that is not an endpoint
+      (the share, the file, the host the step runs on) is where the weakness
+      lives.
+
+    Returns the serialized entities (``AffectedAssetEntity.to_dict``), readable
+    through ``adscan_core.reporting.affected_asset_roles``. Pure: no I/O.
+    """
+    rel = str(relation or "").strip()
+    rel_key = rel.lower()
+    step_notes: Mapping[str, Any] = notes if isinstance(notes, Mapping) else {}
+    domain = str(domain_name or (index.domain if index is not None else "") or "")
+    finding_key = _step_finding_key(rel)
+    finding_relation = rel
+    if not finding_key and rel_key in _STEP_FINDING_ALIASES:
+        finding_key, finding_relation = _STEP_FINDING_ALIASES[rel_key]
+    if finding_key:
+        details: dict[str, Any] = {
+            "attack_graph_edges": [
+                {
+                    "relation": finding_relation,
+                    "source": str(source or ""),
+                    "target": str(target or ""),
+                    "status": str(status or "discovered"),
+                    "notes": dict(step_notes),
+                }
+            ]
+        }
+        dependent_hosts = _extract_strings(step_notes.get("dependent_host_ids"))
+        if finding_key == POISONING_FINDING_KEY and dependent_hosts:
+            # The hosts THIS account was captured from, not every broadcasting
+            # host of the domain.
+            details[BROADCASTING_HOSTS_DETAIL_KEY] = dependent_hosts
+        finding = {"key": finding_key, "details": details}
+        stamp_structured_affected_assets([finding], domain_name=domain, index=index)
+        entities = [
+            dict(entity)
+            for entity in details.get(SERIALIZED_KEY) or []
+            if isinstance(entity, dict)
+        ]
+        delegated_spn = str(step_notes.get("delegated_spn") or "").strip()
+        if delegated_spn:
+            # The service the delegation is allowed for on the target host: the
+            # entry of the delegating account's list a fix removes.
+            for entity in entities:
+                if entity.get("role") == ROLE_TARGET:
+                    entity["spn"] = delegated_spn
+        if any(entity.get("type") != TYPE_DOMAIN for entity in entities):
+            return entities
+        # The finding reads its assets from its own records, not from an edge
+        # (a host-scoped posture finding): the step's objects come from the edge.
+
+    built: list[AffectedAssetEntity] = []
+    same_object = _norm_key(_strip_realm(str(source or ""))) == _norm_key(
+        _strip_realm(str(target or ""))
+    )
+    if not same_object and _norm_key(_strip_realm(str(source or ""))) not in _SCANNER_SOURCE_TOKENS:
+        entity = _entity_for_principal(
+            str(source or ""), role=ROLE_SOURCE, index=index, domain_hint=domain
+        )
+        if entity is not None:
+            built.append(entity)
+    target_entity = _entity_for_principal(
+        str(target or ""), role=ROLE_TARGET, index=index, domain_hint=domain
+    )
+    if target_entity is not None:
+        built.append(target_entity)
+
+    if rel_key in _SQL_LOGIN_STEP_RELATIONS and built and built[0].role == ROLE_SOURCE and target_entity is not None:
+        # A SQL Server login belongs to the PRINCIPAL it maps into the instance:
+        # that login is what a client changes (drop it, or take its role), and
+        # the instance is where it lives. The location is the host and the
+        # product name, no sentence: it reads the same in every report language,
+        # and a broad group keeps its own scope note beside it.
+        host = target_entity.display or target_entity.identifier
+        built[0] = replace(built[0], location=_SQL_INSTANCE_LOCATION.format(host))
+    if rel_key in _SHARE_STEP_RELATIONS:
+        share = str(step_notes.get("share_name") or step_notes.get("share") or "").strip()
+        host = (target_entity.fqdn or target_entity.identifier) if target_entity else ""
+        if share and host:
+            built.append(
+                AffectedAssetEntity(
+                    type=TYPE_SHARE,
+                    identifier=f"\\\\{host}\\{share}",
+                    display=f"\\\\{host}\\{share}",
+                    role=ROLE_AFFECTED,
+                    fqdn=(target_entity.fqdn if target_entity else None),
+                    ip=(target_entity.ip if target_entity else None),
+                )
+            )
+    if rel_key in _STORED_CREDENTIAL_STEP_RELATIONS:
+        for key in ("artifact", "source_xml", "unc_path"):
+            for value in _extract_strings(step_notes.get(key)):
+                file_entity = _share_location_entity(value)
+                if file_entity.type == TYPE_SHARE:
+                    file_entity = replace(file_entity, type=TYPE_ARTIFACT)
+                built.append(file_entity)
+                if file_entity.location:
+                    built.append(
+                        AffectedAssetEntity(
+                            type=TYPE_SHARE,
+                            identifier=file_entity.location,
+                            display=file_entity.location,
+                            role=ROLE_AFFECTED,
+                            fqdn=file_entity.fqdn,
+                            ip=file_entity.ip,
+                        )
+                    )
+    if same_object or rel_key not in _SHARE_STEP_RELATIONS | _STORED_CREDENTIAL_STEP_RELATIONS:
+        # A step that runs ON a computer that is not its endpoint (a memory read
+        # of a signed-in account) names that computer in its notes.
+        for key in _STEP_HOST_NOTE_KEYS:
+            host_value = str(step_notes.get(key) or "").strip()
+            if not host_value:
+                continue
+            host_entity = _entity_for_principal(
+                host_value, role=ROLE_AFFECTED, index=index, domain_hint=domain
+            )
+            if host_entity is not None and host_entity.type == TYPE_COMPUTER:
+                built.append(host_entity)
+                break
+    return [entity.to_dict() for entity in _dedupe(built)]

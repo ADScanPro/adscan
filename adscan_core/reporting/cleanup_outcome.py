@@ -41,6 +41,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Mapping, Optional
 
+from adscan_core.reporting.i18n import gettext, gettext_noop, npgettext, pgettext, pgettext_noop, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 __all__ = [
     "OUTCOME_IN_PROGRESS",
     "OUTCOME_REVERTED",
@@ -77,25 +80,38 @@ __all__ = [
     "cleanup_counters",
     "OUTCOME_ON_RESUME",
     "OUTCOME_INTERRUPTED",
+    "OUTCOME_REMOVED_OUTSIDE",
+    "OUTCOME_ATTESTED",
     "RUN_STATE_RUNNING",
     "RUN_STATE_INTERRUPTED",
     "RUN_STATE_ENDED",
     "REVERT_SCHEDULED_KEY",
+    "REVERT_SCHEDULED_BY_KEY",
+    "SCHEDULED_BY_CLEANUP_ACCOUNT",
+    "SCHEDULED_BY_PRIVILEGED_ACCOUNT",
+    "scheduled_reverter_role",
+    "scheduled_reverter_words",
+    "is_revert_scheduled",
+    "scheduled_revert_status_label",
     "RESUMABLE_REVERT_KINDS",
     "surface_bucket",
     "interrupted_scan_notice",
 ]
 
 # ── Reasons and labels a ledger record carries ────────────────────────────────
+# Every label below keeps its English: the ledger stores it (scan artifacts carry
+# no language), other modules match stored text against it, and the platform
+# serves it as is. A report reads it through the functions of this module, which
+# translate it into the active report language.
 #: ``manual_reason`` for a computer account ADscan created and could only
 #: DISABLE: it is unusable, but it still exists and still holds a quota slot.
 MANUAL_REASON_NEUTRALIZED = "neutralized_not_deleted"
-MANUAL_REASON_NEUTRALIZED_LABEL = (
+MANUAL_REASON_NEUTRALIZED_LABEL = gettext_noop(
     "Disabled, not deleted. It still counts against the computer-account quota"
 )
 
 #: The ledger ``method`` of the one computer account kept under ``retain_one``.
-RETAINED_ACCOUNT_METHOD = "Computer account kept by agreement for continuous validation"
+RETAINED_ACCOUNT_METHOD = gettext_noop("Computer account kept by agreement for continuous validation")
 
 #: Why a change was left in place on purpose (the ledger ``kept_reason``). A
 #: kept change is not a failure: nobody tried to undo it. It is still something
@@ -106,13 +122,13 @@ KEPT_REASON_OPERATOR = "operator_choice"
 KEPT_REASON_RETAINED = "retained_by_agreement"
 
 #: Label of a kept change whose reason was not recorded (older workspaces).
-KEPT_LABEL_DEFAULT = "Left in place on purpose"
+KEPT_LABEL_DEFAULT = gettext_noop("Left in place on purpose")
 
 _KEPT_REASON_LABELS: dict[str, str] = {
-    KEPT_REASON_AUTO_REVERT_OFF: (
+    KEPT_REASON_AUTO_REVERT_OFF: gettext_noop(
         "Left in place because automatic reversion was off for this assessment"
     ),
-    KEPT_REASON_OPERATOR: "Left in place at the operator's request",
+    KEPT_REASON_OPERATOR: gettext_noop("Left in place at the operator's request"),
     KEPT_REASON_RETAINED: RETAINED_ACCOUNT_METHOD,
 }
 
@@ -133,10 +149,10 @@ def kept_reason_label(reason: Optional[str], method: Optional[str] = None) -> st
     """
     key = str(reason or "").strip().lower()
     if key in _KEPT_REASON_LABELS:
-        return _KEPT_REASON_LABELS[key]
+        return gettext(_KEPT_REASON_LABELS[key])
     if str(method or "") == RETAINED_ACCOUNT_METHOD:
-        return RETAINED_ACCOUNT_METHOD
-    return KEPT_LABEL_DEFAULT
+        return gettext(RETAINED_ACCOUNT_METHOD)
+    return gettext(KEPT_LABEL_DEFAULT)
 
 
 # ── Outcome keys ──────────────────────────────────────────────────────────────
@@ -148,9 +164,17 @@ OUTCOME_FAILED = "revert_failed"
 OUTCOME_UNCONFIRMED = "revert_unconfirmed"
 OUTCOME_NO_AUTOMATIC_UNDO = "no_automatic_undo"
 
-#: The scan was interrupted before the change was undone, and a resumed scan
-#: undoes it. Only stated for a scan that can be resumed.
+#: The scan ended before the change was undone, and ADscan CAN undo it, but
+#: only when an operator asks (founder decision 2026-11-25: ADscan never
+#: reverts a leftover change on its own, a resumed scan included). The key keeps
+#: its historical string so stored and served values stay readable.
 OUTCOME_ON_RESUME = "undone_on_resume"
+#: Someone removed the change outside ADscan, and a read-only check found it
+#: gone (``verification_method`` ``observed_absent_outside_adscan``). Verified.
+OUTCOME_REMOVED_OUTSIDE = "removed_outside_adscan"
+#: The operator stated the change was removed by hand; no read-only check exists
+#: for it (``verification_method`` ``operator_attested``). Never verified.
+OUTCOME_ATTESTED = "attested_by_operator"
 #: The scan ended before the change was undone and ADscan will not undo it.
 OUTCOME_INTERRUPTED = "interrupted_needs_team"
 
@@ -167,11 +191,74 @@ RUN_STATE_ENDED = "ended"
 #: so a session that dies before that pass still leaves the client the command.
 REVERT_SCHEDULED_KEY = "revert_scheduled"
 
-#: Change kinds a later run of the same workspace can undo from the ledger
-#: record alone, so a change left behind by an interrupted scan is undone when
-#: the scan is resumed. The engine's final revert pass dispatches exactly these
-#: (``final_revert_pass``; a test keeps the two equal). A kind that is not here
-#: is undone only by the session that made it.
+#: Ledger key naming WHO the scheduled revert runs as (a role token below, never
+#: an account name or a secret). Written beside :data:`REVERT_SCHEDULED_KEY` and
+#: removed with it (environment_changes 1.6), so a surface that reads the record
+#: later (the platform, the run result) says who will undo the change.
+REVERT_SCHEDULED_BY_KEY = "revert_scheduled_by"
+#: The client's cleanup-only account.
+SCHEDULED_BY_CLEANUP_ACCOUNT = "cleanup_account"
+#: A privileged account the run verified (no cleanup account was offered first).
+SCHEDULED_BY_PRIVILEGED_ACCOUNT = "privileged_account"
+
+_SCHEDULED_BY_WORDS: dict[str, str] = {
+    SCHEDULED_BY_CLEANUP_ACCOUNT: gettext_noop("the cleanup account"),
+    SCHEDULED_BY_PRIVILEGED_ACCOUNT: gettext_noop("a privileged account verified during the run"),
+}
+#: What the account reads as when the record does not say (written before 1.6).
+_SCHEDULED_BY_UNKNOWN = gettext_noop("the best credential available then")
+
+#: The change kind whose undo is a revocation rather than a revert.
+_ISSUED_CERTIFICATE_KIND = "issued_certificate"
+
+
+def scheduled_reverter_role(value: Any) -> str:
+    """The role token for who a scheduled revert runs as (``""`` when unknown).
+
+    Accepts a token or the English words the engine announces it with
+    (``"the cleanup account"``), so a caller holding either stores the token.
+    """
+    raw = str(value or "").strip().lower()
+    if raw in _SCHEDULED_BY_WORDS:
+        return raw
+    for role, words in _SCHEDULED_BY_WORDS.items():
+        if raw == words:
+            return role
+    return ""
+
+
+def scheduled_reverter_words(role: Any) -> str:
+    """Who a scheduled revert runs as, in client words, in the active language."""
+    return gettext(_SCHEDULED_BY_WORDS.get(scheduled_reverter_role(role), _SCHEDULED_BY_UNKNOWN))
+
+
+def is_revert_scheduled(change: Mapping[str, Any]) -> bool:
+    """Whether a ledger record's revert is still scheduled for a pass of this run."""
+    return isinstance(change, Mapping) and bool(change.get(REVERT_SCHEDULED_KEY))
+
+
+def scheduled_revert_status_label(change: Mapping[str, Any]) -> str:
+    """The status of a change whose revert is scheduled for the end of the run.
+
+    The one wording the run result (terminal and platform) and the platform's
+    cleanup list use for such a change. It is stored as a complete manual
+    record so a session that dies first still leaves the client the command,
+    but while the run goes on it is pending, and saying "Requires manual
+    cleanup" told a client watching the run they had work to do that ADscan was
+    about to do. A certificate is revoked, everything else reverted.
+    """
+    who = scheduled_reverter_words(change.get(REVERT_SCHEDULED_BY_KEY))
+    if str(change.get("kind") or "").strip().lower() == _ISSUED_CERTIFICATE_KIND:
+        return tr("Pending, revoked at the end of the run by {who}", who=who)
+    return tr("Pending, reverted at the end of the run by {who}", who=who)
+
+#: Change kinds ADscan can undo from the ledger record alone, so a change an
+#: interrupted or ended scan left behind can be reverted when an OPERATOR asks
+#: (the workspace's Pending changes section, the CLI ``revert_interrupted``).
+#: ADscan never does it on its own (founder decision 2026-11-25). The engine's
+#: dispatcher handles exactly these (``final_revert_pass.DISPATCHED_KINDS``; a
+#: test keeps the two equal). A kind that is not here is undone only by the
+#: session that made it, or by hand with its command.
 RESUMABLE_REVERT_KINDS: frozenset[str] = frozenset(
     {
         "machine_account_created",
@@ -187,6 +274,12 @@ RESUMABLE_REVERT_KINDS: frozenset[str] = frozenset(
         "account_enabled",
         "issued_certificate",
         "mssql_xp_cmdshell_enabled",
+        "gpo_sysvol_dir_created",
+        "gpo_sysvol_file_created",
+        "gpo_gpt_ini_modified",
+        "gpo_ldap_attribute_modified",
+        "user_created",
+        "gpo_force_refresh_task",
     }
 )
 
@@ -200,15 +293,22 @@ OUTCOME_ORDER: tuple[str, ...] = (
     OUTCOME_UNCONFIRMED,
     OUTCOME_NO_AUTOMATIC_UNDO,
     OUTCOME_KEPT,
+    OUTCOME_ATTESTED,
+    OUTCOME_REMOVED_OUTSIDE,
     OUTCOME_REVERTED,
 )
+
+#: Outcomes of a change that is no longer in the client's directory, each
+#: worded for how that is known: ADscan undid it and read it back, someone else
+#: removed it and ADscan read it back, or the operator stated it (not verified).
+_NOT_IN_PLACE = frozenset({"reverted", "removed_outside_adscan", "attested_by_operator"})
 
 # ── The reason the engine records when no account had the rights ──────────────
 #: Automatic reversion was on and the revert ran out of candidates, and none of
 #: them was the client cleanup account or a verified privileged account. Set by
 #: ``revert_credentials.stamp_revert_rights`` at the moment the revert ends.
 REASON_NO_PRIVILEGED_CREDENTIAL = "no_privileged_credential"
-REASON_NO_PRIVILEGED_CREDENTIAL_LABEL = (
+REASON_NO_PRIVILEGED_CREDENTIAL_LABEL = gettext_noop(
     "No account available to the assessment had the rights to undo it"
 )
 
@@ -230,22 +330,22 @@ ELEVATED_REVERT_ROLES: frozenset[str] = frozenset({"cleanup", "cleanup_saved", "
 #: accounts a failed revert tried). ``cleanup_taxonomy.REVERT_ROLE_PERFORMED_AS``
 #: is this map.
 REVERT_ROLE_LABELS: dict[str, str] = {
-    "cleanup": "Client cleanup account",
+    "cleanup": gettext_noop("Client cleanup account"),
     # The same account, saved in the workspace by an earlier session. Starts
     # with the "cleanup" label: cleanup_disclosures matches that prefix.
-    "cleanup_saved": "Client cleanup account saved in the workspace",
-    "privileged": "Verified privileged account",
-    "creator": "Account that made the change",
-    "session": "Assessment account",
-    "target_ticket": "Account compromised in the step",
+    "cleanup_saved": gettext_noop("Client cleanup account saved in the workspace"),
+    "privileged": gettext_noop("Verified privileged account"),
+    "creator": gettext_noop("Account that made the change"),
+    "session": gettext_noop("Assessment account"),
+    "target_ticket": gettext_noop("Account compromised in the step"),
     # A change the operator cleaned up by hand and attested; never a re-read.
-    "operator": "Operator, after manual cleanup",
+    "operator": gettext_noop("Operator, after manual cleanup"),
 }
 
 _ATTEMPT_OUTCOME_LABELS: dict[str, str] = {
-    "reverted": "reverted",
-    "failed": "failed",
-    "unconfirmed": "ran, not confirmed",
+    "reverted": pgettext_noop("revert attempt", "reverted"),
+    "failed": pgettext_noop("revert attempt", "failed"),
+    "unconfirmed": pgettext_noop("revert attempt", "ran, not confirmed"),
 }
 
 _REASON_OUTCOME: dict[str, str] = {
@@ -259,6 +359,9 @@ _REASON_OUTCOME: dict[str, str] = {
     "session_died": OUTCOME_FAILED,
     "missing_metadata": OUTCOME_FAILED,
     "revert_unconfirmed": OUTCOME_UNCONFIRMED,
+    # The session ended during the write and the read-back was impossible:
+    # the client is asked to check, never told it failed or that it is gone.
+    "write_outcome_unknown": OUTCOME_UNCONFIRMED,
     "operator_declined": OUTCOME_KEPT,
     "not_attempted": OUTCOME_NO_AUTOMATIC_UNDO,
     "original_secret_unknown": OUTCOME_NO_AUTOMATIC_UNDO,
@@ -307,14 +410,38 @@ class OutcomeCopy:
         """The copy as a plain dict (what a template or the API serves)."""
         return asdict(self)
 
+    def localized(self) -> "OutcomeCopy":
+        """The same copy in the active report language.
+
+        :data:`OUTCOME_COPY` keeps its English (the platform serves it as is);
+        a document reads an outcome through :func:`outcome_copy` or
+        :func:`group_by_outcome`, which return this.
+        """
+        return OutcomeCopy(
+            key=self.key,
+            title=_translated(self.title),
+            chip=_translated(self.chip),
+            tally=_translated(self.tally),
+            explanation=_translated(self.explanation),
+            next_step=_translated(self.next_step),
+            tone=self.tone,
+            responsibility=self.responsibility,
+            cta_label=_translated(self.cta_label),
+            cta_where=_translated(self.cta_where),
+        )
+
+
+def _translated(text: str) -> str:
+    return pgettext("cleanup outcome", text) if text else ""
+
 
 OUTCOME_COPY: dict[str, OutcomeCopy] = {
     OUTCOME_IN_PROGRESS: OutcomeCopy(
         key=OUTCOME_IN_PROGRESS,
-        title="Pending rollback",
-        chip="Pending",
-        tally="still being reverted",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Pending rollback"),
+        chip=pgettext_noop("cleanup outcome", "Pending"),
+        tally=pgettext_noop("cleanup outcome", "still being reverted"),
+        explanation=pgettext_noop("cleanup outcome", 
             "ADscan is tracking these changes and reverts them at the end of the scan."
         ),
         next_step="",
@@ -322,30 +449,31 @@ OUTCOME_COPY: dict[str, OutcomeCopy] = {
     ),
     OUTCOME_ON_RESUME: OutcomeCopy(
         key=OUTCOME_ON_RESUME,
-        title="Undone when the scan is resumed",
-        chip="Undone on resume",
-        tally="to be undone when the scan is resumed",
-        explanation=(
-            "The scan was interrupted before ADscan undid these changes, so they are still "
-            "in place. When the scan is resumed, ADscan undoes each one and reads the object "
-            "back to confirm it."
+        title=pgettext_noop("cleanup outcome", "ADscan can undo it when you ask"),
+        chip=pgettext_noop("cleanup outcome", "Undo on request"),
+        tally=pgettext_noop("cleanup outcome", "ADscan can undo on request"),
+        explanation=pgettext_noop("cleanup outcome",
+            "The scan ended before ADscan undid these changes, so they are still in place. "
+            "ADscan does not undo them on its own. An operator reverts them from the "
+            "workspace's Pending changes section, and ADscan reads each object back to "
+            "confirm it."
         ),
-        next_step=(
-            "Resume the scan. A change ADscan cannot undo at that point is then listed with "
-            "the command that removes it."
+        next_step=pgettext_noop("cleanup outcome",
+            "Review them in the workspace's Pending changes section and revert the ones you "
+            "choose. The command shown with each one removes it by hand."
         ),
         tone="neutral",
     ),
     OUTCOME_INTERRUPTED: OutcomeCopy(
         key=OUTCOME_INTERRUPTED,
-        title="Not undone before the scan ended",
-        chip="Needs your team",
-        tally="not undone before the scan ended",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Not undone before the scan ended"),
+        chip=pgettext_noop("cleanup outcome", "Needs your team"),
+        tally=pgettext_noop("cleanup outcome", "not undone before the scan ended"),
+        explanation=pgettext_noop("cleanup outcome", 
             "The scan ended before ADscan undid these changes, and ADscan will not undo "
             "them itself. They are still in place."
         ),
-        next_step=(
+        next_step=pgettext_noop("cleanup outcome", 
             "Your team removes each one. Where a command is shown, it removes the change."
         ),
         tone="action",
@@ -353,15 +481,15 @@ OUTCOME_COPY: dict[str, OutcomeCopy] = {
     ),
     OUTCOME_FAILED: OutcomeCopy(
         key=OUTCOME_FAILED,
-        title="Revert failed",
-        chip="Revert failed",
-        tally="revert failed",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Revert failed"),
+        chip=pgettext_noop("cleanup outcome", "Revert failed"),
+        tally=pgettext_noop("cleanup outcome", "revert failed"),
+        explanation=pgettext_noop("cleanup outcome", 
             "ADscan could not complete the revert of these changes, and the cause is on "
             "ADscan's side. Each change shows the reason recorded and the accounts ADscan "
             "tried."
         ),
-        next_step=(
+        next_step=pgettext_noop("cleanup outcome", 
             "Remove each change with the command shown, and send the recorded reason to "
             "ADscan support so it can be fixed."
         ),
@@ -370,25 +498,25 @@ OUTCOME_COPY: dict[str, OutcomeCopy] = {
     ),
     OUTCOME_NEEDS_RIGHTS: OutcomeCopy(
         key=OUTCOME_NEEDS_RIGHTS,
-        title="Needs an account with the rights to undo it",
-        chip="Needs a cleanup account",
-        tally="waiting for an account with the rights",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Needs an account with the rights to undo it"),
+        chip=pgettext_noop("cleanup outcome", "Needs a cleanup account"),
+        tally=pgettext_noop("cleanup outcome", "waiting for an account with the rights"),
+        explanation=pgettext_noop("cleanup outcome", 
             "Automatic reversion was on, but the assessment had no account with the rights "
             "to undo these changes. No cleanup account was provided for this domain and no "
             "domain administrator account was obtained, so at most ADscan could try the "
             "account that made the change. What was missing is an account, and providing "
             "one closes it."
         ),
-        next_step=(
+        next_step=pgettext_noop("cleanup outcome", 
             "Provide a cleanup account with domain administrator rights when you launch "
             "the next assessment, and ADscan reverts changes like these itself. Until "
             "then, run the command shown for each one."
         ),
         tone="access",
         responsibility="client",
-        cta_label="Set a cleanup account",
-        cta_where=(
+        cta_label=pgettext_noop("cleanup outcome", "Set a cleanup account"),
+        cta_where=pgettext_noop("cleanup outcome", 
             "In the platform, the cleanup account is set in the new-scan form. In the "
             "command-line tool, start asks for it, and cleanup_credential set saves it for "
             "the workspace."
@@ -396,14 +524,14 @@ OUTCOME_COPY: dict[str, OutcomeCopy] = {
     ),
     OUTCOME_UNCONFIRMED: OutcomeCopy(
         key=OUTCOME_UNCONFIRMED,
-        title="Reverted, not confirmed",
-        chip="Not confirmed",
-        tally="not confirmed as reverted",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Reverted, not confirmed"),
+        chip=pgettext_noop("cleanup outcome", "Not confirmed"),
+        tally=pgettext_noop("cleanup outcome", "not confirmed as reverted"),
+        explanation=pgettext_noop("cleanup outcome", 
             "The revert ran and the directory accepted it, but no account could read the "
             "object back to confirm the change is gone."
         ),
-        next_step=(
+        next_step=pgettext_noop("cleanup outcome", 
             "Check each object. If the change is still there, the command shown removes it."
         ),
         tone="check",
@@ -411,38 +539,64 @@ OUTCOME_COPY: dict[str, OutcomeCopy] = {
     ),
     OUTCOME_NO_AUTOMATIC_UNDO: OutcomeCopy(
         key=OUTCOME_NO_AUTOMATIC_UNDO,
-        title="No automatic undo",
-        chip="No automatic undo",
-        tally="with no automatic undo",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "No automatic undo"),
+        chip=pgettext_noop("cleanup outcome", "No automatic undo"),
+        tally=pgettext_noop("cleanup outcome", "with no automatic undo"),
+        explanation=pgettext_noop("cleanup outcome", 
             "These changes have no automatic revert, for example a password reset whose "
             "previous value the assessment never held."
         ),
-        next_step="Your team completes each one with the step shown.",
+        next_step=pgettext_noop("cleanup outcome", "Your team completes each one with the step shown."),
         tone="action",
         responsibility="client",
     ),
     OUTCOME_KEPT: OutcomeCopy(
         key=OUTCOME_KEPT,
-        title="Left in place on purpose",
-        chip="Kept by decision",
-        tally="left in place on purpose",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Left in place on purpose"),
+        chip=pgettext_noop("cleanup outcome", "Kept by decision"),
+        tally=pgettext_noop("cleanup outcome", "left in place on purpose"),
+        explanation=pgettext_noop("cleanup outcome", 
             "Nobody tried to undo these changes. Automatic reversion was off for this "
             "assessment, or the operator chose to keep them, so they are still in the "
             "directory."
         ),
-        next_step=(
+        next_step=pgettext_noop("cleanup outcome", 
             "Remove each one with its command, or record that your team accepts it."
         ),
         tone="neutral",
     ),
+    OUTCOME_REMOVED_OUTSIDE: OutcomeCopy(
+        key=OUTCOME_REMOVED_OUTSIDE,
+        title=pgettext_noop("cleanup outcome", "Removed outside ADscan, verified"),
+        chip=pgettext_noop("cleanup outcome", "Removed outside ADscan"),
+        tally=pgettext_noop("cleanup outcome", "removed outside ADscan and verified"),
+        explanation=pgettext_noop("cleanup outcome",
+            "These changes were removed outside ADscan. ADscan read each object back and "
+            "confirmed the change is gone."
+        ),
+        next_step="",
+        tone="good",
+    ),
+    OUTCOME_ATTESTED: OutcomeCopy(
+        key=OUTCOME_ATTESTED,
+        title=pgettext_noop("cleanup outcome", "Confirmed by the operator, not verified"),
+        chip=pgettext_noop("cleanup outcome", "Operator confirmed, not verified"),
+        tally=pgettext_noop("cleanup outcome", "confirmed by the operator, not verified"),
+        explanation=pgettext_noop("cleanup outcome",
+            "An operator stated these changes were removed by hand. ADscan cannot read "
+            "these objects back, so the removal is not verified."
+        ),
+        next_step=pgettext_noop("cleanup outcome",
+            "Run the command shown with each one if you want to be sure it is gone."
+        ),
+        tone="check",
+    ),
     OUTCOME_REVERTED: OutcomeCopy(
         key=OUTCOME_REVERTED,
-        title="Reverted and confirmed",
-        chip="Reverted",
-        tally="reverted and confirmed",
-        explanation=(
+        title=pgettext_noop("cleanup outcome", "Reverted and confirmed"),
+        chip=pgettext_noop("cleanup outcome", "Reverted"),
+        tally=pgettext_noop("cleanup outcome", "reverted and confirmed"),
+        explanation=pgettext_noop("cleanup outcome", 
             "ADscan undid these changes and read each object back to confirm the change "
             "is gone."
         ),
@@ -463,7 +617,7 @@ def surface_bucket(bucket: Any, change: Mapping[str, Any]) -> str:
     a pass that has not run yet (:data:`REVERT_SCHEDULED_KEY`) is stored as a
     complete manual record, but it is pending, not manual. Showing it as manual
     told a client "no automatic undo" about certificates ADscan was about to
-    revoke, or would revoke when the scan was resumed.
+    revoke, or could revoke when an operator asks.
 
     The platform calls this, because it knows the state of the run and words a
     pending change accordingly (:func:`cleanup_outcome` with ``run_state``). A
@@ -492,21 +646,29 @@ def cleanup_outcome(change: Mapping[str, Any], *, run_state: str = "") -> str:
             ``""`` when it knows nothing (a report, written when the run is
             over and nothing is unsettled). It only matters for a change whose
             revert never settled. While the engine runs, that revert is still
-            coming. Once the engine is gone it is not: a scan that can be
-            resumed undoes the kinds in :data:`RESUMABLE_REVERT_KINDS` when it
-            resumes, and everything else needs the client's team.
+            coming. Once the engine is gone it is not: ADscan can undo the kinds
+            in :data:`RESUMABLE_REVERT_KINDS` when an operator asks, and
+            everything else needs the client's team.
     """
     stamped = _text(change, "outcome")
     if stamped in OUTCOME_COPY:
         return stamped
     bucket = _text(change, "bucket")
     if bucket == "reverted":
+        method = _text(change, "verification_method")
+        if method == "operator_attested":
+            return OUTCOME_ATTESTED
+        if method == "observed_absent_outside_adscan":
+            return OUTCOME_REMOVED_OUTSIDE
         return OUTCOME_REVERTED
     if bucket == "kept":
         return OUTCOME_KEPT
     state = str(run_state or "").strip().lower()
+    # Once the engine is gone (interrupted or ended), a kind ADscan has a
+    # dispatcher for can be undone on request; it is never undone on its own.
     resumable = (
-        state == RUN_STATE_INTERRUPTED and _text(change, "kind") in RESUMABLE_REVERT_KINDS
+        state in (RUN_STATE_INTERRUPTED, RUN_STATE_ENDED)
+        and _text(change, "kind") in RESUMABLE_REVERT_KINDS
     )
     if bucket == "manual":
         reason = _text(change, "manual_reason")
@@ -543,33 +705,35 @@ def interrupted_scan_notice(changes: Iterable[Mapping[str, Any]]) -> dict[str, A
     needs_team = still - on_resume
     notice = ""
     if still:
-        head = (
-            "1 change made by this scan is still in place."
-            if still == 1
-            else f"{still} changes made by this scan are still in place."
+        head = trn(
+            "1 change made by this scan is still in place.",
+            "{n} changes made by this scan are still in place.",
+            still,
         )
         if on_resume == still:
-            tail = (
-                "Resuming the scan undoes it."
-                if still == 1
-                else "Resuming the scan undoes them."
+            tail = trn(
+                "ADscan does not undo it on its own: revert it from the workspace's Pending "
+                "changes section.",
+                "ADscan does not undo them on its own: revert them from the workspace's Pending "
+                "changes section.",
+                still,
             )
         elif on_resume:
-            tail = (
-                f"Resuming the scan undoes the {on_resume} ADscan can undo. "
-                f"The other {needs_team} need your team: see the Cleanup tab."
-                if needs_team != 1
-                else f"Resuming the scan undoes the {on_resume} ADscan can undo. "
-                "The other one needs your team: see the Cleanup tab."
+            tail = trn(
+                "ADscan can undo {resume} of them when you ask, from the workspace's Pending "
+                "changes section. The other one needs your team: see the Cleanup tab.",
+                "ADscan can undo {resume} of them when you ask, from the workspace's Pending "
+                "changes section. The other {n} need your team: see the Cleanup tab.",
+                needs_team,
+                resume=on_resume,
             )
         else:
-            tail = (
-                "Resuming the scan does not undo it. It needs your team: see the Cleanup tab."
-                if still == 1
-                else "Resuming the scan does not undo them. They need your team: see the "
-                "Cleanup tab."
+            tail = trn(
+                "ADscan cannot undo it. It needs your team: see the Cleanup tab.",
+                "ADscan cannot undo them. They need your team: see the Cleanup tab.",
+                still,
             )
-        notice = f"{head} {tail}"
+        notice = join_sentences((head, tail))
     return {
         "still_in_place": still,
         "undone_on_resume": on_resume,
@@ -583,16 +747,16 @@ def outcome_is_still_in_place(key: str) -> bool:
 
     The ONE predicate behind both halves of the rule: a change still in place
     is counted in the still-in-place figure AND carries the instruction that
-    removes it. Everything except a confirmed revert qualifies, a revert still
+    removes it. Everything except a change known gone qualifies, a revert still
     running included, so a session that dies mid-revert leaves a record with
     its command rather than an empty cell.
     """
-    return str(key or "") != OUTCOME_REVERTED
+    return str(key or "") not in _NOT_IN_PLACE
 
 
 def outcome_copy(key: str) -> OutcomeCopy:
     """The copy of one outcome (in-progress for an unknown key)."""
-    return OUTCOME_COPY.get(str(key or ""), OUTCOME_COPY[OUTCOME_IN_PROGRESS])
+    return OUTCOME_COPY.get(str(key or ""), OUTCOME_COPY[OUTCOME_IN_PROGRESS]).localized()
 
 
 def revert_attempt_rows(attempts: Optional[Iterable[Any]]) -> list[dict[str, str]]:
@@ -612,13 +776,15 @@ def revert_attempt_rows(attempts: Optional[Iterable[Any]]) -> list[dict[str, str
             continue
         role = str(attempt.get("role") or "").strip()
         outcome = str(attempt.get("outcome") or "").strip().lower()
+        outcome_label = _ATTEMPT_OUTCOME_LABELS.get(outcome) or ("" if outcome else _ATTEMPT_OUTCOME_LABELS["failed"])
         rows.append(
             {
                 "account": str(attempt.get("principal") or "").strip(),
                 "role": role,
-                "role_label": REVERT_ROLE_LABELS.get(role, "Assessment account"),
+                "role_label": gettext(REVERT_ROLE_LABELS.get(role) or REVERT_ROLE_LABELS["session"]),
                 "outcome": outcome,
-                "outcome_label": _ATTEMPT_OUTCOME_LABELS.get(outcome, outcome or "failed"),
+                # An outcome token this module does not know is shown as recorded.
+                "outcome_label": pgettext("revert attempt", outcome_label) if outcome_label else outcome,
             }
         )
     return rows
@@ -627,6 +793,10 @@ def revert_attempt_rows(attempts: Optional[Iterable[Any]]) -> list[dict[str, str
 #: Names of the libraries the engine is built on. A revert error can carry one
 #: from an exception message; the client reads the reason, not the stack.
 _INTERNAL_NAMES_RE = None
+#: What stands in for a library name inside the engine's recorded reason. The
+#: reason is the engine's own English sentence, shown as recorded, so the word
+#: that replaces a name inside it stays English too.
+_INTERNAL_NAME_REPLACEMENT = "the directory client"
 
 
 def client_revert_error(error: Any, *, limit: int = 300) -> str:
@@ -649,7 +819,7 @@ def client_revert_error(error: Any, *, limit: int = 300) -> str:
     text = " ".join(str(error or "").split())
     if not text:
         return ""
-    text = _INTERNAL_NAMES_RE.sub("the directory client", text)
+    text = _INTERNAL_NAMES_RE.sub(_INTERNAL_NAME_REPLACEMENT, text)
     if len(text) > limit:
         text = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + "..."
     return text
@@ -668,7 +838,7 @@ def group_by_outcome(changes: Iterable[Mapping[str, Any]]) -> list[dict[str, Any
             continue
         groups.setdefault(cleanup_outcome(change), []).append(change)
     return [
-        {**OUTCOME_COPY[key].as_dict(), "changes": groups[key]}
+        {**OUTCOME_COPY[key].localized().as_dict(), "changes": groups[key]}
         for key in OUTCOME_ORDER
         if groups.get(key)
     ]
@@ -678,7 +848,7 @@ def group_by_outcome(changes: Iterable[Mapping[str, Any]]) -> list[dict[str, Any
 #: Headline of the figure every surface shows for what the client still has to
 #: deal with. A change left in place on purpose is not a failure, but it is in
 #: the directory all the same, so it is never left out of this figure.
-STILL_IN_PLACE_LABEL = "Still in place"
+STILL_IN_PLACE_LABEL = gettext_noop("Still in place")
 
 
 def still_in_place_count(*, manual_required: int, kept: int, in_progress: int) -> int:
@@ -694,14 +864,15 @@ def still_in_place_count(*, manual_required: int, kept: int, in_progress: int) -
 def outcome_tally(changes: Iterable[Mapping[str, Any]]) -> list[tuple[str, int]]:
     """``(outcome key, count)`` for the changes still in place, in display order.
 
-    The reverted outcome is excluded: those are gone from the directory.
+    The outcomes of a change no longer in place are excluded (reverted,
+    removed outside ADscan, attested by the operator).
     """
     counts: dict[str, int] = {}
     for change in changes:
         if not isinstance(change, Mapping):
             continue
         key = cleanup_outcome(change)
-        if key == OUTCOME_REVERTED:
+        if not outcome_is_still_in_place(key):
             continue
         counts[key] = counts.get(key, 0) + 1
     return [(key, counts[key]) for key in OUTCOME_ORDER if counts.get(key)]
@@ -713,6 +884,46 @@ def _count(summary: Mapping[str, Any], *keys: str) -> int:
         if isinstance(value, int) and not isinstance(value, bool):
             return max(value, 0)
     return 0
+
+
+def _tally_phrase(key: str, count: int) -> str:
+    """``"3 left in place on purpose"``: one outcome's part of the split, agreeing with its count.
+
+    The English is the outcome's :attr:`OutcomeCopy.tally` after the count; a
+    translation agrees the phrase with the number, so each outcome has its own
+    counted message.
+    """
+    if key == OUTCOME_IN_PROGRESS:
+        text = npgettext("cleanup tally", "{n} still being reverted", "{n} still being reverted", count)
+    elif key == OUTCOME_ON_RESUME:
+        text = npgettext(
+            "cleanup tally",
+            "{n} ADscan can undo on request",
+            "{n} ADscan can undo on request",
+            count,
+        )
+    elif key == OUTCOME_INTERRUPTED:
+        text = npgettext(
+            "cleanup tally", "{n} not undone before the scan ended", "{n} not undone before the scan ended", count
+        )
+    elif key == OUTCOME_FAILED:
+        text = npgettext("cleanup tally", "{n} revert failed", "{n} revert failed", count)
+    elif key == OUTCOME_NEEDS_RIGHTS:
+        text = npgettext(
+            "cleanup tally",
+            "{n} waiting for an account with the rights",
+            "{n} waiting for an account with the rights",
+            count,
+        )
+    elif key == OUTCOME_UNCONFIRMED:
+        text = npgettext("cleanup tally", "{n} not confirmed as reverted", "{n} not confirmed as reverted", count)
+    elif key == OUTCOME_NO_AUTOMATIC_UNDO:
+        text = npgettext("cleanup tally", "{n} with no automatic undo", "{n} with no automatic undo", count)
+    elif key == OUTCOME_KEPT:
+        text = npgettext("cleanup tally", "{n} left in place on purpose", "{n} left in place on purpose", count)
+    else:
+        text = npgettext("cleanup tally", "{n} reverted and confirmed", "{n} reverted and confirmed", count)
+    return text.format(n=count)
 
 
 def cleanup_counters(
@@ -752,22 +963,23 @@ def cleanup_counters(
         # Only when the rows account for the whole figure: a split that does not
         # add up to the number beside it is worse than a general phrase.
         if tally and sum(count for _, count in tally) == still:
-            split = ", ".join(
-                f"{count} {OUTCOME_COPY[key].tally}" for key, count in tally
-            )
+            split = ", ".join(_tally_phrase(key, count) for key, count in tally)
         else:
             # Only the counts a summary alone can justify, and never a zero.
             parts = []
             if kept:
-                parts.append(f"{kept} left in place on purpose")
+                parts.append(_tally_phrase(OUTCOME_KEPT, kept))
             if not_confirmed:
-                parts.append(f"{not_confirmed} still to resolve")
+                still_to_resolve = npgettext(
+                    "cleanup tally", "{n} still to resolve", "{n} still to resolve", not_confirmed
+                )
+                parts.append(still_to_resolve.format(n=not_confirmed))
             split = ", ".join(parts)
     return {
         "reverted": reverted,
         "still_in_place": still,
         "kept": kept,
         "not_confirmed": not_confirmed,
-        "label": STILL_IN_PLACE_LABEL,
+        "label": gettext(STILL_IN_PLACE_LABEL),
         "split": split,
     }

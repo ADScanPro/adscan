@@ -87,6 +87,13 @@ public texts rather than product knowledge, so they live here outright; the
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+
+from adscan_core.reporting.i18n.formatting import format_date
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.official_texts import requirement_text_edition
+from adscan_core.reporting.i18n.runtime import active_report_language, record_translation_gap, tr
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 
 @dataclass(frozen=True)
@@ -340,6 +347,9 @@ def framework_display_name(framework: str, *, default: str = "") -> str:
     record = FRAMEWORK_PROVENANCE.get(framework)
     if record is None:
         return default or framework.upper()
+    edition = requirement_text_edition(framework)
+    if edition is not None and edition.display_name:
+        return edition.display_name
     return record.display_name
 
 
@@ -379,22 +389,32 @@ def provenance_statement(framework: str) -> str:
     record = FRAMEWORK_PROVENANCE.get(framework)
     if record is None:
         return ""
+    text = _edition_text(framework, record)
 
     parts = [
-        f"This mapping was built against {record.instrument_title}, "
-        f"{record.edition}, published by {record.authority} as "
-        f"{record.citation}."
+        tr(
+            "This mapping was built against {title}, {edition}, published by {authority} as {citation}.",
+            title=text["instrument_title"],
+            edition=text["edition"],
+            authority=text["authority"],
+            citation=text["citation"],
+        )
     ]
-    verified = _format_verified_on(record.verified_on)
+    verified = _format_verified_on(text["verified_on"])
     if verified:
-        parts.append(f"ADscan last read that text on {verified}. {record.text_state}")
-    else:
-        parts.append(record.text_state)
-
-    if record.change_channel_url:
         parts.append(
-            f"A later edition would appear at {record.change_channel_url} "
-            f"({record.change_channel_label})."
+            tr("ADscan last read that text on {date}. {state}", date=verified, state=text["text_state"])
+        )
+    else:
+        parts.append(text["text_state"])
+
+    if text["change_channel_url"]:
+        parts.append(
+            tr(
+                "A later edition would appear at {url} ({label}).",
+                url=text["change_channel_url"],
+                label=text["change_channel_label"],
+            )
         )
     # ``change_channel_unestablished_reason`` is deliberately NOT emitted here.
     # It is correct provenance and the record keeps it, but it is a fact about
@@ -409,9 +429,52 @@ def provenance_statement(framework: str) -> str:
     # the statement already carries, the edition and the date it was read. A
     # later staleness check reads the field off the record.
 
-    if record.requirement_text_note:
-        parts.append(record.requirement_text_note)
-    return " ".join(part for part in parts if part)
+    if text["requirement_text_note"]:
+        parts.append(text["requirement_text_note"])
+    # Which language the requirement titles below are in, and whether they are
+    # the publisher's own: an official text quoted, or ADscan's translation.
+    if text["language_note"]:
+        parts.append(text["language_note"])
+    return join_sentences(part for part in parts if part)
+
+
+def _edition_text(framework: str, record: FrameworkProvenance) -> dict[str, str]:
+    """The facts of the edition the statement names, in the report language.
+
+    In the source language they are the record's. In another language they come
+    from that language's edition record (``i18n.official_texts_<lang>``),
+    because a language version is its own text with its own facts: the Spanish
+    DORA quoted in a Spanish report has its own corrigenda history, which a
+    translated sentence about the English version would misstate.
+    """
+    edition = requirement_text_edition(framework)
+    if edition is None:
+        if active_report_language() != SOURCE_LANGUAGE:
+            record_translation_gap(f"edition record: {framework}")
+        return {
+            "instrument_title": record.instrument_title,
+            "edition": record.edition,
+            "authority": record.authority,
+            "citation": record.citation,
+            "verified_on": record.verified_on,
+            "text_state": record.text_state,
+            "change_channel_url": record.change_channel_url,
+            "change_channel_label": record.change_channel_label,
+            "requirement_text_note": record.requirement_text_note,
+            "language_note": "",
+        }
+    return {
+        "instrument_title": edition.instrument_title,
+        "edition": edition.edition,
+        "authority": edition.authority,
+        "citation": edition.citation,
+        "verified_on": edition.verified_on,
+        "text_state": edition.text_state,
+        "change_channel_url": edition.change_channel_url,
+        "change_channel_label": edition.change_channel_label,
+        "requirement_text_note": edition.requirement_text_note,
+        "language_note": edition.language_note,
+    }
 
 
 def provenance_view(framework: str) -> dict[str, str] | None:
@@ -425,24 +488,26 @@ def provenance_view(framework: str) -> dict[str, str] | None:
     record = FRAMEWORK_PROVENANCE.get(framework)
     if record is None:
         return None
+    text = _edition_text(framework, record)
+    edition = requirement_text_edition(framework)
     return {
         "framework": record.framework,
-        "display_name": record.display_name,
-        "authority": record.authority,
-        "instrument_scheme": record.instrument_scheme,
+        "display_name": framework_display_name(framework),
+        "authority": text["authority"],
+        "instrument_scheme": edition.instrument_scheme if edition else record.instrument_scheme,
         "instrument_id": record.instrument_id,
-        "instrument_title": record.instrument_title,
-        "citation": record.citation,
-        "edition": record.edition,
+        "instrument_title": text["instrument_title"],
+        "citation": text["citation"],
+        "edition": text["edition"],
         "edition_date": record.edition_date,
-        "verified_on": record.verified_on,
-        "text_state": record.text_state,
-        "change_channel_url": record.change_channel_url,
-        "change_channel_label": record.change_channel_label,
+        "verified_on": text["verified_on"],
+        "text_state": text["text_state"],
+        "change_channel_url": text["change_channel_url"],
+        "change_channel_label": text["change_channel_label"],
         "change_channel_unestablished_reason": (
             record.change_channel_unestablished_reason
         ),
-        "requirement_text_note": record.requirement_text_note,
+        "requirement_text_note": text["requirement_text_note"],
         "statement": provenance_statement(framework),
     }
 
@@ -479,4 +544,9 @@ def _format_verified_on(value: str) -> str:
         return value
     if not 1 <= month <= 12:
         return value
+    if active_report_language() != SOURCE_LANGUAGE:
+        try:
+            return format_date(date(year, month, day))
+        except ValueError:
+            return value
     return f"{day} {_MONTH_NAMES[month - 1]} {year}"

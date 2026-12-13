@@ -12,11 +12,29 @@ The remediation templates are CLIENT-FACING PDF/web prose (subject to the
 ONLY native Microsoft/PowerShell commands the client runs, never offensive-tool
 or vendor names. A structural test greps these strings against the offensive-tool
 blocklist.
+
+Report language. Every constant here keeps its English: the ledger writers
+store the rendered English in the workspace (scan artifacts stay English) and
+the web reads the maps as they are. Each label and template is marked with
+``gettext_noop`` and translated by the function that reads it, at call time,
+so a report rendered inside ``report_language_scope`` reads it in its language.
+A template's translation keeps every command line and every placeholder token
+(``TARGET``, ``OBJECT_DN``...) exactly as the English has them.
 """
 
 from __future__ import annotations
 
+import string
+
 from adscan_core.reporting import cleanup_commands as _cleanup_commands
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import (
+    active_report_language,
+    gettext,
+    gettext_noop,
+    report_language_scope,
+    tr,
+)
 # A computer account ADscan created and could only disable (shared copy SSOT).
 from adscan_core.reporting.cleanup_disclosures import (
     KEPT_LABEL_DEFAULT,
@@ -30,6 +48,7 @@ from adscan_core.reporting.cleanup_outcome import (
     REASON_NO_PRIVILEGED_CREDENTIAL_LABEL,
     REVERT_ROLE_LABELS,
 )
+from adscan_core.reporting.i18n.formatting import comma
 
 # ── Cleanup status taxonomy (the persisted ``revert_status`` vocabulary) ──────
 # Transient (non-terminal) states.
@@ -93,6 +112,11 @@ MANUAL_REASON_PASSWORD_RESTORED_FROM_HASH = "password_restored_from_hash"
 #: inferred later. A missing input, not a failed revert, and the client closes
 #: it by providing a cleanup account.
 MANUAL_REASON_NO_PRIVILEGED_CREDENTIAL = REASON_NO_PRIVILEGED_CREDENTIAL
+#: A session ended DURING this change (recorded write-ahead, before the
+#: directory was touched) and the next session could not read the directory to
+#: tell whether it landed. The client is asked to check, with the instruction
+#: that removes it if it is there.
+MANUAL_REASON_WRITE_OUTCOME_UNKNOWN = "write_outcome_unknown"
 
 #: ``manual_required`` reasons a later attempt (another credential, the exit
 #: cleanup, the final retry pass) can still overturn into a confirmed revert.
@@ -105,40 +129,46 @@ RETRYABLE_REVERT_REASONS = frozenset(
 )
 
 _MANUAL_REASON_LABELS: dict[str, str] = {
-    MANUAL_REASON_REVERT_FAILED: "Automatic rollback failed after retries",
-    MANUAL_REASON_NOT_ATTEMPTED: "No automatic rollback is possible",
-    MANUAL_REASON_SESSION_DIED: "Session ended before rollback completed",
-    MANUAL_REASON_MISSING_CREDENTIAL: "No usable rollback credential was available",
-    MANUAL_REASON_MISSING_METADATA: "Original-state metadata was unavailable",
-    MANUAL_REASON_ACCESS_DENIED: "Rollback was denied by the directory",
-    MANUAL_REASON_OPERATOR_DECLINED: "Operator chose to keep the object instead of reverting it",
-    MANUAL_REASON_REVERT_UNCONFIRMED: (
+    MANUAL_REASON_REVERT_FAILED: gettext_noop("Automatic rollback failed after retries"),
+    MANUAL_REASON_NOT_ATTEMPTED: gettext_noop("No automatic rollback is possible"),
+    MANUAL_REASON_SESSION_DIED: gettext_noop("Session ended before rollback completed"),
+    MANUAL_REASON_MISSING_CREDENTIAL: gettext_noop("No usable rollback credential was available"),
+    MANUAL_REASON_MISSING_METADATA: gettext_noop("Original-state metadata was unavailable"),
+    MANUAL_REASON_ACCESS_DENIED: gettext_noop("Rollback was denied by the directory"),
+    MANUAL_REASON_OPERATOR_DECLINED: gettext_noop("Operator chose to keep the object instead of reverting it"),
+    MANUAL_REASON_REVERT_UNCONFIRMED: gettext_noop(
         "Rollback ran, but a follow-up read could not confirm it"
     ),
     MANUAL_REASON_NO_PRIVILEGED_CREDENTIAL: REASON_NO_PRIVILEGED_CREDENTIAL_LABEL,
-    MANUAL_REASON_ORIGINAL_SECRET_UNKNOWN: (
+    MANUAL_REASON_ORIGINAL_SECRET_UNKNOWN: gettext_noop(
         "The previous password was not known, so it could not be put back"
     ),
-    MANUAL_REASON_PASSWORD_RESTORED_FROM_HASH: (
+    MANUAL_REASON_PASSWORD_RESTORED_FROM_HASH: gettext_noop(
         "Previous password restored. Its owner must change it once"
     ),
     MANUAL_REASON_NEUTRALIZED: MANUAL_REASON_NEUTRALIZED_LABEL,
+    MANUAL_REASON_WRITE_OUTCOME_UNKNOWN: gettext_noop(
+        "The session ended during this change and its outcome could not be read back"
+    ),
 }
 
 
 def scheduled_revert_label(kind: str | None, reverted_by: str) -> str:
     """Operator line for a change whose revert is scheduled for the end of the run."""
-    who = str(reverted_by or "").strip() or "the best credential available then"
+    who = str(reverted_by or "").strip() or gettext("the best credential available then")
     if str(kind or "") == KIND_ISSUED_CERTIFICATE:
-        return f"will be revoked at the end of the run by {who}"
-    return f"will be reverted at the end of the run by {who}"
+        return tr("will be revoked at the end of the run by {who}", who=who)
+    return tr("will be reverted at the end of the run by {who}", who=who)
+
+
+#: What a manual reason this module does not know reads as.
+_MANUAL_REASON_FALLBACK = gettext_noop("Manual cleanup required")
 
 
 def manual_reason_label(reason: str | None) -> str:
     """Return a humanized, client-safe label for a manual_reason discriminator."""
-    return _MANUAL_REASON_LABELS.get(
-        str(reason or "").strip().lower(),
-        "Manual cleanup required",
+    return gettext(
+        _MANUAL_REASON_LABELS.get(str(reason or "").strip().lower(), _MANUAL_REASON_FALLBACK)
     )
 
 
@@ -195,22 +225,27 @@ STATUS_STYLE: dict[str, str] = {
 }
 
 STATUS_LABEL: dict[str, str] = {
-    STATUS_REVERTED_CONFIRMED: "Reverted (confirmed)",
-    STATUS_LEGACY_REVERTED: "Reverted",
+    STATUS_REVERTED_CONFIRMED: gettext_noop("Reverted (confirmed)"),
+    STATUS_LEGACY_REVERTED: gettext_noop("Reverted"),
     STATUS_KEPT: KEPT_LABEL_DEFAULT,
-    STATUS_PENDING: "Pending",
-    STATUS_REVERT_IN_PROGRESS: "Revert in progress",
-    STATUS_REVERT_FAILED_RETRYING: "Retrying revert",
-    STATUS_MANUAL_REQUIRED: "Requires manual cleanup",
-    STATUS_LEGACY_FAILED: "Requires manual cleanup",
-    STATUS_LEGACY_OPERATOR_REQUIRED: "Requires manual cleanup",
+    STATUS_PENDING: gettext_noop("Pending"),
+    STATUS_REVERT_IN_PROGRESS: gettext_noop("Revert in progress"),
+    STATUS_REVERT_FAILED_RETRYING: gettext_noop("Retrying revert"),
+    STATUS_MANUAL_REQUIRED: gettext_noop("Requires manual cleanup"),
+    STATUS_LEGACY_FAILED: gettext_noop("Requires manual cleanup"),
+    STATUS_LEGACY_OPERATOR_REQUIRED: gettext_noop("Requires manual cleanup"),
 }
 
 
 def status_label(revert_status: str | None) -> str:
-    """Return a humanized label for a (current or legacy) status string."""
+    """Return a humanized label for a (current or legacy) status string.
+
+    An unknown status reads as its words capitalised (no translation exists
+    for it, so a non-English render records the gap).
+    """
     s = (revert_status or "").strip().lower()
-    return STATUS_LABEL.get(s, s.replace("_", " ").title() or "Pending")
+    label = STATUS_LABEL.get(s) or string.capwords(s.replace("_", " ")) or STATUS_LABEL[STATUS_PENDING]
+    return gettext(label)
 
 
 # ── Change kinds that need a named constant ───────────────────────────────────
@@ -238,6 +273,16 @@ KIND_FORGED_CERTIFICATE = "forged_certificate"
 KIND_CA_BACKUP_SERVICE = "ca_backup_service"
 KIND_CA_BACKUP_TEMP_PFX = "ca_backup_temp_pfx"
 
+#: Ledger kinds that record key material leaving the client's control, rather
+#: than an object written in their environment: a copy of a CA signing key, and
+#: a certificate forged with it. They are a CONTAINMENT obligation (retire the
+#: key), the same family as the hashes a DCSync recovers, which is why a step
+#: declaring one reads credential material (``check_registry_builder``) and the
+#: post-compromise obligations derive the key retirement from them.
+KEY_MATERIAL_EXPOSURE_KINDS: frozenset[str] = frozenset(
+    {KIND_CA_PRIVATE_KEY_EXFILTRATED, KIND_FORGED_CERTIFICATE}
+)
+
 # ── Preparatory lifecycle writes (an account enabled, an object restored) ─────
 # Not the attack step itself: the change ADscan makes so the step can run. Each
 # is a directory change the client must see. An account ADscan enabled is set
@@ -246,6 +291,11 @@ KIND_CA_BACKUP_TEMP_PFX = "ca_backup_temp_pfx"
 # manual item.
 KIND_ACCOUNT_ENABLED = "account_enabled"
 KIND_OBJECT_RESTORED = "object_restored"
+# An existing account ADscan added to an AdminSDHolder-protected group. Removing
+# the membership is reverted on its own record; what SDProp may have left on the
+# account (adminCount=1, the protected access list with inheritance off) is
+# never restored by Windows, so it is always a manual item.
+KIND_PROTECTED_GROUP_RESIDUE = "protected_group_residue"
 # ESC7: ADscan granted itself the CA officer role (Issue and Manage
 # Certificates) through ManageCA, and removes it again at the end of the step.
 KIND_CA_OFFICER_ADDED = "ca_officer_added"
@@ -286,6 +336,46 @@ HOST_ARTIFACT_KINDS: frozenset[str] = frozenset(
 )
 
 
+#: Well-known SID of a host's local Administrators group (never a domain group).
+_LOCAL_ADMINISTRATORS_SID = "S-1-5-32-544"
+
+
+def domain_membership_of_entry(entry: dict) -> tuple[str, str] | None:
+    """``(group, member)`` a recorded DOMAIN group membership names, or ``None``.
+
+    The ONE reader of a membership record's revert fields. Writers spell them
+    two ways (``target_group``/``added_user`` from the ACL executors,
+    ``group``/``username`` from the ScheduledTask, SQL Server and AddMember
+    steps); before this reader the ledger revert read only the first spelling
+    and settled the second ``missing_metadata``, leaving a Domain Admins
+    membership in place. ``None`` for a HOST-LOCAL membership (the record says
+    ``is_dc_target: false`` or names the local Administrators SID): removing it
+    is a change on that host, never a directory write.
+    """
+    if not isinstance(entry, dict):
+        return None
+    detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
+    if detail.get("is_dc_target") is False:
+        return None
+    if str(detail.get("group_sid") or "").strip().upper() == _LOCAL_ADMINISTRATORS_SID:
+        return None
+    group = str(detail.get("target_group") or detail.get("group") or "").strip()
+    member = str(
+        detail.get("added_user") or detail.get("username") or detail.get("member") or ""
+    ).strip()
+    if not (group and member):
+        target = str(entry.get("target") or "")
+        for separator in (" -> ", " → "):
+            if separator in target:
+                left, right = target.split(separator, 1)
+                member = member or left.strip()
+                group = group or right.strip()
+                break
+    if not group or not member or group.upper().startswith("S-1-5-32-"):
+        return None
+    return group, member
+
+
 def kind_is_host_artifact(kind: str | None) -> bool:
     """Whether a change kind is a file on a host rather than a directory object.
 
@@ -304,50 +394,52 @@ def kind_is_host_artifact(kind: str | None) -> bool:
 # ``kind=`` arguments passed to ``EnvironmentChangeLedger.register``; a missing
 # key is not a crash, it is a `template_mutated` in a customer's PDF.
 KIND_DISPLAY: dict[str, str] = {
-    "group_membership_added": "Group membership",
-    "group_membership_changed": "Group membership",
-    KIND_REMOTE_FILE_WRITTEN: "File written on an assessed host",
-    KIND_REMOTE_FILE_UPLOADED: "File uploaded to an assessed host",
-    "user_created": "User created",
-    "password_changed": "Password reset",
-    "template_modified": "Certificate template modified",
-    "template_mutated": "Certificate template modified",
-    "ca_template_enabled": "Certificate template published",
-    KIND_ISSUED_CERTIFICATE: "Certificate issued by your CA",
-    KIND_CA_PRIVATE_KEY_EXFILTRATED: "CA private key copied off the CA host",
-    KIND_FORGED_CERTIFICATE: "Forged certificate (outside your CA database)",
-    KIND_CA_BACKUP_SERVICE: "Temporary service on the CA host",
-    KIND_CA_BACKUP_TEMP_PFX: "Temporary key-backup file on the CA host",
-    "acl_modified": "ACL modified",
-    "shadow_credentials_added": "Shadow credentials",
-    "dacl_ace_added": "DACL ACE (GenericAll)",
-    "owner_changed": "Object owner",
-    "spn_added": "SPN (Kerberoast)",
-    "spn_relocated": "SPN moved between accounts",
-    "machine_account_created": "Machine account",
-    "computer_account_created": "Computer account",
-    "rbcd_delegation_added": "RBCD delegation",
-    "dns_record_added": "ADIDNS record",
-    "keycredentiallink_added": "KeyCredentialLink",
-    "upn_changed": "User principal name",
-    "altsecurityidentities_written": "Certificate mapping attribute",
-    "victim_attribute_written": "Attribute on the computer account ADscan created",
-    "dacl_grant_dcsync": "Replication rights granted on the domain object",
-    "gpo_ldap_attribute_modified": "Group Policy object attribute",
-    "gpo_gpt_ini_modified": "Group Policy version file",
-    "gpo_sysvol_dir_created": "Group Policy folder in SYSVOL",
-    "gpo_sysvol_file_created": "Group Policy file in SYSVOL",
-    "mssql_admin_account_created": "Database administrator account",
-    "mssql_postex_account": "Administrator account or Domain Admins membership",
-    "mssql_clr_assembly_loaded": "Database CLR assembly",
-    "mssql_clr_config_changed": "Database CLR configuration",
-    "mssql_xp_cmdshell_enabled": "Database command execution setting",
-    "scheduled_task_created": "Scheduled task created on an assessed host",
-    "logon_script_path_modified": "Logon script path (scriptPath)",
-    "rodc_prp_modified": "RODC password-replication policy (msDS-RevealOnDemandGroup)",
-    KIND_ACCOUNT_ENABLED: "Disabled account enabled",
-    KIND_OBJECT_RESTORED: "Deleted object restored from the AD Recycle Bin",
-    KIND_CA_OFFICER_ADDED: "Certificate manager (officer) right on your CA",
+    "group_membership_added": gettext_noop("Group membership"),
+    "group_membership_changed": gettext_noop("Group membership"),
+    KIND_REMOTE_FILE_WRITTEN: gettext_noop("File written on an assessed host"),
+    KIND_REMOTE_FILE_UPLOADED: gettext_noop("File uploaded to an assessed host"),
+    "user_created": gettext_noop("User created"),
+    "password_changed": gettext_noop("Password reset"),
+    "template_modified": gettext_noop("Certificate template modified"),
+    "template_mutated": gettext_noop("Certificate template modified"),
+    "ca_template_enabled": gettext_noop("Certificate template published"),
+    KIND_ISSUED_CERTIFICATE: gettext_noop("Certificate issued by your CA"),
+    KIND_CA_PRIVATE_KEY_EXFILTRATED: gettext_noop("CA private key copied off the CA host"),
+    KIND_FORGED_CERTIFICATE: gettext_noop("Forged certificate (outside your CA database)"),
+    KIND_CA_BACKUP_SERVICE: gettext_noop("Temporary service on the CA host"),
+    KIND_CA_BACKUP_TEMP_PFX: gettext_noop("Temporary key-backup file on the CA host"),
+    "acl_modified": gettext_noop("ACL modified"),
+    "shadow_credentials_added": gettext_noop("Shadow credentials"),
+    "dacl_ace_added": gettext_noop("Access control entry added to the object"),
+    "owner_changed": gettext_noop("Object owner"),
+    "spn_added": gettext_noop("SPN (Kerberoast)"),
+    "spn_relocated": gettext_noop("SPN moved between accounts"),
+    "machine_account_created": gettext_noop("Machine account"),
+    "computer_account_created": gettext_noop("Computer account"),
+    "rbcd_delegation_added": gettext_noop("RBCD delegation"),
+    "dns_record_added": gettext_noop("ADIDNS record"),
+    "keycredentiallink_added": gettext_noop("KeyCredentialLink"),
+    "upn_changed": gettext_noop("User principal name"),
+    "altsecurityidentities_written": gettext_noop("Certificate mapping attribute"),
+    "victim_attribute_written": gettext_noop("Attribute on the computer account ADscan created"),
+    "dacl_grant_dcsync": gettext_noop("Replication rights granted on the domain object"),
+    "gpo_ldap_attribute_modified": gettext_noop("Group Policy object attribute"),
+    "gpo_gpt_ini_modified": gettext_noop("Group Policy version file"),
+    "gpo_sysvol_dir_created": gettext_noop("Group Policy folder in SYSVOL"),
+    "gpo_sysvol_file_created": gettext_noop("Group Policy file in SYSVOL"),
+    "gpo_force_refresh_task": gettext_noop("Scheduled task that forces a Group Policy refresh"),
+    "mssql_admin_account_created": gettext_noop("Database administrator account"),
+    "mssql_postex_account": gettext_noop("Administrator account or Domain Admins membership"),
+    "mssql_clr_assembly_loaded": gettext_noop("Database CLR assembly"),
+    "mssql_clr_config_changed": gettext_noop("Database CLR configuration"),
+    "mssql_xp_cmdshell_enabled": gettext_noop("Database command execution setting"),
+    "scheduled_task_created": gettext_noop("Scheduled task created on an assessed host"),
+    "logon_script_path_modified": gettext_noop("Logon script path (scriptPath)"),
+    "rodc_prp_modified": gettext_noop("RODC password-replication policy (msDS-RevealOnDemandGroup)"),
+    KIND_ACCOUNT_ENABLED: gettext_noop("Disabled account enabled"),
+    KIND_OBJECT_RESTORED: gettext_noop("Deleted object restored from the AD Recycle Bin"),
+    KIND_PROTECTED_GROUP_RESIDUE: gettext_noop("Protected-group mark left on an account"),
+    KIND_CA_OFFICER_ADDED: gettext_noop("Certificate manager (officer) right on your CA"),
 }
 
 
@@ -361,23 +453,87 @@ def kind_display(kind: str | None) -> str:
     raw = str(kind or "").strip()
     mapped = KIND_DISPLAY.get(raw)
     if mapped:
-        return mapped
+        return gettext(mapped)
     if not raw:
         return ""
     humanized = raw.replace("_", " ").strip()
-    return humanized[:1].upper() + humanized[1:]
+    return gettext(humanized[:1].upper() + humanized[1:])
 
 
 # ── Client-safe native remediation templates (SSOT) ───────────────────────────
 # Native Microsoft/PowerShell only — NEVER offensive-tool or vendor names.
-MANUAL_SHADOW_CREDS = (
+
+#: What a command line receives when the record lacks the real value. Each one
+#: lands inside a command as well as in the prose around it, and a command is
+#: never translated, so these stay English in every report language.
+_COMMAND_FILL_INS: dict[str, str] = {
+    "trustee": "the trustee",
+    "trustee_name": "trustee",
+    "temporary_file": "the temporary file",
+    "assessed_host": "the assessed host",
+    "unnamed_principal": "an unnamed principal",
+    "temporary_service": "the temporary service",
+    "ca_host": "the CA host",
+    "restored_object": "the restored object",
+    "computer": "the computer",
+    "original_account": "the original account",
+    "previous_value": "<previous value>",
+    "value_added": "<value added during the engagement>",
+    "assembly": "<assembly>",
+    "option": "<option>",
+    "policy_guid": "<policy GUID>",
+    "service_principal_name": "<service principal name>",
+    "group": "<group>",
+    "member": "<member>",
+}
+_FILL = _COMMAND_FILL_INS
+
+#: The sentence naming the rights an added ACE granted, per recorded rights
+#: type, in the two places it is worded.
+_ACE_RIGHTS_NOTES: dict[str, str] = {
+    "dcsync": gettext_noop("This ACE granted directory-replication (DCSync) rights. "),
+    "writedacl": gettext_noop("This ACE granted write-DACL rights. "),
+    "genericall": gettext_noop("This ACE granted full-control (GenericAll) rights. "),
+    "genericallinherited": gettext_noop(
+        "This ACE granted full control (GenericAll) that the objects inside the "
+        "organizational unit inherit. "
+    ),
+}
+_ACE_RIGHTS_GRANTED: dict[str, str] = {
+    "dcsync": gettext_noop("It granted directory-replication (DCSync) rights."),
+    "writedacl": gettext_noop("It granted write-DACL rights."),
+    "genericall": gettext_noop("It granted full-control (GenericAll) rights."),
+    "genericallinherited": gettext_noop(
+        "It granted full control (GenericAll) that the objects inside the "
+        "organizational unit inherit."
+    ),
+}
+
+
+def _ace_rights_note(rights_type: str | None) -> str:
+    """``"This ACE granted ... rights. "`` for a recorded rights type, or ``""``."""
+    raw = str(rights_type or "").strip().lower()
+    if not raw:
+        return ""
+    known = _ACE_RIGHTS_NOTES.get(raw)
+    return gettext(known) if known else tr("This ACE granted {rights} rights. ", rights=raw)
+
+
+def _ace_rights_granted(rights_type: str | None) -> str:
+    """``" It granted ... rights."`` (leading space) for a recorded rights type, or ``""``."""
+    raw = str(rights_type or "").strip().lower()
+    if not raw:
+        return ""
+    known = _ACE_RIGHTS_GRANTED.get(raw)
+    return " " + (gettext(known) if known else tr("It granted {rights} rights.", rights=raw))
+MANUAL_SHADOW_CREDS = gettext_noop(
     "Review msDS-KeyCredentialLink on the target and remove only the value that was "
     "added during the engagement. Do not clear the whole attribute unless the client "
     "has confirmed there are no legitimate Windows Hello for Business or other PKINIT "
     "credentials on the object."
 )
 
-MANUAL_DACL_ACE = (
+MANUAL_DACL_ACE = gettext_noop(
     "Remove the access control entry added during the engagement. RIGHTS_NOTEThis "
     "removes every ACE the trustee holds on the object, so confirm the trustee has "
     "no legitimate rights on it before running it.\n"
@@ -430,17 +586,9 @@ def dacl_ace_remediation(
         first_label = str(domain).strip().split(".", 1)[0]
         netbios = first_label.upper()
     principal = f"{netbios}\\{trustee_name}" if netbios and trustee_name else (trustee_name or "TRUSTEE")
-    rights_note = ""
-    if rights_type:
-        raw = str(rights_type).strip().lower()
-        label = {
-            "dcsync": "directory-replication (DCSync)",
-            "writedacl": "write-DACL",
-            "genericall": "full-control (GenericAll)",
-        }.get(raw, raw)
-        rights_note = f"This ACE granted {label} rights. "
-    body = MANUAL_DACL_ACE.replace("OBJECT_DN", dn or "TARGET")
-    body = body.replace("TRUSTEE_NAME", trustee_name or "the trustee")
+    rights_note = _ace_rights_note(rights_type)
+    body = gettext(MANUAL_DACL_ACE).replace("OBJECT_DN", dn or "TARGET")
+    body = body.replace("TRUSTEE_NAME", trustee_name or _FILL["trustee"])
     body = body.replace("TRUSTEE", principal)
     body = body.replace("RIGHTS_NOTE", rights_note)
     return body
@@ -450,7 +598,7 @@ def dacl_ace_remediation(
 #: ``Set-ADObject -Replace @{nTSecurityDescriptor=...}`` round trip returns
 #: without error and leaves the owner unchanged (measured on a lab domain
 #: controller, 2026-11-06), so it must never be the instruction.
-MANUAL_OWNER = (
+MANUAL_OWNER = gettext_noop(
     "Restore the original owner of TARGET. The commands below write the owner only, so "
     "the object's permissions stay as they are. Run them as a domain administrator.\n"
     "  Import-Module ActiveDirectory\n"
@@ -466,14 +614,14 @@ MANUAL_OWNER = (
     ".GetOwner([System.Security.Principal.NTAccount]).Value"
 )
 
-MANUAL_SPN = (
+MANUAL_SPN = gettext_noop(
     "Remove the injected service principal name manually:\n"
     "  Set-ADUser -Identity TARGET -ServicePrincipalNames @{Remove='SPN'}\n"
     "For a computer account, use this instead:\n"
     "  Set-ADComputer -Identity TARGET -ServicePrincipalNames @{Remove='SPN'}"
 )
 
-MANUAL_PASSWORD = (
+MANUAL_PASSWORD = gettext_noop(
     "The password of TARGET was reset during the engagement and its previous value "
     "is no longer in place. Coordinate with the account's owner, then set a password "
     "they control:\n"
@@ -488,7 +636,7 @@ MANUAL_PASSWORD = (
 
 #: The previous password was put back from its NT hash: the owner changes it
 #: once so the account's Kerberos AES keys exist again.
-MANUAL_PASSWORD_RESTORED_FROM_HASH = (
+MANUAL_PASSWORD_RESTORED_FROM_HASH = gettext_noop(
     "The password of TARGET was reset during the engagement and then put back from "
     "its stored hash, so the account's owner can sign in with the previous password "
     "again. A hash cannot rebuild the account's Kerberos AES keys, so ask the owner to "
@@ -501,7 +649,7 @@ MANUAL_PASSWORD_RESTORED_FROM_HASH = (
 #: The reset a staged logon script performs runs on the target's own logon,
 #: outside ADscan's observation, so the record must not claim it happened. Used
 #: until ADscan confirms the new credential; then :data:`MANUAL_PASSWORD` applies.
-MANUAL_PASSWORD_PENDING_LOGON = (
+MANUAL_PASSWORD_PENDING_LOGON = gettext_noop(
     "A logon script staged during the engagement resets this account's password the "
     "next time the user who runs it logs on. Check whether the reset ran:\n"
     "  Get-ADUser -Identity TARGET -Properties PasswordLastSet\n"
@@ -511,37 +659,53 @@ MANUAL_PASSWORD_PENDING_LOGON = (
     " (ConvertTo-SecureString 'NewPass' -AsPlainText -Force)"
 )
 
-MANUAL_GROUP_MEMBERSHIP = (
+MANUAL_GROUP_MEMBERSHIP = gettext_noop(
     "Remove the group member added during the engagement manually:\n"
     "  Remove-ADGroupMember -Identity 'GROUP' -Members 'MEMBER' -Confirm:$false"
 )
 
-MANUAL_DNS_RECORD = (
+MANUAL_DNS_RECORD = gettext_noop(
     "Remove the ADIDNS record created during the engagement:\n"
     "  Remove-DnsServerResourceRecord -ZoneName 'ZONE' -Name 'RECORD'"
     " -RRType A -Force"
 )
 
-MANUAL_RBCD = (
+MANUAL_RBCD = gettext_noop(
     "Clear or restore msDS-AllowedToActOnBehalfOfOtherIdentity on the target:\n"
     "  Set-ADComputer -Identity TARGET -Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity'"
 )
 
-MANUAL_ACCOUNT_ENABLED = (
+MANUAL_ACCOUNT_ENABLED = gettext_noop(
     "Disable the account again. It was disabled before the engagement:\n"
     "  Disable-ADAccount -Identity 'TARGET'\n"
     "Then verify the change. Enabled should read False:\n"
     "  Get-ADObject -LDAPFilter '(sAMAccountName=TARGET)' -Properties userAccountControl"
 )
 
-MANUAL_OBJECT_RESTORED = (
+MANUAL_OBJECT_RESTORED = gettext_noop(
     "This object was deleted before the engagement and was restored from the AD "
     "Recycle Bin. Confirm with its owner whether it should stay restored; if not, "
     "delete it again:\n"
     "  Remove-ADObject -Identity 'OBJECT_DN' -Confirm:$false"
 )
 
-MANUAL_CA_OFFICER = (
+MANUAL_PROTECTED_GROUP_RESIDUE = gettext_noop(
+    "TARGET was added to the protected group GROUP during the engagement and removed "
+    "again. If SDProp ran while it was a member, the account keeps adminCount set to "
+    "1 and the AdminSDHolder access list with inheritance turned off. Check it. "
+    "adminCount reads 1 when the mark is present:\n"
+    "  Get-ADObject -LDAPFilter '(sAMAccountName=TARGET)' -Properties adminCount\n"
+    "If it reads 1 and the account belongs to no protected group, clear the mark, "
+    "turn inheritance back on and reset its access list to the default:\n"
+    "  $dn = (Get-ADObject -LDAPFilter '(sAMAccountName=TARGET)').DistinguishedName\n"
+    "  Set-ADObject -Identity $dn -Clear adminCount\n"
+    "  $acl = Get-Acl -Path \"AD:$dn\"\n"
+    "  $acl.SetAccessRuleProtection($false, $true)\n"
+    "  Set-Acl -Path \"AD:$dn\" -AclObject $acl\n"
+    "  dsacls $dn /resetDefaultDACL"
+)
+
+MANUAL_CA_OFFICER = gettext_noop(
     "Remove the Issue and Manage Certificates permission granted to TARGET on the "
     "certificate authority: open the Certification Authority console (certsrv.msc) "
     "on the CA host, then Properties > Security, select the account and clear "
@@ -550,7 +714,7 @@ MANUAL_CA_OFFICER = (
     "  certutil -getreg CA\\Security"
 )
 
-MANUAL_KEYCREDENTIALLINK = (
+MANUAL_KEYCREDENTIALLINK = gettext_noop(
     "Restore msDS-KeyCredentialLink on the target to its prior value list, removing "
     "the value added during the engagement:\n"
     "  Get-ADObject TARGET -Properties msDS-KeyCredentialLink\n"
@@ -558,7 +722,7 @@ MANUAL_KEYCREDENTIALLINK = (
     "  Set-ADObject TARGET -Clear 'msDS-KeyCredentialLink'"
 )
 
-MANUAL_MACHINE_ACCOUNT = (
+MANUAL_MACHINE_ACCOUNT = gettext_noop(
     "Remove the machine account created during the engagement with a privileged account:\n"
     "  Remove-ADComputer -Identity 'TARGET' -Confirm:$false"
 )
@@ -566,7 +730,7 @@ MANUAL_MACHINE_ACCOUNT = (
 # A user account ADscan created during the engagement (e.g. the HasSession
 # create-and-elevate plan). Deleting it with a privileged account removes both
 # the account and any group membership it held.
-MANUAL_USER_ACCOUNT = (
+MANUAL_USER_ACCOUNT = gettext_noop(
     "Delete the account created during the engagement with a privileged account:\n"
     "  Remove-ADUser -Identity 'TARGET' -Confirm:$false\n"
     "For a host-local account instead of a domain one, run this on the host:\n"
@@ -577,7 +741,7 @@ MANUAL_USER_ACCOUNT = (
 
 # A scheduled task ADscan registered on an assessed host to run a command as the
 # logged-on user. Removing it needs local administrator rights on that host.
-MANUAL_SCHEDULED_TASK = (
+MANUAL_SCHEDULED_TASK = gettext_noop(
     "A scheduled task (TASK_NAME) was registered on ARTIFACT_HOST during the engagement to "
     "run a command, and ADscan could not confirm it was removed. Remove it with local "
     "administrator rights on that host:\n"
@@ -592,7 +756,7 @@ MANUAL_SCHEDULED_TASK = (
 # The target user's scriptPath (logon script) was overwritten during the
 # engagement. Restoring it means clearing the injected value, or setting it back
 # to the value the client had before, with a privileged account.
-MANUAL_LOGON_SCRIPT_PATH = (
+MANUAL_LOGON_SCRIPT_PATH = gettext_noop(
     "The logon script (scriptPath) of TARGET was overwritten during the engagement so that "
     "a script runs the next time an affected user logs on. Restore it with a privileged "
     "account:\n"
@@ -608,7 +772,7 @@ MANUAL_LOGON_SCRIPT_PATH = (
 # The RODC password-replication policy (msDS-RevealOnDemandGroup) was modified to
 # let the read-only DC cache the target's secrets. Restoring it removes the
 # principal added during the engagement, with a privileged account.
-MANUAL_RODC_PRP = (
+MANUAL_RODC_PRP = gettext_noop(
     "The read-only domain controller's password-replication policy "
     "(msDS-RevealOnDemandGroup on TARGET) was modified during the engagement to allow the "
     "target principal's secrets to be cached. Restore it with a privileged account:\n"
@@ -628,7 +792,7 @@ MANUAL_RODC_PRP = (
 # Placeholders (SERIAL_NUMBER / REQUEST_ID / CA_CONFIG) are filled in by
 # :func:`issued_certificate_remediation`; the raw template is the fallback used
 # when a record reaches the report without them.
-MANUAL_ISSUED_CERTIFICATE = (
+MANUAL_ISSUED_CERTIFICATE = gettext_noop(
     "Your certification authority issued this certificate during the assessment. It stays "
     "valid for authentication until it expires or is revoked. ADscan did not revoke it, "
     "because no account it held could revoke it on this CA when the revocation ran, so your "
@@ -664,26 +828,35 @@ MANUAL_ISSUED_CERTIFICATE = (
 # The private CA key left the CA host, so no per-object revert exists: the only
 # fix is to retire the compromised key and rebuild trust. Placeholders
 # (CA_IDENTITY / CA_CONFIG) are filled by :func:`ca_private_key_remediation`.
-MANUAL_CA_PRIVATE_KEY_EXFILTRATED = (
+MANUAL_CA_PRIVATE_KEY_EXFILTRATED = gettext_noop(
     "The private key of this certification authority (CA_IDENTITY) was copied off the CA "
     "host during the assessment. A copy of a CA signing key outside your control is a "
-    "permanent compromise of the CA: anyone holding it can forge a certificate for ANY "
-    "identity in the forest — including Domain Admins and domain controllers — that your "
-    "PKI will trust, with no enrollment request and no record in the CA database. Deleting "
+    "permanent compromise of the CA: anyone holding it can forge a certificate that your "
+    "PKI will trust for ANY identity in the forest, including Domain Admins and domain "
+    "controllers, with no enrollment request and no record in the CA database. Deleting "
     "files or revoking individual certificates does NOT undo this; the only remediation is "
     "to retire the compromised key.\n"
     "  1. Treat this CA's key as compromised and plan a maintenance window: retiring a CA "
     "certificate invalidates every certificate it issued.\n"
-    "  2. Back up the CA database, then stand up a replacement CA with a NEW key pair — do "
+    "  2. Back up the CA database, then stand up a replacement CA with a NEW key pair. Do "
     "not reuse the key or its backup:\n"
     '     certutil -config "CA_CONFIG" -backupDB "C:\\CA-DB-Backup"\n'
-    "  3. Retire the compromised CA certificate — revoke it at its parent for a subordinate "
-    "CA, or roll out a new root and trust chain for a root CA — then publish a fresh CRL so "
+    "  3. Retire the compromised CA certificate (revoke it at its parent for a subordinate "
+    "CA, or roll out a new root and trust chain for a root CA), then publish a fresh CRL so "
     "domain members learn of it:\n"
     '     certutil -config "CA_CONFIG" -CRL\n'
-    "  4. Remove the old CA certificate from the enterprise NTAuth store and the trusted "
-    "root/intermediate stores once migration is complete, and confirm it is gone:\n"
-    "     certutil -viewdelstore -enterprise NTAuth\n"
+    "  4. Once migration is complete, remove the old CA certificate from the trusted "
+    "root/intermediate stores and from the NTAuthCertificates object in the forest "
+    "Configuration partition, by its thumbprint. Deleting it from a server's local NTAuth "
+    "copy leaves that object unchanged. Each domain controller keeps accepting the "
+    "certificate until its own copy is refreshed, so run the last command on every one:\n"
+    '     $ntauth = "CN=NTAuthCertificates,CN=Public Key Services,CN=Services,'
+    '$((Get-ADRootDSE).configurationNamingContext)"\n'
+    "     $old = (Get-ADObject $ntauth -Properties cACertificate).cACertificate | Where-Object "
+    "{ (New-Object Security.Cryptography.X509Certificates.X509Certificate2 (,$_)).Thumbprint "
+    "-eq '<THUMBPRINT>' }\n"
+    "     Set-ADObject $ntauth -Remove @{cACertificate = $old}\n"
+    "     certutil -pulse\n"
     "  5. Because a forged certificate can carry any identity, once the new PKI is trusted "
     "reset the krbtgt account password twice and reset the passwords of privileged accounts "
     "(Domain Admins, Enterprise Admins) and domain controller machine accounts.\n"
@@ -693,17 +866,17 @@ MANUAL_CA_PRIVATE_KEY_EXFILTRATED = (
 
 # A forged certificate cannot be revoked individually — it is not in the CA
 # database. Placeholders filled by :func:`forged_certificate_remediation`.
-MANUAL_FORGED_CERTIFICATE = (
+MANUAL_FORGED_CERTIFICATE = gettext_noop(
     "A certificate was forged offline during the assessment using the compromised CA "
     "private key, and it authenticates as FORGED_IDENTITY. Because it was signed outside "
     "the CA, it has NO enrollment request, does NOT appear in the CA database, and the "
-    "normal revocation procedure cannot reach it — there is no request id or database row "
+    "normal revocation procedure cannot reach it: there is no request id or database row "
     "to revoke. Its serial number (SERIAL_NUMBER) was chosen by the assessment.\n"
     "  1. You cannot revoke this certificate individually. It stays usable for "
     "authentication until it expires (valid until VALID_UNTIL) OR until the signing CA key "
     "it was forged with is retired.\n"
-    "  2. Retire the compromised CA key as described in the CA private-key remediation — "
-    "that is the only action that invalidates this forged certificate.\n"
+    "  2. Retire the compromised CA key as described in the CA private-key remediation. "
+    "That is the only action that invalidates this forged certificate.\n"
     "  3. Reset the password of the impersonated account (FORGED_IDENTITY) so any Kerberos "
     "material already obtained with the forged certificate stops granting access, and "
     "review Event 4768 (a Kerberos ticket was requested) with a certificate mapping to "
@@ -714,7 +887,7 @@ MANUAL_FORGED_CERTIFICATE = (
 
 # The transient service used to run the backup. Placeholders filled by
 # :func:`ca_backup_service_remediation`.
-MANUAL_CA_BACKUP_SERVICE = (
+MANUAL_CA_BACKUP_SERVICE = gettext_noop(
     "A temporary Windows service (SERVICE_NAME) was created on the CA host (CA_HOST) to run "
     "the key-backup command, and ADscan could not confirm it was removed. Remove it "
     "manually with local administrator rights on that host:\n"
@@ -728,7 +901,7 @@ MANUAL_CA_BACKUP_SERVICE = (
 
 # The temporary CA key file written under C:\Windows\Tasks. Placeholders filled
 # by :func:`ca_backup_temp_pfx_remediation`.
-MANUAL_CA_BACKUP_TEMP_PFX = (
+MANUAL_CA_BACKUP_TEMP_PFX = gettext_noop(
     "The CA private key was written to a temporary file on the CA host during the backup "
     "(PFX_PATH), protected only by a fixed, publicly-known password, and ADscan could not "
     "confirm the file was deleted. Anyone who can read it recovers the CA signing key. "
@@ -744,7 +917,7 @@ MANUAL_CA_BACKUP_TEMP_PFX = (
 
 # A file ADscan wrote or uploaded on an assessed host and could not confirm it
 # removed. Placeholders filled by :func:`remote_artifact_remediation`.
-MANUAL_REMOTE_ARTIFACT = (
+MANUAL_REMOTE_ARTIFACT = gettext_noop(
     "ADscan wrote the file ARTIFACT_PATH on ARTIFACT_HOST while running the technique, and "
     "could not confirm it was deleted afterwards. A process dump or a saved registry hive "
     "holds credential material that is readable by anyone who can read the file, so remove "
@@ -776,10 +949,10 @@ def remote_artifact_remediation(
     Returns:
         A single client-safe string using only native Windows tooling.
     """
-    body = MANUAL_REMOTE_ARTIFACT.replace(
-        "ARTIFACT_PATH", remote_path or "the temporary file"
+    body = gettext(MANUAL_REMOTE_ARTIFACT).replace(
+        "ARTIFACT_PATH", remote_path or _FILL["temporary_file"]
     )
-    return body.replace("ARTIFACT_HOST", host or "the assessed host")
+    return body.replace("ARTIFACT_HOST", host or _FILL["assessed_host"])
 
 
 def _ca_config_string(ca_name: str | None, ca_host: str | None) -> str:
@@ -798,8 +971,8 @@ def ca_private_key_remediation(
     ca_host: str | None = None,
 ) -> str:
     """Render the client-facing remediation for an exfiltrated CA private key."""
-    identity = ca_subject or ca_name or (f"the CA on {ca_host}" if ca_host else "this CA")
-    body = MANUAL_CA_PRIVATE_KEY_EXFILTRATED.replace("CA_IDENTITY", identity)
+    identity = ca_subject or ca_name or (tr("the CA on {host}", host=ca_host) if ca_host else gettext("this CA"))
+    body = gettext(MANUAL_CA_PRIVATE_KEY_EXFILTRATED).replace("CA_IDENTITY", identity)
     return body.replace("CA_CONFIG", _ca_config_string(ca_name, ca_host))
 
 
@@ -810,31 +983,40 @@ def forged_certificate_remediation(
     not_after: str | None = None,
 ) -> str:
     """Render the client-facing remediation for an offline-forged certificate."""
-    body = MANUAL_FORGED_CERTIFICATE.replace(
-        "FORGED_IDENTITY", principal or "an unnamed principal"
+    body = gettext(MANUAL_FORGED_CERTIFICATE).replace(
+        "FORGED_IDENTITY", principal or _FILL["unnamed_principal"]
     )
-    body = body.replace("SERIAL_NUMBER", str(serial) if serial else "an assessment-chosen serial")
-    return body.replace("VALID_UNTIL", not_after or "its embedded expiry")
+    body = body.replace("SERIAL_NUMBER", str(serial) if serial else gettext("an assessment-chosen serial"))
+    return body.replace("VALID_UNTIL", not_after or gettext("its embedded expiry"))
 
 
 def ca_backup_service_remediation(
     *, service_name: str | None = None, ca_host: str | None = None
 ) -> str:
     """Render the client-facing remediation for the transient CA-backup service."""
-    body = MANUAL_CA_BACKUP_SERVICE.replace(
-        "SERVICE_NAME", service_name or "the temporary service"
+    body = gettext(MANUAL_CA_BACKUP_SERVICE).replace(
+        "SERVICE_NAME", service_name or _FILL["temporary_service"]
     )
-    return body.replace("CA_HOST", ca_host or "the CA host")
+    return body.replace("CA_HOST", ca_host or _FILL["ca_host"])
 
 
 def object_restored_remediation(object_dn: str | None) -> str:
     """Render the client-facing note for an object restored from the Recycle Bin."""
-    return MANUAL_OBJECT_RESTORED.replace("OBJECT_DN", object_dn or "the restored object")
+    return gettext(MANUAL_OBJECT_RESTORED).replace("OBJECT_DN", object_dn or _FILL["restored_object"])
+
+
+def protected_group_residue_remediation(member: str | None, group: str | None) -> str:
+    """Render the manual steps that clear SDProp's mark from an account."""
+    return (
+        gettext(MANUAL_PROTECTED_GROUP_RESIDUE)
+        .replace("TARGET", _bare_name(member or "") or _FILL["member"])
+        .replace("GROUP", str(group or "") or _FILL["group"])
+    )
 
 
 def ca_backup_temp_pfx_remediation(*, unc_path: str | None = None) -> str:
     """Render the client-facing remediation for the temporary CA key file."""
-    return MANUAL_CA_BACKUP_TEMP_PFX.replace(
+    return gettext(MANUAL_CA_BACKUP_TEMP_PFX).replace(
         "PFX_PATH", unc_path or "C:\\Windows\\Tasks"
     )
 
@@ -844,7 +1026,7 @@ def ca_backup_temp_pfx_remediation(*, unc_path: str | None = None) -> str:
 # settles the change. These are the fallback for a record that ends up still in
 # place without one (kept by policy, or a session that died), so no change is
 # ever disclosed without a way to remove it.
-MANUAL_TEMPLATE_MODIFIED = (
+MANUAL_TEMPLATE_MODIFIED = gettext_noop(
     "The certificate template TARGET was modified during the engagement. Read its "
     "current settings and compare them with your change records or a backup of the "
     "template:\n"
@@ -855,7 +1037,7 @@ MANUAL_TEMPLATE_MODIFIED = (
     "permissions) in the Certificate Templates console (certtmpl.msc)."
 )
 
-MANUAL_CA_TEMPLATE_ENABLED = (
+MANUAL_CA_TEMPLATE_ENABLED = gettext_noop(
     "The certificate template TARGET was published on your certification authority "
     "during the engagement. If it was not published before, remove it from the CA's "
     "issued templates. Run this on the CA host:\n"
@@ -864,7 +1046,7 @@ MANUAL_CA_TEMPLATE_ENABLED = (
     "  certutil -CATemplates"
 )
 
-MANUAL_ACL_MODIFIED = (
+MANUAL_ACL_MODIFIED = gettext_noop(
     "The permissions of TARGET were changed during the engagement. List the access "
     "control entries and remove the ones added during the engagement:\n"
     "  $dn = (Get-ADObject -LDAPFilter '(|(sAMAccountName=TARGET)(name=TARGET))')"
@@ -873,7 +1055,7 @@ MANUAL_ACL_MODIFIED = (
     "ActiveDirectoryRights, AccessControlType"
 )
 
-MANUAL_SPN_RELOCATED = (
+MANUAL_SPN_RELOCATED = gettext_noop(
     "The service principal name SPN was moved to TARGET during the engagement. "
     "Remove it from that account and give it back to ORIGINAL_OWNER:\n"
     "  Set-ADObject -Identity (Get-ADObject -LDAPFilter '(sAMAccountName=TARGET)')"
@@ -882,7 +1064,7 @@ MANUAL_SPN_RELOCATED = (
     "'(sAMAccountName=ORIGINAL_OWNER)').DistinguishedName -Add @{servicePrincipalName='SPN'}"
 )
 
-MANUAL_UPN_CHANGED = (
+MANUAL_UPN_CHANGED = gettext_noop(
     "The user principal name of TARGET was changed during the engagement. Set it back "
     "to its previous value:\n"
     "  Set-ADUser -Identity 'TARGET' -UserPrincipalName 'ORIGINAL_UPN'\n"
@@ -890,7 +1072,7 @@ MANUAL_UPN_CHANGED = (
     "  Get-ADUser -Identity 'TARGET' -Properties UserPrincipalName"
 )
 
-MANUAL_ALTSECID = (
+MANUAL_ALTSECID = gettext_noop(
     "A certificate mapping (altSecurityIdentities) was written on TARGET during the "
     "engagement. Read the attribute and remove the value added during the engagement:\n"
     "  Get-ADObject -Identity (Get-ADObject -LDAPFilter '(sAMAccountName=TARGET)')"
@@ -899,13 +1081,13 @@ MANUAL_ALTSECID = (
     ".DistinguishedName -Remove @{altSecurityIdentities='MAPPING'}"
 )
 
-MANUAL_VICTIM_ATTRIBUTE = (
+MANUAL_VICTIM_ATTRIBUTE = gettext_noop(
     "An attribute was written on the computer account TARGET, which the assessment "
     "created. Deleting that computer account removes the change:\n"
     "  Remove-ADComputer -Identity 'TARGET' -Confirm:$false"
 )
 
-MANUAL_DCSYNC_GRANT = (
+MANUAL_DCSYNC_GRANT = gettext_noop(
     "Directory replication rights were granted to TRUSTEE on the domain object during "
     "the engagement. Remove them. This removes every permission the trustee holds on "
     "the domain object, so confirm it has no legitimate rights there first.\n"
@@ -917,7 +1099,7 @@ MANUAL_DCSYNC_GRANT = (
     "Where-Object { $_.IdentityReference -like '*TRUSTEE_NAME*' }).Count"
 )
 
-MANUAL_GPO_CHANGE = (
+MANUAL_GPO_CHANGE = gettext_noop(
     "The Group Policy object TARGET was changed during the engagement to run an "
     "immediate scheduled task. Remove the task from the policy and confirm the policy "
     "no longer carries it:\n"
@@ -928,7 +1110,7 @@ MANUAL_GPO_CHANGE = (
     "  gpupdate /force"
 )
 
-MANUAL_MSSQL_ACCOUNT = (
+MANUAL_MSSQL_ACCOUNT = gettext_noop(
     "A database or host account (TARGET) was created during the engagement. Delete "
     "it with an administrator account:\n"
     "  Remove-ADUser -Identity 'TARGET' -Confirm:$false\n"
@@ -936,7 +1118,7 @@ MANUAL_MSSQL_ACCOUNT = (
     "  Remove-LocalUser -Name 'TARGET'"
 )
 
-MANUAL_MSSQL_CONFIGURATION = (
+MANUAL_MSSQL_CONFIGURATION = gettext_noop(
     "A SQL Server setting (OPTION) was changed on TARGET during the engagement. "
     "Set it back to its previous value as a sysadmin:\n"
     "  Invoke-Sqlcmd -ServerInstance 'TARGET' -Query \"EXEC sp_configure 'OPTION', "
@@ -945,7 +1127,7 @@ MANUAL_MSSQL_CONFIGURATION = (
     "  Invoke-Sqlcmd -ServerInstance 'TARGET' -Query \"EXEC sp_configure 'OPTION';\""
 )
 
-MANUAL_MSSQL_ASSEMBLY = (
+MANUAL_MSSQL_ASSEMBLY = gettext_noop(
     "A CLR assembly (ASSEMBLY) was loaded into the msdb database on TARGET during the "
     "engagement. Drop it as a sysadmin:\n"
     "  Invoke-Sqlcmd -ServerInstance 'TARGET' -Database msdb -Query "
@@ -974,6 +1156,7 @@ KIND_REMEDIATION_TEMPLATE: dict[str, str] = {
     "rodc_prp_modified": MANUAL_RODC_PRP,
     KIND_ACCOUNT_ENABLED: MANUAL_ACCOUNT_ENABLED,
     KIND_OBJECT_RESTORED: MANUAL_OBJECT_RESTORED,
+    KIND_PROTECTED_GROUP_RESIDUE: MANUAL_PROTECTED_GROUP_RESIDUE,
     KIND_CA_OFFICER_ADDED: MANUAL_CA_OFFICER,
     KIND_ISSUED_CERTIFICATE: MANUAL_ISSUED_CERTIFICATE,
     KIND_CA_PRIVATE_KEY_EXFILTRATED: MANUAL_CA_PRIVATE_KEY_EXFILTRATED,
@@ -1044,16 +1227,16 @@ def issued_certificate_remediation(
 
     identity_bits: list[str] = []
     if principal:
-        identity_bits.append(f"authenticates as {principal}")
+        identity_bits.append(tr("authenticates as {principal}", principal=principal))
     if template:
-        identity_bits.append(f"issued from template {template}")
+        identity_bits.append(tr("issued from template {template}", template=template))
     if ca_name:
-        identity_bits.append(f"by {ca_name}")
+        identity_bits.append(tr("by {ca}", ca=ca_name))
     if not_after:
-        identity_bits.append(f"valid until {not_after}")
-    header = ("Certificate " + ", ".join(identity_bits) + ".\n") if identity_bits else ""
+        identity_bits.append(tr("valid until {date}", date=not_after))
+    header = (tr("Certificate {details}.", details=comma().join(identity_bits)) + "\n") if identity_bits else ""
 
-    body = MANUAL_ISSUED_CERTIFICATE.replace("CA_CONFIG", ca_config)
+    body = gettext(MANUAL_ISSUED_CERTIFICATE).replace("CA_CONFIG", ca_config)
     body = body.replace("SERIAL_NUMBER", str(serial) if serial else "SERIAL_NUMBER")
     body = body.replace(
         "REQUEST_ID", str(request_id) if request_id is not None else "REQUEST_ID"
@@ -1073,7 +1256,7 @@ REVERT_ROLE_PERFORMED_AS: dict[str, str] = REVERT_ROLE_LABELS
 
 def revert_performed_as(role: str | None, principal: str | None) -> str:
     """Render the "Performed as" value: the role, then the account in brackets."""
-    label = REVERT_ROLE_PERFORMED_AS.get(str(role or ""), "Assessment account")
+    label = gettext(REVERT_ROLE_PERFORMED_AS.get(str(role or "")) or REVERT_ROLE_PERFORMED_AS["session"])
     name = str(principal or "").strip()
     return f"{label} ({name})" if name else label
 
@@ -1081,9 +1264,10 @@ def revert_performed_as(role: str | None, principal: str | None) -> str:
 def remediation_template_for_kind(kind: str | None) -> str:
     """Return the raw (placeholder-bearing) remediation template for a kind."""
     raw = str(kind or "").strip()
-    return KIND_REMEDIATION_TEMPLATE.get(
-        raw, "Manually revert the 'KIND' change on 'TARGET'.".replace("KIND", raw)
-    )
+    template = KIND_REMEDIATION_TEMPLATE.get(raw)
+    if template is not None:
+        return gettext(template)
+    return gettext("Manually revert the 'KIND' change on 'TARGET'.").replace("KIND", raw)
 
 
 
@@ -1160,15 +1344,9 @@ def _trustee_sid(detail: dict) -> str:
 
 def _dacl_ace_instruction(entry_target: str, object_dn: str, detail: dict, domain: str) -> str:
     principal, name = _trustee_principal(detail, domain)
-    rights = str(detail.get("rights_type") or "").strip().lower()
-    rights_label = {
-        "dcsync": "directory-replication (DCSync)",
-        "writedacl": "write-DACL",
-        "genericall": "full-control (GenericAll)",
-    }.get(rights, rights)
-    granted = f" It granted {rights_label} rights." if rights_label else ""
-    target_label = _bare_name(entry_target) or entry_target or "the object"
-    who = principal or "the trustee"
+    granted = _ace_rights_granted(detail.get("rights_type"))
+    target_label = _bare_name(entry_target) or entry_target or gettext("the object")
+    who = principal or _FILL["trustee"]
     sid = _trustee_sid(detail)
     if sid:
         # Read back by SID, explicit entries only: exactly what ``dsacls /R``
@@ -1181,74 +1359,95 @@ def _dacl_ace_instruction(entry_target: str, object_dn: str, detail: dict, domai
     else:
         check = (
             "  @((Get-Acl \"AD:$dn\").Access | Where-Object { $_.IdentityReference -like "
-            f"{_ps_quote('*' + (name or 'trustee') + '*')} }}).Count"
+            f"{_ps_quote('*' + (name or _FILL['trustee_name']) + '*')} }}).Count"
         )
-    return (
-        f"An access control entry for {who} was added to {target_label} during the "
-        f"engagement.{granted} The command below removes every entry that account holds "
-        "on the object, so confirm it has no legitimate rights there before running it.\n"
-        "  Import-Module ActiveDirectory\n"
-        f"  $dn = {_dn_expression(entry_target, object_dn)}\n"
-        f"  dsacls $dn /R {_ps_quote(who)}\n"
-        "Then confirm the entries are gone. The check counts the entries that account "
-        "still holds on the object and should print 0.\n"
-        f"{check}"
+    return "\n".join(
+        (
+            tr(
+                "An access control entry for {who} was added to {target} during the "
+                "engagement.{granted} The command below removes every entry that account holds "
+                "on the object, so confirm it has no legitimate rights there before running it.",
+                who=who,
+                target=target_label,
+                granted=granted,
+            ),
+            "  Import-Module ActiveDirectory",
+            f"  $dn = {_dn_expression(entry_target, object_dn)}",
+            f"  dsacls $dn /R {_ps_quote(who)}",
+            gettext(
+                "Then confirm the entries are gone. The check counts the entries that account "
+                "still holds on the object and should print 0."
+            ),
+            check,
+        )
     )
 
 
 def _key_credential_instruction(entry_target: str, object_dn: str, detail: dict) -> str:
     value = str(detail.get("added_key_credential_value") or "").strip()
-    target_label = _bare_name(entry_target) or entry_target or "the object"
+    target_label = _bare_name(entry_target) or entry_target or gettext("the object")
+    read_back = "  (Get-ADObject -Identity $dn -Properties msDS-KeyCredentialLink).'msDS-KeyCredentialLink'"
     if not value:
         # The exact value was not recorded: read the attribute, then remove the
         # one value added during the engagement (never clear the attribute).
         dn_expr = _dn_expression(entry_target, object_dn)
-        return (
-            f"{MANUAL_SHADOW_CREDS} Read the values on {target_label}:\n"
-            f"  $dn = {dn_expr}\n"
-            "  (Get-ADObject -Identity $dn -Properties msDS-KeyCredentialLink)"
-            ".'msDS-KeyCredentialLink'\n"
-            "Then remove the one added during the engagement, by its exact value:\n"
-            "  Set-ADObject -Identity $dn -Remove "
-            "@{'msDS-KeyCredentialLink'='<value added during the engagement>'}"
+        return "\n".join(
+            (
+                gettext(MANUAL_SHADOW_CREDS) + " " + tr("Read the values on {target}:", target=target_label),
+                f"  $dn = {dn_expr}",
+                read_back,
+                gettext("Then remove the one added during the engagement, by its exact value:"),
+                f"  Set-ADObject -Identity $dn -Remove @{{'msDS-KeyCredentialLink'='{_FILL['value_added']}'}}",
+            )
         )
     # A DN-with-binary value ends with the DN of the object that holds it.
     holder_dn = value.rsplit(":", 1)[-1] if value.count(":") >= 3 else ""
     dn_expr = _dn_expression(entry_target, object_dn or holder_dn)
-    return (
-        f"A key credential (msDS-KeyCredentialLink) was added to {target_label} during "
-        "the engagement. Remove that one value, and only that one, so any Windows Hello "
-        "for Business or other key the object legitimately holds stays in place:\n"
-        f"  $dn = {dn_expr}\n"
-        f"  Set-ADObject -Identity $dn -Remove @{{'msDS-KeyCredentialLink'={_ps_quote(value)}}}\n"
-        "Then confirm the value is gone:\n"
-        "  (Get-ADObject -Identity $dn -Properties msDS-KeyCredentialLink)"
-        ".'msDS-KeyCredentialLink'"
+    return "\n".join(
+        (
+            tr(
+                "A key credential (msDS-KeyCredentialLink) was added to {target} during "
+                "the engagement. Remove that one value, and only that one, so any Windows Hello "
+                "for Business or other key the object legitimately holds stays in place:",
+                target=target_label,
+            ),
+            f"  $dn = {dn_expr}",
+            f"  Set-ADObject -Identity $dn -Remove @{{'msDS-KeyCredentialLink'={_ps_quote(value)}}}",
+            gettext("Then confirm the value is gone:"),
+            read_back,
+        )
     )
 
 
 def _rbcd_instruction(entry_target: str, object_dn: str, detail: dict) -> str:
-    target_label = _bare_name(entry_target) or entry_target or "the computer"
+    target_label = _bare_name(entry_target) or entry_target or _FILL["computer"]
     dn_expr = _dn_expression(entry_target, object_dn or str(detail.get("target_dn") or ""))
+    clear = f"  Set-ADObject -Identity {dn_expr} -Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity'"
     if detail.get("prior_attribute_empty") is True:
-        return (
-            f"Resource-based constrained delegation was configured on {target_label} "
-            "during the engagement, and the attribute was empty before. Clear it:\n"
-            f"  Set-ADObject -Identity {dn_expr} "
-            "-Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity'\n"
-            "Then confirm it is empty:\n"
-            f"  Get-ADObject -Identity {dn_expr} "
-            "-Properties msDS-AllowedToActOnBehalfOfOtherIdentity"
+        return "\n".join(
+            (
+                tr(
+                    "Resource-based constrained delegation was configured on {target} "
+                    "during the engagement, and the attribute was empty before. Clear it:",
+                    target=target_label,
+                ),
+                clear,
+                gettext("Then confirm it is empty:"),
+                f"  Get-ADObject -Identity {dn_expr} -Properties msDS-AllowedToActOnBehalfOfOtherIdentity",
+            )
         )
-    return (
-        f"Resource-based constrained delegation was configured on {target_label} "
-        "during the engagement. Review who may delegate to it and remove the account "
-        "added during the engagement, keeping any delegation that was there before:\n"
-        f"  Get-ADComputer -Identity {_ps_quote(target_label)} "
-        "-Properties PrincipalsAllowedToDelegateToAccount\n"
-        "If the attribute was empty before the engagement, clear it:\n"
-        f"  Set-ADObject -Identity {dn_expr} "
-        "-Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity'"
+    return "\n".join(
+        (
+            tr(
+                "Resource-based constrained delegation was configured on {target} "
+                "during the engagement. Review who may delegate to it and remove the account "
+                "added during the engagement, keeping any delegation that was there before:",
+                target=target_label,
+            ),
+            f"  Get-ADComputer -Identity {_ps_quote(target_label)} -Properties PrincipalsAllowedToDelegateToAccount",
+            gettext("If the attribute was empty before the engagement, clear it:"),
+            clear,
+        )
     )
 
 
@@ -1260,18 +1459,18 @@ def _template_fill(template: str, *, target: str, detail: dict) -> str:
     if "{" in gpo_dn and "}" in gpo_dn:
         gpo_guid = gpo_dn[gpo_dn.index("{") + 1 : gpo_dn.index("}")]
     replacements = (
-        ("ORIGINAL_OWNER", str(detail.get("original_owner") or "the original account")),
-        ("ORIGINAL_UPN", str(detail.get("original_upn") or detail.get("prior_upn") or "<previous value>")),
+        ("ORIGINAL_OWNER", str(detail.get("original_owner") or _FILL["original_account"])),
+        ("ORIGINAL_UPN", str(detail.get("original_upn") or detail.get("prior_upn") or _FILL["previous_value"])),
         ("ORIGINAL_VALUE", str(detail.get("original_run_value") if detail.get("original_run_value") is not None else "0")),
-        ("ORIGINAL_SCRIPT", str(detail.get("original_script_path") or "<previous value>")),
-        ("MAPPING", str(detail.get("mapping") or detail.get("altsecurityidentities_value") or "<value added during the engagement>")),
-        ("ASSEMBLY", str(detail.get("assembly") or "<assembly>")),
-        ("OPTION", str(detail.get("option") or ("xp_cmdshell" if detail.get("host") else "<option>"))),
-        ("GPO_GUID", gpo_guid or "<policy GUID>"),
-        ("SPN", str(detail.get("spn") or detail.get("vehicle_spn") or "<service principal name>")),
+        ("ORIGINAL_SCRIPT", str(detail.get("original_script_path") or _FILL["previous_value"])),
+        ("MAPPING", str(detail.get("mapping") or detail.get("altsecurityidentities_value") or _FILL["value_added"])),
+        ("ASSEMBLY", str(detail.get("assembly") or _FILL["assembly"])),
+        ("OPTION", str(detail.get("option") or ("xp_cmdshell" if detail.get("host") else _FILL["option"]))),
+        ("GPO_GUID", gpo_guid or _FILL["policy_guid"]),
+        ("SPN", str(detail.get("spn") or detail.get("vehicle_spn") or _FILL["service_principal_name"])),
         ("TARGET", str(detail.get("host") or detail.get("account") or target_name) if template in (MANUAL_MSSQL_CONFIGURATION, MANUAL_MSSQL_ASSEMBLY, MANUAL_MSSQL_ACCOUNT) else target_name),
     )
-    out = template
+    out = gettext(template)
     for token, value in replacements:
         out = out.replace(token, value)
     return out
@@ -1309,7 +1508,20 @@ def remediation_for_entry(entry: dict) -> str:
         entry.get("remediation_command") or entry.get("manual_cleanup_instructions") or ""
     ).strip()
     if stored and not stored_remediation_is_superseded(entry):
-        return stored
+        if active_report_language() == SOURCE_LANGUAGE:
+            return stored
+        # The writer stored the English (scan artifacts stay English). When it
+        # is exactly what this module builds from the record, build it again in
+        # the report's language; a writer's own wording stays as stored and is
+        # recorded as a translation gap.
+        with report_language_scope(SOURCE_LANGUAGE):
+            english = _remediation_from_record(entry)
+        return _remediation_from_record(entry) if english == stored else gettext(stored)
+    return _remediation_from_record(entry)
+
+
+def _remediation_from_record(entry: dict) -> str:
+    """The instruction for one record, built from its own values, in the active language."""
     kind = str(entry.get("kind") or "").strip()
     target = str(entry.get("target") or "").strip()
     domain = str(entry.get("domain") or "").strip()
@@ -1332,8 +1544,8 @@ def remediation_for_entry(entry: dict) -> str:
     if kind == "dacl_grant_dcsync":
         principal, name = _trustee_principal(detail, trustee_domain)
         return (
-            MANUAL_DCSYNC_GRANT.replace("TRUSTEE_NAME", name or "trustee")
-            .replace("TRUSTEE", principal or "the trustee")
+            gettext(MANUAL_DCSYNC_GRANT).replace("TRUSTEE_NAME", name or _FILL["trustee_name"])
+            .replace("TRUSTEE", principal or _FILL["trustee"])
         )
     if kind == "owner_changed":
         return _cleanup_commands.owner_restore_instruction(
@@ -1355,8 +1567,8 @@ def remediation_for_entry(entry: dict) -> str:
             member = member or left
             group = group or right
         return (
-            MANUAL_GROUP_MEMBERSHIP.replace("GROUP", group or "<group>")
-            .replace("MEMBER", _bare_name(member) or "<member>")
+            gettext(MANUAL_GROUP_MEMBERSHIP).replace("GROUP", group or _FILL["group"])
+            .replace("MEMBER", _bare_name(member) or _FILL["member"])
         )
     if kind == KIND_PASSWORD_CHANGED:
         account = str(detail.get("target_user") or detail.get("target_object") or target)
@@ -1365,9 +1577,14 @@ def remediation_for_entry(entry: dict) -> str:
             if reason == MANUAL_REASON_PASSWORD_RESTORED_FROM_HASH
             else MANUAL_PASSWORD
         )
-        return template.replace("TARGET", _bare_name(account) or account)
+        return gettext(template).replace("TARGET", _bare_name(account) or account)
     if kind == KIND_OBJECT_RESTORED:
         return object_restored_remediation(object_dn or target)
+    if kind == KIND_PROTECTED_GROUP_RESIDUE:
+        return protected_group_residue_remediation(
+            str(detail.get("member") or detail.get("target_object") or target),
+            str(detail.get("group") or ""),
+        )
     if kind == _cleanup_commands.KIND_MSSQL_XP_CMDSHELL_ENABLED:
         # Both settings the enable changed, each to its recorded value.
         return _cleanup_commands.mssql_xp_cmdshell_instruction(target, detail)
@@ -1384,6 +1601,10 @@ def remediation_for_entry(entry: dict) -> str:
             ca_host=str(detail.get("ca_host") or "") or None,
             template=str(detail.get("template") or "") or None,
             principal=str(detail.get("principal") or "") or None,
+            # The writer's own header carries the expiry, so the rebuild has to
+            # as well: without it the two differ and a record whose stored text
+            # cannot be reproduced keeps the language it was stored in.
+            not_after=str(detail.get("not_after") or "") or None,
         )
     if kind == KIND_FORGED_CERTIFICATE:
         return forged_certificate_remediation(
@@ -1408,17 +1629,24 @@ def remediation_for_entry(entry: dict) -> str:
         )
     template = KIND_REMEDIATION_TEMPLATE.get(kind)
     if template is None:
-        label = kind_display(kind) or "change"
-        return (
-            f"A change of type '{label}' was made to {target or 'an object'} during the "
-            "engagement and is still in place. Review the object with its owner and "
-            "restore its previous state:\n"
-            f"  Get-ADObject -Identity {_dn_expression(target, object_dn)} -Properties *"
+        label = kind_display(kind) or gettext("change")
+        return "\n".join(
+            (
+                tr(
+                    "A change of type '{label}' was made to {target} during the engagement "
+                    "and is still in place. Review the object with its owner and restore its "
+                    "previous state:",
+                    label=label,
+                    target=target or gettext("an object"),
+                ),
+                f"  Get-ADObject -Identity {_dn_expression(target, object_dn)} -Properties *",
+            )
         )
     return _template_fill(template, target=target, detail=detail)
 
 
 __all__ = [
+    "domain_membership_of_entry",
     "REVERT_ROLE_PERFORMED_AS",
     "TEMPLATE_TOKENS",
     "remediation_for_entry",
@@ -1484,6 +1712,7 @@ __all__ = [
     "issued_certificate_remediation",
     "KIND_CA_PRIVATE_KEY_EXFILTRATED",
     "KIND_FORGED_CERTIFICATE",
+    "KEY_MATERIAL_EXPOSURE_KINDS",
     "KIND_CA_BACKUP_SERVICE",
     "KIND_CA_BACKUP_TEMP_PFX",
     "MANUAL_CA_PRIVATE_KEY_EXFILTRATED",

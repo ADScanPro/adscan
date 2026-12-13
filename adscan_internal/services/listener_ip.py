@@ -273,7 +273,9 @@ def _address_is_container_bridge(ip: object) -> bool:
         return False
 
 
-def _callback_interface_rank(interface_name: object, ip: object) -> tuple[int, int]:
+def _callback_interface_rank(
+    interface_name: object, ip: object, *, on_link_assets: int = 0
+) -> tuple[int, int]:
     """Rank one ``(interface, ip)`` pair as a candidate callback address.
 
     Lower sorts first. The primary key is the interface KIND
@@ -285,13 +287,36 @@ def _callback_interface_rank(interface_name: object, ip: object) -> tuple[int, i
     Both are RANKING only — nothing is ever rejected here, so the last-resort
     rung still returns an address whenever one exists, and a pure-container host
     whose only address is ``172.17.0.x`` still gets that address.
+
+    ``on_link_assets`` (in-scope AD assets directly connected to the interface)
+    puts the interface AHEAD of every other one, whatever its kind: an interface
+    the domain controllers sit on (a hypervisor ``vmnet``/``virbr`` included) is
+    where they call back, which is stronger evidence than a real NIC that
+    reaches none of them.
     """
 
     kind = resolve_interface_kind(interface_name)
+    if on_link_assets > 0 and kind_can_receive_callback(kind, on_link_assets=on_link_assets):
+        return (-1, 0)
     return (
         _INTERFACE_KIND_RANK.get(kind, _INTERFACE_KIND_RANK[InterfaceKind.UNKNOWN]),
         1 if _address_is_container_bridge(ip) else 0,
     )
+
+
+def _known_asset_ips(shell: Any) -> list[str]:
+    """In-scope AD asset IPs the workspace knows (empty on any failure)."""
+
+    if shell is None:
+        return []
+    try:
+        from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            collect_in_scope_asset_ips,
+        )
+
+        return list(collect_in_scope_asset_ips(shell))
+    except Exception:  # noqa: BLE001 - rank by kind only
+        return []
 
 
 def _enumerate_local_interface_ips(shell: Any = None) -> list[tuple[str, str]]:
@@ -349,7 +374,20 @@ def first_local_ipv4(shell: Any = None) -> str | None:
             if parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified:
                 continue
             candidates.append((iface, ip))
-        candidates.sort(key=lambda pair: _callback_interface_rank(pair[0], pair[1]))
+        on_link: dict[str, int] = {}
+        assets = _known_asset_ips(shell)
+        if assets:
+            from adscan_core.callback_interfaces import (  # noqa: PLC0415
+                count_on_link_assets,
+            )
+
+            for iface in {pair[0] for pair in candidates}:
+                on_link[iface] = count_on_link_assets(iface, assets)
+        candidates.sort(
+            key=lambda pair: _callback_interface_rank(
+                pair[0], pair[1], on_link_assets=on_link.get(pair[0], 0)
+            )
+        )
         if candidates:
             return candidates[0][1]
     except Exception:  # noqa: BLE001 - inconclusive: the ladder fails honestly

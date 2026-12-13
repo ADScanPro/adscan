@@ -45,6 +45,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from adscan_core.reporting.i18n import _, pgettext, tr
+
 __all__ = [
     "FULLY_EXECUTED_PATH_STATUSES",
     "extract_dcsync_tier0_secrets",
@@ -328,19 +330,23 @@ def build_dcsync_chain_enrichment(
     if not clean_secrets:
         return None
 
-    domain = str(domain_display or terminal_target_label or "the domain").strip() or "the domain"
+    domain = str(domain_display or terminal_target_label or "").strip() or _("the domain")
     secrets_phrase = _join_secrets(clean_secrets)
-    long_narrative = (
-        f"Holding write access over {domain}'s access control list, ADscan granted "
-        f"itself the directory-replication rights on the domain object and chained a "
-        f"DCSync, replicating the directory's most privileged secrets from the domain "
-        f"controller: {secrets_phrase}. Recovering the krbtgt key permits forging "
-        f"arbitrary Kerberos tickets for any principal, so this is full domain "
-        f"compromise, confirmed against the environment."
+    long_narrative = tr(
+        "Holding write access over {domain}'s access control list, ADscan granted "
+        "itself the directory-replication rights on the domain object and chained a "
+        "DCSync, replicating the directory's most privileged secrets from the domain "
+        "controller: {secrets}. Recovering the krbtgt key permits forging "
+        "arbitrary Kerberos tickets for any principal, so this is full domain "
+        "compromise, confirmed against the environment.",
+        domain=domain,
+        secrets=secrets_phrase,
     )
-    short_narrative = (
-        f"ADscan granted itself replication rights on {domain} and chained a DCSync, "
-        f"replicating {secrets_phrase}: full domain compromise, confirmed."
+    short_narrative = tr(
+        "ADscan granted itself replication rights on {domain} and chained a DCSync, "
+        "replicating {secrets}: full domain compromise, confirmed.",
+        domain=domain,
+        secrets=secrets_phrase,
     )
     return long_narrative, short_narrative
 
@@ -350,5 +356,5 @@ def _join_secrets(secrets: list[str]) -> str:
     if len(secrets) == 1:
         return secrets[0]
     if len(secrets) == 2:
-        return f"{secrets[0]} and {secrets[1]}"
-    return ", ".join(secrets[:-1]) + f", and {secrets[-1]}"
+        return pgettext("list of secrets", "{first} and {last}").format(first=secrets[0], last=secrets[1])
+    return pgettext("list of secrets", "{items}, and {last}").format(items=", ".join(secrets[:-1]), last=secrets[-1])

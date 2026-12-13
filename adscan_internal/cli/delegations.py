@@ -15,7 +15,7 @@ from adscan_internal.services.ledger_guard import ledger_or_warn
 
 import os
 import subprocess
-from typing import Protocol
+from typing import Any, Protocol
 
 from adscan_internal.principal_utils import normalize_machine_account
 from adscan_internal import (
@@ -32,6 +32,7 @@ from adscan_internal.rich_output import (
     print_exception,
     print_panel,
 )
+from adscan_core.workspace_runtime_files import ticket_file_path
 from adscan_core.theme import (
     COLOR_AMBER,
     COLOR_CRIMSON,
@@ -200,6 +201,54 @@ def _print_s4u_success_panel(
     )
 
 
+def delegation_failure_notes(
+    outcome: object, *, protocol_transition: bool | None = None
+) -> dict[str, str]:
+    """Return the cause notes a failed S4U delegation step records.
+
+    The one writer of a delegation step's failure cause, for every caller of
+    the native S4U helper. ``error`` is what the domain controller / library
+    answered (raw, so the resolver and the unexplained-cause signature see it);
+    ``error_code`` is the canonical code from the failure-explanation SSOT
+    (:func:`delegation_failure_code`), present only when recognised so no cause
+    is invented.
+    """
+    from adscan_core.reporting.execution_failure_explanations import (  # noqa: PLC0415
+        delegation_failure_code,
+    )
+
+    detail = str(
+        getattr(outcome, "error_detail", None)
+        or getattr(outcome, "error_message", None)
+        or ""
+    ).strip()
+    known = str(getattr(outcome, "error_code", None) or "").strip()
+    code = delegation_failure_code(
+        known, detail, protocol_transition=protocol_transition
+    )
+    notes: dict[str, str] = {}
+    if detail:
+        notes["error"] = detail
+    if code:
+        notes["error_code"] = code
+    return notes
+
+
+def _delegation_failure_reason_and_hint(message: str, code: str | None) -> tuple[str, str]:
+    """Return the panel's reason and hint, worded by the explanation SSOT when known."""
+    from adscan_core.reporting.execution_failure_explanations import (  # noqa: PLC0415
+        explain_by_code,
+    )
+
+    explanation = explain_by_code(code) if code else None
+    if explanation is None:
+        return message, _map_delegation_failure_hint(message)
+    return (
+        f"{explanation.headline} {explanation.detail} ({explanation.code})",
+        explanation.next_step,
+    )
+
+
 def _map_delegation_failure_hint(message: str) -> str:
     """Map a raw S4U / RBCD failure message to a short actionable hint."""
     lowered = (message or "").lower()
@@ -340,6 +389,85 @@ def _run_s4u_native(
     )
 
 
+def select_delegation_impersonation(
+    shell: DelegationShell,
+    domain: str,
+    *,
+    target: str = "",
+    purpose: str = "Kerberos delegation impersonation",
+) -> str | None:
+    """Pick who a delegation step impersonates, through the ONE selector.
+
+    ``target`` is the delegation target (an SPN or a host name). On a domain
+    controller its own machine account is the default; on a member, an eligible
+    Domain Admin (``services.st_impersonation``). Without a target there is no
+    host to judge and an eligible Domain Admin is picked. ``None`` when nothing
+    is eligible: the reason is on the selection
+    (``st_impersonation.last_selection``), and the caller stops.
+    """
+    from adscan_internal.services.st_impersonation import (  # noqa: PLC0415
+        select_st_impersonation_principal,
+    )
+
+    host = str(target or "").strip()
+    if "/" in host:
+        host = host.split("/", 1)[1].split("/", 1)[0].split(":", 1)[0]
+    host = host.rstrip(".")
+    target_is_dc = False
+    target_samname = ""
+    excluded: set[str] = set()
+    if host:
+        target_samname = host.split(".", 1)[0].rstrip("$").upper() + "$"
+        try:
+            from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+                logon_denied_principals_for_host,
+            )
+            from adscan_internal.services.domain_controller_classifier import (  # noqa: PLC0415
+                is_dc_host,
+            )
+
+            target_is_dc = bool(
+                is_dc_host(host=host, domains_data=shell.domains_data, domain=domain)
+            )
+            excluded = set(
+                logon_denied_principals_for_host(shell.domains_data, domain, host=host)
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return select_st_impersonation_principal(
+        shell,
+        domain=domain,
+        target_samname=target_samname,
+        target_is_dc=target_is_dc,
+        purpose=purpose,
+        prompt_title=(
+            f"Impersonation target for delegation to {target_samname}"
+            if target_samname
+            else "Impersonation target for delegation"
+        ),
+        excluded=excluded,
+    ).principal
+
+
+def _no_impersonation_principal_notes(shell: DelegationShell) -> dict[str, str]:
+    """Step notes for a delegation that found nobody it may impersonate."""
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+        ReasonCode,
+    )
+    from adscan_internal.services.st_impersonation import last_selection  # noqa: PLC0415
+
+    selection = last_selection(shell)
+    reason = str(getattr(selection, "reason", "") or "") or (
+        "no principal can be impersonated on this target"
+    )
+    return {
+        REASON_CODE_KEY: ReasonCode.NO_IMPERSONATION_PRINCIPAL.value,
+        "error": reason,
+    }
+
+
 def exploit_delegation_constrained(
     shell: DelegationShell,
     domain: str,
@@ -348,16 +476,48 @@ def exploit_delegation_constrained(
     delegation_to: str,
     *,
     chain_dcsync_followup: bool = True,
+    protocol_transition: bool | None = None,
 ) -> None:
+    """Run the S4U2Self + S4U2Proxy chain of a constrained delegation.
+
+    ``protocol_transition`` is what the directory records for the delegating
+    account (``TrustedToAuthForDelegation``, stamped on the ``AllowedToDelegate``
+    edge); ``None`` when unknown. It does not change what is sent: it lets a
+    refusal be recorded with its real cause (a Kerberos-only delegation).
+    """
     from adscan_internal.rich_output import mark_sensitive
 
     try:
         target_host = (
             delegation_to.split("/")[1] if "/" in delegation_to else delegation_to
         )
-        target_user = shell.get_delegatable_privileged_user(domain)
-
+        target_user = select_delegation_impersonation(
+            shell,
+            domain,
+            target=delegation_to,
+            purpose="Constrained delegation impersonation (S4U)",
+        )
         marked_target_host = mark_sensitive(target_host, "hostname")
+        if not target_user:
+            # Nobody may be impersonated on this target: stop with the precise
+            # reason, never request a ticket for a guessed name.
+            notes = _no_impersonation_principal_notes(shell)
+            if hasattr(shell, "_update_active_attack_graph_step_status"):
+                try:
+                    shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
+                        domain=domain,
+                        status="failed",
+                        notes={"target_host": target_host, **notes},
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+            print_warning(
+                f"Constrained delegation against {marked_target_host} did not run: "
+                f"{notes['error']}."
+            )
+            return
+
         print_info(f"Exploiting constrained delegation against {marked_target_host}")
 
         try:
@@ -376,9 +536,9 @@ def exploit_delegation_constrained(
 
         # Native S4U: kerbad handles the S4U2Self+S4U2Proxy chain, including
         # protocol-transition branching when TRUSTED_TO_AUTH is set.
-        ccache_path = os.path.join(
-            shell._get_workspace_cwd(),
-            f"{target_user}@{target_host}.{domain}.ccache",
+        # In memory on the appliance (workspace sealing); the same path elsewhere.
+        ccache_path = ticket_file_path(
+            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target_host}.{domain}.ccache")
         )
         native = _run_s4u_native(
             shell,
@@ -398,6 +558,7 @@ def exploit_delegation_constrained(
             service_spn=delegation_to,
             owner_principal=username,
             chain_dcsync_followup=chain_dcsync_followup,
+            protocol_transition=protocol_transition,
         )
 
     except Exception as e:
@@ -416,8 +577,12 @@ def _persist_service_ticket_after_s4u(
     impersonated_user: str,
     spn: str,
     target_host: str,
-) -> None:
+) -> Any:
     """Register an S4U-derived service ticket in ``domains_data["service_tickets"]``.
+
+    Returns the seam's outcome: the ticket is presented to ``target_host`` there,
+    and a caller must fail its step when the host rejected it
+    (``outcome.rejected``), never report the mint as proven on its own.
 
     Service tickets produced by RBCD or constrained-delegation flows must
     NOT be stored in ``kerberos_tickets``: they are not TGTs. This is a thin
@@ -435,7 +600,7 @@ def _persist_service_ticket_after_s4u(
         persist_service_ticket,
     )
 
-    persist_service_ticket(
+    return persist_service_ticket(
         getattr(shell, "domains_data", {}),
         domain=domain,
         ccache_path=ccache_path,
@@ -444,7 +609,34 @@ def _persist_service_ticket_after_s4u(
         impersonated_user=impersonated_user,
         spn=spn,
         target_host=target_host,
+        shell=shell,
     )
+
+
+def _ticket_rejected_notes(outcome: object) -> dict[str, object]:
+    """Step notes for a minted ticket the target host refused (one shape for every flow)."""
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+        ReasonCode,
+    )
+
+    return {
+        REASON_CODE_KEY: ReasonCode.AUTH_FAILED.value,
+        "reason": "service_ticket_rejected_by_target",
+        "error": outcome.rejection_sentence(),  # type: ignore[attr-defined]
+    }
+
+
+def _selection_notes_for(shell: DelegationShell, impersonated: str) -> dict[str, object]:
+    """Who the step acted as, from the selector, when it names ``impersonated``."""
+    from adscan_internal.services.st_impersonation import last_selection  # noqa: PLC0415
+
+    selection = last_selection(shell)
+    if selection is None or not impersonated:
+        return {}
+    if str(selection.principal or "").strip().lower() != str(impersonated).strip().lower():
+        return {}
+    return selection.as_notes()
 
 
 def _handle_constrained_native_result(
@@ -457,6 +649,7 @@ def _handle_constrained_native_result(
     service_spn: str = "",
     owner_principal: str = "",
     chain_dcsync_followup: bool = True,
+    protocol_transition: bool | None = None,
 ) -> None:
     # ``chain_dcsync_followup`` is the single-responsibility gate: during
     # attack-PATH execution it MUST be False — DCSync is its own graph edge that
@@ -466,6 +659,42 @@ def _handle_constrained_native_result(
     # convenience followup (default True).
     from adscan_internal.rich_output import mark_sensitive
 
+    persistence = None
+    if result.success and result.ticket_path:
+        # The seam presents the ticket to the target host before storing it. The
+        # step is proven by the host's answer, not by the KDC issuing a ticket:
+        # a delegated service name registered on another account yields a ticket
+        # the named host cannot read.
+        persistence = _persist_service_ticket_after_s4u(
+            shell,
+            domain=domain,
+            ccache_path=result.ticket_path,
+            kind="constrained_delegation",
+            owner_principal=owner_principal,
+            impersonated_user=target_user,
+            spn=service_spn,
+            target_host=target_host,
+        )
+    if persistence is not None and persistence.rejected:
+        rejection_notes = _ticket_rejected_notes(persistence)
+        if hasattr(shell, "_update_active_attack_graph_step_status"):
+            try:
+                shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
+                    domain=domain,
+                    status="failed",
+                    notes={
+                        "target_host": target_host,
+                        "impersonated": target_user,
+                        **rejection_notes,
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        print_warning(
+            f"Constrained delegation did not complete: {rejection_notes['error']}."
+        )
+        return
     if result.success:
         marked_target_host = mark_sensitive(target_host, "hostname")
         if hasattr(shell, "_update_active_attack_graph_step_status"):
@@ -473,7 +702,11 @@ def _handle_constrained_native_result(
                 shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
                     domain=domain,
                     status="success",
-                    notes={"target_host": target_host, "impersonated": target_user},
+                    notes={
+                        "target_host": target_host,
+                        "impersonated": target_user,
+                        **_selection_notes_for(shell, target_user),
+                    },
                 )
             except Exception as exc:
                 telemetry.capture_exception(exc)
@@ -495,16 +728,6 @@ def _handle_constrained_native_result(
             telemetry.capture_exception(e)
             print_exception(exception=e)
         if result.ticket_path:
-            _persist_service_ticket_after_s4u(
-                shell,
-                domain=domain,
-                ccache_path=result.ticket_path,
-                kind="constrained_delegation",
-                owner_principal=owner_principal,
-                impersonated_user=target_user,
-                spn=service_spn,
-                target_host=target_host,
-            )
             target_is_dc = shell.is_computer_dc(domain, target_host)
             next_hint = (
                 "Run DCSync with this ticket to dump replication secrets."
@@ -526,22 +749,31 @@ def _handle_constrained_native_result(
             # one-liner so the audit log carries a marker.
             print_success(f"Command executed successfully on {marked_target_host}.")
     else:
+        failure_notes = delegation_failure_notes(
+            result, protocol_transition=protocol_transition
+        )
         if hasattr(shell, "_update_active_attack_graph_step_status"):
             try:
                 shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
                     domain=domain,
                     status="failed",
-                    notes={"target_host": target_host, "impersonated": target_user},
+                    notes={
+                        "target_host": target_host,
+                        "impersonated": target_user,
+                        **failure_notes,
+                    },
                 )
             except Exception as exc:
                 telemetry.capture_exception(exc)
                 print_exception(exception=exc)
         error_message = str(result.error_message or "unknown error")
-        hint = _map_delegation_failure_hint(error_message)
+        reason_line, hint = _delegation_failure_reason_and_hint(
+            error_message, failure_notes.get("error_code")
+        )
         print_panel(
             (
                 f"[bold {COLOR_CRIMSON}]✗ Constrained delegation failed[/bold {COLOR_CRIMSON}]\n\n"
-                f"[bold]Reason:[/bold] {error_message}\n"
+                f"[bold]Reason:[/bold] {reason_line}\n"
                 f"[bold]Hint:[/bold]   {hint}"
             ),
             title=f"[bold {COLOR_CRIMSON}]Delegation failed[/bold {COLOR_CRIMSON}]",
@@ -601,6 +833,15 @@ def add_computer_to_domain(
                 _inject_new_machine_primary_group(
                     shell, domain=domain, machine_account=machine_account, username=username
                 )
+            elif getattr(lease, "owned", False):
+                # Nothing was created: a computer account the assessment already
+                # controls is reused, its secret already stored, so we do not
+                # re-register the credential.
+                print_info(
+                    "Reusing a computer account the assessment already controls, "
+                    f"{mark_sensitive(machine_account, 'user')}."
+                )
+                return lease
             else:
                 print_info(
                     "Reusing the retained ADscan computer account "
@@ -737,6 +978,7 @@ def _record_rbcd_delegation_added(
     target: str,
     outcome,
     exec_username: str,
+    intent: Any = None,
 ) -> str | None:
     """Record an RBCD delegation ADscan wrote, in the relay path's ledger shape.
 
@@ -753,21 +995,25 @@ def _record_rbcd_delegation_added(
     )
 
     prior_sd_hex = getattr(outcome, "prior_sd_hex", None)
+    detail = {
+        "target_dn": getattr(outcome, "target_dn", None),
+        "actor_sid": getattr(outcome, "actor_sid", None),
+        "prior_attribute_empty": not prior_sd_hex,
+        "prior_sd_hex": prior_sd_hex,
+        "prior_sd_hex_present": bool(prior_sd_hex),
+        "exec_username": exec_username,
+        "executor_username": exec_username,
+        "executor_auth_domain": domain,
+    }
     try:
+        if intent is not None and not intent.settled and intent.change_id:
+            # Recorded before the write (write-ahead): settle that record.
+            return intent.applied(detail=detail)
         return ledger.register_change(
             kind="rbcd_delegation_added",
             domain=domain,
             target=target,
-            detail={
-                "target_dn": getattr(outcome, "target_dn", None),
-                "actor_sid": getattr(outcome, "actor_sid", None),
-                "prior_attribute_empty": not prior_sd_hex,
-                "prior_sd_hex": prior_sd_hex,
-                "prior_sd_hex_present": bool(prior_sd_hex),
-                "exec_username": exec_username,
-                "executor_username": exec_username,
-                "executor_auth_domain": domain,
-            },
+            detail=detail,
             method="msDS-AllowedToActOnBehalfOfOtherIdentity write (RBCD)",
             change_class=CHANGE_CLASS_OPERATOR_CONFIRMED,
         )
@@ -813,16 +1059,35 @@ def set_rbcd_delegation(
             run_rbcd_write_native,
         )
 
-        inventory = _load_ip_hostname_inventory(shell, domain)
-        outcome = run_rbcd_write_native(
-            domain=domain,
-            domains_data=shell.domains_data,
-            ip_hostname_inventory=inventory,
-            username=username,
-            password=password,
-            target_computer=target,
-            actor_computer=computer_name,
+        from adscan_internal.services.environment_change_ledger import (  # noqa: PLC0415
+            CHANGE_CLASS_OPERATOR_CONFIRMED,
         )
+        from adscan_internal.services.write_intent import (  # noqa: PLC0415
+            directory_write_intent,
+        )
+
+        inventory = _load_ip_hostname_inventory(shell, domain)
+        with directory_write_intent(
+            shell,
+            kind="rbcd_delegation_added",
+            domain=domain,
+            target_domain=domain,
+            target=target,
+            exec_username=username,
+            exec_password=password,
+            method="msDS-AllowedToActOnBehalfOfOtherIdentity write (RBCD)",
+            change_class=CHANGE_CLASS_OPERATOR_CONFIRMED,
+            queue_cleanup=False,
+        ) as rbcd_intent:
+            outcome = run_rbcd_write_native(
+                domain=domain,
+                domains_data=shell.domains_data,
+                ip_hostname_inventory=inventory,
+                username=username,
+                password=password,
+                target_computer=target,
+                actor_computer=computer_name,
+            )
 
         if outcome.success:
             if outcome.already_had_delegation:
@@ -839,6 +1104,7 @@ def set_rbcd_delegation(
                     target=target,
                     outcome=outcome,
                     exec_username=username,
+                    intent=rbcd_intent,
                 )
                 # Verdict-first panel with the exact attribute write and the
                 # Next move, matching the backup_operators_escalation pattern.
@@ -964,9 +1230,9 @@ def launch_s4proxy(
             print_error("No privileged user found that can be delegated")
             return False
 
-        ccache_path = os.path.join(
-            shell._get_workspace_cwd(),
-            f"{target_user}@{target}.{domain.upper()}.ccache",
+        # In memory on the appliance (workspace sealing); the same path elsewhere.
+        ccache_path = ticket_file_path(
+            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target}.{domain.upper()}.ccache")
         )
         native = _run_s4u_native(
             shell,
@@ -978,6 +1244,36 @@ def launch_s4proxy(
             ccache_output_path=ccache_path,
         )
         ticket = native.ticket_path if native.success else None
+        persistence = None
+        if native.success and ticket:
+            # Proven by the target host's answer, not by the KDC issuing a ticket
+            # (the seam presents it before storing; see _persist_service_ticket_after_s4u).
+            persistence = _persist_service_ticket_after_s4u(
+                shell,
+                domain=domain,
+                ccache_path=ticket,
+                kind="rbcd",
+                owner_principal=username,
+                impersonated_user=target_user,
+                spn=target,
+                target_host=target.split("/", 1)[1] if "/" in target else target,
+            )
+        if persistence is not None and persistence.rejected:
+            rejection = persistence.rejection_sentence()
+            setattr(
+                shell,
+                "_last_delegation_launch_result",
+                {
+                    "success": False,
+                    "target_spn": target,
+                    "target_user": target_user,
+                    "ticket_path": None,
+                    "error": rejection,
+                    "error_code": "service_ticket_rejected_by_target",
+                },
+            )
+            print_warning(f"Delegation did not complete: {rejection}.")
+            return False
         setattr(
             shell,
             "_last_delegation_launch_result",
@@ -987,22 +1283,17 @@ def launch_s4proxy(
                 "target_user": target_user,
                 "ticket_path": ticket,
                 "error": native.error_message if not native.success else None,
+                "error_code": (
+                    delegation_failure_notes(native).get("error_code")
+                    if not native.success
+                    else None
+                ),
             },
         )
         if native.success:
             if ticket:
                 target_host_part = (
                     target.split("/", 1)[1] if "/" in target else target
-                )
-                _persist_service_ticket_after_s4u(
-                    shell,
-                    domain=domain,
-                    ccache_path=ticket,
-                    kind="rbcd",
-                    owner_principal=username,
-                    impersonated_user=target_user,
-                    spn=target,
-                    target_host=target_host_part,
                 )
                 target_is_dc = shell.is_computer_dc(domain, target_host_part)
                 next_hint = (
@@ -1095,7 +1386,12 @@ def request_delegated_service_ticket(
         },
     )
     try:
-        target_user = shell.get_delegatable_privileged_user(domain)
+        target_user = select_delegation_impersonation(
+            shell,
+            domain,
+            target=target_spn,
+            purpose="Delegated service ticket impersonation (S4U)",
+        )
         if not target_user:
             setattr(
                 shell,
@@ -1116,9 +1412,9 @@ def request_delegated_service_ticket(
         print_success(f"Requesting delegated service ticket for {marked_spn}")
 
         # Native kerbad S4U2Self+S4U2Proxy.
-        ccache_path = os.path.join(
-            shell._get_workspace_cwd(),
-            f"{target_user}@{target_spn.replace('/', '_')}.{domain.upper()}.ccache",
+        # In memory on the appliance (workspace sealing); the same path elsewhere.
+        ccache_path = ticket_file_path(
+            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target_spn.replace('/', '_')}.{domain.upper()}.ccache")
         )
         native = _run_s4u_native(
             shell,
@@ -1131,6 +1427,35 @@ def request_delegated_service_ticket(
         )
         ticket = native.ticket_path if native.success else None
         if ticket:
+            # Proven by the target host's answer, like every minted ticket: the
+            # seam presents it before storing it.
+            persistence = _persist_service_ticket_after_s4u(
+                shell,
+                domain=domain,
+                ccache_path=ticket,
+                kind="rbcd",
+                owner_principal=username,
+                impersonated_user=target_user,
+                spn=target_spn,
+                target_host=target_spn.split("/", 1)[1] if "/" in target_spn else target_spn,
+            )
+            if persistence.rejected:
+                rejection = persistence.rejection_sentence()
+                setattr(
+                    shell,
+                    "_last_delegation_launch_result",
+                    {
+                        "success": False,
+                        "target_spn": target_spn,
+                        "target_user": target_user,
+                        "ticket_path": None,
+                        "ticket_paths": aggregated_ticket_paths,
+                        "error": rejection,
+                        "error_code": "service_ticket_rejected_by_target",
+                    },
+                )
+                print_warning(f"Delegation did not complete: {rejection}.")
+                return False
             aggregated_ticket_paths[target_spn] = ticket
         setattr(
             shell,
@@ -1142,6 +1467,11 @@ def request_delegated_service_ticket(
                 "ticket_path": ticket,
                 "ticket_paths": aggregated_ticket_paths,
                 "error": native.error_message if not native.success else None,
+                "error_code": (
+                    delegation_failure_notes(native).get("error_code")
+                    if not native.success
+                    else None
+                ),
             },
         )
         if native.success:

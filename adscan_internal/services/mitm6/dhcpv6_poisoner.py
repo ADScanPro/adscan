@@ -35,6 +35,8 @@ import time
 from typing import Any
 
 from adscan_internal.rich_output import print_info_debug
+from adscan_internal.services.poisoning import query_ledger as ql
+from adscan_internal.services.poisoning.interface_scope import InterfaceScope, ScopeDiscards
 from adscan_internal.services.mitm6.core import (
     victim_fqdn_in_asset_scope,
     DHCPv6Observation,
@@ -42,6 +44,24 @@ from adscan_internal.services.mitm6.core import (
     MITM6Config,
     matches_filter,
 )
+
+
+def _interface_ipv6_networks(interface_name: str) -> list[str]:
+    from adscan_core.pal import net as pal_net  # noqa: PLC0415
+
+    try:
+        return list(pal_net.interface_ipv6_networks_for(interface_name) or [])
+    except Exception:  # noqa: BLE001 - link-local sources still qualify
+        return []
+
+
+def _packet_source(packet) -> str:  # noqa: ANN001
+    """The IPv6 source address of a captured packet ("" when it has none)."""
+
+    try:
+        return str(packet["IPv6"].src or "")
+    except Exception:  # noqa: BLE001 - not an IPv6 packet
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +135,15 @@ class DHCPv6Poisoner:
         self._allocator = _IPv6Allocator(config.ipv6_prefix)
         # Cache of victim MAC → seen FQDN, mirrors mitm6's pcdict.
         self._victim_fqdns: dict[str, str] = {}
+        # The capture is bound to the interface, so the arrival interface is a
+        # property of the sniffer; the scope checks the packet's source.
+        self._interface_scope = InterfaceScope.build(
+            config.interface_name,
+            ifindex=None,
+            networks=_interface_ipv6_networks(config.interface_name),
+            ipv6_link_local=True,
+        )
+        self._discards = ScopeDiscards("mitm6 dhcpv6")
 
     # -- lifecycle --------------------------------------------------------
 
@@ -151,6 +180,7 @@ class DHCPv6Poisoner:
         with contextlib.suppress(Exception):
             self._sniffer.stop()
         self._sniffer = None
+        self._discards.summarize(final=True)
 
     # -- scapy import (lazy to keep core imports cheap) -------------------
 
@@ -205,6 +235,10 @@ class DHCPv6Poisoner:
     def _handle_packet(self, packet) -> None:
         """Dispatch one inbound DHCPv6 packet (called from scapy thread)."""
 
+        refusal = self._scope_refusal(packet)
+        if refusal is not None:
+            self._discards.record(source_ip=_packet_source(packet), reason=refusal)
+            return
         modules = self._import_scapy()
         try:
             if modules["DHCP6_Solicit"] in packet:
@@ -219,6 +253,19 @@ class DHCPv6Poisoner:
                 )
         except Exception as exc:  # noqa: BLE001
             print_info_debug(f"[mitm6-dhcpv6] handler error: {exc}")
+
+    def _scope_refusal(self, packet) -> str | None:
+        """Why this captured packet is not answered, or ``None`` to handle it.
+
+        A packet captured on another interface, or whose IPv6 source is not a
+        link-local address or an address on this interface's networks, is
+        discarded before it is read as a DHCPv6 message.
+        """
+
+        sniffed_on = getattr(packet, "sniffed_on", None)
+        if sniffed_on and str(sniffed_on) != self._config.interface_name:
+            return ql.DROP_OTHER_INTERFACE
+        return self._interface_scope.refusal(_packet_source(packet), arrival_ifindex=None)
 
     def _handle_solicit(self, packet, modules) -> None:
         fqdn = self._extract_fqdn(packet, modules)

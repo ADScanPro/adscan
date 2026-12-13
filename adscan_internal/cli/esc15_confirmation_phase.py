@@ -114,6 +114,12 @@ def run_esc15_confirmation_phase(
                 "the scan account? ADscan revokes it afterwards when it holds an "
                 "account allowed to, and otherwise the report lists it for revocation."
             ),
+            statement=(
+                f"ESC15 confirmation on {marked_domain}: the scan policy allows it, so "
+                "ADscan enrolls one certificate as the scan account. ADscan revokes it "
+                "afterwards when it holds an account allowed to; otherwise the report "
+                "lists it for revocation."
+            ),
         )
         if authorization is None:
             reason = (

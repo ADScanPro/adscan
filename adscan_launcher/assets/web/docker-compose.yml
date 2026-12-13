@@ -1,0 +1,264 @@
+# ADscan PRO console: the web stack `adscan web up` runs on this machine.
+#
+# Shipped inside the launcher package and copied to ~/.adscan/web/ by every
+# `adscan web up`, so the stack always matches the launcher's version. Do not
+# edit the copy: the next `up` replaces it. Every ${VAR} below is set by the
+# launcher (adscan_launcher/web_command.py) for each compose call; the secrets
+# come from ~/.adscan/web/.env (mode 0600, generated once).
+#
+# Posture (design § 6.2, § 6.9, § 6.10), locked by
+# tests/unit/launcher/test_pro_web_compose_contract.py:
+# - every listener is on 127.0.0.1 only (never ::1, never another address);
+#   nginx is the only way in, and it refuses a request whose Host does not
+#   name this machine (DNS rebinding), for every page, not only the API;
+# - one operator, no remote access: binding anything else is refused by `up`;
+# - the web images are the PRO ones for this launcher's version, and Postgres,
+#   Redis and nginx are pinned by digest, so `up` never resolves a tag;
+# - no edition, offline or telemetry pin: PRO telemetry follows the one
+#   preference the CLI and the console share, on by default;
+# - host networking, like the appliance: the worker's launcher starts the scan
+#   engine with host networking and the scan form lists this machine's NICs.
+# Internal ports are a block of their own (not 5432/6379/8000/3000), so the
+# console never collides with a local PostgreSQL such as the one Kali ships.
+
+name: adscan-pro-console
+
+x-host-user: &host-user "${ADSCAN_UID:?}:${ADSCAN_GID:?}"
+
+# Names the ADscan home that owns the containers: `adscan web` refuses to act on a
+# project whose containers belong to another home.
+x-home-label: &home-label
+  com.adscan.home: "${ADSCAN_HOST_ADSCAN_HOME:?}"
+
+services:
+  postgres:
+    labels: *home-label
+    image: postgres:16-alpine@sha256:f4610795587492cd4fb887c2dc3de301b813278bb6f616992061141b5f15ac36
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      POSTGRES_DB: adscan
+      POSTGRES_USER: adscan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PGPORT: ${ADSCAN_WEB_POSTGRES_PORT:?}
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "port=${ADSCAN_WEB_POSTGRES_PORT:?}"]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p ${ADSCAN_WEB_POSTGRES_PORT:?} -U adscan -d adscan"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    labels: *home-label
+    image: redis:7-alpine@sha256:8b81dd37ff027bec4e516d41acfbe9fe2460070dc6d4a4570a2ac5b9d59df065
+    restart: unless-stopped
+    network_mode: host
+    command: redis-server --appendonly yes --bind 127.0.0.1 --protected-mode yes --port ${ADSCAN_WEB_REDIS_PORT:?} --requirepass ${REDIS_PASSWORD:?}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-h", "127.0.0.1", "-p", "${ADSCAN_WEB_REDIS_PORT:?}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    labels: *home-label
+    image: ${ADSCAN_WEB_BACKEND_IMAGE:?}
+    restart: unless-stopped
+    network_mode: host
+    user: *host-user
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: /app:/opt/adscan/cli
+      DATABASE_URL: postgresql+asyncpg://adscan:${POSTGRES_PASSWORD:?}@localhost:${ADSCAN_WEB_POSTGRES_PORT:?}/adscan
+      POSTGRES_PORT: ${ADSCAN_WEB_POSTGRES_PORT:?}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?}@localhost:${ADSCAN_WEB_REDIS_PORT:?}/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?}@localhost:${ADSCAN_WEB_REDIS_PORT:?}/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?}@localhost:${ADSCAN_WEB_REDIS_PORT:?}/0
+      BACKEND_BIND_HOST: 127.0.0.1
+      BACKEND_PORT: ${ADSCAN_WEB_BACKEND_PORT:?}
+      CORS_ORIGINS: '["http://127.0.0.1:${ADSCAN_WEB_PORT:?}","http://localhost:${ADSCAN_WEB_PORT:?}"]'
+      ADSCAN_WORKSPACE_DIR: /opt/adscan/workspaces
+      ADSCAN_TOOLS_DIR: /opt/adscan/tools
+      ADSCAN_LOGS_DIR: /opt/adscan/logs
+      # The CLI's state directory: the telemetry preference the console shares
+      # with the CLI, the operator role, crack-time estimates. The licence
+      # directory inside it is mounted read-only on top (below): the backend
+      # reads the PRO licence and never writes it (activation, renewal and sync
+      # are the launcher's, run by the worker).
+      ADSCAN_STATE_DIR: /opt/adscan/state
+      ADSCAN_CRACK_TIME_DIR: /opt/adscan/state/crack_time
+      # The console's own files (operator setup token).
+      ADSCAN_WEB_CONSOLE_DIR: /opt/adscan/web
+      # The ADscan home as this container sees it (the mounts above and below),
+      # so the session helper's marker resolves where the launcher wrote it.
+      ADSCAN_HOME: /opt/adscan
+    volumes:
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/workspaces:/opt/adscan/workspaces
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/tools:/opt/adscan/tools
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/logs:/opt/adscan/logs
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/state:/opt/adscan/state
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/state/license:/opt/adscan/state/license:ro
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/web/console:/opt/adscan/web
+      # The session host-helper's marker, read-only: the scan form shows whether
+      # the clock-sync helper is running (adscan_core.host_helper_session).
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}/run/web-session:/opt/adscan/run/web-session:ro
+      # The socket the marker names lives outside the ADscan home (short path,
+      # sun_path), so it is mounted at its own host path; read-only is enough
+      # to see that it exists.
+      - type: bind
+        source: ${ADSCAN_WEB_SESSION_SOCKET_DIR:?}
+        target: ${ADSCAN_WEB_SESSION_SOCKET_DIR:?}
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${ADSCAN_WEB_BACKEND_PORT:?}/api/v1/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  frontend:
+    labels: *home-label
+    image: ${ADSCAN_WEB_FRONTEND_IMAGE:?}
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODE_ENV: production
+      HOSTNAME: 127.0.0.1
+      PORT: ${ADSCAN_WEB_FRONTEND_PORT:?}
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${ADSCAN_WEB_FRONTEND_PORT:?} >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  nginx:
+    labels: *home-label
+    image: nginx:alpine@sha256:e7257f1ef28ba17cf7c248cb8ccf6f0c6e0228ab9c315c152f9c203cd34cf6d1
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      HTTP_BIND: ${ADSCAN_WEB_BIND:?}
+      HTTP_PORT: ${ADSCAN_WEB_PORT:?}
+      BACKEND_PORT: ${ADSCAN_WEB_BACKEND_PORT:?}
+      FRONTEND_PORT: ${ADSCAN_WEB_FRONTEND_PORT:?}
+    command:
+      [
+        "/bin/sh",
+        "-c",
+        "envsubst '$$HTTP_BIND $$HTTP_PORT $$BACKEND_PORT $$FRONTEND_PORT' < /etc/nginx/templates/nginx.conf.template > /etc/nginx/nginx.conf && exec nginx -g 'daemon off;'",
+      ]
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+    depends_on:
+      - frontend
+      - backend
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # The Celery worker and its beat (adscan_web/worker/). It runs each
+  # assessment through the launcher installed in its image, which drives the
+  # host Docker daemon. Path identity: HOME and the ADscan home are the host's,
+  # at the same path, so every bind mount the launcher asks Docker for resolves
+  # on the host as for a terminal `adscan ci` (design § 6.5).
+  worker:
+    labels: *home-label
+    image: ${ADSCAN_WEB_WORKER_IMAGE:?}
+    restart: unless-stopped
+    network_mode: host
+    user: *host-user
+    group_add:
+      - "${ADSCAN_DOCKER_SOCKET_GID:?}"
+    env_file:
+      - .env
+    environment:
+      HOME: ${ADSCAN_HOST_HOME:?}
+      ADSCAN_HOME: ${ADSCAN_HOST_ADSCAN_HOME:?}
+      USER: ${ADSCAN_HOST_USER:?}
+      LOGNAME: ${ADSCAN_HOST_USER:?}
+      REDIS_URL: redis://localhost:${ADSCAN_WEB_REDIS_PORT:?}/0
+      DATABASE_URL: postgresql://adscan:${POSTGRES_PASSWORD:?}@localhost:${ADSCAN_WEB_POSTGRES_PORT:?}/adscan
+      ADSCAN_CLI_PATH: adscan --no-update-check
+      # The engine of this console's release set, by digest (`up` pulled it with
+      # the console images, adscan_core/pro_release_set.py): the worker's
+      # launcher runs exactly this engine, never another release's. Empty in
+      # development mode, where the launcher picks the engine as the CLI does.
+      ADSCAN_PRO_ENGINE_IMAGE: ${ADSCAN_WEB_ENGINE_IMAGE:-}
+      # The HOST runtime contract `adscan web up` probed on the host: the
+      # worker's launcher decides the engine run's host-gated inputs (ligolo TUN
+      # device + NET_ADMIN, the host resolver files) from the HOST's view, not
+      # the worker filesystem it would otherwise probe. The host Docker daemon
+      # resolves the device and mount sources, so the worker needs no TUN device
+      # of its own. SSOT: adscan_launcher/host_runtime_contract.py.
+      ADSCAN_HOST_RUNTIME_CONTRACT: ${ADSCAN_HOST_RUNTIME_CONTRACT:?}
+      # Reuse the session host-helper `adscan web up` started; never spawn one
+      # and never prompt (there is no terminal here).
+      ADSCAN_HOST_HELPER_SESSION: require
+      # Where the launcher hands each run's credentials to the engine: a host
+      # memory folder mounted below at its own path, so the folder the launcher
+      # writes is the one the host's Docker mounts into the engine
+      # (adscan_core/secret_handoff.py). Never a container-private folder.
+      ADSCAN_SECRET_HANDOFF_DIR: ${ADSCAN_WEB_SECRET_HANDOFF_DIR:?}
+    # HOME exists in the container as a private, empty, throwaway directory
+    # at the host's path (tmpfs), so the launcher and the tools it calls can
+    # write their caches there; nothing of the host home is mounted except
+    # the ADscan home below, and nothing written to the tmpfs survives a
+    # restart. Mounting the whole host home would hand the worker every file
+    # of the operator (SSH keys, browser profiles) for nothing.
+    tmpfs:
+      - "${ADSCAN_HOST_HOME:?}:uid=${ADSCAN_UID:?},gid=${ADSCAN_GID:?},mode=0700"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}:${ADSCAN_HOST_ADSCAN_HOME:?}
+      # The session helper's socket directory, at its host path: the run lease
+      # pings the helper through it, and the scan container mounts it at
+      # /run/adscan (adscan_launcher/host_helper_session.py). Connecting to a
+      # Unix socket needs no write access to the mount.
+      - type: bind
+        source: ${ADSCAN_WEB_SESSION_SOCKET_DIR:?}
+        target: ${ADSCAN_WEB_SESSION_SOCKET_DIR:?}
+        read_only: true
+        bind:
+          create_host_path: false
+      # The credential hand-over folder (/dev/shm on the host: memory, private
+      # to the operator), at its host path; read-write, the launcher writes
+      # each run's files there and removes them when the engine stops.
+      - type: bind
+        source: ${ADSCAN_WEB_SECRET_HANDOFF_DIR:?}
+        target: ${ADSCAN_WEB_SECRET_HANDOFF_DIR:?}
+        bind:
+          create_host_path: false
+      # The host's user and group names, read-only, so tools that look the
+      # running uid up by name (sudo, the launcher's privilege notes) see the
+      # same answer as on the host.
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+    # After the backend is healthy, i.e. after the database migrations: the
+    # worker's first engine-reaper pass reads the scans table.
+    depends_on:
+      backend:
+        condition: service_healthy
+    stop_grace_period: 60s
+
+volumes:
+  postgres_data:
+  redis_data:

@@ -49,6 +49,31 @@ class MachinePasswordPolicy:
     disable_password_change: bool  # any inspected GPO disables/refuses rotation
     source_gpos: tuple[str, ...]  # GPO labels that set a machine-password value
     inspected_gpos: int  # how many GptTmpl.inf templates were read successfully
+    # GPOs whose security template exists but could not be read (access denied,
+    # a transport error, the walk capped at ``_MAX_GPOS``). A GPO without a
+    # GptTmpl.inf sets no security option and is not counted: that is a definite
+    # answer, not a gap. Non-zero means the verdict covers only part of the GPOs.
+    unread_gpos: int = 0
+
+    @property
+    def complete(self) -> bool:
+        """Whether every GPO's security template was read or proven absent."""
+        return self.unread_gpos == 0
+
+
+#: NT status names meaning "this GPO has no security template" (a definite
+#: answer: the GPO sets no security option), as opposed to a read refused or cut.
+_ABSENT_TEMPLATE_MARKERS = (
+    "OBJECT_NAME_NOT_FOUND",
+    "OBJECT_PATH_NOT_FOUND",
+    "NO_SUCH_FILE",
+)
+
+
+def is_absent_template_error(exc: BaseException) -> bool:
+    """Whether a GptTmpl.inf read failed only because the file does not exist."""
+    text = f"{type(exc).__name__} {exc} {getattr(exc, 'ntstatus', '')}".upper()
+    return any(marker in text for marker in _ABSENT_TEMPLATE_MARKERS)
 
 
 def _decode_inf(data: bytes) -> str:
@@ -134,8 +159,12 @@ async def read_machine_password_policy(
         gpo_specs: iterable of ``(label, guid_or_path)`` for every collected GPO.
 
     Returns:
-        The aggregated :class:`MachinePasswordPolicy`, or ``None`` when SYSVOL could
-        not be read at all (best-effort: never raises).
+        The aggregated :class:`MachinePasswordPolicy`, or ``None`` when there was
+        no GPO to read or the SYSVOL session could not be opened at all
+        (best-effort: never raises). ``unread_gpos`` counts the templates that
+        exist but could not be read; when no template at all was read it counts
+        every GPO, because the Default Domain Policy always carries one, so an
+        empty read means the path or the access was wrong, never "no setting".
     """
     from adscan_internal.services.smb_transport import (
         read_unc_file_bytes,
@@ -156,6 +185,8 @@ async def read_machine_password_policy(
     disabled = False
     source_gpos: list[str] = []
     inspected = 0
+    # Templates beyond the cap are never opened: a declared part of the gap.
+    unread = max(0, len(specs) - max_gpos)
 
     try:
         async with smb_machine_with_fallback(smb_config) as machine:
@@ -168,7 +199,14 @@ async def read_machine_password_policy(
                     data = await read_unc_file_bytes(
                         machine, unc, max_bytes=_PER_FILE_MAX_BYTES
                     )
-                except Exception:  # noqa: BLE001 — a missing GptTmpl.inf is normal
+                except Exception as read_exc:  # noqa: BLE001 — classified below
+                    # A missing GptTmpl.inf is normal (the GPO sets no security
+                    # option); any other failure leaves this GPO unread.
+                    if not is_absent_template_error(read_exc):
+                        unread += 1
+                        print_info_debug(
+                            f"machine-pwd-policy: GPO template not read: {read_exc}"
+                        )
                     continue
                 inspected += 1
                 max_age, disable, refuse = extract_machine_password_settings(
@@ -189,11 +227,13 @@ async def read_machine_password_policy(
         return None
 
     if inspected == 0:
-        return None
+        # Nothing read: never a clean answer (see Returns).
+        unread = len(specs)
     return MachinePasswordPolicy(
         max_age_days=max_age_found,
         disable_password_change=disabled,
         source_gpos=tuple(source_gpos),
+        unread_gpos=unread,
         inspected_gpos=inspected,
     )
 

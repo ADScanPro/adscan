@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from adscan_core.reporting.affected_asset_roles import broad_identity_key
+from adscan_core.reporting.i18n import _, tr
 
 REQUIRES_AUTHENTICATED = "authenticated"
 REQUIRES_SOURCE_PRINCIPAL = "source_principal"
@@ -87,13 +88,14 @@ def requirement_text(requires: str) -> str:
     base = requirement_base(requires)
     host = str(requires or "").partition(":")[2].strip()
     if base == REQUIRES_LOCAL_ADMIN:
-        where = f" on {host}" if host else " on the target host"
-        return f"An account with local administrator rights{where}"
+        if host:
+            return tr("An account with local administrator rights on {host}", host=host)
+        return _("An account with local administrator rights on the target host")
     if base == REQUIRES_DOMAIN_ADMIN:
-        return "A Domain Admin account"
+        return _("A Domain Admin account")
     if base == REQUIRES_SOURCE_PRINCIPAL:
-        return "An account that holds the right this finding describes"
-    return "Any domain account"
+        return _("An account that holds the right this finding describes")
+    return _("Any domain account")
 
 
 @dataclass(frozen=True)

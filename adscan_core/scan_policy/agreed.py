@@ -198,6 +198,29 @@ def override_recorded_line(override_by: Any) -> str:
     )
 
 
+def departure_line(*, enforced: bool, may_override: bool) -> str:
+    """Beside a per-scan control whose change departs from the agreed policy.
+
+    Said before launch, where the control is, so the operator learns that
+    changing it is an override (or is not theirs to make) before pressing
+    Start. ``""`` never: a caller shows it only when a policy was agreed.
+    """
+    if not enforced:
+        return (
+            "Changing this departs from the policy agreed with the client. The scan record "
+            "and the report say so."
+        )
+    if may_override:
+        return (
+            "Changing this departs from the policy agreed with the client. An administrator "
+            "confirms it at launch, and the override is recorded on the scan and in the audit log."
+        )
+    return (
+        "Changing this departs from the policy agreed with the client, which this workspace "
+        "enforces. Only an administrator can launch a scan under another policy."
+    )
+
+
 def decide_launch(
     comparison: Any, *, enforced: bool, may_override: bool, confirmed: bool
 ) -> str:
@@ -226,6 +249,7 @@ __all__ = [
     "LAUNCH_OVERRIDE",
     "LAUNCH_REFUSED",
     "decide_launch",
+    "departure_line",
     "enforcement_refusal_line",
     "override_confirmation_line",
     "override_recorded_line",

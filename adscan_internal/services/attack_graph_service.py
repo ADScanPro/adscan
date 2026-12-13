@@ -33,6 +33,11 @@ from adscan_internal.rich_output import (
     print_attack_paths_summary_debug,
 )
 from adscan_core.graph_compact import load_graph_file, make_edge
+from adscan_core.graph_suppression import edge_is_suppressed
+from adscan_internal.services.remediation_simulation_context import (
+    active_simulation,
+    simulation_graph_for,
+)
 from adscan_core.rich_output import strip_sensitive_markers
 from adscan_core.engagement.output_formats import (
     marker_major,
@@ -42,7 +47,16 @@ from adscan_core.reporting.attack_path_execution_events import (
     NOT_EXECUTED_REASON_KEY,
     not_needed_reason,
 )
-from adscan_core.scan_policy.annotate import is_policy_exclusion_note
+from adscan_core.scan_policy.annotate import (
+    OPERATOR_DECISION_NOTE_KEYS,
+    is_policy_exclusion_note,
+    keeps_existing_operator_decision,
+)
+from adscan_core.scan_policy.execution import (
+    REASON_ASSESSMENT_START_CREDENTIAL,
+    REASON_AWAITING_APPROVAL,
+    REASON_OPERATOR_DECLINED,
+)
 from adscan_core.attack_graph_edge_identity import (
     SHARE_ACCESS_RELATION_KEYS,
     share_access_name_from_notes,
@@ -144,8 +158,7 @@ from adscan_internal.services.identity_risk_service import (
     load_or_build_identity_risk_snapshot,
 )
 from adscan_internal.services.choke_point_classifier import (
-    CHOKE_POINT_VERDICT_NOTE_KEYS,
-    classify_attack_graph_edge_choke_point,
+    restamp_choke_point_notes,
 )
 from adscan_internal.services.cache_metrics import (
     copy_stats,
@@ -1050,6 +1063,14 @@ def _augment_snapshot_with_attack_graph(
 
 def _load_membership_snapshot(shell: object, domain: str) -> dict[str, Any] | None:
     """Load memberships.json with caching and augmentation."""
+    # A "what if" simulation injects the snapshot it built from the simulated
+    # store, so terminal/start membership expansion honours the fix (spec § 5.2
+    # item 6). Honours an injected ``None`` (the simulated domain has no snapshot).
+    active = active_simulation()
+    if active is not None and str(active.domain or "").strip().casefold() == str(
+        domain or ""
+    ).strip().casefold():
+        return active.snapshot
     return _load_membership_snapshot_impl(  # type: ignore[misc]
         shell,
         domain,
@@ -1625,6 +1646,19 @@ def _resolve_domain_sid(
     return None
 
 
+def resolve_domain_sid(shell: object, domain: str) -> str | None:
+    """Return the domain SID through the membership resolution ladder.
+
+    Public entry to :func:`_resolve_domain_sid`: the membership snapshot, the
+    recorded ``domains_data`` value, the attack graph, then a directory read.
+    ``None`` when nothing could establish it.
+    """
+    snapshot = _load_membership_snapshot(shell, domain)
+    return _resolve_domain_sid(
+        shell, domain, snapshot if isinstance(snapshot, dict) else {}
+    )
+
+
 def _resolve_group_label_for_sid(
     snapshot: dict[str, Any],
     domain: str,
@@ -1899,7 +1933,6 @@ def resolve_group_user_members(
             attack_paths_core.build_group_member_index(
                 snapshot,
                 domain,
-                exclude_tier0=False,
                 include_computers=False,
             )
         )
@@ -3177,6 +3210,10 @@ def _handle_attack_path_sampled_coverage(
     internal reason and never a verdict about the client's directory. Best-effort;
     never raises into the caller.
     """
+    # A "what if" simulation's recompute never overwrites the real workspace's
+    # attack-path coverage block (spec § 5.3); the planner declares its own stage.
+    if active_simulation() is not None:
+        return
     try:
         from adscan_core.reporting.attack_path_coverage import (
             REASON_DFS_ABORTED,
@@ -3221,6 +3258,10 @@ def _handle_attack_path_complete_coverage(
     counts the compute already recorded (see
     :func:`_carry_known_complete_route_counts`). Best-effort; never raises.
     """
+    # A "what if" simulation's recompute never overwrites the real workspace's
+    # attack-path coverage block (spec § 5.3); the planner declares its own stage.
+    if active_simulation() is not None:
+        return
     try:
         from adscan_core.reporting.attack_path_coverage import AttackPathCoverage
 
@@ -3967,6 +4008,11 @@ def _attack_paths_cache_get(
     """
     if no_cache or not _ATTACK_PATHS_CACHE_ENABLED:
         return None
+    # A "what if" simulation never reads the real workspace's compute cache: its
+    # graph differs from the stored one, and a hit would serve the real listing
+    # for a simulated plan (spec § 5.3).
+    if active_simulation() is not None:
+        return None
     cached = _ATTACK_PATHS_COMPUTE_CACHE.get(key)
     if cached is not None and _stopped_entry_is_stale(key):
         # A stopped result, and markedly more memory is available now than when
@@ -4119,6 +4165,10 @@ def _attack_paths_cache_put(
     hit is not re-written.
     """
     if no_cache or not _ATTACK_PATHS_CACHE_ENABLED:
+        return
+    # A "what if" simulation never writes its projected listing into the real
+    # workspace's compute cache (spec § 5.3).
+    if active_simulation() is not None:
         return
     estimated_entry_bytes = _estimate_cache_entry_bytes(records)
     if estimated_entry_bytes > _CACHE_ENTRY_MAX_BYTES:
@@ -4388,6 +4438,11 @@ def _purge_attack_path_caches_for_domain(shell: object, domain: str) -> None:
     read — it REMOVES the stale state for every downstream reader, which is what
     makes a ``--no-cache`` re-run after an engine fix actually fresh end to end.
     """
+    # A "what if" simulation runs with ``no_cache=True`` to recompute fresh, but
+    # it must NOT wipe the real workspace's caches: those hold the real listing a
+    # later reader serves, and the simulation's graph is a projection (spec § 5.3).
+    if active_simulation() is not None:
+        return
     domain_key = str(domain or "").strip().lower()
     # L1 compute LRU — drop every entry for the domain (any scope/params).
     try:
@@ -4949,6 +5004,7 @@ __all__ = [
     "get_recursive_principal_groups_from_snapshot",
     "is_principal_member_of_rid_from_snapshot",
     "get_users_in_group_rid_from_snapshot",
+    "resolve_domain_sid",
     "resolve_group_name_by_rid",
     "resolve_group_user_members",
     "resolve_group_members_by_rid",
@@ -4977,7 +5033,6 @@ def _build_group_member_index(
     shell: object,
     domain: str,
     *,
-    exclude_tier0: bool = False,
     include_computers: bool = True,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], bool]:
     """Build group -> members index (recursive) for users and optionally computers."""
@@ -4985,7 +5040,6 @@ def _build_group_member_index(
     return attack_paths_core.build_group_member_index(
         snapshot,
         domain,
-        exclude_tier0=exclude_tier0,
         include_computers=include_computers,
     )
 
@@ -5336,8 +5390,13 @@ def _apply_affected_user_metadata(
     records: list[dict[str, Any]],
     *,
     filter_empty: bool = True,
+    drop_accountless_group_origins: bool = False,
 ) -> list[dict[str, Any]]:
-    """Annotate paths with affected-user metadata plus shell-aware fallbacks."""
+    """Annotate paths with affected-user metadata plus shell-aware fallbacks.
+
+    ``drop_accountless_group_origins`` is passed by the domain-scope callers: see
+    ``attack_paths_core.apply_affected_user_metadata``.
+    """
     if not records:
         return []
 
@@ -5349,6 +5408,7 @@ def _apply_affected_user_metadata(
         domain=domain,
         snapshot=snapshot,
         filter_empty=filter_empty,
+        drop_accountless_group_origins=drop_accountless_group_origins,
     )
     if not annotated:
         return []
@@ -5359,8 +5419,15 @@ def _apply_affected_user_metadata(
 
     group_members, _computer_group_members, has_users = (
         attack_paths_core.build_group_member_index(
-            snapshot, domain, exclude_tier0=True, include_computers=False
+            snapshot, domain, include_computers=False
         )
+    )
+    # The ONE affected-account rule the pre-collapse annotation also applies
+    # (``attack_paths_core.affected_accounts_for_group``): a group's members within
+    # the account population, the whole population for a broad identity. Empty
+    # when the graph carries no population, which keeps the resolver below.
+    population_accounts, population_keys = attack_paths_core.account_population_labels(
+        base_graph, domain
     )
     broad_group_resolution_cache: dict[str, tuple[list[str], str]] = {}
     # Cache of the per-domain Tier 0/1/2 blast-radius classification, keyed by
@@ -5429,6 +5496,24 @@ def _apply_affected_user_metadata(
             fallback_domain_users = snapshot_domain_users or None
             if snapshot_domain_users:
                 fallback_domain_users_source = "snapshot"
+
+    def _population_affected_names(group_label: str) -> list[str]:
+        labels = attack_paths_core.affected_accounts_for_group(
+            group_members.get(group_label, ()),
+            group_sid=label_sid_map.get(group_label, ""),
+            population_accounts=population_accounts,
+            population_keys=population_keys,
+        )
+        names: list[str] = []
+        for label in labels:
+            name = (
+                attack_paths_core.membership_label_to_real_name(snapshot, label)
+                if isinstance(snapshot, dict)
+                else ""
+            ) or _membership_label_to_name(label).lower()
+            if name and name not in names:
+                names.append(name)
+        return sorted(names, key=str.lower)
 
     def _annotate_one(record: dict[str, Any]) -> dict[str, Any]:
         """Compute the enriched record for ONE path.
@@ -5506,14 +5591,19 @@ def _apply_affected_user_metadata(
                 ]
                 affected_count = len(affected_users)
             else:
-                resolved_members = resolve_group_user_members(
-                    shell,
-                    domain,
-                    scope_label,
-                    enabled_only=True,
-                    max_results=100_000,
-                )
-                if resolved_members is not None:
+                if population_keys:
+                    affected_users = _population_affected_names(scope_label)
+                    affected_count = len(affected_users)
+                    affected_source = "account_population"
+                elif (
+                    resolved_members := resolve_group_user_members(
+                        shell,
+                        domain,
+                        scope_label,
+                        enabled_only=True,
+                        max_results=100_000,
+                    )
+                ) is not None:
                     affected_users = list(resolved_members)
                     affected_count = len(affected_users)
                     affected_source = "group_resolver"
@@ -6440,6 +6530,9 @@ def get_netlogon_write_support_paths(
                 "share_descriptor_readable": security_snapshot.share_descriptor_readable,
                 "path_descriptor_readable": security_snapshot.path_descriptor_readable,
                 "share_backing_path": security_snapshot.share_backing_path,
+                # The "share" descriptor is the share root folder's NTFS DACL;
+                # the share's own permissions were not read.
+                "verification": security_snapshot.verification,
             }
             if (
                 not security_snapshot.share_descriptor_readable
@@ -6503,6 +6596,7 @@ def get_netlogon_write_support_paths(
                         "path_descriptor_readable"
                     ),
                     "share_backing_path": primary_candidate.get("share_backing_path"),
+                    "verification": primary_candidate.get("verification"),
                     "share_allows_write": primary_candidate.get("share_allows_write"),
                     "path_allows_write": primary_candidate.get("path_allows_write"),
                     "matched_share_sids": primary_candidate.get(
@@ -6513,7 +6607,10 @@ def get_netlogon_write_support_paths(
             )
         if selected_candidate is not None:
             validation_state = "validated"
-            reason = f"{selected_candidate['name']} share and path ACLs allow write for the source principal"
+            reason = (
+                f"{selected_candidate['name']} root folder and path NTFS permissions "
+                "allow write for the source principal (share permissions not read)"
+            )
             top_level_notes.update(
                 {
                     "selected_staging_candidate": selected_candidate.get("name"),
@@ -7830,6 +7927,16 @@ def _edge_has_tier0_source(
         and grants_host_system_session(relation_lc)
     ):
         return False
+    # On a writable domain controller the same escalation is drawn onto the
+    # domain's BUILTIN\Administrators (the account it creates is a domain
+    # account placed there, a DC has no local accounts). It is still the step
+    # that TAKES the domain controller, so it is kept for the same reason.
+    if from_id and to_id and grants_host_system_session(relation_lc):
+        target = (graph.get("nodes") or {}).get(str(to_id).strip())
+        if isinstance(target, dict) and str(target.get("kind") or "") == "Group":
+            object_id = str(target.get("objectId") or "").upper()
+            if object_id == "S-1-5-32-544" or object_id.endswith("-S-1-5-32-544"):
+                return False
     # The same holds for every engine-synthesized follow-up self-loop
     # (ScheduledTask / DumpLSASS on a HasSession user, DumpLSA on a host,
     # XpCmdshell on a SQL host). It is the step that TAKES control of a Tier-0
@@ -8135,21 +8242,6 @@ def _node_is_effectively_high_value(node: dict[str, Any]) -> bool:
     if _node_is_tier0(node):
         return True
     return bool(node.get("highvalue")) or bool(props.get("highvalue"))
-
-
-def _node_is_enabled_user(node: dict[str, Any]) -> bool:
-    """Return True when the node represents an enabled user principal."""
-    if _node_kind(node) != "User":
-        return False
-    if is_tombstoned(node):
-        # Deleted: reads as enabled, but nobody can sign in as it.
-        return False
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    enabled = props.get("enabled")
-    if isinstance(enabled, bool):
-        return enabled
-    enabled = node.get("enabled")
-    return enabled is True
 
 
 def _node_is_impact_high_value(node: dict[str, Any]) -> bool:
@@ -9310,6 +9402,14 @@ def load_attack_graph(shell: object, domain: str) -> dict[str, Any]:
     ``attack_graph.json`` file, format 1 or 2, read and prepared in memory and
     memoised on its mtime. The read path NEVER writes: no file, no store.
     """
+    # A "what if" simulation (the remediation planner) injects the graph it built
+    # under a suppression plan, so the canonical listing runs over the simulated
+    # directory without touching the workspace files (spec § 5.2 item 6). Only for
+    # the simulated domain; any other domain of a multi-domain merge reads real.
+    simulated = simulation_graph_for(domain)
+    if simulated is not None:
+        return simulated
+
     from adscan_internal.services import graph_runtime  # noqa: PLC0415
 
     try:
@@ -9497,6 +9597,9 @@ def read_attack_graph_file(
     attack_graph_core._backfill_privileged_group_escalations(
         data, _domain_data_for(shell, domain)
     )
+    # An older file carries the choke-point verdict of the build that wrote it;
+    # re-derived in memory from the one definition, after the tier backfill.
+    restamp_choke_point_notes(data)
     return data
 
 
@@ -9863,7 +9966,12 @@ def classify_graph_edges(graph: dict[str, Any], *, edges: Iterable[Any] | None =
         edges = graph.get("edges")
         if not isinstance(edges, list):
             return 0
-    changed = 0
+    edges = list(edges)
+    # The one choke-point definition (``compromise_class.is_tier0_entry_step``),
+    # re-derived on every edge this seam sees: the verdict reads the final tier
+    # stamps, and a stale verdict (or a retired key) from an older build is
+    # dropped here.
+    changed = restamp_choke_point_notes(graph, edges=edges)
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -10767,6 +10875,19 @@ def upsert_edge(
     relation_norm = _normalize_relation(relation)
     if not from_id or not to_id or not relation_norm:
         return {}
+    # Suppression seam (spec § 5.2 item 3): a simulated "what if" plan's
+    # EdgeSelectors are honoured at the ONE edge-writing SSOT, so base edges,
+    # every derivation pass, the overlay replay and the GPO prune all inherit it.
+    # A refused edge returns no edge (like the Tier-0-source refusal below), and
+    # the overlay maps that to ``REFUSED``. Matched by graph node id here (the
+    # endpoints are ids at this seam); a selector naming an endpoint by LABEL is
+    # honoured by the compute-time backstop in ``build_expansion_view``. The
+    # write's ``notes`` let the set-level rules judge it (the hosts a capture
+    # depends on, the certificate templates an AD CS edge rests on, by object id or
+    # by the common name an executed step's record uses). No-op outside a
+    # simulation (``edge_is_suppressed`` short-circuits on no active set).
+    if edge_is_suppressed(from_id, to_id, relation_norm, notes=notes):
+        return {}
     if not tier0_source_checked and _edge_has_tier0_source(
         graph, from_id=from_id, relation=relation_norm, to_id=to_id
     ):
@@ -10809,18 +10930,9 @@ def upsert_edge(
                 "exec_support": support.kind,
                 "exec_support_version": version,
             }
-    choke_point_notes = classify_attack_graph_edge_choke_point(
-        graph,
-        from_id=from_id,
-        relation=relation_norm,
-        to_id=to_id,
-        notes=notes,
-    )
-    if isinstance(choke_point_notes, dict):
-        desired_notes = _merge_attack_step_notes(
-            existing=desired_notes,
-            incoming=choke_point_notes,
-        )
+    # The choke-point verdict is NOT stamped here: it reads the final tier
+    # stamps, so it is applied at the classification seam
+    # (``classify_graph_edges``), after every tier pass.
 
     edges: list[dict[str, Any]] = graph.setdefault("edges", [])
     if not isinstance(edges, list):
@@ -10868,7 +10980,18 @@ def upsert_edge(
             # would have performed (reached through another relation). Only the
             # attempted family is reset, never a proven or blocked status.
             incoming_not_needed = bool(not_needed_reason(notes))
-            incoming_not_run = incoming_not_needed or is_policy_exclusion_note(notes)
+            # The executor's refusal of a takeover of the account the assessment
+            # runs as (``assessment_start_credential``) is a deliberate not-run too.
+            incoming_start_account = (
+                isinstance(notes, dict)
+                and str(notes.get(NOT_EXECUTED_REASON_KEY) or "").strip().lower()
+                == REASON_ASSESSMENT_START_CREDENTIAL
+            )
+            incoming_not_run = (
+                incoming_not_needed
+                or incoming_start_account
+                or is_policy_exclusion_note(notes)
+            )
             if (
                 incoming_not_run
                 and desired_status in {"", "discovered"}
@@ -10893,14 +11016,9 @@ def upsert_edge(
                 existing=merged_notes,
                 incoming=desired_notes,
             )
-            # Heal a choke-point stamp the current classifier no longer agrees
-            # with. Notes MERGE, so without this an edge stamped a choke point by
-            # an older build keeps that stamp — and its severity — for the life
-            # of the workspace, even after the classifier learned the transition
-            # was built-in AD hierarchy.
-            if choke_point_notes is None:
-                for stale_key in CHOKE_POINT_VERDICT_NOTE_KEYS:
-                    merged_notes.pop(stale_key, None)
+            _drop_contradicted_unsupported_verdict(
+                merged_notes, status=str(edge.get("status") or ""), incoming=notes
+            )
             if merged_notes:
                 edge["notes"] = merged_notes
             if index is not None and upsert_key is not None:
@@ -10980,6 +11098,39 @@ def upsert_edge(
     return entry
 
 
+def _drop_contradicted_unsupported_verdict(
+    merged_notes: dict[str, Any],
+    *,
+    status: str,
+    incoming: dict[str, Any] | None,
+) -> None:
+    """Remove the "ADscan cannot run this" verdict from an edge that has an outcome.
+
+    An edge first seen as ``discovered`` is stamped with the execution-support
+    verdict; for a relation ADscan has no executor for, that is
+    ``blocked_kind="unsupported"`` with the reason. Notes MERGE on a later
+    write, so when the same edge then records an outcome (a credential the
+    relation describes was verified, or the step was attempted), the verdict
+    stayed next to a ``success`` status and the client read a proven step that
+    was "not implemented". Any relation, any writer: every edge write passes
+    here. A safety or policy block (another ``blocked_kind``) is never touched,
+    and a ``reason`` the outcome itself supplied is kept.
+    """
+    if _status_rank(status) < _status_rank("attempted"):
+        return
+    if str(merged_notes.get("blocked_kind") or "").strip().lower() != "unsupported":
+        return
+    merged_notes.pop("blocked_kind", None)
+    if not (isinstance(incoming, dict) and incoming.get("reason")):
+        merged_notes.pop("reason", None)
+    if str(merged_notes.get("exec_support") or "").strip().lower() == "unsupported":
+        merged_notes.pop("exec_support", None)
+
+
+#: The operator-decision reasons (declined, awaiting approval) an edge note can carry.
+_OPERATOR_DECISION_REASON_TOKENS = frozenset({REASON_OPERATOR_DECLINED, REASON_AWAITING_APPROVAL})
+
+
 def _merge_attack_step_notes(
     *,
     existing: dict[str, Any],
@@ -10990,6 +11141,16 @@ def _merge_attack_step_notes(
     if not incoming:
         return merged
 
+    if keeps_existing_operator_decision(existing, incoming):
+        # The step was put to the operator: a later decision of another route
+        # that only waited on this edge never replaces that fact.
+        incoming = {k: v for k, v in incoming.items() if k not in OPERATOR_DECISION_NOTE_KEYS}
+    elif str(incoming.get(NOT_EXECUTED_REASON_KEY) or "").strip().lower() in _OPERATOR_DECISION_REASON_TOKENS:
+        # A decision that applies replaces the previous one whole: a decline
+        # written over an unanswered approval must not keep the wait, nor an
+        # approval nobody answered keep the name of an earlier decliner.
+        for key in OPERATOR_DECISION_NOTE_KEYS:
+            merged.pop(key, None)
     merged.update(incoming)
 
     for key in (
@@ -11090,61 +11251,6 @@ def _note_list_item_key(value: Any) -> str:
     if isinstance(value, list):
         return json.dumps(value, default=str)
     return str(value)
-
-
-def _build_opengraph_ref(
-    node_id: str,
-    *,
-    graph: dict[str, Any] | None = None,
-) -> dict[str, str]:
-    """Build an OpenGraph node match reference from an internal ``name:`` node ID.
-
-    Uses the graph to look up the actual node properties so we can send the
-    most reliable match reference to BH CE:
-
-    1. ``match_by: "id"`` with the SID — most reliable, used when objectId is available.
-    2. ``match_by: "name"`` with full ``NAME@DOMAIN`` uppercase — required by BH CE for
-       name-based matching (e.g. ``"MISSANDEI@ESSOS.LOCAL"``).
-
-    Args:
-        node_id: Internal node ID, e.g. ``"name:administrator"`` or ``"name:S-1-5-21-..."``.
-        graph: Optional attack graph dict; when provided, node properties are used to
-            build a more precise reference.
-
-    Returns:
-        OpenGraph match dict: ``{"match_by": "id"|"name", "value": "..."}``.
-    """
-    value = node_id.removeprefix("name:").strip()
-    if value.upper().startswith("S-1-"):
-        return {"match_by": "id", "value": value.upper()}
-
-    # Resolve via graph when available — critical for user/computer nodes whose
-    # internal id is just samaccountname but BH CE needs NAME@DOMAIN or SID.
-    if graph is not None:
-        nodes_map = graph.get("nodes")
-        if isinstance(nodes_map, dict):
-            node = nodes_map.get(node_id)
-            if isinstance(node, dict):
-                props = (
-                    node.get("properties")
-                    if isinstance(node.get("properties"), dict)
-                    else {}
-                )
-                # Prefer SID (most reliable match in BH CE)
-                object_id = (
-                    node.get("objectId")
-                    or node.get("objectid")
-                    or props.get("objectid")
-                    or props.get("objectId")
-                )
-                if object_id and str(object_id).upper().startswith("S-1-"):
-                    return {"match_by": "id", "value": str(object_id).upper()}
-                # Fall back to full NAME@DOMAIN format
-                full_name = node.get("name") or props.get("name")
-                if full_name and "@" in str(full_name):
-                    return {"match_by": "name", "value": str(full_name).upper()}
-
-    return {"match_by": "name", "value": value.upper()}
 
 
 def add_bloodhound_path_edges(
@@ -11694,6 +11800,94 @@ def _resolve_edge_endpoints_in_graph(
     return (from_id or ""), (to_id or "")
 
 
+def edge_notes_by_labels(
+    shell: object,
+    domain: str,
+    *,
+    from_label: str,
+    relation: str,
+    to_label: str,
+) -> dict[str, Any]:
+    """The notes the live graph edge ``from -relation-> to`` carries (a copy, ``{}`` if none)."""
+    graph = _graph_for_runtime_write(shell, domain)
+    from_id, to_id = _resolve_edge_endpoints_in_graph(
+        graph, from_label=from_label, relation=relation, to_label=to_label
+    )
+    if not from_id or not to_id:
+        return {}
+    for edge in graph.get("edges") or []:
+        if (
+            isinstance(edge, dict)
+            and edge.get("from") == from_id
+            and edge.get("to") == to_id
+            and str(edge.get("relation") or "") == relation
+        ):
+            notes = edge.get("notes")
+            return dict(notes) if isinstance(notes, dict) else {}
+    return {}
+
+
+def settle_edge_not_run_by_labels(
+    shell: object,
+    domain: str,
+    *,
+    from_label: str,
+    relation: str,
+    to_label: str,
+    notes: dict[str, Any],
+) -> bool:
+    """Record that a step which was marked as starting ran nothing after all.
+
+    A branch marks its step ``attempted`` when it starts; if it then stops
+    before acting (the operator declined, the target is outside the engagement
+    scope), the step must read as not run with that reason, never as attempted.
+    The status write follows the no-downgrade rank, so the status is then set
+    exactly back to ``theoretical`` on the same edge. A ``success`` is never
+    lowered. Returns whether the note was recorded.
+    """
+    written = update_edge_status_by_labels(
+        shell,
+        domain,
+        from_label=from_label,
+        relation=relation,
+        to_label=to_label,
+        status="theoretical",
+        notes=notes,
+    )
+    try:
+        graph = _graph_for_runtime_write(shell, domain)
+        from_id, to_id = _resolve_edge_endpoints_in_graph(
+            graph, from_label=from_label, relation=relation, to_label=to_label
+        )
+        if not from_id or not to_id:
+            return written
+        current = ""
+        for edge in graph.get("edges") or []:
+            if (
+                isinstance(edge, dict)
+                and edge.get("from") == from_id
+                and edge.get("to") == to_id
+                and str(edge.get("relation") or "") == relation
+            ):
+                current = str(edge.get("status") or "").strip().lower()
+                break
+        if current in {"attempted", "failed", "error"}:
+            from adscan_core.graph_store.records import EdgeRef  # noqa: PLC0415
+            from adscan_internal.services import graph_runtime  # noqa: PLC0415
+
+            graph_runtime.patch_runtime_edge(
+                shell,
+                domain,
+                EdgeRef(from_id=from_id, to_id=to_id, relation=relation),
+                status="theoretical",
+                origin="settle_edge_not_run",
+            )
+    except Exception as exc:  # noqa: BLE001 - the note above already says why
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return written
+
+
 def _write_edge_status_in_graph(
     shell: object,
     domain: str,
@@ -11910,6 +12104,71 @@ def _materialize_trust_partner_domain_endpoint(
         return added
 
 
+class MissingNotExecutedReasonError(AssertionError):
+    """A step of an offered or executed route was persisted as not run with no reason."""
+
+
+def _strict_not_executed_reason() -> bool:
+    """Raise on a missing reason under tests (or when asked); record a fallback otherwise."""
+    return bool(
+        os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("ADSCAN_STRICT_NOT_EXECUTED_REASON") == "1"
+    )
+
+
+def _ensure_not_executed_reason(
+    shell: object,
+    domain: str,
+    *,
+    from_label: str,
+    relation: str,
+    to_label: str,
+    status: str,
+    notes: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Guarantee a not-run step of a route under execution carries a declared reason.
+
+    The status says what happened (not run); ``details.not_executed_reason``
+    says why, from the declared set (``route_execution_gap``). Inside a route
+    ADscan offered or is executing (an active execution run), a not-run write
+    with no declared reason, neither in the write nor already on the edge, is a
+    defect: under tests it raises, at runtime it records the declared fallback
+    (which the coverage gate still flags) and reports it to telemetry. Never a
+    silent blank. Outside a route (a collection write, a REPL command) nothing
+    is required.
+    """
+    from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+        FALLBACK_NOT_EXECUTED_REASON,
+        is_not_run_status,
+        missing_not_executed_reason,
+    )
+    from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+        get_active_execution_run,
+    )
+
+    if not is_not_run_status(status) or get_active_execution_run(shell) is None:
+        return notes
+    if not missing_not_executed_reason(status, notes):
+        return notes
+    try:
+        existing = edge_notes_by_labels(
+            shell, domain, from_label=from_label, relation=relation, to_label=to_label
+        )
+    except Exception:  # noqa: BLE001 - unreadable edge: judge the write alone
+        existing = {}
+    if not missing_not_executed_reason(status, notes, existing):
+        return notes
+    message = (
+        "A step of a route under execution was persisted as not run with no "
+        f"declared reason: relation={relation} status={status or 'none'}"
+    )
+    if _strict_not_executed_reason():
+        raise MissingNotExecutedReasonError(message)
+    telemetry.capture_exception(MissingNotExecutedReasonError(message))
+    print_info_debug(f"attack-graph: {message}; recording {FALLBACK_NOT_EXECUTED_REASON}")
+    return {**(notes or {}), "not_executed_reason": FALLBACK_NOT_EXECUTED_REASON}
+
+
 def update_edge_status_by_labels(
     shell: object,
     domain: str,
@@ -11943,6 +12202,15 @@ def update_edge_status_by_labels(
     # edge, so the reports and the web CTEM state it without re-deriving it
     # from free text. One seam: every branch persists its outcome here.
     notes = stamp_failure_reason_code(status, notes, relation=relation)
+    notes = _ensure_not_executed_reason(
+        shell,
+        domain,
+        from_label=from_label,
+        relation=relation,
+        to_label=to_label,
+        status=status,
+        notes=notes,
+    )
     notify_edge_status(
         shell,
         relation=relation,
@@ -12075,8 +12343,136 @@ def update_edge_status_by_labels(
         status=status,
         from_label=from_label,
         to_label=to_label,
-        notes=notes,
+        notes=_notes_with_route_actor(
+            shell,
+            graph,
+            from_id=from_id,
+            to_id=to_id,
+            relation=relation,
+            notes=_notes_with_adcs_run_record(shell, relation, notes),
+            from_label=from_label,
+            to_label=to_label,
+        ),
     )
+
+
+def _notes_with_adcs_run_record(
+    shell: object, relation: str, notes: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """``notes`` plus the authority an executed AD CS step went through.
+
+    The ONE place the run record reaches an AD CS step's status write, whatever
+    branch wrote it (``services.adcs.step_run_record``). Never raises.
+    """
+    try:
+        from adscan_internal.services.adcs.step_run_record import (  # noqa: PLC0415
+            with_execution_ca,
+        )
+
+        return with_execution_ca(shell, relation, notes)
+    except Exception as exc:  # noqa: BLE001 - a record never loses a status
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return notes
+
+
+def _notes_with_route_actor(
+    shell: object,
+    graph: dict[str, Any],
+    *,
+    from_id: str,
+    to_id: str,
+    relation: str,
+    notes: dict[str, Any] | None,
+    from_label: str = "",
+    to_label: str = "",
+) -> dict[str, Any] | None:
+    """``notes`` plus who acted on this step FOR THE ROUTE BEING EXECUTED.
+
+    An edge is shared by every route that crosses it and its notes are
+    last-writer-wins, so the acting account is also recorded per route
+    (``adscan_core.reporting.route_step_actor``): the active run's route key
+    maps to the actor this outcome names, merged into what the edge already
+    holds for other routes. Outside an attack-path run, or when the outcome
+    names no actor, the notes are returned unchanged. Never raises.
+
+    This is also the ONE seam where the route's own verdict on the step is
+    stamped (``route_artifact_registry.apply_route_step_actor_stamp``): whether
+    it ran with the route's own material, read from the actor the resolver
+    recorded for this step. Every branch's status write passes here, so no
+    branch stamps it itself, and a value another route left on the shared edge
+    is never inherited: the route's verdict does not depend on which write
+    lands last.
+    """
+    try:
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            active_route_scope,
+            apply_route_step_actor_stamp,
+        )
+
+        route_scope = active_route_scope(shell)
+        if route_scope is not None:
+            notes = apply_route_step_actor_stamp(
+                shell,
+                notes,
+                relation=relation,
+                from_label=from_label,
+                to_label=to_label,
+            )
+    except Exception as exc:  # noqa: BLE001 - recording an actor never loses a status
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        route_scope = None
+    try:
+        from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+            ROUTE_ACTORS_KEY,
+            actor_entry_from_notes,
+            merge_route_actor,
+            route_key_for_record,
+            route_step_triples,
+        )
+        from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+            get_active_execution_run,
+        )
+
+        run = get_active_execution_run(shell)
+        if run is None:
+            return notes
+        entry = actor_entry_from_notes(notes)
+        # The route being executed: the innermost route scope (a route executed
+        # from inside another one reports into the enclosing run but is its own
+        # route), else the run's.
+        summary = (
+            route_scope.summary
+            if route_scope is not None and route_scope.summary is not None
+            else getattr(run, "summary", None)
+        )
+        key = route_key_for_record(summary)
+        if not entry or not key:
+            return notes
+        existing: Any = None
+        relation_key = str(relation or "").strip().lower()
+        for edge in graph.get("edges") or ():
+            if (
+                isinstance(edge, dict)
+                and str(edge.get("from") or "") == from_id
+                and str(edge.get("to") or "") == to_id
+                and str(edge.get("relation") or "").strip().lower() == relation_key
+            ):
+                edge_notes = edge.get("notes")
+                if isinstance(edge_notes, dict):
+                    existing = edge_notes.get(ROUTE_ACTORS_KEY)
+                break
+        return {
+            **(notes or {}),
+            ROUTE_ACTORS_KEY: merge_route_actor(
+                existing, key, entry, route=route_step_triples(summary)
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 - recording an actor never loses a status
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return notes
 
 
 #: Note key recording the principal ADscan authenticated as when it performed a
@@ -12200,6 +12596,30 @@ def _dcsync_grant_exercised_by(
             f"(candidates={len(matches)})."
         )
     return best_from_label, best_to_label
+
+
+def principal_holds_dcsync_grant(shell: object, domain: str, user: str) -> bool:
+    """True when ``user`` (via its group closure) is the source of a DCSync grant.
+
+    Reads the domain's attack graph and checks whether ``user`` — or any group in
+    its membership closure — is the ``from`` of a ``DCSync -> Domain`` edge
+    collected from the directory's ACLs. This is the "explicit replication-rights
+    holder" leg of the ``pwned`` verification (``REPLICATION_RIGHTS_VERIFIED``):
+    a principal that can replicate the domain's credentials even though it is not
+    a member of Domain Admins / Enterprise Admins / Administrators. Best-effort:
+    any failure (graph unavailable) returns ``False`` — never a false positive.
+    """
+    if not user or not str(user).strip():
+        return False
+    try:
+        graph = load_attack_graph(shell, domain)
+        if not isinstance(graph, dict):
+            return False
+        return _dcsync_grant_exercised_by(graph, user=str(user).strip()) is not None
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
 
 
 def record_executed_dcsync_edge(
@@ -12519,6 +12939,10 @@ def path_to_display_record(graph: dict[str, Any], path: AttackPath) -> dict[str,
             "target_dnshostname": _target_identity["dnshostname"],
             **(step.notes or {}),
         }
+        # ``from`` / ``to`` name the graph nodes whatever the notes carry: the
+        # route id and the ledger step lookup read them as the endpoints.
+        step_details["from"] = label(step.from_id)
+        step_details["to"] = label(step.to_id)
         from adscan_internal.services.step_identity import (  # noqa: PLC0415
             stamp_gpo_guid,
         )
@@ -12651,6 +13075,18 @@ def ensure_entry_node_for_domain(
     synthetic node label.
     """
     label_clean = (label or "").strip()
+    if label_clean.lower() == "domain users":
+        # "Domain Users" is the callers' token for the RID-513 group, whose name
+        # is localized on a domain created in another language: resolve it to
+        # the directory's own name so the entry lands on the real node.
+        from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+            DOMAIN_USERS_RID,
+            resolve_domain_group,
+        )
+
+        domain_users = resolve_domain_group(shell, domain, DOMAIN_USERS_RID)
+        if domain_users.name_resolved and domain_users.name.lower() != label_clean.lower():
+            label_clean = domain_users.name
     special_entry = _resolve_special_principal_entry(shell, domain, graph, label_clean)
     if special_entry:
         return special_entry
@@ -13528,7 +13964,7 @@ def _resolve_netexec_target_computer_node(
 
         marked_fqdn = mark_sensitive(candidate_fqdn, "host")
         print_info_verbose(
-            f"[netexec_edge] Hostname-derived FQDN {marked_fqdn} not found in BloodHound; trying DNS reverse."
+            f"[netexec_edge] Hostname-derived FQDN {marked_fqdn} not found in the attack graph; trying DNS reverse."
         )
 
     fqdn = _resolve_netexec_target_fqdn(
@@ -13544,7 +13980,7 @@ def _resolve_netexec_target_computer_node(
     if not isinstance(node_props, dict):
         marked_fqdn = mark_sensitive(fqdn, "host")
         print_info_verbose(
-            f"[netexec_edge] No BloodHound Computer node found for {marked_fqdn}; skipping step creation."
+            f"[netexec_edge] No Computer node in the attack graph for {marked_fqdn}; skipping step creation."
         )
         return None, None
 
@@ -13599,7 +14035,7 @@ def upsert_netexec_privilege_edge(
         if not service or not hasattr(service, "get_computer_node_by_name"):
             marked_domain = mark_sensitive(domain_clean, "domain")
             print_info_verbose(
-                f"[netexec_edge] BloodHound service unavailable for {marked_domain}; skipping step creation."
+                f"[netexec_edge] graph service unavailable for {marked_domain}; skipping step creation."
             )
             return False
 
@@ -13703,7 +14139,7 @@ def upsert_local_admin_password_reuse_edges(
         if not service or not hasattr(service, "get_computer_node_by_name"):
             marked_domain = mark_sensitive(domain_clean, "domain")
             print_info_verbose(
-                f"[local_reuse] BloodHound service unavailable for {marked_domain}; skipping attack-step creation."
+                f"[local_reuse] graph service unavailable for {marked_domain}; skipping attack-step creation."
             )
             return 0
 
@@ -14343,7 +14779,7 @@ def upsert_cve_host_edge(
         if not service or not hasattr(service, "get_computer_node_by_name"):
             marked_domain = mark_sensitive(domain_clean, "domain")
             print_info_verbose(
-                f"[netexec_edge] BloodHound service unavailable for {marked_domain}; skipping CVE step creation."
+                f"[netexec_edge] graph service unavailable for {marked_domain}; skipping CVE step creation."
             )
             return False
 
@@ -14802,6 +15238,34 @@ def ensure_principal_node_for_domain(
     )
 
 
+def _with_crack_pass(
+    shell: object, domain: str, username: str, notes: dict[str, Any] | None
+) -> dict[str, Any]:
+    """``notes`` plus ``crack_pass``: the client pass that recovered ``username``.
+
+    Read from the per-account record every crack lane writes
+    (``context_crack_attribution.record_crack_passes``), so a crack-resolved step
+    (Kerberoast, AS-REP, timeroast, a captured NetNTLM) carries how its password
+    fell, for the PDF narrative and the web edge panel. A pass token only, never
+    the password; absent when no lane recorded one.
+    """
+    out = dict(notes or {})
+    try:
+        from adscan_core.reporting.recovery_passes import pass_account_key  # noqa: PLC0415
+        from adscan_internal.services.context_crack_attribution import (  # noqa: PLC0415
+            crack_pass_state,
+        )
+
+        passes, _ran = crack_pass_state(shell, domain)
+        token = passes.get(pass_account_key(username))
+        if token:
+            out["crack_pass"] = token
+    except Exception as exc:  # noqa: BLE001 - a note never fails the edge write
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return out
+
+
 @_runtime_writer("upsert_roast_entry_edge")
 def upsert_roast_entry_edge(
     shell: object,
@@ -14842,6 +15306,8 @@ def upsert_roast_entry_edge(
         principal=username,
         principal_kind=principal_kind,
     )
+    if str(status or "").strip().lower() == "success":
+        notes = _with_crack_pass(shell, domain, username, notes)
     upsert_edge(
         graph,
         from_id=entry_id,
@@ -14883,7 +15349,111 @@ def upsert_ldap_anonymous_bind_entry_edge(
     return True
 
 
-@_runtime_writer("upsert_poison_capture_ntlmv2_crack_edge")
+def network_position_entry_node_record(domain: str, reached_via: str) -> dict[str, Any]:
+    """Return the stored ``Unauthenticated`` entry node for a network-position origin.
+
+    The origin of a capture-derived credential (broadcast poisoning) is a POSITION
+    on the network, not a directory principal: no account, no ACE. It is stored as
+    the edge source so the raw graph tells the truth, and it carries the same
+    shape the attack-path engine gives a share-read entry (kind, label, synthetic
+    flag, ``reached_via``), so the engine admits it as a path start and every
+    renderer recognizes it. One node per domain and origin kind; the segments the
+    capture happened on travel on the edge notes.
+    """
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        UNAUTHENTICATED_ENTRY_KIND,
+        entry_label_for_reached_via,
+    )
+
+    domain_upper = str(domain or "").strip().upper()
+    via = str(reached_via or "").strip()
+    label = entry_label_for_reached_via(via)
+    object_id = f"synthetic:unauthenticated:{domain_upper}:{via}"
+    return {
+        "name": label,
+        "kind": [UNAUTHENTICATED_ENTRY_KIND],
+        "objectId": object_id,
+        "properties": {
+            "name": label,
+            "objectid": object_id,
+            "domain": domain_upper,
+            "synthetic": True,
+            "synthetic_source": "unauthenticated_entry",
+            "compromise_class": "unauthenticated_principal",
+            "privilege_tier": "tier2",
+            "reached_via": via,
+        },
+    }
+
+
+@_runtime_writer("record_network_position_entry_edge")
+def record_network_position_entry_edge(
+    shell: object,
+    domain: str,
+    *,
+    username: str,
+    relation: str,
+    reached_via: str,
+    status: str = "success",
+    notes: dict[str, Any] | None = None,
+) -> bool:
+    """Record ``<network position> -> relation -> <user>`` as an entry-vector edge.
+
+    The ONE writer for a credential obtained from a position on the network with
+    no account (a broadcast-poisoning capture cracked offline). The source is the
+    stored ``Unauthenticated (<origin>)`` node, never Anonymous Logon: no
+    directory identity holds this access, and Anonymous Logon is not a path start,
+    so an edge sourced there never reached a listing. The notes carry the proven
+    flag and the origin, which is what the reports, the web and the exposure
+    figures read.
+
+    Args:
+        shell: Shell instance used for workspace path context.
+        domain: Domain the recovered credential belongs to.
+        username: sAMAccountName of the account whose password was recovered.
+        relation: The step (``PoisonCaptureNtlmv2Crack`` or ``CrackNTLMv1``).
+        reached_via: The origin token from
+            ``adscan_core.reporting.unauthenticated_reach``.
+        status: Edge status (``success``: the edge exists once the crack proved a
+            usable credential).
+        notes: Extra notes (the capture segments).
+
+    Returns:
+        True when the edge was recorded, False when the username was empty.
+    """
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_NOTE_KEY,
+        UNAUTHENTICATED_REACHABLE_NOTE_KEY,
+    )
+
+    user_clean = str(username or "").strip()
+    if not user_clean:
+        return False
+    graph = load_attack_graph(shell, domain)
+    entry_ids = upsert_nodes(graph, [network_position_entry_node_record(domain, reached_via)])
+    entry_id = next(iter(entry_ids.values()), "")
+    if not entry_id:
+        return False
+    user_id = ensure_user_node_for_domain(shell, domain, graph, username=user_clean)
+    edge_notes = dict(notes or {})
+    edge_notes[UNAUTHENTICATED_REACHABLE_NOTE_KEY] = True
+    edge_notes[REACHED_VIA_NOTE_KEY] = str(reached_via or "").strip()
+    if str(status or "").strip().lower() == "success":
+        edge_notes = _with_crack_pass(shell, domain, user_clean, edge_notes)
+    upsert_edge(
+        graph,
+        from_id=entry_id,
+        to_id=user_id,
+        relation=relation,
+        edge_type="entry_vector",
+        status=status,
+        notes=edge_notes,
+    )
+    # Inside the runtime-writer scope both upserts above are overlay ops already;
+    # no legacy save of a mutated graph.
+    return True
+
+
 def upsert_poison_capture_ntlmv2_crack_edge(
     shell: object,
     domain: str,
@@ -14892,56 +15462,28 @@ def upsert_poison_capture_ntlmv2_crack_edge(
     status: str = "success",
     notes: dict[str, Any] | None = None,
 ) -> bool:
-    """Materialize a broadcast-poison → NetNTLMv2 capture → offline-crack edge.
+    """Record a broadcast-poison NetNTLMv2 capture cracked offline into a password.
 
-    Records ``ANONYMOUS LOGON -> PoisonCaptureNtlmv2Crack -> <cracked user>`` as
-    an entry-vector edge. The source is the unauthenticated-principal node (the
-    same ``ANONYMOUS LOGON`` representation used by
-    :func:`upsert_ldap_anonymous_bind_entry_edge`) so the edge is classified
-    ``UNAUTHENTICATED_PRINCIPAL`` at the source and severity-capped accordingly —
-    no credential is held by the attacker.
-
-    This edge is materialized ONLY on crack SUCCESS: the capture on its own is
-    the LLMNR/NBT-NS poisoning FINDING, and a NetNTLMv2 response is not usable
-    until it is cracked back to the cleartext password. Once cracked, the victim
-    user is an owned entry point, so the edge makes that principal a valid start
-    for attack-path search (like the anonymous-bind / password-spray entry
-    edges). Distinct from the NTLMv1 steps by design — those recover a machine
-    NT hash (pass-the-hash capable) and keep their own relations.
-
-    Args:
-        shell: Shell instance used for workspace path context.
-        domain: Domain the cracked credential belongs to.
-        username: sAMAccountName of the user whose NetNTLMv2 was cracked.
-        status: Edge status (default ``success`` — this edge only exists once
-            the crack has proven a usable credential).
-        notes: Optional edge notes (e.g. observed segment / capture metadata).
-
-    Returns:
-        True when the edge was recorded, False when the username was empty.
+    ``Unauthenticated (network segment) -> PoisonCaptureNtlmv2Crack -> <user>``.
+    Recorded ONLY on crack success: the capture alone is the name-resolution
+    poisoning finding, and a NetNTLMv2 response is not usable until cracked.
+    Distinct from the NTLMv1 step by design (that one is pass-the-hash capable).
     """
-    user_clean = str(username or "").strip()
-    if not user_clean:
-        return False
-    graph = load_attack_graph(shell, domain)
-    entry_id = ensure_entry_node_for_domain(
-        shell, domain, graph, label="ANONYMOUS LOGON"
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_BROADCAST_POISONING,
     )
-    user_id = ensure_user_node_for_domain(shell, domain, graph, username=user_clean)
-    upsert_edge(
-        graph,
-        from_id=entry_id,
-        to_id=user_id,
+
+    return record_network_position_entry_edge(
+        shell,
+        domain,
+        username=username,
         relation="PoisonCaptureNtlmv2Crack",
-        edge_type="entry_vector",
+        reached_via=REACHED_VIA_BROADCAST_POISONING,
         status=status,
-        notes=notes or {},
+        notes=notes,
     )
-    save_attack_graph(shell, domain, graph)
-    return True
 
 
-@_runtime_writer("upsert_ntlmv1_crack_user_edge")
 def upsert_ntlmv1_crack_user_edge(
     shell: object,
     domain: str,
@@ -14950,55 +15492,28 @@ def upsert_ntlmv1_crack_user_edge(
     status: str = "success",
     notes: dict[str, Any] | None = None,
 ) -> bool:
-    """Materialize a wordlist-cracked USER NetNTLMv1 as a ``CrackNTLMv1`` edge.
+    """Record a broadcast-poison NetNTLMv1 USER capture cracked by wordlist.
 
-    Reuses the existing ``CrackNTLMv1`` relation (the catalog entry keeps its
-    static ``unsupported`` default for the coercion-relay, machine-targeted
-    avenue built by ``ntlmv1_relay_graph_builder``) but records THIS specific
-    instance — a captured NetNTLMv1 challenge/response for a USER account,
-    recovered by an ordinary wordlist crack — as its own ``ANONYMOUS LOGON ->
-    CrackNTLMv1 -> <cracked user>`` entry-vector edge with an executed
-    (``success``) status. A per-edge ``success`` status renders as exploited
-    regardless of the relation's global catalog classification (see
-    ``attack_step_support_registry.classify_relation_support`` and the
-    derived-status precedence in this module), so a user-account crack is
-    never masked by the machine-account avenue's ``unsupported`` default.
-
-    Call site: ``cli/cracking.py``'s crack-success materialization, mirroring
-    :func:`upsert_poison_capture_ntlmv2_crack_edge`. Gate the CALL on
-    ``attack_step_catalog.ntlmv1_crack_support_for(account_type) ==
-    "supported"`` (via ``captured_credential_policy.classify_principal``) —
-    a machine account must never reach this function.
-
-    Args:
-        shell: Shell instance used for workspace path context.
-        domain: Domain the cracked credential belongs to.
-        username: sAMAccountName of the user whose NetNTLMv1 was cracked.
-        status: Edge status (default ``success``).
-        notes: Optional edge notes (e.g. capture/crack metadata).
-
-    Returns:
-        True when the edge was recorded, False when the username was empty.
+    Reuses the ``CrackNTLMv1`` relation (whose catalog default stays
+    ``unsupported`` for the machine-account coercion avenue) with an executed
+    ``success`` status for this instance, sourced at the network position it was
+    captured from. Gate the CALL on a user account captured by the poisoner: a
+    machine account has a random password only rainbow tables recover, and a
+    NetNTLMv1 from another origin is not a network-position entry.
     """
-    user_clean = str(username or "").strip()
-    if not user_clean:
-        return False
-    graph = load_attack_graph(shell, domain)
-    entry_id = ensure_entry_node_for_domain(
-        shell, domain, graph, label="ANONYMOUS LOGON"
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_BROADCAST_POISONING,
     )
-    user_id = ensure_user_node_for_domain(shell, domain, graph, username=user_clean)
-    upsert_edge(
-        graph,
-        from_id=entry_id,
-        to_id=user_id,
+
+    return record_network_position_entry_edge(
+        shell,
+        domain,
+        username=username,
         relation="CrackNTLMv1",
-        edge_type="entry_vector",
+        reached_via=REACHED_VIA_BROADCAST_POISONING,
         status=status,
-        notes=notes or {},
+        notes=notes,
     )
-    save_attack_graph(shell, domain, graph)
-    return True
 
 
 @_runtime_writer("upsert_password_spray_entry_edge")
@@ -15086,38 +15601,6 @@ def upsert_password_spray_entry_edge(
         edge_type="entry_vector",
         status=status,
         notes=notes,
-    )
-    save_attack_graph(shell, domain, graph)
-    return True
-
-
-@_runtime_writer("upsert_share_password_entry_edge")
-def upsert_share_password_entry_edge(
-    shell: object,
-    domain: str,
-    *,
-    username: str,
-    entry_label: str,
-    status: str = "success",
-    notes: dict[str, object] | None = None,
-) -> bool:
-    """Upsert an entry-vector edge for share-discovered password verification."""
-    user_clean = str(username or "").strip()
-    if not user_clean:
-        return False
-
-    graph = load_attack_graph(shell, domain)
-    entry_id = ensure_entry_node_for_domain(shell, domain, graph, label=entry_label)
-    user_id = ensure_user_node_for_domain(shell, domain, graph, username=user_clean)
-
-    upsert_edge(
-        graph,
-        from_id=entry_id,
-        to_id=user_id,
-        relation="PasswordInShare",
-        edge_type="share_password",
-        status=status,
-        notes=notes or {},
     )
     save_attack_graph(shell, domain, graph)
     return True
@@ -15219,6 +15702,8 @@ def update_roast_entry_edge_status(
         # is what the report and the web CTEM render.
         if reason_code_norm:
             notes[REASON_CODE_KEY] = reason_code_norm
+        if str(edge.get("status") or "").strip().lower() == "success":
+            notes = _with_crack_pass(shell, domain, username, notes)
         edge["notes"] = notes
         from adscan_internal.services import graph_runtime  # noqa: PLC0415
 
@@ -15233,6 +15718,8 @@ def update_roast_entry_edge_status(
         notes["attempts"] = [{"status": status, "at": now}]
     if reason_code_norm:
         notes[REASON_CODE_KEY] = reason_code_norm
+    if str(status or "").strip().lower() == "success":
+        notes = _with_crack_pass(shell, domain, username, notes)
     upsert_edge(
         graph,
         from_id=entry_id,
@@ -16729,6 +17216,80 @@ def _resolve_target_followup_status(
     return "unavailable"
 
 
+def _apply_stage7_and_decorate(
+    records: list[dict[str, Any]],
+    *,
+    shell: object,
+    domain: str,
+    label_to_node: dict[str, Any],
+    recursive_groups_by_principal: dict[str, Any] | None,
+    runtime_graph: dict[str, Any] | None,
+    base_graph: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Stage 7 (target-priority tagging + path-based classification) + decorate.
+
+    The SHELL-ONLY tail shared by BOTH scope paths of
+    :func:`_apply_local_postprocessing_pipeline`. It changes only display metadata
+    (never the path SET), which is why it lives CLI-side and the shell-free
+    collapse SSOT (:func:`~adscan_internal.services.attack_paths_core.apply_nondomain_display_listing_collapse`)
+    does not run it. ``_annotate_record_target_priority`` runs BEFORE
+    ``apply_path_based_classification`` (the classifier reads the target-node fields
+    the annotator populates).
+    """
+    # Stage 7: target-priority tagging using ADscan-owned semantics.
+    _adcs_available = domain_has_adcs_for_attack_steps(shell, domain)
+    _ou_contained_tierzero_groups_cache: dict[str, tuple[dict[str, Any], ...]] = {}
+    _tier0_count = 0
+    _hv_count = 0
+    for rec in records:
+        target_lookup_label = str(
+            rec.get("terminal_target_label") or rec.get("target") or ""
+        )
+        tgt_node = label_to_node.get(target_lookup_label) or {}
+        _annotate_record_target_priority(
+            rec,
+            target_node=tgt_node,
+            shell=shell,
+            domain=domain,
+            recursive_groups_by_principal=recursive_groups_by_principal,
+            ou_contained_tierzero_groups_cache=_ou_contained_tierzero_groups_cache,
+            adcs_available=_adcs_available,
+        )
+        # Phase 3 — path-based compromise-class classifier overrides the
+        # legacy target-node heuristic when they disagree (e.g. CanPSRemote
+        # to a DC must be tier0_foothold, not direct_compromise).
+        apply_path_based_classification(rec, tgt_node)
+        if rec.get("target_priority_class") == "tierzero":
+            _tier0_count += 1
+        elif rec.get("target_priority_class") == "highvalue":
+            _hv_count += 1
+    print_info_debug(
+        f"[local-pipeline] priority-tag: {_tier0_count} tierzero, {_hv_count} high-value, "
+        f"{len(records) - _tier0_count - _hv_count} pivot"
+    )
+    print_info_debug(
+        f"[local-pipeline] final: {len(records)} attack path(s) after all post-processing"
+    )
+
+    # Decorate seam — the ONE place the deferred per-step decoration is applied,
+    # after every minimisation/filter/dedup stage across both the core and the
+    # local-postprocessing pipeline. The DFS built LIGHT records (path_to_display_
+    # record(..., decorate=False)); only these survivors pay the expensive
+    # remediability + Privilege-Tier resolution. Idempotent, so it is a no-op on
+    # already-decorated records (e.g. a cache-hit path). Uses the SAME graph the
+    # DFS ran on (``runtime_graph``, which may carry injected group/membership
+    # nodes absent from the persisted base graph) so the output is byte-identical
+    # to eager decoration; falls back to the base graph only if a caller omits it.
+    _decorate_graph = (
+        runtime_graph
+        if isinstance(runtime_graph, dict) and runtime_graph.get("nodes")
+        else base_graph
+    )
+    attack_graph_core.decorate_display_records(_decorate_graph, records)
+
+    return records
+
+
 def _apply_local_postprocessing_pipeline(
     records: list[dict[str, Any]],
     *,
@@ -16827,6 +17388,49 @@ def _apply_local_postprocessing_pipeline(
         # domain scope passes the sentinel 2 and ignores this value).
         start_principal_count=principal_count,
     )
+
+    # NON-DOMAIN (owned / user / principals): delegate the whole path-SET collapse
+    # to the ONE shared engine SSOT, then layer the shell-only stage-7 + decorate on
+    # top. This is Task 2 of the single-ladder consolidation
+    # (docs/superpowers/specs/2026-09-24-attack-path-collapse-single-ladder.md): the
+    # service no longer owns a second copy of the owned/user/principals collapse —
+    # the web CTEM already consumes the same SSOT via
+    # compute_display_paths_with_fallback, so the two surfaces cannot diverge. The
+    # shell affected-user annotator is injected so the containment filter sees the
+    # SAME affected counts the CLI always computed (byte-identical SET);
+    # classify=False because stage-7 below runs the richer annotate-then-classify.
+    if scope != "domain":
+
+        def _shell_affected_metadata(
+            recs: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            return _apply_affected_user_metadata(shell, domain, recs)
+
+        records = attack_paths_core.apply_nondomain_display_listing_collapse(
+            records,
+            graph=_base_graph,
+            domain=domain,
+            snapshot=snapshot,
+            scope=scope,
+            target=target,
+            target_mode=target_mode,
+            owned_labels=owned_labels,
+            allow_owned_terminal_target=allow_owned_terminal_target,
+            display_friendly=display_friendly,
+            principal_count=principal_count,
+            affected_metadata_fn=_shell_affected_metadata,
+            classify=False,
+            notify_stages=True,
+        )
+        return _apply_stage7_and_decorate(
+            records,
+            shell=shell,
+            domain=domain,
+            label_to_node=_label_to_node,
+            recursive_groups_by_principal=_recursive_groups_by_principal,
+            runtime_graph=runtime_graph,
+            base_graph=_base_graph,
+        )
 
     # Log scope / rule matrix (mirrors BH CE pipeline header).
     _apply_leading = display_friendly and (
@@ -17059,7 +17663,12 @@ def _apply_local_postprocessing_pipeline(
     _stage_done("dedup", records)
 
     # Stage 5: affected-user metadata (shell-aware, no BH CE graph required).
-    records = _apply_affected_user_metadata(shell, domain, records)
+    records = _apply_affected_user_metadata(
+        shell,
+        domain,
+        records,
+        drop_accountless_group_origins=scope == "domain",
+    )
     _maybe_print_attack_paths_summary_debug(
         domain, records, stage_label=f"5/6 · after annotate_affected_users [{scope}]"
     )
@@ -17170,101 +17779,43 @@ def _apply_local_postprocessing_pipeline(
                 f"({_n_before_descent_prune - len(records)} removed)"
             ),
         )
-    if not display_friendly:
-        result, n_contained = (
-            attack_graph_core.filter_contained_paths_for_domain_listing(
-                records,
-                keep_shortest=True,
-                preserve_prefix_paths=True,
-            )
+    # Domain scope ONLY (every non-domain scope delegated to the shared collapse
+    # SSOT and returned above). Defect A fix (Task 4,
+    # docs/superpowers/specs/2026-09-24-attack-path-collapse-single-ladder.md): the
+    # domain listing ALWAYS runs the tier-aware shared filter
+    # ``filter_domain_listing_paths`` — ``display_friendly`` no longer selects a
+    # DIFFERENT filter (the former ``if not display_friendly`` programmatic branch),
+    # it only gates whether the holistic keep_longest LENGTH is honored. This is the
+    # deliberate step-5 split: the deliverable passes display_friendly=True +
+    # keep_longest=True for the full validated kill-chain, while the REPL leaves
+    # display_friendly False for the most-direct route. The REPL result is
+    # byte-identical to the former programmatic keep_shortest branch on the snapshot
+    # workspaces (Essos/Forest/Blackfield, domain/all + domain/highvalue, measured);
+    # it only corrects the tie-break on fan-out domains to the tier-aware /
+    # affected-widening rule the domain listing is supposed to use.
+    _domain_keep_longest = bool(keep_longest) if display_friendly else False
+    _mode_label = "keep_longest" if _domain_keep_longest else "shortest-hv-aware"
+    result, n_contained = attack_graph_core.filter_domain_listing_paths(
+        records,
+        label_to_node=_label_to_node,
+        keep_longest=_domain_keep_longest,
+        # HV-scope filter: only a ``--target highvalue`` listing drops a non-HV
+        # dead-end terminal (``--target all`` is meant to include non-HV terminals).
+        restrict_to_hv_scope=(target == "highvalue"),
+    )
+    if n_contained:
+        print_info_debug(
+            f"[local-pipeline] contained filter [{_mode_label}, domain]: "
+            f"removed {n_contained} path(s) → {len(result)} remain"
         )
-        if n_contained:
-            print_info_debug(
-                f"[local-pipeline] contained filter [programmatic, {scope}, "
-                f"keep_shortest+preserve_prefix]: removed {n_contained} "
-                f"redundant super-path(s) → {len(result)} remain"
-            )
-        records = result
-        _maybe_print_attack_paths_summary_debug(
-            domain,
-            records,
-            stage_label=(
-                f"6/6 · after contained filter [programmatic, {scope}] ({n_contained} removed)"
-            ),
-        )
-    elif scope not in {"domain"} and _target_mode_norm in {"tier0", "impact"}:
-        _is_hv = lambda rec: _record_terminal_is_hv(rec, _label_to_node)  # noqa: E731
-        result, n_contained = (
-            attack_graph_core.filter_contained_paths_for_domain_listing(
-                records,
-                keep_shortest=True,
-                is_hv_terminal=_is_hv,
-                preserve_prefix_paths=True,
-            )
-        )
-        if n_contained:
-            print_info_debug(
-                f"[local-pipeline] contained filter [hv-aware, {scope}]: "
-                f"removed {n_contained} path(s) → {len(result)} remain"
-            )
-        records = result
-        _maybe_print_attack_paths_summary_debug(
-            domain,
-            records,
-            stage_label=(
-                f"6/6 · after contained filter [hv-aware, {scope}] ({n_contained} removed)"
-            ),
-        )
-    elif scope not in {"domain"}:
-        # display_friendly + object mode + non-domain scope: keep_longest so
-        # Domain Breaker paths subsume shorter Compromise Enabler / Foothold
-        # prefix paths for a compact, holistic kill-chain display.
-        result, n_contained = (
-            attack_graph_core.filter_contained_paths_for_domain_listing(
-                records, keep_shortest=False
-            )
-        )
-        if n_contained:
-            print_info_debug(
-                f"[local-pipeline] contained filter [keep_longest, {scope}, object-mode]: "
-                f"removed {n_contained} prefix path(s) → {len(result)} remain"
-            )
-        records = result
-        _maybe_print_attack_paths_summary_debug(
-            domain,
-            records,
-            stage_label=(
-                f"6/6 · after contained filter [keep_longest, domain-mode] ({n_contained} removed)"
-            ),
-        )
-    else:
-        # Domain scope (display/report). Shared single-source-of-truth helper:
-        # shortest HV-aware route to domain compromise by default, legacy holistic
-        # keep_longest only when the threaded keep_longest flag is set. Tiers are
-        # already stamped above; the helper re-stamps idempotently so both pipelines
-        # agree.
-        _mode_label = "keep_longest" if keep_longest else "shortest-hv-aware"
-        result, n_contained = attack_graph_core.filter_domain_listing_paths(
-            records,
-            label_to_node=_label_to_node,
-            keep_longest=keep_longest,
-            # HV-scope filter: only a ``--target highvalue`` listing drops a non-HV
-            # dead-end terminal (``--target all`` is meant to include non-HV terminals).
-            restrict_to_hv_scope=(target == "highvalue"),
-        )
-        if n_contained:
-            print_info_debug(
-                f"[local-pipeline] contained filter [{_mode_label}, domain]: "
-                f"removed {n_contained} path(s) → {len(result)} remain"
-            )
-        records = result
-        _maybe_print_attack_paths_summary_debug(
-            domain,
-            records,
-            stage_label=(
-                f"6/6 · after contained filter [{_mode_label}, domain] ({n_contained} removed)"
-            ),
-        )
+    records = result
+    _maybe_print_attack_paths_summary_debug(
+        domain,
+        records,
+        stage_label=(
+            f"6/6 · after contained filter [{_mode_label}, domain] ({n_contained} removed)"
+        ),
+    )
     _stage_done("contained-filter", records)
 
     # Stage 6c: deduplicate paths with identical attack core but different
@@ -17315,58 +17866,17 @@ def _apply_local_postprocessing_pipeline(
         )
     _stage_done("prefix-dominated-6b", records)
 
-    # Stage 7: target-priority tagging using ADscan-owned semantics.
-    _adcs_available = domain_has_adcs_for_attack_steps(shell, domain)
-    _ou_contained_tierzero_groups_cache: dict[str, tuple[dict[str, Any], ...]] = {}
-    _tier0_count = 0
-    _hv_count = 0
-    for rec in records:
-        target_lookup_label = str(
-            rec.get("terminal_target_label") or rec.get("target") or ""
-        )
-        tgt_node = _label_to_node.get(target_lookup_label) or {}
-        _annotate_record_target_priority(
-            rec,
-            target_node=tgt_node,
-            shell=shell,
-            domain=domain,
-            recursive_groups_by_principal=_recursive_groups_by_principal,
-            ou_contained_tierzero_groups_cache=_ou_contained_tierzero_groups_cache,
-            adcs_available=_adcs_available,
-        )
-        # Phase 3 — path-based compromise-class classifier overrides the
-        # legacy target-node heuristic when they disagree (e.g. CanPSRemote
-        # to a DC must be tier0_foothold, not direct_compromise).
-        apply_path_based_classification(rec, tgt_node)
-        if rec.get("target_priority_class") == "tierzero":
-            _tier0_count += 1
-        elif rec.get("target_priority_class") == "highvalue":
-            _hv_count += 1
-    print_info_debug(
-        f"[local-pipeline] priority-tag: {_tier0_count} tierzero, {_hv_count} high-value, "
-        f"{len(records) - _tier0_count - _hv_count} pivot"
+    # Stage 7 (target-priority tagging + path-based classification) and the
+    # decorate seam are shell-only metadata. Both scopes end here.
+    return _apply_stage7_and_decorate(
+        records,
+        shell=shell,
+        domain=domain,
+        label_to_node=_label_to_node,
+        recursive_groups_by_principal=_recursive_groups_by_principal,
+        runtime_graph=runtime_graph,
+        base_graph=_base_graph,
     )
-    print_info_debug(
-        f"[local-pipeline] final: {len(records)} attack path(s) after all post-processing"
-    )
-
-    # Decorate seam — the ONE place the deferred per-step decoration is applied,
-    # after every minimisation/filter/dedup stage across both the core and the
-    # local-postprocessing pipeline. The DFS built LIGHT records (path_to_display_
-    # record(..., decorate=False)); only these survivors pay the expensive
-    # remediability + Privilege-Tier resolution. Idempotent, so it is a no-op on
-    # already-decorated records (e.g. a cache-hit path). Uses the SAME graph the
-    # DFS ran on (``runtime_graph``, which may carry injected group/membership
-    # nodes absent from the persisted base graph) so the output is byte-identical
-    # to eager decoration; falls back to the base graph only if a caller omits it.
-    _decorate_graph = (
-        runtime_graph
-        if isinstance(runtime_graph, dict) and runtime_graph.get("nodes")
-        else _base_graph
-    )
-    attack_graph_core.decorate_display_records(_decorate_graph, records)
-
-    return records
 
 
 def compute_display_paths_for_user(
@@ -17795,6 +18305,60 @@ def compute_display_paths_for_domain(
     return _apply_listing_cap(records, max_paths)
 
 
+#: Depth of the canonical domain listing. Owned by the report SSOT
+#: (``report_attack_paths.REPORT_ATTACK_PATH_MAX_DEPTH``) and mirrored here so a
+#: caller that imports only this module computes the same listing; locked by
+#: ``tests/unit/services/test_canonical_domain_listing.py``.
+CANONICAL_DOMAIN_LISTING_MAX_DEPTH = 10
+
+
+def compute_canonical_domain_listing(
+    shell: object,
+    domain: str,
+    *,
+    no_cache: bool = False,
+    force_perterminal: bool = False,
+) -> list[dict[str, Any]]:
+    """The canonical domain listing: the routes the report, the web and the snapshot show.
+
+    ONE set of parameters (``target="highvalue"``, ``target_mode="object"``,
+    ``display_friendly=True``, ``keep_longest=True``, the canonical depth, no
+    origin fold) for every consumer that must agree with the client deliverable:
+    the report (``report_attack_paths.compute_report_attack_paths``), the scan-end
+    snapshot (``rematerialize_attack_path_snapshot``) and the post-compromise
+    phase that EXECUTES those routes. The post-compromise phase used the generic
+    summaries entry point instead, whose object-mode default is not display
+    friendly and which folds routes of different origins into one row, so it
+    executed a different, smaller set than the report listed (7 routes against
+    10 on the GOAD north Audit run).
+    """
+    return compute_display_paths_for_domain(
+        shell,
+        domain,
+        max_depth=CANONICAL_DOMAIN_LISTING_MAX_DEPTH,
+        target="highvalue",
+        target_mode="object",
+        display_friendly=True,
+        keep_longest=True,
+        no_cache=no_cache,
+        force_perterminal=force_perterminal,
+    )
+
+
+def refresh_listing_step_statuses(
+    shell: object, domain: str, records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Patch a computed listing's step and route statuses from the current graph.
+
+    The cheap alternative to recomputing the listing after an execution: the
+    route set stays as it was, each step takes its edge's current status through
+    the display transform, and each route's status is re-derived from its steps.
+    New routes an execution created (a new edge) appear only on a recompute.
+    In place; returns ``records``. Best-effort, never raises.
+    """
+    return _rederive_cached_record_statuses(records, shell=shell, domain=domain)
+
+
 def _compute_display_paths_for_domain_impl(
     shell: object,
     domain: str,
@@ -17865,7 +18429,9 @@ def _compute_display_paths_for_domain_impl(
         cached = _filter_zero_length_display_paths(
             cached, domain=domain, scope="domain"
         )
-        cached = _apply_affected_user_metadata(shell, domain, cached)
+        cached = _apply_affected_user_metadata(
+            shell, domain, cached, drop_accountless_group_origins=True
+        )
         _log_attack_path_compute_timing(
             domain=domain,
             scope="domain",
@@ -18165,7 +18731,11 @@ def _resolve_domain_enabled_low_priv_user_start_ids(
             continue
         node = _enrich_node_enabled_metadata(shell, graph, node)
         nodes_map[str(node_id)] = node
-        if not _node_is_enabled_user(node):
+        # The shared domain-scope start rule (an enabled account of the account
+        # population: no gMSA/sMSA, no trust account), the SAME predicate the DFS
+        # sources apply, ANDed with this function's domain, enabled-users and
+        # direct-control conditions below.
+        if not attack_graph_core.node_is_domain_route_start_account(node):
             continue
 
         props = (
@@ -18327,8 +18897,20 @@ def get_owned_domain_usernames(shell: object, domain: str) -> list[str]:
     credentials = domain_data.get("credentials")
     if not isinstance(credentials, dict):
         return []
+    # The client's cleanup account is never an owned principal that seeds a
+    # route or runs a step, even when the run recovered its secret: it is
+    # reserved for undoing ADscan's changes (``reserved_principals``).
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        drop_reserved_principals,
+    )
+
     return sorted(
-        str(username) for username in credentials.keys() if str(username).strip()
+        drop_reserved_principals(
+            shell,
+            domain,
+            (str(username) for username in credentials.keys() if str(username).strip()),
+            context="owned principals",
+        )
     )
 
 
@@ -19513,7 +20095,7 @@ def _diagnose_zero_domain_paths(
     if not domain_node_ids:
         print_error(
             "[attack_paths] no Domain-kind node found in graph — collector did not "
-            "ingest the domain object. Re-run BloodHound/native collection."
+            "ingest the domain object. Re-run the domain collection."
         )
         return
     if actionable_to_domain == 0:

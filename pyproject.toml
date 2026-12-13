@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adscan"
-version = "15.0.0"
+version = "15.1.0"
 description = "Free Active Directory pentesting CLI for AD enumeration, attack paths, Kerberoasting, AS-REP roasting, ADCS, DCSync, password spraying, and CTF labs."
 readme = "README.md"
 authors = [{ name = "ADscan" }]
@@ -157,8 +157,8 @@ cli = [
 ]
 
 [project.urls]
-homepage = "https://adscanpro.com"
-documentation = "https://adscanpro.com/docs"
+homepage = "https://adscan.eu"
+documentation = "https://adscan.eu/docs"
 repository = "https://github.com/ADscanPro/adscan"
 issues = "https://github.com/ADscanPro/adscan/issues"
 changelog = "https://github.com/ADscanPro/adscan/releases"
@@ -196,6 +196,6 @@ pypykatz     = { path = "vendor/pypykatz",     editable = true  }
 include = ["adscan_core*", "adscan_launcher*"]
 
 [tool.setuptools.package-data]
-adscan_launcher = ["assets/**/*.yml", "assets/**/*.yaml"]
-adscan_core = ["engagement/schemas/*.json"]
+adscan_launcher = ["assets/**/*.yml", "assets/**/*.yaml", "assets/**/*.template", "assets/**/*.sql"]
+adscan_core = ["engagement/schemas/*.json", "directory_locale/data/*.json"]
 adscan_internal = ["pro/reporting/templates/*.html", "pro/reporting/themes/*/theme.css", "services/report_design/_css/*.css", "services/report_design/_fonts/*", "assets/demo_workspace/*.json", "assets/report_samples/*.pdf", "assets/rules/*.rule"]

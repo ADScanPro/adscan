@@ -15,8 +15,8 @@ now derived from this registry (see that module).
 AES roast kinds are the one place hashcat has two modes per kind (AES128 and
 AES256, e.g. ``19600``/``19700`` for Kerberoast). This registry picks ONE
 canonical mode per kind so the reverse lookup is unambiguous: ``19600`` for
-Kerberoast-AES and ``19800`` for AS-REP-AES (the AES128 modes). The AES256 modes
-(``19700``/``19900``) still resolve to the same John format via the derived dict
+Kerberoast-AES and ``32100`` for AS-REP-AES (the AES128 modes). The AES256 modes
+(``19700``/``32200``) still resolve to the same John format via the derived dict
 in ``cli/cracking.py`` — they are simply not the canonical representative of the
 kind.
 
@@ -53,7 +53,8 @@ _HASHCAT_MODE: dict[HashKind, str] = {
     HashKind.ASREP: "18200",
     HashKind.NT: "1000",
     HashKind.KERBEROAST_AES: "19600",
-    HashKind.ASREP_AES: "19800",
+    # 32100, not 19800: hashcat's 19800/19900 are the Kerberos PRE-AUTH modes.
+    HashKind.ASREP_AES: "32100",
     HashKind.TIMEROAST: "31300",
 }
 
@@ -61,11 +62,16 @@ _HASHCAT_MODE: dict[HashKind, str] = {
 # fallback (``TIMEROAST`` — John cannot crack it).
 _JOHN_FORMAT: dict[HashKind, str] = {
     HashKind.NETNTLMV2: "netntlmv2",
-    HashKind.NETNTLMV1: "netntlmv1",
+    # John jumbo names NetNTLMv1 ``netntlm`` (there is no ``netntlmv1`` format:
+    # John answers "No format matched requested name"). Measured on the jumbo
+    # build the images ship.
+    HashKind.NETNTLMV1: "netntlm",
     HashKind.KERBEROAST: "krb5tgs",
     HashKind.ASREP: "krb5asrep",
     HashKind.NT: "nt",
-    HashKind.KERBEROAST_AES: "krb5tgs",
+    # John's ``krb5tgs`` is the RC4 (etype 23) TGS format and loads no AES
+    # ticket; the AES TGS format is ``krb5tgs-sha1`` (etype 17/18).
+    HashKind.KERBEROAST_AES: "krb5tgs-sha1",
     HashKind.ASREP_AES: "krb5asrep",
 }
 
@@ -82,7 +88,7 @@ _MODE_TO_KIND: dict[str, HashKind] = {
 # these, for dispatch paths that hand a raw hashcat mode to a backend.
 _AES256_MODE_TO_KIND: dict[str, HashKind] = {
     "19700": HashKind.KERBEROAST_AES,
-    "19900": HashKind.ASREP_AES,
+    "32200": HashKind.ASREP_AES,
 }
 
 
@@ -114,7 +120,7 @@ def john_format_for(kind: HashKind) -> str | None:
 def kind_for_hashcat_mode(mode: str) -> HashKind | None:
     """Reverse-resolve a canonical hashcat ``-m`` mode to its :class:`HashKind`.
 
-    Only canonical modes resolve — the AES256 siblings (``19700``/``19900``) are
+    Only canonical modes resolve — the AES256 siblings (``19700``/``32200``) are
     not canonical representatives and return ``None`` here (use
     :func:`john_format_for` on the kind, or the derived dict in
     ``cli/cracking.py``, when you need those).
@@ -132,7 +138,7 @@ def resolve_kind_for_mode(mode: str) -> HashKind | None:
     """Resolve any hashcat ``-m`` mode (canonical OR AES256 sibling) to its kind.
 
     Superset of :func:`kind_for_hashcat_mode`: it ALSO resolves the non-canonical
-    AES256 roast modes (``19700``/``19900``) to the same kind as their AES128
+    AES256 roast modes (``19700``/``32200``) to the same kind as their AES128
     sibling. Use this in dispatch paths that hand a raw hashcat mode to a backend
     driven by a :class:`HashKind` (e.g. the CPU/John fallback), where an AES256
     capture must still resolve.

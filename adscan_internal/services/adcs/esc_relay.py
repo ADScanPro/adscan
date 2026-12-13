@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from aiosmb.commons.connection.factory import SMBConnectionFactory
 
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_core.rich_output import print_info_debug
 from adscan_internal.rich_output import mark_sensitive, print_info
 from adscan_internal.services.adcs.esc_cleanup import register_issued_certificate
@@ -560,6 +562,11 @@ async def _run_adcs_smb_krb_relay_chain(
     )
 
 
+#: Bound on stopping the Kerberos-relay coercion once the capture is in (or
+#: never came). Same rule as the NTLM chain (``relay.coerce``).
+_KRB_COERCION_CANCEL_BUDGET_SECONDS = 8.0
+
+
 async def _run_smb_krb_capture_and_relay(
     config: EscConfig,
     listener: SMBKrbCaptureListener,
@@ -593,6 +600,7 @@ async def _run_smb_krb_capture_and_relay(
             coercion_attempts=0,
         )
 
+    coercion_task: "asyncio.Task[object] | None" = None
     try:
         coercion_task = asyncio.create_task(
             _coerce_smb_krb(config, factory, coerce_listener_name)
@@ -600,7 +608,6 @@ async def _run_smb_krb_capture_and_relay(
         try:
             spnego_bytes = await asyncio.wait_for(capture_queue.get(), timeout=120.0)
         except asyncio.TimeoutError:
-            coercion_task.cancel()
             _report_krb_callback(config, listener_host, arrived=False)
             return _KrbRelayChainResult(
                 relay_result=RelayRunResult(results=(), timed_out=True, authentications_seen=0),
@@ -610,8 +617,12 @@ async def _run_smb_krb_capture_and_relay(
 
         _report_krb_callback(config, listener_host, arrived=True)
         relay_result_item = await target.run(spnego_bytes)
-        coercion_task.cancel()
     finally:
+        # Stop the coercion within a bound on every exit. A bare ``cancel()``
+        # left the task for the loop teardown, which waited on it with no bound.
+        await cancel_and_settle(
+            coercion_task, grace=_KRB_COERCION_CANCEL_BUDGET_SECONDS, label="coercion"
+        )
         await listener.stop()
 
     return _KrbRelayChainResult(
@@ -703,6 +714,47 @@ def _disclose_issued_certificate(
         not_after=metadata.get("cert_not_after"),
         pfx_path=pfx_path,
     )
+
+
+def relay_failure_reason_code(evidence: Any) -> str:
+    """Classify a failed ADCS-relay step's cause from the evidence it recorded.
+
+    Returns a :class:`~adscan_core.reporting.attack_step_reason_codes.ReasonCode`
+    value for a coerce-and-relay step (ESC8 / ESC11 / CoerceAndRelayNtlmToAdcs),
+    or ``""`` when the evidence carries no relay markers (a non-relay ADCS step,
+    left to the generic error classifier). A cause is asserted only when the
+    evidence supports it; anything ambiguous returns ``""`` rather than guessing
+    (Exposure-Validation: never attribute a non-execution to a defensive control,
+    and never over-claim "nothing authenticated back" when auth may have arrived).
+    """
+    from adscan_core.reporting.attack_step_reason_codes import ReasonCode  # noqa: PLC0415
+
+    ev = evidence if isinstance(evidence, dict) else {}
+    relay_markers = (
+        "coercion_success",
+        "coercion_attempted",
+        "relay_timed_out",
+        "relay_authentications_seen",
+        "listener_unresolved",
+    )
+    if not any(key in ev for key in relay_markers):
+        return ""
+    # The scanning host could not open or address the listener, so nothing was
+    # coerced. A limit of the assessment host, never a finding about the client.
+    if ev.get("listener_unresolved") or ev.get("listener_error"):
+        return ReasonCode.LISTENER_UNAVAILABLE.value
+    # The chain recorded exactly how many sign-ins reached the relay.
+    if "relay_authentications_seen" in ev:
+        if int(ev.get("relay_authentications_seen") or 0) >= 1:
+            # The target authenticated and the certificate authority refused the
+            # relayed enrollment (template denied, request refused).
+            return ReasonCode.REJECTED.value
+        return ReasonCode.COERCION_NO_CALLBACK.value
+    # No per-auth count available. Only assert "never authenticated back" when the
+    # relay timed out AND the coercion did not land; otherwise stay unspecified.
+    if ev.get("relay_timed_out") and not ev.get("coercion_success"):
+        return ReasonCode.COERCION_NO_CALLBACK.value
+    return ""
 
 
 def _relay_result_to_esc(

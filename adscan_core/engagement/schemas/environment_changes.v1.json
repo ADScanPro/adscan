@@ -11,6 +11,11 @@
     "scan_started_at": {"$ref": "#/$defs/timestamp"},
     "scan_completed_at": {"oneOf": [{"$ref": "#/$defs/timestamp"}, {"type": "null"}]},
     "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}},
+    "withdrawn_change_ids": {
+      "type": "array",
+      "$comment": "Since 1.7. Ids of changes registered before their write and withdrawn because the write never applied. A record of one of these elsewhere (an older copy, an ingested row) is dropped; a change merely absent from changes is not withdrawn.",
+      "items": {"type": "string", "minLength": 1}
+    },
     "summary": {
       "type": "object",
       "$comment": "Counts by cleanup outcome. pending_manual counts every change still in place for the client to remove or accept.",
@@ -49,6 +54,42 @@
         "revert_error": {"$ref": "#/$defs/nullable_string"},
         "manual_cleanup_instructions": {"$ref": "#/$defs/nullable_string", "$comment": "The by-hand instruction of a change still in place. Null once the change is reverted and confirmed (since 1.2)."},
         "revert_scheduled": {"$ref": "#/$defs/nullable_string", "$comment": "Added in 1.2 (additive, optional). Present (end_of_run) while a revert that has not run yet is scheduled for the final pass of this run: revert_status then holds the fallback (manual_required with its instruction) that applies only if that revert does not happen. Removed when the change is reverted or the pass ends."},
+        "revert_scheduled_by": {"type": "string", "$comment": "Added in 1.6 (additive, optional). Who the scheduled revert runs as, as a role token: cleanup_account (the client's cleanup-only account) or privileged_account (a privileged account the run verified). Never an account name or a secret. Present only with revert_scheduled and removed with it; absent when the role was not known."},
+        "write_state": {"type": "string", "$comment": "Added in 1.3 (additive, optional). intent: recorded BEFORE ADscan touched the environment and the outcome of that write is not known yet (it was running, or the session ended during it); the next session reads the environment to settle it. applied: the write happened. Absent on records written before 1.3, which are applied."},
+        "interrupted_run": {"type": "boolean", "$comment": "Added in 1.3 (additive, optional). True when the change was left in place by a session that ended before undoing it (killed, power cut, out of memory) and a later session settled it or still has to."},
+        "revert_plan": {
+          "type": "object",
+          "$comment": "Added in 1.4 (additive, optional). Who ADscan would revert this change as now, written by the operator review of leftover changes (never a secret). status: ready (account/role name the account), needs_choice (only a privileged account the workspace holds can, offered in alternative and used only if the operator chooses it), missing (missing says what to add), manual (no automatic undo; remove it with remediation_command).",
+          "properties": {
+            "status": {"type": "string"},
+            "domain": {"type": "string"},
+            "checkable": {"type": "boolean"},
+            "planned_at": {"type": "string"},
+            "account": {"type": "string"},
+            "role": {"type": "string"},
+            "role_label": {"type": "string"},
+            "alternative": {
+              "type": "object",
+              "properties": {
+                "account": {"type": "string"},
+                "role": {"type": "string"},
+                "role_label": {"type": "string"}
+              }
+            },
+            "missing": {"type": "string"},
+            "purged_on": {"type": "string"},
+            "manual_command": {"type": "string", "$comment": "The native command that removes the change by hand (the recorded one, else the one the cleanup taxonomy builds from the change). Never a secret."}
+          }
+        },
+        "last_check": {
+          "type": "object",
+          "$comment": "Added in 1.4 (additive, optional). The last read-only check of whether the change is still in place. result: present, absent (then settled reverted_confirmed with verification_method observed_absent_outside_adscan) or unknown (not readable; the change stays pending).",
+          "properties": {
+            "at": {"type": "string"},
+            "result": {"type": "string"},
+            "reason": {"type": "string"}
+          }
+        },
         "verified_at": {"$ref": "#/$defs/nullable_string"},
         "verification_method": {"$ref": "#/$defs/nullable_string"},
         "manual_reason": {"$ref": "#/$defs/nullable_string"},

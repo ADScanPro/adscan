@@ -45,6 +45,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr, trn
+
 # ── Kit surfaces a datum can be rendered on ──────────────────────────────────
 SAR = "sar"  # Security Assessment Report
 PB = "playbook"  # AD Hardening Playbook
@@ -69,7 +72,7 @@ class KitFact:
     """One client-facing datum that appears across ≥2 kit surfaces.
 
     Attributes:
-        key: Stable identifier, e.g. ``"fix_first_nomination"``.
+        key: Stable identifier, e.g. ``"finding_title"``.
         surfaces: Every deliverable that renders this datum (a tuple of the
             ``SAR``/``PB``/``COV``/``WU``/``WEB`` constants).
         location: WHERE the canonical value lives, read by :func:`read_kit_fact`.
@@ -110,53 +113,22 @@ FN_FACT = object()
 #: path, while the Security Assessment Report headline counts ACCOUNTS with a
 #: validated path. Declaring both labels here, once, keeps the collision from
 #: returning (spec §2 #16 — a same-named KPI carrying two different numbers).
-FINDINGS_ON_PATH_LABEL = "Findings on a validated path"
-ACCOUNTS_ON_PATH_LABEL = "Accounts with a validated path"
+FINDINGS_ON_PATH_LABEL = gettext_noop("Findings on a validated path")
+ACCOUNTS_ON_PATH_LABEL = gettext_noop("Accounts with a validated path")
 
-# ── Client-facing labels for the two POSITIVE compliance counts (#9 vs #10) ───
-#: The per-framework scorecard prints two POSITIVE counts side by side in one
-#: stat grid, and they count DIFFERENT universes. ``scorecard["conformant"]``
-#: counts this framework's assessed control codes whose conformity resolved
-#: conformant (its denominator is the neighbouring "Controls assessed" tile).
-#: ``scorecard["verified_clear_controls"]`` counts the coverage control AREAS a
-#: probe actively exercised and observed passing, which is the AD Control
-#: Coverage Report's universe and is the SAME figure that document prints.
-#:
-#: Both figures are correct and neither is derived from the other, so they can
-#: disagree in direction: real workspaces carry 0 conformant with 5 verified
-#: clear, and 1 conformant with 4 verified clear. Labelled with one shared noun
-#: ("controls") they read as a contradiction on the page an auditor pushes on,
-#: which is the defect commit ``6a2cd0644`` fixed for the two "first things to
-#: do" counts. So the verified-clear label names ITS unit, the check, and the
-#: conformance tiles keep the grid's own unit. Declaring both here, once, keeps
-#: the collision from returning.
-CONFORMANT_CONTROLS_LABEL = "Conformant"
-VERIFIED_CLEAR_LABEL = "Checks verified clear"
-
-#: The client label of every conformity status the engine assigns a control,
-#: as the report's compliance scorecard prints it. The web Compliance page
-#: serves the SAME labels (``compliance_service.web_status_labels``), so a
-#: control reads the same on the PDF and on the platform. None of them says
-#: "compliant": ADscan assesses conformance against a framework's measures, it
-#: does not certify compliance, and "Compliant" read as the certification.
-CONFORMITY_STATUS_LABELS: dict[str, str] = {
-    "non_conformant": "Non-conformant",
-    "partially_conformant": "Partial",
-    "conformant": CONFORMANT_CONTROLS_LABEL,
-    "pending_client_evidence": "Client evidence required",
-    "not_applicable": "Not applicable",
-    "compensatory_measure": "Compensatory measure",
-    "not_assessed": "Not assessed",
-}
-
-
-def conformity_status_label(status: object) -> str:
-    """Return the client label of an engine conformity status.
-
-    An unknown status is never read as a verdict: it renders "Not assessed".
-    """
-    key = str(status or "").strip().lower()
-    return CONFORMITY_STATUS_LABELS.get(key, CONFORMITY_STATUS_LABELS["not_assessed"])
+# ── The label of the verified-clear count (#10) ─────────────────────────────
+#: The AD Control Coverage Report's own ledger counts CHECKS a probe exercised
+#: and observed passing; this label and the phrases below name that unit.
+#: ``scorecard["verified_clear_controls"]`` is a different figure since
+#: ``technical_report.json`` 2.44: the framework's MEASURES with no findings in
+#: the AD checks (``evidence_counts.no_findings``), computed by the scorecard from
+#: the same verdicts as the counts it sits beside. The per-control state a
+#: reader sees (with open findings, no findings in the AD checks, client
+#: evidence required, not assessed) lives in
+#: ``adscan_core.reporting.control_evidence_state``: the former
+#: Conformant / Non-conformant labels read as the auditor's verdict and were
+#: removed on 2026-12-01.
+VERIFIED_CLEAR_LABEL = gettext_noop("Checks verified clear")
 
 
 #: Why a control reads "Not assessed", when the engine knows a specific cause.
@@ -173,68 +145,29 @@ INCOMPLETE_EVIDENCE_NOT_ASSESSED_REASON = "evidence_not_confirmed_on_every_host"
 HELD_IN_PRACTICE_NOT_ASSESSED_REASON = "held_in_practice_not_enforced"
 
 NOT_ASSESSED_REASON_LABELS: dict[str, str] = {
-    "excluded_by_scan_policy": "Not assessed, excluded by the scan policy",
-    INCOMPLETE_EVIDENCE_NOT_ASSESSED_REASON: (
+    "excluded_by_scan_policy": gettext_noop("Not assessed, excluded by the scan policy"),
+    INCOMPLETE_EVIDENCE_NOT_ASSESSED_REASON: gettext_noop(
         "Not assessed, not confirmed on every host"
     ),
-    HELD_IN_PRACTICE_NOT_ASSESSED_REASON: (
-        "Not assessed, held in practice but not enforced"
+    HELD_IN_PRACTICE_NOT_ASSESSED_REASON: gettext_noop(
+        "Not assessed, separated by assignment and not enforced by the system"
     ),
 }
 
 
 def not_assessed_reason_label(reason: object) -> str:
     """Return the client label for a ``not_assessed_reason`` (``""`` when unknown)."""
-    return NOT_ASSESSED_REASON_LABELS.get(str(reason or "").strip().lower(), "")
+    label = NOT_ASSESSED_REASON_LABELS.get(str(reason or "").strip().lower(), "")
+    return gettext(label) if label else ""
 
 #: The singular noun the verified-clear count is measured in. Rendered through
 #: :func:`verified_clear_phrase` so no surface spells the plural a second way.
-VERIFIED_CLEAR_NOUN = "check"
-
-#: The ONE sentence a reader who meets both counts needs. Without it the two
-#: positive totals invite an arithmetic a reader cannot complete, because they
-#: are over different sets and neither is a subset of the other.
-VERIFIED_CLEAR_SEPARATION_CLAUSE = (
-    "The two totals count different sets and do not add up."
-)
-
-def verified_clear_score_note(compliance_score: object, verified_clear: object) -> str:
-    """The one sentence that reconciles the score with the verified-clear count.
-
-    Printed beside the score itself, where the two figures meet: "0% conformant"
-    one line from "3 checks verified clear" made a board member stop, and the
-    explanation sat in a note half a page further down. A score of zero with
-    clean checks means every control code those checks fall under also carries
-    a finding; any other score means some do. ``""`` when no check came back
-    clean, so a caller can print it unconditionally.
-    """
-    try:
-        count = int(verified_clear or 0)
-    except (TypeError, ValueError):
-        count = 0
-    if count <= 0:
-        return ""
-    try:
-        score = float(compliance_score or 0)
-    except (TypeError, ValueError):
-        score = 0.0
-    noun = verified_clear_phrase(count)
-    if score <= 0:
-        return (
-            f"The score is 0% although {noun}, because every control those checks "
-            "belong to also carries a finding. A control with a finding stays "
-            "non-conformant until that finding is fixed."
-        )
-    return (
-        f"The {noun} count toward a control's conformance only where that control "
-        "carries no finding."
-    )
-
+VERIFIED_CLEAR_NOUN = gettext_noop("check")
 
 #: The unit the codes beside a verified-clear count are measured in. A
 #: DIFFERENT unit from the count itself, which is the whole reason this constant
 #: exists beside :data:`VERIFIED_CLEAR_NOUN`.
-VERIFIED_CLEAR_CODE_NOUN = "control code"
+VERIFIED_CLEAR_CODE_NOUN = gettext_noop("control code")
 
 #: The noun for one entry of the AD Control Coverage Report's tested set, which
 #: is the SAME universe the verified-clear figure is drawn from. Declared here
@@ -242,7 +175,7 @@ VERIFIED_CLEAR_CODE_NOUN = "control code"
 #: Assessment Report while its destination document still headed its column
 #: "Controls tested", so a client following the pointer arrived at a different
 #: noun for the thing they had just been counting.
-CHECKS_RUN_LABEL = "Checks run"
+CHECKS_RUN_LABEL = gettext_noop("Checks run")
 
 
 def checks_count_phrase(count: int) -> str:
@@ -263,8 +196,7 @@ def checks_count_phrase(count: int) -> str:
     Returns:
         ``"1 check"`` / ``"27 checks"``, thousands-separated.
     """
-    noun = VERIFIED_CLEAR_NOUN if count == 1 else f"{VERIFIED_CLEAR_NOUN}s"
-    return f"{count:,} {noun}"
+    return trn("{n} check", "{n} checks", count, n=format_int(count))
 
 
 def verified_clear_phrase(count: int) -> str:
@@ -284,7 +216,7 @@ def verified_clear_phrase(count: int) -> str:
         count is rendered rather than suppressed, because deciding whether to
         show the figure at all belongs to the caller.
     """
-    return f"{checks_count_phrase(count)} verified clear"
+    return trn("{n} check verified clear", "{n} checks verified clear", count, n=format_int(count))
 
 
 def verified_clear_codes_phrase(codes: Any) -> str:
@@ -315,12 +247,13 @@ def verified_clear_codes_phrase(codes: Any) -> str:
     cited = [str(code).strip() for code in codes if str(code or "").strip()]
     if not cited:
         return ""
-    noun = (
-        VERIFIED_CLEAR_CODE_NOUN
-        if len(cited) == 1
-        else f"{VERIFIED_CLEAR_CODE_NOUN}s"
+    return trn(
+        "recorded under {n} control code ({codes})",
+        "recorded under {n} control codes ({codes})",
+        len(cited),
+        n=format_int(len(cited)),
+        codes=", ".join(cited),
     )
-    return f"recorded under {len(cited):,} {noun} ({', '.join(cited)})"
 
 
 def checks_run_phrase(count: int) -> str:
@@ -330,7 +263,7 @@ def checks_run_phrase(count: int) -> str:
     the AD Control Coverage Report's total and the Security Assessment Report's
     verified-clear subset of it are measured in one noun.
     """
-    return f"{checks_count_phrase(count)} run"
+    return trn("{n} check run", "{n} checks run", count, n=format_int(count))
 
 #: Sentinel returned when a registered value is genuinely absent on the workspace
 #: (an older artifact, or a derived scalar not yet stamped). Distinct from ``None``
@@ -344,13 +277,9 @@ MISSING = object()
 # harness then locks it. Numbers in comments map to the spec §2 table rows.
 # ─────────────────────────────────────────────────────────────────────────────
 KIT_FACTS: tuple[KitFact, ...] = (
-    # 1 — the "fix this first" nomination (SAR Start-Here lead == Playbook top).
-    KitFact(
-        "fix_first_nomination",
-        (SAR, PB),
-        ("block", "chokepoint_cardinality.remediation_start_here.rows.0.label"),
-        ACTIVE,
-    ),
+    # 1 — retired 2026-11-28: the SAR carries no scan-time fix ranking, so there
+    #     is no "fix this first" nomination to share (a "closes N routes" figure
+    #     comes only from a generated remediation plan).
     # 2 — F-NNN finding identifiers (aligned by shared ordering key).
     KitFact("finding_id", (SAR, PB), ("fn", "finding_id_ordering"), LATENT),
     # 3 — finding titles (VULN_CATALOG).
@@ -369,9 +298,10 @@ KIT_FACTS: tuple[KitFact, ...] = (
         ("fn", "remediation_ordering"),
         INTENTIONAL,
         reconcile_note=(
-            "The Playbook roadmap is sequenced by severity; the SAR Start-Here is "
-            "ordered by validated attack paths broken per fix. Both name the SAME "
-            "#1 item (fix_first_nomination); only the body order differs."
+            "The SAR carries no scan-time fix ranking; a route-cut order comes only "
+            "from a generated remediation plan, which the Playbook renders in plan "
+            "mode. Without a plan both documents sequence remediation by finding "
+            "severity, and only the presentation differs."
         ),
     ),
     # 6 — affected assets / hosts per finding (affected-assets v2 SSOT).
@@ -397,7 +327,8 @@ KIT_FACTS: tuple[KitFact, ...] = (
         ("block", "compliance.frameworks.{fw}.scorecard"),
         LATENT,
     ),
-    # 10 — verified-clear / positive-evidence count per framework.
+    # 10 — verified-clear count per framework: the measures with no findings in
+    # the AD checks, from the scorecard's evidence-state derivation.
     KitFact(
         "verified_clear_count",
         (SAR, COV, WEB),
@@ -635,11 +566,17 @@ def chain_reconcile_clause(
         return ""
     if k <= 0 or m <= n:
         return ""
-    step_word = "technique step" if n == 1 else "technique steps"
-    hop_word = "hop is" if k == 1 else "hops are"
-    return (
-        f"{n} {step_word} across a {m}-hop chain "
-        f"({k} {hop_word} structural group membership)"
+    structural = trn(
+        "{n} hop is structural group membership",
+        "{n} hops are structural group membership",
+        k,
+    )
+    return trn(
+        "{n} technique step across a {hops}-hop chain ({structural})",
+        "{n} technique steps across a {hops}-hop chain ({structural})",
+        n,
+        hops=m,
+        structural=structural,
     )
 
 
@@ -674,15 +611,103 @@ def recovered_secret_reconcile_clause(
         return ""
     others = total - 1
     if others <= 0:
-        return "This count includes the krbtgt account key."
+        return gettext("This count includes the krbtgt account key.")
     # States the total AND the remainder, so the sentence adds up on its own:
     # "alongside 16" beside a "16 accounts" chip read as 17 against a table
     # whose rows the reader had to sum (release gate 14.0.0, SAR).
-    noun = "user or service account" if others == 1 else "user and service accounts"
-    return (
-        f"This count includes the krbtgt account key and {others} {noun}, "
-        f"{total} in all."
+    return trn(
+        "This count includes the krbtgt account key and {n} user or service account, {total} in all.",
+        "This count includes the krbtgt account key and {n} user and service accounts, {total} in all.",
+        others,
+        total=total,
     )
+
+
+def recovered_secret_population_clause(
+    *, principals: Any, population: Any
+) -> str:
+    """The recovered-secret count broken down against the ONE account population.
+
+    The SAR's credential table counts recovered credentials (the krbtgt key
+    included), the exposure figures count the enabled-account population, and
+    the AD Password Hygiene Report counts that same population. Stated side by
+    side without a key, "23 credentials", "21 accounts" and "22 accounts" read
+    as three totals for one thing. This sentence splits the recovered set into
+    the parts every other figure uses: the krbtgt key, how many of the enabled
+    accounts (the population, CLAUDE.md "Enabled users" rule) and the disabled
+    or built-in accounts outside it, so each surface's figure is visible in it.
+
+    Args:
+        principals: The recovered-secret store's principals (krbtgt included),
+            as :func:`read_domain_credential_principals` returns them.
+        population: The domain's account population (sAMAccountNames), from
+            ``services/account_population``.
+
+    Returns:
+        One sentence, or ``""`` when either input is empty (the caller then
+        keeps :func:`recovered_secret_reconcile_clause`).
+    """
+
+    def _key(name: Any) -> str:
+        text = str(name or "").strip()
+        if "\\" in text:
+            text = text.rsplit("\\", 1)[-1]
+        return text.split("@", 1)[0].strip().casefold()
+
+    members = {_key(name) for name in population or () if _key(name)}
+    held = {_key(name) for name in principals or () if _key(name)}
+    if not members or not held:
+        return ""
+    krbtgt = "krbtgt" in held
+    in_population = len(held & members)
+    outside = len(held - members - {"krbtgt"})
+    parts: list[str] = []
+    if krbtgt:
+        parts.append(gettext("the krbtgt account key"))
+    parts.append(
+        trn(
+            "{held} of the {total} enabled account",
+            "{held} of the {total} enabled accounts",
+            len(members),
+            held=format_int(in_population),
+            total=format_int(len(members)),
+        )
+    )
+    if outside:
+        parts.append(
+            trn(
+                "{n} account outside the enabled accounts (disabled or built-in)",
+                "{n} accounts outside the enabled accounts (disabled or built-in)",
+                outside,
+                n=format_int(outside),
+            )
+        )
+    joined = (
+        tr("{names} and {last}", names=", ".join(parts[:-1]), last=parts[-1])
+        if len(parts) > 1
+        else parts[0]
+    )
+    return trn(
+        "This {n} recovered credential covers {parts}.",
+        "These {n} recovered credentials cover {parts}.",
+        len(held),
+        n=format_int(len(held)),
+        parts=joined,
+    )
+
+
+def read_domain_credential_principals(entry: Any, workspace_dir: str, domain: str) -> list[str]:
+    """The recovered-secret store's principals, krbtgt included (public reader).
+
+    The same layered read :func:`build_kit_facts` counts, for a caller that
+    needs the names (the population breakdown above), not only the count.
+    """
+    try:
+        return _read_domain_credential_principals(
+            entry if isinstance(entry, dict) else {}, workspace_dir, domain
+        )
+    except Exception:  # noqa: BLE001 - a footnote never fails the report
+        return []
 
 
 def domain_compromise_proven(
@@ -1054,14 +1079,10 @@ __all__ = [
     "MISSING",
     "FINDINGS_ON_PATH_LABEL",
     "ACCOUNTS_ON_PATH_LABEL",
-    "CONFORMANT_CONTROLS_LABEL",
-    "CONFORMITY_STATUS_LABELS",
-    "conformity_status_label",
     "NOT_ASSESSED_REASON_LABELS",
     "not_assessed_reason_label",
     "VERIFIED_CLEAR_LABEL",
     "VERIFIED_CLEAR_NOUN",
-    "VERIFIED_CLEAR_SEPARATION_CLAUSE",
     "VERIFIED_CLEAR_CODE_NOUN",
     "CHECKS_RUN_LABEL",
     "checks_count_phrase",
@@ -1071,6 +1092,8 @@ __all__ = [
     "read_kit_fact",
     "build_kit_facts",
     "chain_reconcile_clause",
+    "read_domain_credential_principals",
+    "recovered_secret_population_clause",
     "recovered_secret_reconcile_clause",
     "domain_compromise_proven",
     "count_chain_reconciliation",

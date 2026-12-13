@@ -265,7 +265,10 @@ def open_graph_store(
             during a live scan, exactly like every other per-scan artifact).
         domain: The domain name, recorded in the store and checked on reopen.
         read_only: Open for reads only. Forced when the workspace is frozen
-            (``adscan_core.workspace_freeze.write_blocked``).
+            (``adscan_core.workspace_freeze.write_blocked``). A frozen
+            workspace read alongside writers
+            (``adscan_core.workspace_freeze.read_alongside_writers``) is read
+            through WAL snapshots, never as an immutable file.
         create: Create the store when absent. ``False`` raises
             :class:`GraphStoreError` on a missing store.
 
@@ -274,7 +277,7 @@ def open_graph_store(
         GraphStoreError: It cannot be opened, or another process holds it for writing.
     """
     from adscan_core.graph_store.sqlite_backend import SqliteGraphStore  # noqa: PLC0415
-    from adscan_core.workspace_freeze import write_blocked  # noqa: PLC0415
+    from adscan_core.workspace_freeze import read_alongside_writers, write_blocked  # noqa: PLC0415
 
     store_dir = graph_store_dir(domain_dir)
     return SqliteGraphStore(
@@ -283,6 +286,7 @@ def open_graph_store(
         read_only=read_only,
         create=create,
         frozen=write_blocked(store_dir),
+        writers_possible=read_alongside_writers(store_dir),
     )
 
 

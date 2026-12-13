@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Optional
 
+from adscan_core.reporting.i18n import _, gettext, gettext_noop, tr, trn
+
 # The per-change vocabulary. Defined in ``cleanup_outcome`` (one rule, one
 # definition) and re-exported here so the surfaces that already import it from
 # this module keep one import path.
@@ -47,6 +49,7 @@ from adscan_core.reporting.cleanup_outcome import (
     kept_reason_label,
     still_in_place_count,
 )
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 __all__ = [
     "MANUAL_REASON_NEUTRALIZED",
@@ -70,10 +73,17 @@ __all__ = [
 
 #: ``performed_as`` prefix of a revert the client's cleanup account performed
 #: (mirrors ``cleanup_taxonomy.REVERT_ROLE_PERFORMED_AS["cleanup"]``).
-CLEANUP_ACCOUNT_PERFORMED_AS_PREFIX = "Client cleanup account"
+CLEANUP_ACCOUNT_PERFORMED_AS_PREFIX = gettext_noop("Client cleanup account")
 #: The same account taken from the workspace where it was saved in an earlier
 #: session (``REVERT_ROLE_PERFORMED_AS["cleanup_saved"]``), not passed with the run.
-CLEANUP_ACCOUNT_SAVED_PERFORMED_AS_PREFIX = "Client cleanup account saved in the workspace"
+CLEANUP_ACCOUNT_SAVED_PERFORMED_AS_PREFIX = gettext_noop("Client cleanup account saved in the workspace")
+
+#: Command lines of the per-object instructions. A command is never translated
+#: (spec § 6.2); a name the record lacks is filled with an English token.
+_COMMANDS: dict[str, str] = {
+    "remove_computer": "  Remove-ADComputer -Identity '{name}' -Confirm:$false",
+}
+_COMMAND_FILL_INS: dict[str, str] = {"computer_account": "the computer account"}
 
 
 def neutralized_machine_account_remediation(
@@ -83,34 +93,48 @@ def neutralized_machine_account_remediation(
     domain_quota: Optional[int] = None,
 ) -> str:
     """The per-object instruction for a disabled-but-not-deleted computer account."""
-    name = str(sam_account_name or "").strip() or "the computer account"
-    quota_clause = ""
+    name = str(sam_account_name or "").strip()
+    prose = [
+        tr(
+            "ADscan disabled {name} because the account that created it cannot delete it.",
+            name=name or _("the computer account"),
+        )
+    ]
     if creator and isinstance(domain_quota, int) and domain_quota > 0:
-        quota_clause = (
-            f" Until it is deleted it uses one of the {domain_quota} computer accounts "
-            f"{creator} may create (ms-DS-MachineAccountQuota)."
+        prose.append(
+            trn(
+                "Until it is deleted it uses one of the {n} computer accounts {creator} may create "
+                "(ms-DS-MachineAccountQuota).",
+                "Until it is deleted it uses one of the {n} computer accounts {creator} may create "
+                "(ms-DS-MachineAccountQuota).",
+                domain_quota,
+                creator=creator,
+            )
         )
     elif creator:
-        quota_clause = (
-            f" Until it is deleted it uses one of the computer accounts {creator} may "
-            "create (ms-DS-MachineAccountQuota)."
+        prose.append(
+            tr(
+                "Until it is deleted it uses one of the computer accounts {creator} may create "
+                "(ms-DS-MachineAccountQuota).",
+                creator=creator,
+            )
         )
-    return (
-        f"ADscan disabled {name} because the account that created it cannot delete "
-        f"it.{quota_clause} Delete it with an account allowed to remove computer "
-        f"objects.\n  Remove-ADComputer -Identity '{name}' -Confirm:$false"
-    )
+    prose.append(_("Delete it with an account allowed to remove computer objects."))
+    command = _COMMANDS["remove_computer"].format(name=name or _COMMAND_FILL_INS["computer_account"])
+    return join_sentences(prose) + "\n" + command
 
 
 def retained_machine_account_remediation(*, sam_account_name: str) -> str:
     """How the client removes the account ADscan keeps by agreement."""
-    name = str(sam_account_name or "").strip() or "the computer account"
-    return (
-        f"ADscan keeps {name} between assessments by agreement, so validation does "
+    name = str(sam_account_name or "").strip()
+    prose = tr(
+        "ADscan keeps {name} between assessments by agreement, so validation does "
         "not create a new computer account on every run. It is removed when "
-        "continuous validation ends. To remove it earlier, run this command.\n"
-        f"  Remove-ADComputer -Identity '{name}' -Confirm:$false"
+        "continuous validation ends. To remove it earlier, run this command.",
+        name=name or _("the computer account"),
     )
+    command = _COMMANDS["remove_computer"].format(name=name or _COMMAND_FILL_INS["computer_account"])
+    return prose + "\n" + command
 
 
 def _text(change: Mapping[str, Any], key: str) -> str:
@@ -121,6 +145,16 @@ def _cleanup_principal(performed_as: str) -> str:
     if "(" in performed_as and performed_as.endswith(")"):
         return performed_as.rsplit("(", 1)[1][:-1].strip()
     return ""
+
+
+def _performed_as(change: Mapping[str, Any], prefix: str) -> bool:
+    """Whether a row's ``performed_as`` names the role ``prefix`` labels.
+
+    A row normalized for a report carries the label in the report language,
+    one read from the ledger carries the English, so both are recognised.
+    """
+    text = _text(change, "performed_as")
+    return text.startswith(prefix) or text.startswith(gettext(prefix))
 
 
 def cleanup_disclosures(changes: Iterable[Mapping[str, Any]]) -> list[str]:
@@ -139,60 +173,57 @@ def cleanup_disclosures(changes: Iterable[Mapping[str, Any]]) -> list[str]:
     rows = [c for c in changes if isinstance(c, Mapping)]
     lines: list[str] = []
 
-    by_cleanup = [
-        c for c in rows
-        if _text(c, "performed_as").startswith(CLEANUP_ACCOUNT_PERFORMED_AS_PREFIX)
-    ]
+    by_cleanup = [c for c in rows if _performed_as(c, CLEANUP_ACCOUNT_PERFORMED_AS_PREFIX)]
     if by_cleanup:
         principals = sorted(
             {p for p in (_cleanup_principal(_text(c, "performed_as")) for c in by_cleanup) if p}
         )
         who = f" ({', '.join(principals)})" if principals else ""
         count = len(by_cleanup)
-        noun = "change was" if count == 1 else "changes were"
-        saved = any(
-            _text(c, "performed_as").startswith(CLEANUP_ACCOUNT_SAVED_PERFORMED_AS_PREFIX)
-            for c in by_cleanup
-        )
-        provenance = (
-            " It was saved with this engagement in an earlier session and reused for "
-            "this run."
-            if saved
-            else ""
-        )
-        lines.append(
-            f"{count} {noun} removed with the cleanup account your team provided{who}."
-            f"{provenance} ADscan used that account only to undo its own changes, never "
-            "for the assessment."
-        )
+        saved = any(_performed_as(c, CLEANUP_ACCOUNT_SAVED_PERFORMED_AS_PREFIX) for c in by_cleanup)
+        sentences = [
+            trn(
+                "{n} change was removed with the cleanup account your team provided{who}.",
+                "{n} changes were removed with the cleanup account your team provided{who}.",
+                count,
+                who=who,
+            )
+        ]
+        if saved:
+            sentences.append(_("It was saved with this engagement in an earlier session and reused for this run."))
+        sentences.append(_("ADscan used that account only to undo its own changes, never for the assessment."))
+        lines.append(join_sentences(sentences))
 
     neutralized = [c for c in rows if _text(c, "manual_reason") == MANUAL_REASON_NEUTRALIZED]
     if neutralized:
-        count = len(neutralized)
-        single = count == 1
-        subject = (
-            "1 computer account created during the assessment is"
-            if single
-            else f"{count} computer accounts created during the assessment are"
-        )
-        still = "It still counts" if single else "Each one still counts"
-        what = "it with the command below" if single else "them with the commands below"
         lines.append(
-            f"{subject} disabled but not deleted. {still} against the machine-account "
-            "quota of the account that created it, so after a few more assessments that "
-            f"account can no longer create the one the next assessment needs. Delete {what}."
+            trn(
+                "1 computer account created during the assessment is disabled but not deleted. It still counts "
+                "against the machine-account quota of the account that created it, so after a few more "
+                "assessments that account can no longer create the one the next assessment needs. Delete it "
+                "with the command below.",
+                "{n} computer accounts created during the assessment are disabled but not deleted. Each one "
+                "still counts against the machine-account quota of the account that created it, so after a few "
+                "more assessments that account can no longer create the one the next assessment needs. Delete "
+                "them with the commands below.",
+                len(neutralized),
+            )
         )
 
     retained = [
         c for c in rows
-        if _text(c, "method") == RETAINED_ACCOUNT_METHOD and _text(c, "bucket") == "kept"
+        if _text(c, "method") in (RETAINED_ACCOUNT_METHOD, gettext(RETAINED_ACCOUNT_METHOD))
+        and _text(c, "bucket") == "kept"
     ]
     if retained:
         names = ", ".join(sorted({_text(c, "target") for c in retained if _text(c, "target")}))
         lines.append(
-            f"By agreement, ADscan keeps the computer account {names} in your directory "
-            "for continuous validation. It is listed in every report and removed when "
-            "continuous validation ends."
+            tr(
+                "By agreement, ADscan keeps the computer account {names} in your directory "
+                "for continuous validation. It is listed in every report and removed when "
+                "continuous validation ends.",
+                names=names,
+            )
         )
 
     revoked = [
@@ -200,12 +231,17 @@ def cleanup_disclosures(changes: Iterable[Mapping[str, Any]]) -> list[str]:
         if _text(c, "kind") == "issued_certificate" and _text(c, "bucket") == "reverted"
     ]
     if revoked:
-        count = len(revoked)
-        noun = "certificate" if count == 1 else "certificates"
         lines.append(
-            f"ADscan revoked {count} {noun} on your certification authority. Relying "
-            "parties stop accepting a revoked certificate once the CA publishes its next "
-            "revocation list. To make the revocation take effect immediately, publish one "
-            "now with certutil -CRL on the CA."
+            trn(
+                "ADscan revoked {n} certificate on your certification authority. Relying "
+                "parties stop accepting a revoked certificate once the CA publishes its next "
+                "revocation list. To make the revocation take effect immediately, publish one "
+                "now with certutil -CRL on the CA.",
+                "ADscan revoked {n} certificates on your certification authority. Relying "
+                "parties stop accepting a revoked certificate once the CA publishes its next "
+                "revocation list. To make the revocation take effect immediately, publish one "
+                "now with certutil -CRL on the CA.",
+                len(revoked),
+            )
         )
     return lines

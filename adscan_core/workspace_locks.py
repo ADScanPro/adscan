@@ -28,6 +28,12 @@ import importlib
 import os
 from pathlib import Path
 
+#: The title of the launcher's panel when a workspace is held by another run
+#: (``adscan_launcher.docker_commands._print_workspace_lock_conflict``). A
+#: worker that captures a run's output reads it to report "the workspace is
+#: busy" rather than a generic failure; one constant, so the two cannot drift.
+WORKSPACE_IN_USE_TITLE = "Workspace Already In Use"
+
 
 def _same_inode(handle, path: Path) -> bool:
     """Whether the open handle still refers to the file now at ``path``."""
@@ -130,4 +136,4 @@ def remove_workspace_lock_if_free(workspace_name: str) -> bool:
         _close(handle)
 
 
-__all__ = ["remove_workspace_lock_if_free", "workspace_lock_is_held"]
+__all__ = ["WORKSPACE_IN_USE_TITLE", "remove_workspace_lock_if_free", "workspace_lock_is_held"]

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.2
 <#
 .SYNOPSIS
     Assemble the ADscan Windows LITE bundle reproducibly, and optionally wrap it
@@ -40,6 +40,12 @@
 .PARAMETER OneFile
     Also build a onefile adscan.exe via adscan.windows.spec.
 
+.PARAMETER OneDir
+    Also build the folder distribution (adscan\adscan.exe + adscan\_internal\)
+    via the same spec, and zip it as dist\adscan-<version>-windows-x64.zip.
+    Nothing is unpacked at launch, so it starts faster than the onefile and
+    keeps the bundled Python and Chromium files with their original signatures.
+
 .PARAMETER SkipHashCheck
     Bypass the sha256 gate (dev only; NEVER in CI).
 
@@ -60,6 +66,7 @@ param(
     # line (this default only matches 3.12.10).
     [string]$PythonSha256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     [switch]$OneFile,
+    [switch]$OneDir,
     [switch]$SkipHashCheck
 )
 
@@ -78,10 +85,13 @@ function Fail { param([string]$Message) Write-Error $Message; exit 1 }
 # per tool), nothing else. Do NOT swap in an unpinned "-current" URL.
 # --------------------------------------------------------------------------
 
-# hashcat 6.2.6 (https://github.com/hashcat/hashcat/releases/tag/v6.2.6)
-$HashcatVersion = "6.2.6"
+# hashcat 8.0.0 (https://github.com/hashcat/hashcat/releases/tag/v8.0.0). Same
+# release the Linux images ship (Dockerfile.runtime HASHCAT_VERSION /
+# HASHCAT_SHA256); keep the two in step. 8.0.0 also brings the Windows
+# time-service mode (31300, added in 7.1.2) to the bundle.
+$HashcatVersion = "8.0.0"
 $HashcatUrl     = "https://github.com/hashcat/hashcat/releases/download/v$HashcatVersion/hashcat-$HashcatVersion.7z"
-$HashcatSha256  = "96697e9ef6a795d45863c91d61be85a9f138596e3151e7c2cd63ccf48aaa8783"
+$HashcatSha256  = "9fa86e1bfd5dd898d3c83aa38a67b08db1ba5d2f5252dffa2af44a8c62585f49"
 
 # John the Ripper 1.9.0-jumbo-1 win64 (https://www.openwall.com/john/)
 $JohnUrl    = "https://www.openwall.com/john/k/john-1.9.0-jumbo-1-win64.7z"
@@ -113,11 +123,24 @@ $PkinitToolsCommit = "0f0cfa542b0348609ad494713e84744234b2d3b0"
 # ladder falls back to the committed 10k prefix (mirroring the Linux fallback).
 # Upstream: https://github.com/stealthsploit/OneRuleToRuleThemStill
 $OneRuleName = "OneRuleToRuleThemStill.rule"
-$OneRuleUrl  = "https://raw.githubusercontent.com/stealthsploit/OneRuleToRuleThemStill/main/OneRuleToRuleThemStill.rule"
-# TODO(pin): record the sha256 of the pinned commit's rule file and pin OneRuleUrl
-# to that commit (not main) so the download is integrity-checked like the tool
-# binaries above. Until then the fetch is best-effort (see Stage rules below).
-$OneRuleSha256 = ""
+$OneRuleCommit = "f9dc938283d3c320d197174b3f2f0da2e5b1fb3f"
+$OneRuleUrl  = "https://raw.githubusercontent.com/stealthsploit/OneRuleToRuleThemStill/$OneRuleCommit/OneRuleToRuleThemStill.rule"
+# Pinned to the commit above (48,439 lines), integrity-checked like every
+# other download in this recipe. A mismatch fails the build.
+$OneRuleSha256 = "3c807cc550fa7d2380dcd58f1950c480f7dddb83ef7fee86a54711a10fd83023"
+
+# rockyou.txt, the offline cracking floor embedded in the bundle (xz). Same
+# source and sha256 as wordlists/manifest.json, which the Linux image uses.
+$RockyouUrl    = "https://github.com/brannondorsey/naive-hashcat/releases/download/data/rockyou.txt"
+$RockyouSha256 = "6dfa76aa0e02303994fd1062d0ac983f0b69ece5474d85a5bba36362e19c1076"
+
+# The Kaonashi14M delta (GNU GPL v3), embedded in the bundle as its own file with
+# its licence and notice beside it. Same URL and digest as KAONASHI_DELTA in
+# adscan_core/audit_wordlist_asset.py (a contract test keeps them equal): the
+# second asset of the audit wordlist release, already xz-compressed.
+$KaonashiDeltaName   = "kaonashi14m_delta-2026.11.txt.xz"
+$KaonashiDeltaUrl    = "https://github.com/ADScanPro/adscan/releases/download/audit-wordlist-2026.11/kaonashi14m_delta-2026.11.txt.xz"
+$KaonashiDeltaSha256 = "e1a97f0984f98e4d0d0ec049af49616cd7de25c2df998fcc6f1fb9e0b3da5ed2"
 
 function Get-PinnedFile {
     <#
@@ -236,6 +259,12 @@ try {
 
     # -- (b) Create site\ and pip install the project + deps ------------------
     New-Item -ItemType Directory -Force -Path $SiteDir | Out-Null
+    # SSOT of the vendored (locally maintained) native stack. pip ignores
+    # [tool.uv.sources], so ".[cli]" pulls the PyPI copies of these libs into
+    # site\; they are removed right after the install and the ._pth lists
+    # vendor\<lib> BEFORE site\ (guard: tests/unit/test_windows_build_recipe.py).
+    $VendorLibs = @("aardwolf","aiosmb","asysocks","badauth","badldap","kerbad","pypykatz","winacl")
+
     Write-Step "pip install project + deps into site\ (from pyproject.toml/uv.lock)"
     # IMPORTANT: install with the BUILD Python (a full CPython with pip on PATH,
     # e.g. actions/setup-python), NOT the embeddable python we just unpacked into
@@ -251,6 +280,21 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail "pip install .[cli] --target site\ failed (exit $LASTEXITCODE)." }
     if (-not (Get-ChildItem -Path $SiteDir -ErrorAction SilentlyContinue | Select-Object -First 1)) {
         Fail "site\ is empty after pip install — no dependencies were staged."
+    }
+    # Remove the PyPI copies of the vendored libs (they would shadow vendor\).
+    Write-Step "Remove PyPI copies of vendored libs from site\"
+    foreach ($lib in $VendorLibs) {
+        Remove-Item -Recurse -Force (Join-Path $SiteDir $lib) -ErrorAction SilentlyContinue
+        Get-ChildItem -Path $SiteDir -Directory -Filter "$lib-*.dist-info" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+    }
+    foreach ($lib in $VendorLibs) {
+        if (Test-Path (Join-Path $SiteDir $lib)) {
+            Fail "Vendored lib '$lib' is still present in site\ after removal; it would shadow vendor\$lib."
+        }
+        if (Get-ChildItem -Path $SiteDir -Directory -Filter "$lib-*.dist-info" -ErrorAction SilentlyContinue) {
+            Fail "dist-info of vendored lib '$lib' is still present in site\."
+        }
     }
     # The vendored editable native stack, installed as plain packages into site\
     # is NOT needed — the ._pth exposes vendor\<lib> directly. We only need the
@@ -275,7 +319,7 @@ try {
     # -- (c) Copy vendor\ and the engine source (LITE: exclude pro\) ---------
     Write-Step "Copy vendored native stack"
     New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
-    foreach ($lib in @("aardwolf","aiosmb","asysocks","badauth","badldap","kerbad","pypykatz","winacl")) {
+    foreach ($lib in $VendorLibs) {
         Copy-Item -Recurse -Force (Join-Path $RepoRoot "vendor\$lib") (Join-Path $VendorDir $lib)
     }
 
@@ -298,16 +342,9 @@ try {
         ".",
         "#import site",
         ".",
-        "..",
+        ".."
+    ) + @($VendorLibs | ForEach-Object { "../vendor/$_" }) + @(
         "../site",
-        "../vendor/aardwolf",
-        "../vendor/aiosmb",
-        "../vendor/asysocks",
-        "../vendor/badauth",
-        "../vendor/badldap",
-        "../vendor/kerbad",
-        "../vendor/pypykatz",
-        "../vendor/winacl",
         "import site"
     )
     $pthPath = Join-Path $PyDir "python312._pth"
@@ -317,95 +354,54 @@ try {
     Write-Step "Stage wordlists\ and tools\"
     $WordlistsDir = Join-Path $Bundle "wordlists"
     $ToolsDir = Join-Path $Bundle "tools"
+    if (Test-Path $WordlistsDir) { Remove-Item -Recurse -Force $WordlistsDir }
     New-Item -ItemType Directory -Force -Path $WordlistsDir | Out-Null
     New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
-    if (Test-Path (Join-Path $RepoRoot "wordlists")) {
-        Copy-Item -Recurse -Force (Join-Path $RepoRoot "wordlists\*") $WordlistsDir
-    }
 
-    # Fetch the audit-base COMPONENTS from the manifest so the merge below has
-    # something to merge. The big lists (hashmob_large / kaonashi14M / kerberoast_pws)
-    # are gitignored and never reach the CI checkout, so without
-    # this step the merge finds nothing and the bundle silently ships rockyou-only.
-    # This calls the SHARED cross-platform preparer — the SAME script the Linux
-    # Docker build uses — so Windows and Linux fetch/verify/extract identically
-    # (xz via stdlib lzma, 7z via the 7-Zip CLI already required here). The bundle
-    # dir is the context: the preparer writes into <Bundle>\wordlists\.
-    # Best-effort: on a network/component failure the build continues and the
-    # merge falls back to rockyou-only, mirroring the Linux fallback.
-    $PrepScript = Join-Path $RepoRoot "scripts\prepare_runtime_wordlists.py"
-    if (Test-Path $PrepScript) {
-        Write-Step "Fetch audit-base wordlist components (shared cross-platform preparer)"
-        try {
-            & $BuildPy $PrepScript --context $Bundle --manifest (Join-Path $WordlistsDir "manifest.json")
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning ("Wordlist component preparation reported missing components " +
-                               "(exit $LASTEXITCODE) — the combined merge will fall back to rockyou-only.")
-            }
-        } catch {
-            Write-Warning ("Wordlist component preparation failed (non-fatal): " +
-                           $_.Exception.Message + " — combined merge falls back to rockyou-only.")
-        }
-    } else {
-        Write-Warning "scripts\prepare_runtime_wordlists.py not found; combined merge will have no components to merge."
-    }
-
-    # Build combined_audit_base.txt from the staged components (priority-concat +
-    # order-preserving dedup), mirroring the Linux runtime image's audit base
-    # (scripts/build_combined_audit_wordlist.sh). Best-effort: a build without the
-    # heavy components still ships a working bundle (rockyou-only) — the merge
-    # script logs and exits 0 when components are absent, and we never fail the
-    # whole Windows build on it. -DropRawComponents ships only the single combined
-    # file, matching the Linux combined-only ship.
-    Write-Step "Build combined_audit_base.txt (order-preserving merge)"
-    $CombineScript = Join-Path $RepoRoot "scripts\build_combined_audit_wordlist.ps1"
-    if (Test-Path $CombineScript) {
-        try {
-            & $CombineScript -WordlistsDir $WordlistsDir -DropRawComponents
-        } catch {
-            Write-Warning ("Combined audit wordlist build failed (non-fatal): " +
-                           $_.Exception.Message + " — bundle ships without the combined base.")
-        }
-    } else {
-        Write-Warning "scripts\build_combined_audit_wordlist.ps1 not found; skipping combined merge."
-    }
-
-    # Compress the merged combined_audit_base.txt with xz (stdlib lzma via the
-    # build Python — no external xz binary needed) so the onefile .exe ships the
-    # ~928MB base as a ~310MB .xz (~3.0x), keeping the download near ~500MB
-    # instead of ~1.2GB. The frozen runtime decompresses it ONCE into LOCALAPPDATA
-    # on first use (cracking_wordlist_policy._decompress_bundled_xz_once) and
-    # reuses the plain .txt after. We ship the .xz ONLY (drop the raw .txt) so the
-    # bundle carries the compressed variant, not both. Best-effort: on any failure
-    # the raw .txt is left in place and bundled uncompressed (bigger .exe, still
-    # correct) — a compression hiccup never fails the whole Windows build.
-    Write-Step "Compress combined_audit_base.txt (xz, drop raw)"
-    $CombinedTxt = Join-Path $WordlistsDir "combined_audit_base.txt"
-    if (Test-Path $CombinedTxt) {
-        try {
-            $CompressPy = @'
+    # The bundle carries ONE wordlist: rockyou.txt, xz-compressed, as the offline
+    # floor so cracking works out of the box on an air-gapped host. The ~94M-line
+    # audit base (combined_audit_base.txt) is deliberately NOT embedded: it is
+    # published once as its own release asset, pinned by SHA-256 in
+    # adscan_core/audit_wordlist_asset.py, and the engine downloads it (or imports
+    # a pre-staged copy) and verifies it before use. Embedding it is what made the
+    # .exe a near-gigabyte single file. Nothing from the repo's own gitignored
+    # wordlists\ is copied: on a dev checkout that dir holds the 970 MB combined,
+    # which would silently land in the binary.
+    #
+    # Pinned like every other download in this recipe: a fixed URL plus a
+    # recorded sha256 (the same pair wordlists/manifest.json records for Linux).
+    # A mismatch FAILS the build: shipping without the floor would leave Windows
+    # cracking with no wordlist at all, which is the 15.0.0 defect this fixes.
+    Write-Step "Stage rockyou.txt (pinned) as the offline cracking floor"
+    $RockyouCache = Join-Path $CacheDir "rockyou.txt"
+    Get-PinnedFile -Url $RockyouUrl -OutFile $RockyouCache -Sha256 $RockyouSha256 -Label "rockyou.txt"
+    $CompressPy = @'
 import lzma, os, shutil, sys
-src = sys.argv[1]
-dst = src + ".xz"
-with open(src, "rb") as fin, lzma.open(dst, "wb", preset=6) as fout:
+src, dst = sys.argv[1], sys.argv[2]
+tmp = dst + ".partial"
+with open(src, "rb") as fin, lzma.open(tmp, "wb", preset=9) as fout:
     shutil.copyfileobj(fin, fout, length=8 * 1024 * 1024)
-os.remove(src)
+os.replace(tmp, dst)
 print("compressed %s -> %s (%d -> %d bytes)" % (
     os.path.basename(src), os.path.basename(dst),
-    0, os.path.getsize(dst)))
+    os.path.getsize(src), os.path.getsize(dst)))
 '@
-            & $BuildPy -c $CompressPy $CombinedTxt
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning ("xz compression of combined_audit_base.txt failed " +
-                               "(exit $LASTEXITCODE) — the bundle ships the raw .txt.")
-            }
-        } catch {
-            Write-Warning ("xz compression of combined_audit_base.txt failed " +
-                           "(non-fatal): " + $_.Exception.Message +
-                           " — the bundle ships the raw .txt.")
-        }
-    } else {
-        Write-Step "No combined_audit_base.txt to compress (merge produced none)"
+    & $BuildPy -c $CompressPy $RockyouCache (Join-Path $WordlistsDir "rockyou.txt.xz")
+    if ($LASTEXITCODE -ne 0) { Fail "xz compression of rockyou.txt failed (exit $LASTEXITCODE)." }
+
+    # The Kaonashi14M delta: fetched pinned (a mismatch FAILS the build), staged
+    # as kaonashi14m_delta.txt.xz and decompressed once on first use, like rockyou.
+    # Its GPL text and modified-version notice travel beside it.
+    Write-Step "Stage the Kaonashi14M delta (pinned) with its licence and notice"
+    $KaonashiCache = Join-Path $CacheDir $KaonashiDeltaName
+    Get-PinnedFile -Url $KaonashiDeltaUrl -OutFile $KaonashiCache -Sha256 $KaonashiDeltaSha256 -Label $KaonashiDeltaName
+    Copy-Item -Force $KaonashiCache (Join-Path $WordlistsDir "kaonashi14m_delta.txt.xz")
+    foreach ($pair in @(
+        @("NOTICE.txt", "kaonashi14m_delta.NOTICE.txt"),
+        @("LICENSE-GPL-3.0.txt", "kaonashi14m_delta.LICENSE-GPL-3.0.txt"))) {
+        $src = Join-Path $RepoRoot ("licenses\kaonashi\" + $pair[0])
+        if (-not (Test-Path $src)) { Fail "missing $src: the Kaonashi delta must not ship without its licence." }
+        Copy-Item -Force $src (Join-Path $WordlistsDir $pair[1])
     }
 
     # Fetch the full 48k OneRuleToRuleThemStill.rule (effort-ladder top rung) into
@@ -419,23 +415,19 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
     if (Test-Path $OneRuleDest) {
         Write-Step "OneRuleToRuleThemStill.rule already staged"
     } else {
+        # Pinned commit + sha256, fetched like every other pinned download: a
+        # failed download or a hash mismatch FAILS the build (Get-PinnedFile),
+        # it is never downgraded to a warning. A mismatching cached copy is
+        # deleted so the next run downloads it again instead of reusing it.
         $OneRuleCache = Join-Path $CacheDir $OneRuleName
         try {
-            if ($OneRuleSha256) {
-                Get-PinnedFile -Url $OneRuleUrl -OutFile $OneRuleCache -Sha256 $OneRuleSha256 -Label $OneRuleName
-            } else {
-                # No pinned sha256 yet (TODO above) — download best-effort, unverified.
-                if (-not (Test-Path $OneRuleCache)) {
-                    Invoke-WebRequest -Uri $OneRuleUrl -OutFile $OneRuleCache -UseBasicParsing
-                }
-                Write-Warning "OneRuleToRuleThemStill.rule fetched WITHOUT a sha256 gate (unpinned). Pin it (TODO in this script)."
-            }
-            Copy-Item -Force $OneRuleCache $OneRuleDest
-            Write-Step "Staged $OneRuleName into assets\rules\"
+            Get-PinnedFile -Url $OneRuleUrl -OutFile $OneRuleCache -Sha256 $OneRuleSha256 -Label $OneRuleName
         } catch {
-            Write-Warning ("Could not fetch $OneRuleName (non-fatal): " +
-                           $_.Exception.Message + " — effort ladder falls back to the committed 10k rule.")
+            Remove-Item -Force $OneRuleCache -ErrorAction SilentlyContinue
+            throw
         }
+        Copy-Item -Force $OneRuleCache $OneRuleDest
+        Write-Step "Staged $OneRuleName into assets\rules\"
     }
 
     # -- Phase 4: fetch the pinned tool binaries + Chromium into tools\ ------
@@ -457,6 +449,28 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
     # Sanity: hashcat-<ver>\hashcat.exe must exist inside the extracted tree.
     if (-not (Test-Path (Join-Path $HashcatOut "hashcat-$HashcatVersion\hashcat.exe"))) {
         Fail "hashcat.exe not found under $HashcatOut after extraction."
+    }
+    # The upstream hashcat archive is cross-platform: every kernel module ships
+    # twice, as a Windows .dll AND a Linux .so, plus the Linux hashcat.bin. The
+    # Linux half is dead weight on Windows (~60 MB compressed in the 15.0.0 .exe)
+    # and a pile of ELF files inside a Windows binary only looks odd to anyone
+    # who opens it. Drop it; every .dll stays.
+    $HashcatTree = Join-Path $HashcatOut "hashcat-$HashcatVersion"
+    $linuxOnly = @(Get-ChildItem -Path $HashcatTree -Recurse -File -Filter "*.so")
+    $hashcatBin = Join-Path $HashcatTree "hashcat.bin"
+    if (Test-Path $hashcatBin) { $linuxOnly += Get-Item $hashcatBin }
+    # 8.x splits the Linux frontend into hashcat.bin + libhashcat.so.<major>,
+    # which the "*.so" filter above does not match.
+    $linuxOnly += @(Get-ChildItem -Path $HashcatTree -File -Filter "libhashcat.so*")
+    $linuxBytes = ($linuxOnly | Measure-Object -Property Length -Sum).Sum
+    $linuxOnly | Remove-Item -Force
+    Write-Step ("Removed {0} Linux-only hashcat files ({1:N1} MB)" -f $linuxOnly.Count, ($linuxBytes / 1MB))
+    if (-not (Test-Path (Join-Path $HashcatTree "modules\module_01000.dll"))) {
+        Fail "hashcat Windows modules missing after removing the Linux .so files."
+    }
+    # 8.x reads wordlists through a feed plugin; without it -a 0 cannot run.
+    if (-not (Test-Path (Join-Path $HashcatTree "feeds\feed_wordlist.dll"))) {
+        Fail "hashcat wordlist feed (feeds\feed_wordlist.dll) missing from the bundle."
     }
 
     # John the Ripper jumbo (.7z) -> tools\john\. The WHOLE run\ dir must be
@@ -543,7 +557,11 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
     $prevPyPath = $env:PYTHONPATH
     $env:PYTHONPATH = if ($prevPyPath) { "$SiteDir$([IO.Path]::PathSeparator)$prevPyPath" } else { $SiteDir }
     try {
-        & $BuildPy -m playwright install chromium
+        # --only-shell: the PDF engine launches headless with no channel, which
+        # Playwright serves from the chromium-headless-shell build. A plain
+        # `install chromium` ALSO fetches the full headed Chromium, which the
+        # 15.0.0 .exe carried unused (~200 MB of its ~760 MB).
+        & $BuildPy -m playwright install --only-shell chromium
         $pwExit = $LASTEXITCODE
     } finally {
         $env:PYTHONPATH = $prevPyPath
@@ -558,29 +576,89 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
 
     Write-Step "Folder bundle assembled: $Bundle"
 
-    # -- (f) Optional onefile build ------------------------------------------
-    if ($OneFile) {
-        Write-Step "Building onefile adscan.exe via adscan.windows.spec"
-        # Staged wordlists\ / tools\ next to the spec so its datas/binaries globs
-        # pick them up. Run from the repo root where adscan.windows.spec lives.
-        #
+    # -- (f) Optional PyInstaller distributions (onefile and/or onedir) -----
+    if ($OneFile -or $OneDir) {
         # The deps were pip-installed into $SiteDir (--target), NOT into the
         # build Python's site-packages. PyInstaller's Analysis runs under the
         # build Python, so it can only import those deps (rich/questionary/…) if
         # $SiteDir is on its analysis path. Export it for the spec's pathex —
-        # without this the onefile .exe dies at startup with
+        # without this the .exe dies at startup with
         # "ModuleNotFoundError: No module named 'rich'".
         $env:ADSCAN_WIN_SITE = $SiteDir
-        # PyInstaller runs from the repo root, but the merged combined wordlist and
-        # the staged tools live in the BUNDLE dir (not the repo's gitignored
-        # ./wordlists, which in CI holds only rockyou). Point the spec at the bundle
-        # dirs so the 94M-line combined is actually embedded into the onefile.
+        # PyInstaller runs from the repo root, but the staged wordlists and tools
+        # live in the BUNDLE dir. Point the spec at the bundle dirs.
         $env:ADSCAN_WIN_WORDLISTS = $WordlistsDir
         $env:ADSCAN_WIN_TOOLS = $ToolsDir
+        # The rules dir as staged in the BUNDLE: the repo copy lacks the pinned
+        # 48k OneRuleToRuleThemStill.rule fetched above, so the spec must read
+        # this one or the effort ladder's top rung never reaches the .exe.
+        $env:ADSCAN_WIN_RULES = $RulesAssetDir
         Write-Step "PyInstaller analysis path (deps): $SiteDir"
-        Write-Step "PyInstaller wordlists: $WordlistsDir  tools: $ToolsDir"
-        & $BuildPy -m PyInstaller "adscan.windows.spec" --noconfirm
-        Write-Step "onefile build finished (see dist\adscan.exe)"
+        Write-Step "PyInstaller wordlists: $WordlistsDir  tools: $ToolsDir  rules: $RulesAssetDir"
+
+        # Windows version resource (publisher, product, version), from the single
+        # version SSOT in pyproject.toml.
+        $verLine = Select-String -Path (Join-Path $RepoRoot "pyproject.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if (-not $verLine) { Fail "Could not read [project].version from pyproject.toml" }
+        $AppVersion = $verLine.Matches[0].Groups[1].Value
+        $nums = @(($AppVersion -split '[^0-9]+') | Where-Object { $_ -ne "" } | Select-Object -First 4)
+        while ($nums.Count -lt 4) { $nums += "0" }
+        $verTuple = ($nums -join ", ")
+        $VersionFile = Join-Path $Bundle "file_version_info.txt"
+        $versionInfo = @"
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=($verTuple), prodvers=($verTuple), mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'ADscan'),
+      StringStruct('FileDescription', 'ADscan - Active Directory security assessment'),
+      StringStruct('FileVersion', '$AppVersion'),
+      StringStruct('InternalName', 'adscan'),
+      StringStruct('LegalCopyright', 'ADscan. Business Source License 1.1.'),
+      StringStruct('OriginalFilename', 'adscan.exe'),
+      StringStruct('ProductName', 'ADscan'),
+      StringStruct('ProductVersion', '$AppVersion')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@
+        Set-Content -Path $VersionFile -Value $versionInfo -Encoding utf8NoBOM
+        $env:ADSCAN_WIN_VERSION_FILE = $VersionFile
+
+        if ($OneFile) {
+            Write-Step "Building onefile adscan.exe via adscan.windows.spec"
+            $env:ADSCAN_WIN_ONEDIR = "0"
+            & $BuildPy -m PyInstaller "adscan.windows.spec" --noconfirm
+            if ($LASTEXITCODE -ne 0) { Fail "PyInstaller onefile build failed (exit $LASTEXITCODE)." }
+            Write-Step "onefile build finished (see dist\adscan.exe)"
+        }
+        if ($OneDir) {
+            Write-Step "Building the folder distribution via adscan.windows.spec"
+            $env:ADSCAN_WIN_ONEDIR = "1"
+            try {
+                & $BuildPy -m PyInstaller "adscan.windows.spec" --noconfirm
+                if ($LASTEXITCODE -ne 0) { Fail "PyInstaller onedir build failed (exit $LASTEXITCODE)." }
+            } finally {
+                $env:ADSCAN_WIN_ONEDIR = "0"
+            }
+            $OneDirOut = Join-Path $RepoRoot "dist\adscan"
+            if (-not (Test-Path (Join-Path $OneDirOut "adscan.exe"))) { Fail "onedir build produced no dist\adscan\adscan.exe." }
+            # Zip with 7-Zip (already required above): Compress-Archive is slow on
+            # a ~1 GB tree and has historically mangled large archives. The zip
+            # holds a top-level adscan\ folder so extracting it is self-contained.
+            $ZipOut = Join-Path $RepoRoot "dist\adscan-$AppVersion-windows-x64.zip"
+            if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
+            $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue)
+            if (-not $sevenZip) { Fail "7-Zip (7z) is required to zip the folder distribution." }
+            Push-Location (Join-Path $RepoRoot "dist")
+            try {
+                & $sevenZip.Source a -tzip -mx=7 $ZipOut "adscan" | Out-Null
+                if ($LASTEXITCODE -ne 0) { Fail "7-Zip failed to create $ZipOut (exit $LASTEXITCODE)." }
+            } finally {
+                Pop-Location
+            }
+            Write-Step ("Folder distribution zipped: {0} ({1:N1} MB)" -f $ZipOut, ((Get-Item $ZipOut).Length / 1MB))
+        }
     }
 
     Write-Step "Done."

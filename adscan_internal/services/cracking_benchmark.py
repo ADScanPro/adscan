@@ -54,11 +54,13 @@ from adscan_internal.services.cracking.john_benchmark import run_john_benchmark
 # clear, tool-name-free verdict when no rates come back.
 
 # The hashcat modes ADscan cracks: NetNTLMv2, NetNTLMv1, Kerberoast (TGS-REP,
-# RC4), AS-REP Roasting (RC4), NT (a hash replicated out of the directory).
-# Etype-derived AES modes (19600/19700/19800/19900) are NOT separately
-# benchmarked -- they route through the same base rates via the mode-aware rule
-# cap in cracking_wordlist_policy (AES is 20-40x slower than RC4, already
-# handled by the existing _AES_ROAST_HASHCAT_MODES policy in cli/cracking.py).
+# RC4), AS-REP Roasting (RC4), NT (a hash replicated out of the directory), the
+# AES roast modes (Kerberoast 19600/19700, AS-REP 32100/32200) and timeroast
+# (31300). Every mode the effort ladder can crack is benchmarked on its own: a
+# mode is never planned at another mode's rate (AES-128 roasting measured about
+# 300x and AES-256 about 600x slower than RC4 on the same GPU, 2026-11-19), and
+# for the AES modes `hashcat -b` agrees with a real crack within a few percent,
+# so their benchmark is an honest fallback when no probe can run.
 #
 # NT (1000) is here because it is the one mode whose rate the rest of the engine
 # could not infer from the others. A mode that is not measured borrows the
@@ -69,7 +71,18 @@ from adscan_internal.services.cracking.john_benchmark import run_john_benchmark
 # the slowest rate for it is not conservatism, it plans the NT lane against a
 # speed the hardware beats by that factor. It is also the cheapest pair of the
 # set to measure, for exactly the same reason.
-BENCHMARK_MODES: tuple[str, ...] = ("5600", "5500", "13100", "18200", "1000")
+BENCHMARK_MODES: tuple[str, ...] = (
+    "5600",
+    "5500",
+    "13100",
+    "18200",
+    "1000",
+    "19600",
+    "19700",
+    "32100",
+    "32200",
+    "31300",
+)
 
 # v2 adds the ``complete`` flag: a record is only a full-hardware-hit when every
 # (mode, device) pair was attempted in one uninterrupted pass. A ``block=True``
@@ -83,7 +96,11 @@ BENCHMARK_MODES: tuple[str, ...] = ("5600", "5500", "13100", "18200", "1000")
 # make the engine go and measure the fifth -- ``complete=True`` is precisely the
 # claim that there is nothing left to measure. Bumping to 3 busts every v2 cache
 # so the NT rate is actually observed rather than borrowed from the slowest mode.
-_BENCHMARK_SCHEMA_VERSION = 3
+#
+# v4 adds the AES roast modes and timeroast for the same reason v3 added NT:
+# without a rate of their own they were planned and quoted at RC4's, and a
+# ``complete=True`` v3 record would never go and measure them.
+_BENCHMARK_SCHEMA_VERSION = 4
 _BENCHMARK_TTL_SECONDS = 30 * 86400
 
 # The version of the MEASUREMENT METHOD behind an ``achieved`` entry -- what
@@ -960,6 +977,7 @@ def get_or_probe_achieved_rate(
     device_class: str,
     hash_count: int | None = None,
     hash_file: str | None = None,
+    domain: str | None = None,
 ) -> float | None:
     """The rate a real crack achieves for one workload on this machine.
 
@@ -973,6 +991,11 @@ def get_or_probe_achieved_rate(
     ``hash_file`` is the file the crack will run. Supplying it is what makes the
     measurement right for a salted mode, where the number of distinct hashes
     changes the rate as much as the rule count does.
+
+    ``domain`` is the domain the hash file belongs to. A password the probe
+    recovers from the real hashes is credited to the list the probe ran, for
+    that domain, before any pass can read it back from the pot
+    (``context_crack_attribution.record_probe_recoveries``).
 
     Returns ``None`` when no probe can run (no hashcat, no device, the slot is
     held by a real crack, a probe that failed). ``None`` is the honest answer
@@ -1024,6 +1047,7 @@ def get_or_probe_achieved_rate(
         rule_path=rule_path,
         hash_file=hash_file,
         device_args=_device_args_for_probe(),
+        on_recovered=_probe_recovery_recorder(shell, domain, wordlist, rule_path),
     )
     if not rate:
         return None
@@ -1036,7 +1060,37 @@ def get_or_probe_achieved_rate(
     return float(rate)
 
 
-def make_achieved_rate_provider(shell: Any, *, hash_file: str | None = None) -> Any:
+def _probe_recovery_recorder(
+    shell: Any, domain: str | None, wordlist: str, rule_path: str | None
+) -> Any:
+    """The ``on_recovered`` callback that credits a probe's recoveries to its list."""
+    if not domain:
+        return None
+
+    def _record(recovered: dict, sources: dict) -> None:
+        from adscan_internal.services.context_crack_attribution import (  # noqa: PLC0415
+            record_probe_recoveries,
+        )
+
+        record_probe_recoveries(
+            shell,
+            str(domain),
+            wordlist=wordlist,
+            rule_path=rule_path,
+            recovered=recovered,
+            sources=sources,
+        )
+
+    return _record
+
+
+def make_achieved_rate_provider(
+    shell: Any,
+    *,
+    hash_file: str | None = None,
+    domain: str | None = None,
+    lane_mode: str | None = None,
+) -> Any:
     """A rate provider the effort policy can call without importing this module.
 
     The policy is pure logic and must stay runnable with no shell (the web
@@ -1047,12 +1101,20 @@ def make_achieved_rate_provider(shell: Any, *, hash_file: str | None = None) -> 
     ``hash_file`` is the file the lane is about to crack. Pass it whenever the
     caller has it: the probe then runs the operator's real hashes, which is the
     only way the measurement carries the right salt count for a salted mode, and
-    a password recovered inside the probe window reaches the crack that follows
-    instead of being discarded.
+    a password recovered inside the probe window is credited to the list the
+    probe ran (for ``domain``) and reaches the crack that follows instead of
+    being discarded.
 
     The returned callable takes ``(mode, wordlist, rule_path, device_class,
     hash_count)`` as keywords and answers an achieved H/s or ``None``.
+
+    ``lane_mode`` is the mode the lane's hash file holds. When it is given, a
+    request for any OTHER mode answers ``None`` without running anything: a
+    probe of ``-m 13100`` against an AES-256 roast file loads no hash and, worse,
+    used to be how the AES lane ended up planned at RC4 speed. Pass it whenever
+    ``hash_file`` is passed.
     """
+    bound_mode = str(lane_mode or "").strip()
 
     def _provider(
         *,
@@ -1062,6 +1124,35 @@ def make_achieved_rate_provider(shell: Any, *, hash_file: str | None = None) -> 
         device_class: str,
         hash_count: int | None = None,
     ) -> float | None:
+        if bound_mode and str(mode) != bound_mode:
+            print_info_debug(
+                f"achieved-rate: refused a mode {mode} probe on a mode {bound_mode} hash file"
+            )
+            return None
+        # The machine's calibration first: the crack-time estimate the operator
+        # was shown was computed from it, so planning from the same numbers is
+        # what keeps the quote and the run on the same rule rungs. The live
+        # probe is the fallback (no calibration, or another machine's).
+        try:
+            from adscan_internal.services.crack_time_calibration import (  # noqa: PLC0415
+                calibrated_rate_provider,
+                load_current_calibration,
+            )
+
+            calibration = load_current_calibration()
+            if calibration is not None and calibration.measured(str(mode)):
+                calibrated = calibrated_rate_provider(calibration, str(mode))(
+                    mode=str(mode),
+                    wordlist=wordlist,
+                    rule_path=rule_path,
+                    device_class=device_class,
+                    hash_count=hash_count,
+                )
+                if calibrated:
+                    return calibrated
+        except Exception as exc:  # noqa: BLE001 -- planning never breaks on the model
+            telemetry.capture_exception(exc)
+            print_warning_debug(f"achieved-rate: calibrated rate unavailable: {exc}")
         try:
             return get_or_probe_achieved_rate(
                 shell,
@@ -1071,6 +1162,7 @@ def make_achieved_rate_provider(shell: Any, *, hash_file: str | None = None) -> 
                 device_class=device_class,
                 hash_count=hash_count,
                 hash_file=hash_file,
+                domain=domain,
             )
         except Exception as exc:  # noqa: BLE001 -- planning must never break
             telemetry.capture_exception(exc)
@@ -1182,6 +1274,14 @@ def _warm_benchmark_worker(shell: Any) -> None:
         try:
             rates = get_or_run_benchmark(shell)
             write_benchmark_estimates(shell, rates)
+            # The machine-level crack-time estimates (CLI table, web panel):
+            # records what this machine looks like now and rebuilds the set
+            # from its calibration, or leaves it stale when the hardware changed.
+            from adscan_internal.services.crack_time_calibration import (  # noqa: PLC0415
+                refresh_estimate_set,
+            )
+
+            refresh_estimate_set(shell)
         except Exception as exc:  # noqa: BLE001 -- warm-up failure is never fatal
             telemetry.capture_exception(exc)
             print_warning_debug(f"benchmark: warm-up failed: {exc}")

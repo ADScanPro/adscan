@@ -38,6 +38,7 @@ from adscan_core.engagement.store import (
     store_path,
 )
 from adscan_core.reporting.engagement_items import (
+    directory_presence,
     domain_key,
     finding_items,
     observed,
@@ -66,6 +67,9 @@ class LedgerOutcome:
     reopened: int = 0
     remediated: int = 0
     not_reevaluated: int = 0
+    #: Items closed because the object they act on left the directory (never
+    #: counted as fixed).
+    object_removed: int = 0
     run_folder: str = ""
 
 
@@ -165,6 +169,8 @@ def record_run_in_ledger(
                     # Absence is only interpretable against a graph that was
                     # read and holds edges (the web ingestion's rule).
                     absence_reason=None if steps else REASON_ARTIFACT_UNREADABLE,
+                    # A step whose object left the directory is not a fix.
+                    presence=directory_presence(graph, domain) if steps else None,
                 )
             )
 
@@ -209,6 +215,7 @@ def record_run_in_ledger(
             reopened=counts[Transition.REOPENED],
             remediated=counts[Transition.REMEDIATED],
             not_reevaluated=counts[Transition.NOT_REEVALUATED],
+            object_removed=counts[Transition.OBJECT_REMOVED],
             run_folder=str(folder),
         )
     finally:
@@ -226,10 +233,15 @@ def record_ci_run_in_ledger(workspace_dir: str, *, clock_released: bool) -> Opti
         if outcome.applied:
             from adscan_core.rich_output import print_info  # noqa: PLC0415
 
+            removed = (
+                f", {outcome.object_removed} closed because the object left the directory"
+                if outcome.object_removed
+                else ""
+            )
             print_info(
                 "Engagement history updated: "
                 f"{outcome.new} new, {outcome.remediated} fixed, {outcome.reopened} reopened, "
-                f"{outcome.not_reevaluated} not re-checked in this run."
+                f"{outcome.not_reevaluated} not re-checked in this run{removed}."
             )
         return outcome
     except Exception as exc:  # noqa: BLE001 - the ledger never fails a scan

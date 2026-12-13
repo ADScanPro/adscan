@@ -73,9 +73,12 @@ from adscan_core.reporting.clock_frame import (
     FRAME_TARGET_AGREED,
     FRAME_UNVERIFIED,
     format_instant_for_client,
+    frame_label,
     parse_iso8601,
     resolve_stamp_frame,
 )
+from adscan_core.reporting.i18n import gettext_noop, tr
+from adscan_core.reporting.i18n.stored import localized_stored_text
 
 __all__ = [
     "ENGAGEMENT_TIMELINE_KEY",
@@ -158,16 +161,16 @@ _ENTRY_KINDS: frozenset[str] = frozenset(
 #: applies, per the data-gap rule: a bounded record must never read as a
 #: complete one.
 UNRECORDED_DETAIL: dict[str, str] = {
-    "per_host_contact": (
+    "per_host_contact": gettext_noop(
         "Enumeration is timestamped per phase, not per host, so this record "
         "states when each phase ran and which hosts it reached, and not the "
         "second at which any single host was first contacted."
     ),
-    "source_hostname": (
+    "source_hostname": gettext_noop(
         "The assessment host is identified by the address it reached your "
         "network from. Its own name is not part of this record."
     ),
-    "clock_agreement": (
+    "clock_agreement": gettext_noop(
         "Some instants below come from the assessment host's clock with no "
         "record confirming it agreed with the target controller's. Each one "
         "says so, and for those, treat the day rather than the second as the "
@@ -235,7 +238,7 @@ class TimelineStamp:
     @property
     def frame_label(self) -> str:
         """Client-facing name for the clock this instant came from."""
-        return FRAME_LABELS[self.frame]
+        return frame_label(self.frame)
 
     @property
     def agrees_with_target(self) -> bool:
@@ -335,7 +338,7 @@ class AssessmentWindow:
     @property
     def frame_label(self) -> str:
         """Client-facing name for the clock, or ``""``."""
-        return FRAME_LABELS.get(self.frame, "")
+        return frame_label(self.frame)
 
     @property
     def query_start(self) -> str:
@@ -733,10 +736,10 @@ def _credential_action(name: str, record: Mapping[str, Any]) -> str:
     """
     primary = _text(record.get("credential_origin")).lower()
     if primary == ORIGIN_ADSCAN_PROVISIONED:
-        return f"Set the password of {name}, an account ADscan created"
+        return tr("Set the password of {account}, an account ADscan created", account=name)
     if primary in NON_COMPROMISE_ORIGINS:
-        return f"Used the supplied credential for {name}"
-    return f"Recovered credential material for {name}"
+        return tr("Used the supplied credential for {account}", account=name)
+    return tr("Recovered credential material for {account}", account=name)
 
 
 def _signed_in_accounts(
@@ -832,7 +835,7 @@ def _resolve_window(
             start=start.iso,
             end=end.iso if end is not None and end.frame == start.frame else "",
             frame=start.frame,
-            basis="session record",
+            basis=gettext_noop("session record"),
         )
     framed = sorted(entries, key=lambda e: e.stamp.iso)
     if not framed:
@@ -842,7 +845,7 @@ def _resolve_window(
         start=first.stamp.iso,
         end=last.stamp.iso if last.stamp.frame == first.stamp.frame else "",
         frame=first.stamp.frame,
-        basis="first and last recorded action",
+        basis=gettext_noop("first and last recorded action"),
     )
 
 
@@ -962,8 +965,20 @@ def assessment_window(block: Any) -> AssessmentWindow:
         start=_text(window.get("start")),
         end=_text(window.get("end")),
         frame=frame if frame in FRAME_LABELS else "",
-        basis=_text(window.get("basis")),
+        # Worded by this module when the block was stamped (English); read in
+        # the report's language.
+        basis=localized_stored_text(window.get("basis")),
     )
+
+
+def _localized_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """One persisted entry with its clock named in the report's language."""
+    row = dict(entry)
+    for key in ("stamp", "at"):
+        stamp = row.get(key)
+        if isinstance(stamp, Mapping) and stamp.get("frame") in FRAME_LABELS:
+            row[key] = {**stamp, "frame_label": frame_label(stamp.get("frame"))}
+    return row
 
 
 def engagement_timeline_view(block: Any) -> dict[str, Any]:
@@ -996,10 +1011,10 @@ def engagement_timeline_view(block: Any) -> dict[str, Any]:
         ),
         "accounts": [dict(a) for a in (block.get("accounts") or []) if isinstance(a, Mapping)],
         "hosts": [dict(h) for h in (block.get("hosts") or []) if isinstance(h, Mapping)],
-        "entries": [dict(e) for e in entries],
+        "entries": [_localized_entry(e) for e in entries],
         "counts": counts,
         "not_recorded": [
-            _text(n) for n in (block.get("not_recorded") or []) if _text(n)
+            localized_stored_text(n) for n in (block.get("not_recorded") or []) if _text(n)
         ],
     }
 
@@ -1013,11 +1028,18 @@ def window_sentence(window: AssessmentWindow) -> str:
     if not window.resolved:
         return ""
     label = window.frame_label
+    if window.end and label:
+        return tr(
+            "The assessment ran from {start} to {end}, on the {clock}.",
+            start=window.start,
+            end=window.end,
+            clock=label,
+        )
     if window.end:
-        body = f"The assessment ran from {window.start} to {window.end}"
-    else:
-        body = f"The assessment opened at {window.start}"
-    return f"{body}, on the {label}." if label else f"{body}."
+        return tr("The assessment ran from {start} to {end}.", start=window.start, end=window.end)
+    if label:
+        return tr("The assessment opened at {start}, on the {clock}.", start=window.start, clock=label)
+    return tr("The assessment opened at {start}.", start=window.start)
 
 
 def vantage_sentence(address: str, interface: str) -> str:
@@ -1030,11 +1052,12 @@ def vantage_sentence(address: str, interface: str) -> str:
     host = _text(address)
     if not host:
         return ""
-    sentence = f"Every action below originated from {host}"
     nic = _text(interface)
     if nic:
-        sentence += f", over the {nic} interface"
-    return sentence + "."
+        return tr(
+            "Every action below originated from {host}, over the {interface} interface.", host=host, interface=nic
+        )
+    return tr("Every action below originated from {host}.", host=host)
 
 
 # --- Loading a workspace ----------------------------------------------------

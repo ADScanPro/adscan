@@ -16,24 +16,40 @@ What one purge does, in order:
 2. **Clears the credential store** in ``variables.json`` (and the per-domain
    snapshot beside each domain): the credential, metadata, Kerberos key, ticket,
    service-ticket, local-credential and capability-ticket stores, and the
-   domain-level and top-level password fields. The domain context (DCs, base DN,
+   domain-level and top-level password fields. The password-spraying history
+   loses every password it tried, failed ones included (which no store holds,
+   so the value search in step 4 could never find them); the accounts, times,
+   counts and modes stay. The domain context (DCs, base DN,
    compromise state, the domain list) stays. With ``keep_starting_credential``
    the scan's own starting credential is kept, and nothing else.
 3. **Deletes the secret-class files** named by the egress classification
    (:mod:`adscan_core.node_link.artifact_classes`, the one list of what a secret
    file is): tickets, keys, certificates, dumps, cracking files, loot, caches,
    the graph's retention sidecar and its fingerprint key, the operator history.
-   Three exceptions are rewritten instead, because the history needs their
-   other content: the two ``variables.json`` files (step 2) and the per-user
+   Four exceptions are rewritten instead, because the history needs their
+   other content: the two ``variables.json`` files (step 2), the per-user
    password-age table, whose name matches a secret rule but whose content holds
-   no secret. Logs are emptied IN PLACE, so a session that still has the file
-   open keeps writing to it.
+   no secret, and the credential testing ledger
+   (``credential_ledger/ledger.json``), which loses every candidate fingerprint
+   and keeps what was tried and when. The ledger's key and its recovered
+   plaintexts (``credential_ledger/known_passwords.json``) are deleted. The
+   engine's console transcripts written with secrets as references (the
+   ``adscan*.log`` files beside a ``.transcript-format`` marker, in ``logs/``
+   or ``logs/scans/<scan id>/``) are KEPT and scrubbed like any other text:
+   they hold no secret in clear, and removing the values is what makes their
+   references unresolvable (the purge also deletes the key they are made
+   with). Every other log is emptied IN PLACE, so a session that still has the
+   file open keeps writing to it: older logs and ``legacy/`` (written before
+   the marker, may hold secrets in clear), the dev sanitizer trace, and
+   ``console/<scan id>.log``, the raw terminal capture earlier platform scans
+   wrote (no longer written), and its event trace.
 4. **Scrubs everything that remains.** Every other file is searched for every
    recorded value. A JSON file has the value replaced inside its strings (the
    structure the report and the console read is unchanged); the attack graph
    also has any inline note secret turned into a reference; plain text has the
    value replaced; a binary file that holds one is deleted when no rule says the
-   history needs it, and is reported otherwise. The graph store
+   history needs it, and is reported otherwise. A ZIP container (an office
+   document) is searched inside its members, where its text is compressed. The graph store
    (``domains/<domain>/graph_store/``) is a database, not a file to search: its
    stored documents (relationship notes, collection data, the runtime overlay)
    go through the same redaction and replacement, and the store then discards
@@ -47,8 +63,13 @@ What one purge does, in order:
 
 What it does NOT do, stated so nobody has to infer it:
 
-* A rendered deliverable (PDF, DOCX, HTML) is never edited. It is listed in the
-  result, and deleted only when the caller asks (``delete_deliverables``).
+* A report ADscan rendered (the kit under ``deliverables/``, the exposure and
+  single-document reports at the workspace root: the places
+  :mod:`adscan_core.rendered_reports` names) is never edited. It is listed in
+  the result, and deleted only when the caller asks (``delete_deliverables``).
+  A report is recognised by where its writer put it, never by its extension:
+  a client document the assessment copied from a host (a spreadsheet under
+  ``.../loot/``) is secret-class and deleted in step 3 with the other copies.
 * A secret equal to an identifier the history needs (an account whose password
   is its own name) cannot be told apart from that name; it stays wherever the
   name appears, and the result counts how many such values there were.
@@ -72,16 +93,28 @@ Stdlib only: the engine and the web backend call the same function.
 
 from __future__ import annotations
 
+import copy
+import io
 import json
 import os
 import re
+import zipfile
+import zlib
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from adscan_core.credential_envelope import ENVELOPE_PREFIX
+from adscan_core.credential_ledger import (
+    LEDGER_DIRNAME as CREDENTIAL_LEDGER_DIRNAME,
+    LEDGER_FILENAME as CREDENTIAL_LEDGER_FILENAME,
+    KNOWN_PASSWORDS_FILENAME,
+    iter_known_passwords,
+    load_known_passwords,
+    strip_candidate_fingerprints,
+)
 from adscan_core.credential_origins import NON_COMPROMISE_ORIGINS
 from adscan_core.graph_secret_refs import (
     SECRET_NOTE_KEYS,
@@ -89,6 +122,7 @@ from adscan_core.graph_secret_refs import (
     SECRET_REFS_KEY,
     SECRET_REMOVED_KEY,
     GRAPH_SECRET_SIDECAR_FILENAME,
+    read_secret_sidecar,
     redact_graph_secrets,
     redact_secrets_deep,
 )
@@ -98,6 +132,15 @@ from adscan_core.graph_store.interface import (
     scrub_graph_store,
 )
 from adscan_core.node_link.artifact_classes import ArtifactClass, classify
+from adscan_core.rendered_reports import is_rendered_report, kit_output_roots
+from adscan_core.scan_console_log import is_console_transcript
+from adscan_core.spray_history import (
+    SPRAY_HISTORY_BLANK_KEY,
+    SPRAY_HISTORY_KEY,
+    SPRAY_HISTORY_MARKER_KEYS,
+    SPRAY_HISTORY_REMOVED_KEY,
+)
+from adscan_core.spray_history import spray_history_passwords as _history_passwords
 
 #: What replaces a removed value inside a string. No brackets: a report string
 #: can reach a Rich-rendered sink, where ``[...]`` is markup.
@@ -109,6 +152,11 @@ ENGAGEMENT_META_KEY = "secret_purges"
 MIN_SUBSTRING_SECRET_LENGTH = 6
 #: A file larger than this is not searched; the result names it.
 MAX_SCAN_BYTES = 512 * 1024 * 1024
+#: Bounds on searching inside a ZIP container (office documents): members read
+#: and bytes inflated per file.
+MAX_CONTAINER_MEMBERS = 4096
+MAX_CONTAINER_INFLATED_BYTES = 256 * 1024 * 1024
+_ZIP_MAGIC = b"PK\x03\x04"
 
 #: What the web platform stores in place of a credential's dedup hash once the
 #: secret is removed. The hash was an unsalted SHA-256 of the value, which a
@@ -119,21 +167,31 @@ PURGED_CREDENTIAL_HASH_PREFIX = "purged:"
 SURFACE_CLI = "cli"
 SURFACE_WEB = "web"
 
+#: Why a purge ran: an operator asked for it, or the workspace's retention
+#: period for recovered secrets ended (the platform's scheduled removal).
+TRIGGER_OPERATOR = "operator"
+TRIGGER_RETENTION = "retention"
+TRIGGERS = (TRIGGER_OPERATOR, TRIGGER_RETENTION)
+
 #: Secret-classed by name, rewritten instead of deleted (see module docstring).
 _SCRUB_NOT_DELETE = (
     "variables.json",
     "domains/*/variables.json",
     "domains/*/inventory/password_compliance.json",
+    # The credential testing ledger: what was tried and when is history; its
+    # candidate fingerprints are not (adscan_core.credential_ledger). Its key and
+    # its recovered plaintexts are deleted like any other secret file.
+    f"{CREDENTIAL_LEDGER_DIRNAME}/{CREDENTIAL_LEDGER_FILENAME}",
 )
 _VARIABLES_FILES = ("variables.json", "domains/*/variables.json")
+#: Mirrors ``credential_harvest_store.HARVEST_ARTIFACT_FILENAME`` (adscan_core
+#: cannot import adscan_internal); its ``secret`` is sealed on the appliance.
+_HARVEST_FILENAME = "credential_harvest.json"
 _LOG_PREFIX = "logs/"
 _NEVER_TOUCH = (PURGE_RECORD_FILENAME, "engagement/engagement.sqlite*")
 #: Files of a domain's graph store: purged through the store, never searched,
 #: rewritten or deleted as files (deleting the store would delete the history).
 _GRAPH_STORE_FILES = (f"domains/*/{GRAPH_STORE_DIRNAME}/*",)
-_DELIVERABLE_DIRS = ("deliverables/", "reports/")
-_DELIVERABLE_SUFFIXES = (".pdf", ".docx", ".pptx", ".xlsx")
-_RENDERED_SUFFIXES = (".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm")
 
 #: Per-domain stores the purge empties.
 _DOMAIN_STORES = (
@@ -165,6 +223,16 @@ _DOMAIN_SECRET_FIELDS = (
 DOMAIN_SECRET_KEYS: frozenset[str] = frozenset(_DOMAIN_STORES) | frozenset(_DOMAIN_SECRET_FIELDS)
 #: Workspace-level fields that hold the active session secret.
 _TOP_SECRET_FIELDS = ("password", "hash", "nt_hash", "aes_key", "ccache_path")
+
+#: The password-spraying history in ``variables.json`` (shape and reader:
+#: :mod:`adscan_core.spray_history`). Every password ever tried is a dictionary
+#: key, failed ones included, and a failed candidate is in no credential store,
+#: so the value search below can never find it. The purge rewrites the history
+#: structurally instead. Each account's tried passwords fold into
+#: :data:`SPRAY_HISTORY_REMOVED_KEY`: the account, the times, the attempt count
+#: and the modes stay (the lockout guard reads the last attempt per account, the
+#: context pass reads the modes); only "this exact password was already tried"
+#: goes with the values.
 
 #: Keys whose value is a secret inside a secret-class JSON file.
 _HARVEST_KEYS = frozenset(SECRET_NOTE_KEYS) | {
@@ -208,6 +276,30 @@ class PurgeOptions:
     delete_deliverables: bool = False
     #: The caller is the session that holds this workspace's lock (the REPL).
     allow_own_lock: bool = False
+    #: Execution workspaces whose scan the caller's own records show as ended
+    #: (the platform's database: a terminal status, or no scan row at all).
+    #: Their quiet-period check shrinks from 30 minutes to
+    #: :data:`adscan_core.execution_workspace.FINISHED_RUN_QUIET_SECONDS`: the record is the authoritative
+    #: liveness signal, and the short window only covers a final write from an
+    #: engine that just exited. Without a record (the CLI) the long window
+    #: stays, because nothing else says the run ended.
+    finished_execution_workspaces: frozenset[str] = frozenset()
+    #: Execution workspaces whose run the caller's scan-liveness record shows
+    #: ended: a terminal scan row AND no live process lease (the platform). For
+    #: these the record decides with the workspace lock, and no file time is
+    #: read: a scan steps the machine's clock to a domain controller and leaves
+    #: files dated in the future, which kept the purge refused for an hour after
+    #: every scan had ended (gate T4).
+    ended_execution_workspaces: frozenset[str] = frozenset()
+    #: What a caller's own pass could not remove (the platform's database
+    #: rows), merged into :attr:`PurgeResult.remaining` and the record so a
+    #: purge never reports nothing left while something is.
+    external_remaining: tuple[dict[str, str], ...] = ()
+    #: Why the purge ran (:data:`TRIGGERS`), written into the record so the
+    #: workspace's history tells an automatic removal from a requested one.
+    trigger: str = TRIGGER_OPERATOR
+    #: For a retention removal, the period that ended (days).
+    retention_days: Optional[int] = None
 
 
 @dataclass
@@ -320,7 +412,17 @@ class SecretMatcher:
         return new, hits + envelope_hits
 
     def search_bytes(self, data: bytes) -> bool:
-        """Whether ``data`` holds a long recorded value or an envelope (UTF-8 or UTF-16LE)."""
+        """Whether ``data`` holds a long recorded value or an envelope (UTF-8 or UTF-16LE).
+
+        A ZIP container (an office document, an archive) is searched inside its
+        members too: a spreadsheet keeps its cells compressed, so the value
+        never appears in the file's own bytes.
+        """
+        if self._search_plain(data):
+            return True
+        return any(self._search_plain(member) for member in iter_container_members(data))
+
+    def _search_plain(self, data: bytes) -> bool:
         text = data.decode("utf-8", errors="ignore")
         if self.envelopes and _ENVELOPE_RE.search(text):
             return True
@@ -331,6 +433,38 @@ class SecretMatcher:
         if b"\x00" in data:
             return bool(self.long_pattern.search(data.decode("utf-16-le", errors="ignore")))
         return False
+
+
+def iter_container_members(data: bytes) -> Iterator[bytes]:
+    """The members of ``data`` when it is a ZIP container, bounded; nothing otherwise.
+
+    One level deep, at most :data:`MAX_CONTAINER_MEMBERS` members and
+    :data:`MAX_CONTAINER_INFLATED_BYTES` inflated in total, so a crafted archive
+    copied from a client host cannot exhaust memory. An encrypted, corrupt or
+    unsupported member is skipped. Shared with the release-gate verifier
+    (``scripts/secret_purge_check.py``), so both search the same bytes.
+    """
+    if not data.startswith(_ZIP_MAGIC):
+        return
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, ValueError, OSError, EOFError):
+        return
+    budget = MAX_CONTAINER_INFLATED_BYTES
+    with archive:
+        for index, info in enumerate(archive.infolist()):
+            if index >= MAX_CONTAINER_MEMBERS or budget <= 0:
+                return
+            if info.is_dir() or info.flag_bits & 0x1:
+                continue
+            try:
+                with archive.open(info) as member:
+                    chunk = member.read(budget)
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, ValueError, OSError, EOFError, zlib.error):
+                continue
+            budget -= len(chunk)
+            if chunk:
+                yield chunk
 
 
 def scrub_document(obj: Any, matcher: SecretMatcher) -> tuple[Any, int]:
@@ -377,6 +511,19 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+def _open_store_document(doc: Any) -> Any:
+    """A workspace document with its sealed values opened (Enterprise appliance).
+
+    The purge searches every other file for the values the store recorded, so it
+    needs them in clear; a sealed value this process cannot open raises
+    :class:`~adscan_core.workspace_sealing.WorkspaceSealedError`, which the purge
+    turns into a refusal before anything is touched.
+    """
+    from adscan_core.workspace_sealing_document import is_sealed_document, open_variables
+
+    return open_variables(doc) if is_sealed_document(doc) else doc
+
+
 def _matches(relpath: str, patterns: Iterable[str]) -> bool:
     segments = relpath.split("/")
     for pattern in patterns:
@@ -384,6 +531,12 @@ def _matches(relpath: str, patterns: Iterable[str]) -> bool:
         if len(parts) == len(segments) and all(fnmatchcase(s, p) for s, p in zip(segments, parts)):
             return True
     return False
+
+
+def _open_value(value: Any, context: str) -> Any:
+    from adscan_core.workspace_sealing import open_value
+
+    return open_value(value, context) if isinstance(value, str) else value
 
 
 def _add(values: set[str], value: Any) -> None:
@@ -525,8 +678,8 @@ def _secret_file_values(root: Path) -> set[str]:
         relpath = path.relative_to(root).as_posix()
         if classify(relpath) is not ArtifactClass.SECRET or _matches(relpath, _VARIABLES_FILES):
             continue
-        if relpath.startswith(_LOG_PREFIX):
-            continue
+        if relpath.startswith(_LOG_PREFIX) or relpath.startswith("sealed/"):
+            continue  # sealed copies are read opened, by _sealed_file_values
         name = path.name.lower()
         try:
             size = path.stat().st_size
@@ -534,29 +687,78 @@ def _secret_file_values(root: Path) -> set[str]:
             continue
         if size > 64 * 1024 * 1024:
             continue
+        if relpath == f"{CREDENTIAL_LEDGER_DIRNAME}/{KNOWN_PASSWORDS_FILENAME}":
+            values.update(iter_known_passwords(load_known_passwords(root)))
+            continue
         if name == GRAPH_SECRET_SIDECAR_FILENAME:
-            payload = _read_json(path)
-            for record in (payload or {}).get("secrets", {}).values() if isinstance(payload, dict) else []:
+            # Opened when sealed (adscan_core.workspace_sealing).
+            for record in read_secret_sidecar(path).values():
                 if isinstance(record, Mapping):
                     _add(values, record.get("value"))
+        elif name == _HARVEST_FILENAME:
+            payload = _read_json(path)
+            for entry in (payload or {}).get("principals", []) if isinstance(payload, dict) else []:
+                if isinstance(entry, Mapping):
+                    _add(values, _open_value(entry.get("secret"), "ws-harvest"))
+                    _harvest_keyed(entry, values, _HARVEST_KEYS - {"secret"})
         elif name.endswith(".json"):
             _harvest_keyed(_read_json(path), values, _HARVEST_KEYS)
-        elif name.startswith("hashes."):
-            # One captured hash (roasted ticket, AS-REP, NetNTLM) per line.
+        else:
+            if not _is_recovery_text_name(name):
+                continue
             try:
-                for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    _add(values, line)
+                text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-        elif name.startswith(("cracked_", "nt_hashes_")) or name.endswith((".pot", ".potfile")):
-            try:
-                lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            except OSError:
-                continue
-            for line in lines:
-                if ":" in line:
-                    _add(values, line.rsplit(":", 1)[1])
+            _recovery_text_values(name, text, values)
+    _sealed_file_values(root, values)
     return values
+
+
+def _is_recovery_text_name(name: str) -> bool:
+    return name.startswith(("hashes.", "cracked_", "nt_hashes_")) or name.endswith((".pot", ".potfile"))
+
+
+def _recovery_text_values(name: str, text: str, values: set[str]) -> None:
+    """Values a password-recovery working file holds, by its (lower-case) name."""
+    if name.startswith("hashes."):
+        # One captured hash (roasted ticket, AS-REP, NetNTLM) per line.
+        for line in text.splitlines():
+            _add(values, line)
+    elif name.startswith(("cracked_", "nt_hashes_")) or name.endswith((".pot", ".potfile")):
+        for line in text.splitlines():
+            if ":" in line:
+                _add(values, line.rsplit(":", 1)[1])
+
+
+def _sealed_file_values(root: Path, values: set[str]) -> None:
+    """The same values from the sealed copies (Enterprise workspace sealing, phase 2).
+
+    On the appliance the recovery tools' working files exist on disk only as
+    sealed copies; a purge that read the ciphertext would miss every password
+    only the result cache holds. Raises ``WorkspaceSealedError`` (the purge
+    then refuses) when a copy cannot be opened.
+    """
+    from adscan_core import workspace_sealed_files as sealed_files  # noqa: PLC0415
+
+    for relative in sealed_files.iter_sealed_files(root):
+        name = relative.rsplit("/", 1)[-1].lower()
+        is_json = name.endswith(".json")
+        if not is_json and not _is_recovery_text_name(name):
+            # Still authenticated: a purge never proceeds past a copy it cannot open.
+            sealed_files.verify_sealed_file(sealed_files.sealed_copy_path(root, relative), relative)
+            continue
+        data = sealed_files.read_sealed_file(root, relative, max_bytes=64 * 1024 * 1024)
+        if data is None:
+            continue
+        text = data.decode("utf-8", errors="ignore")
+        if is_json:
+            try:
+                _harvest_keyed(json.loads(text), values, _HARVEST_KEYS)
+            except ValueError:
+                continue
+        else:
+            _recovery_text_values(name, text, values)
 
 
 def collect_recorded_secrets(
@@ -566,7 +768,7 @@ def collect_recorded_secrets(
     root = Path(workspace_dir)
     recorded = RecordedSecrets()
     for relpath in ("variables.json", *[p.relative_to(root).as_posix() for p in root.glob("domains/*/variables.json")]):
-        variables = _read_json(root / relpath)
+        variables = _open_store_document(_read_json(root / relpath))
         if not isinstance(variables, dict):
             continue
         values, starting = _store_values(variables)
@@ -577,6 +779,76 @@ def collect_recorded_secrets(
             recorded.identifiers |= _identifiers(root, variables)
     recorded.values |= _secret_file_values(root)
     return recorded
+
+
+# ── the spray history ──────────────────────────────────────────────────────
+def spray_history_passwords(variables: Mapping[str, Any]) -> set[str]:
+    """Every password a document's spray history still records (none after a purge)."""
+    return _history_passwords(variables.get(SPRAY_HISTORY_KEY))
+
+
+def strip_spray_history_passwords(variables: dict[str, Any]) -> int:
+    """Remove every tried password from a document's spray history IN PLACE.
+
+    Each account's per-password entries fold into one entry under
+    :data:`SPRAY_HISTORY_REMOVED_KEY` that keeps the earliest and latest
+    attempt, the attempt count, the modes and how many passwords were removed.
+    A second purge folds into the same entry. Returns how many password entries
+    were removed.
+    """
+    history = variables.get(SPRAY_HISTORY_KEY)
+    if not isinstance(history, dict):
+        return 0
+    removed = 0
+    for domain, accounts in list(history.items()):
+        if not isinstance(accounts, dict):
+            continue
+        legacy = accounts.get("password")
+        if isinstance(legacy, dict) and isinstance(legacy.get("passwords"), dict):
+            # The older per-domain list: nothing per account to keep.
+            removed += len(legacy["passwords"])
+            history[domain] = {}
+            continue
+        for account, entries in list(accounts.items()):
+            if not isinstance(entries, dict):
+                accounts.pop(account, None)
+                removed += 1
+                continue
+            secret_keys = [k for k in entries if k not in SPRAY_HISTORY_MARKER_KEYS]
+            if not secret_keys:
+                continue
+            previous = entries.get(SPRAY_HISTORY_REMOVED_KEY)
+            folded = [previous] if isinstance(previous, dict) else []
+            folded += [entries.pop(k) for k in secret_keys]
+            records = [r for r in folded if isinstance(r, dict)]
+            firsts = [str(r["first_run"]) for r in records if r.get("first_run")]
+            lasts = [str(r["last_run"]) for r in records if r.get("last_run")]
+            modes: list[str] = []
+            for record in records:
+                for mode in record.get("modes") or []:
+                    if isinstance(mode, str) and mode not in modes:
+                        modes.append(mode)
+            count = 0
+            for record in records:
+                try:
+                    count += int(record.get("count") or 0)
+                except (TypeError, ValueError):
+                    continue
+            prior_removed = 0
+            if isinstance(previous, dict):
+                try:
+                    prior_removed = int(previous.get("passwords_removed") or 0)
+                except (TypeError, ValueError):
+                    prior_removed = 0
+            entries[SPRAY_HISTORY_REMOVED_KEY] = {
+                "first_run": min(firsts) if firsts else None,
+                "last_run": max(lasts) if lasts else None,
+                "count": count,
+                "modes": modes,
+                "passwords_removed": prior_removed + len(secret_keys),
+            }
+            removed += len(secret_keys)
+    return removed
 
 
 # ── the credential store ────────────────────────────────────────────────────
@@ -595,8 +867,9 @@ class StoreClearing:
 def clear_credential_store(variables: dict[str, Any], *, keep_starting_credential: bool = False) -> StoreClearing:
     """Empty the credential stores of a ``variables.json`` document IN PLACE.
 
-    The domain context (controllers, base DN, compromise state, the domain list)
-    is left alone.
+    The spray history loses every password it recorded
+    (:func:`strip_spray_history_passwords`). The domain context (controllers,
+    base DN, compromise state, the domain list) is left alone.
     """
     removed = 0
     kept = 0
@@ -644,6 +917,9 @@ def clear_credential_store(variables: dict[str, Any], *, keep_starting_credentia
         for key in _TOP_SECRET_FIELDS:
             if variables.pop(key, None) is not None:
                 removed += 1
+    # Every password the spraying tried, failed ones included: none of them is
+    # in a store above, so the value search could never find them.
+    removed += strip_spray_history_passwords(variables)
     return StoreClearing(entries_removed=removed, starting_kept=kept, principals=principals)
 
 
@@ -660,17 +936,19 @@ def _walk(root: Path) -> list[Path]:
     return found
 
 
-def _is_deliverable(relpath: str) -> bool:
-    lowered = relpath.lower()
-    if lowered.startswith(_DELIVERABLE_DIRS):
-        return lowered.endswith(_RENDERED_SUFFIXES)
-    return lowered.endswith(_DELIVERABLE_SUFFIXES)
-
-
 def find_rendered_deliverables(workspace_dir: str | os.PathLike[str]) -> list[str]:
-    """Rendered documents in a workspace (they cannot be edited, only removed)."""
+    """Reports ADscan rendered in a workspace (they cannot be edited, only removed).
+
+    Decided by where their writers put them (:mod:`adscan_core.rendered_reports`),
+    never by extension: a client document the assessment copied is not one.
+    """
     root = Path(workspace_dir)
-    return [p.relative_to(root).as_posix() for p in _walk(root) if _is_deliverable(p.relative_to(root).as_posix())]
+    kit_roots = kit_output_roots(root)
+    return [
+        relpath
+        for relpath in (p.relative_to(root).as_posix() for p in _walk(root))
+        if is_rendered_report(relpath, kit_roots=kit_roots)
+    ]
 
 
 def _json_indent(text: str) -> Optional[int]:
@@ -714,13 +992,18 @@ def _rewrite_json(
     """Returns ``(changed, what the store clearing removed)``; raises ValueError."""
     original = path.read_text(encoding="utf-8")
     doc = json.loads(original)
-    before = json.loads(original)
+    sealed = _matches(relpath, _VARIABLES_FILES) and _is_sealed(doc)
+    if sealed:
+        doc = _open_store_document(doc)
+    before = copy.deepcopy(doc)
     clearing = StoreClearing()
     if _matches(relpath, _VARIABLES_FILES) and isinstance(doc, dict):
         clearing = clear_credential_store(doc, keep_starting_credential=keep_starting)
         if relpath != "variables.json":
             for key in ("password", "hash", "nt_hash", "aes_key"):
                 doc.pop(key, None)
+    if relpath == f"{CREDENTIAL_LEDGER_DIRNAME}/{CREDENTIAL_LEDGER_FILENAME}":
+        strip_candidate_fingerprints(doc)
     if _is_graph_export(path.name) and isinstance(doc, dict):
         redact_graph_secrets(doc)
     elif path.name.startswith("attack_paths_snapshot"):
@@ -732,8 +1015,20 @@ def _rewrite_json(
     doc, _hits = scrub_document(doc, matcher)
     if doc == before:
         return False, clearing
+    if sealed:
+        # What the purge kept (the starting credential) stays sealed.
+        from adscan_core.workspace_sealing import require_keyring
+        from adscan_core.workspace_sealing_document import seal_variables
+
+        doc = seal_variables(doc, require_keyring())
     _atomic_write(path, _dump(doc, original))
     return True, clearing
+
+
+def _is_sealed(doc: Any) -> bool:
+    from adscan_core.workspace_sealing_document import is_sealed_document
+
+    return is_sealed_document(doc)
 
 
 def _rewrite_text(path: Path, matcher: SecretMatcher) -> bool:
@@ -760,6 +1055,27 @@ def _rewrite_text(path: Path, matcher: SecretMatcher) -> bool:
     return True
 
 
+def _is_referenced_transcript(path: Path) -> bool:
+    """A transcript file (or the format marker) of a referenced-format log directory.
+
+    Detected, never guessed: the engine writes the marker into a directory
+    before its first referenced write and moves older transcript files out to
+    ``legacy/``, so every transcript-named file beside the marker was written
+    with references. Everything else under ``logs/`` (``legacy/``, the
+    sanitizer trace, logs of an engine older than the marker) may hold secrets
+    in clear and is still emptied.
+    """
+    from adscan_core.scan_console_log import (  # noqa: PLC0415
+        TRANSCRIPT_FORMAT_MARKER_FILENAME,
+        holds_referenced_transcripts,
+        is_transcript_file_name,
+    )
+
+    if path.name == TRANSCRIPT_FORMAT_MARKER_FILENAME:
+        return True
+    return is_transcript_file_name(path.name) and holds_referenced_transcripts(path.parent)
+
+
 def _purge_tree(
     root: Path,
     matcher: SecretMatcher,
@@ -768,6 +1084,7 @@ def _purge_tree(
     *,
     prefix: str = "",
 ) -> None:
+    kit_roots = kit_output_roots(root)
     for path in _walk(root):
         relpath = path.relative_to(root).as_posix()
         shown = f"{prefix}{relpath}"
@@ -777,18 +1094,30 @@ def _purge_tree(
             continue  # purged through the store by _purge_graph_stores
         artifact_class = classify(relpath)
         try:
-            if _is_deliverable(relpath):
+            if is_rendered_report(relpath, kit_roots=kit_roots):
                 result.deliverables.append(shown)
                 if options.delete_deliverables:
                     path.unlink()
                     result.deliverables_deleted.append(shown)
                 continue
-            if relpath.startswith(_LOG_PREFIX):
+            referenced_transcript = relpath.startswith(_LOG_PREFIX) and _is_referenced_transcript(path)
+            if referenced_transcript:
+                # Written with secrets as references (adscan_core.secret_references):
+                # no secret in clear, so it stays readable for the life of the
+                # workspace. Removing the values below is what makes its
+                # references unresolvable. It still goes through the scrub, in
+                # case a value reached it unmarked.
+                pass
+            elif relpath.startswith(_LOG_PREFIX) or is_console_transcript(relpath):
                 if path.stat().st_size:
                     os.truncate(path, 0)
                     result.logs_cleared.append(shown)
                 continue
-            if artifact_class is ArtifactClass.SECRET and not _matches(relpath, _SCRUB_NOT_DELETE):
+            if (
+                artifact_class is ArtifactClass.SECRET
+                and not referenced_transcript
+                and not _matches(relpath, _SCRUB_NOT_DELETE)
+            ):
                 path.unlink()
                 result.files_deleted.append(shown)
                 continue
@@ -832,6 +1161,49 @@ def _purge_tree(
                 result.files_deleted.append(shown)
         except OSError as exc:
             result.remaining.append({"path": shown, "reason": f"unreadable: {exc.__class__.__name__}"})
+    _prune_emptied_kerberos_dirs(root)
+    _remove_sealed_file_leftovers(root)
+
+
+def _remove_sealed_file_leftovers(root: Path) -> None:
+    """Remove what sealing phase 2 leaves once its copies are deleted.
+
+    The emptied ``sealed/`` directories, and the secret-directory links of an
+    engine that died (they point into a memory directory that is gone; a live
+    engine's link is left alone).
+    """
+    from adscan_core import workspace_sealed_files as sealed_files  # noqa: PLC0415
+
+    for current, _dirnames, _filenames in os.walk(root / sealed_files.SEALED_DIRNAME, topdown=False):
+        try:
+            os.rmdir(current)
+        except OSError:
+            continue
+    for relative in sealed_files.secret_dirs(root):
+        link = root / relative
+        if link.is_symlink() and not link.exists():
+            try:
+                link.unlink()
+            except OSError:
+                continue
+
+
+def _prune_emptied_kerberos_dirs(root: Path) -> None:
+    """Remove the directories under ``domains/*/kerberos/`` the purge left empty.
+
+    ``tickets/``, ``key_list/`` and ``rodc_golden_tickets/`` hold only secret
+    files; once those are deleted the directory names nothing but the fact that
+    tickets were minted. Every writer recreates its directory on demand.
+    """
+    for kerberos in sorted(root.glob("domains/*/kerberos")):
+        if not kerberos.is_dir():
+            continue
+        subdirs = sorted((p for p in kerberos.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True)
+        for directory in subdirs:
+            try:
+                directory.rmdir()  # only succeeds when empty
+            except OSError:
+                continue
 
 
 def _graph_store_transform(matcher: SecretMatcher):
@@ -866,9 +1238,15 @@ def _purge_graph_stores(root: Path, matcher: SecretMatcher, result: PurgeResult,
 
 # ── refusal ─────────────────────────────────────────────────────────────────
 def _running_scan_reason(
-    workspace_name: str, workspaces_dir: Optional[Path], *, allow_own_lock: bool
+    workspace_name: str,
+    workspaces_dir: Optional[Path],
+    *,
+    allow_own_lock: bool,
+    finished: frozenset[str] = frozenset(),
+    ended: frozenset[str] = frozenset(),
 ) -> tuple[Optional[str], list[Any]]:
     from adscan_core.execution_workspace import (  # noqa: PLC0415
+        FINISHED_RUN_QUIET_SECONDS,
         execution_workspace_is_quiescent,
         execution_workspaces_for,
     )
@@ -880,9 +1258,27 @@ def _running_scan_reason(
                 return "a scan or session is using this workspace", []
         except Exception:  # noqa: BLE001 - an unreadable lock is not a licence to proceed
             return "the workspace lock could not be read", []
+    if workspaces_dir:
+        from adscan_core.engagement_history_lock import (  # noqa: PLC0415
+            engagement_history_holder,
+        )
+
+        # A scan or re-check writing the history (a platform scan holds it from
+        # the copy of the ledger to the promotion, whose snapshot would put the
+        # secrets back).
+        if engagement_history_holder(workspaces_dir / workspace_name) is not None:
+            return "a scan or re-check of this workspace is running", []
     entries = execution_workspaces_for(workspaces_dir, workspace_name) if workspaces_dir else []
     for entry in entries:
-        if not execution_workspace_is_quiescent(entry):
+        if entry.name in ended:
+            quiescent = execution_workspace_is_quiescent(entry, run_ended=True)
+        elif entry.name in finished:
+            quiescent = execution_workspace_is_quiescent(
+                entry, quiet_seconds=FINISHED_RUN_QUIET_SECONDS
+            )
+        else:
+            quiescent = execution_workspace_is_quiescent(entry)
+        if not quiescent:
             return "a scan of this workspace is still running", []
     return None, entries
 
@@ -975,15 +1371,31 @@ def purge_workspace_secrets(
     if not root.is_dir():
         raise PurgeRefused("the workspace does not exist")
     parent = Path(workspaces_dir) if workspaces_dir else root.parent
-    reason, executions = _running_scan_reason(root.name, parent, allow_own_lock=options.allow_own_lock)
+    reason, executions = _running_scan_reason(
+        root.name,
+        parent,
+        allow_own_lock=options.allow_own_lock,
+        finished=frozenset(options.finished_execution_workspaces),
+        ended=frozenset(options.ended_execution_workspaces),
+    )
     if reason:
         raise PurgeRefused(reason)
 
-    recorded = collect_recorded_secrets(root, keep_starting_credential=options.keep_starting_credential)
-    for entry in executions:
-        extra = collect_recorded_secrets(entry.path, keep_starting_credential=options.keep_starting_credential)
-        recorded.values |= extra.values
-        recorded.kept |= extra.kept
+    from adscan_core.workspace_sealing import WorkspaceSealedError
+
+    try:
+        recorded = collect_recorded_secrets(root, keep_starting_credential=options.keep_starting_credential)
+        for entry in executions:
+            extra = collect_recorded_secrets(entry.path, keep_starting_credential=options.keep_starting_credential)
+            recorded.values |= extra.values
+            recorded.kept |= extra.kept
+    except WorkspaceSealedError as exc:
+        # Nothing touched yet: a purge that cannot read the sealed values would
+        # leave clear copies of them elsewhere while reporting success.
+        raise PurgeRefused(
+            "the workspace's recovered credentials are encrypted and this process "
+            f"holds no key to read them ({exc.reason})"
+        ) from exc
     recorded.values |= {str(v) for v in extra_secrets if v}
     matcher = SecretMatcher.build(recorded.values - recorded.kept, identifiers=recorded.identifiers)
 
@@ -997,6 +1409,7 @@ def purge_workspace_secrets(
         _purge_tree(entry.path, matcher, options, result, prefix=f"{entry.name}/")
         result.execution_workspaces_purged.append(entry.name)
 
+    result.remaining.extend(dict(item) for item in options.external_remaining)
     record = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         # The host's wall clock; ADscan may have stepped it to a DC during an
@@ -1004,6 +1417,7 @@ def purge_workspace_secrets(
         "at_frame": "unverified",
         "by": str(operator).strip(),
         "surface": surface,
+        "trigger": options.trigger if options.trigger in TRIGGERS else TRIGGER_OPERATOR,
         "kept_starting_credential": bool(options.keep_starting_credential),
         "files_deleted": len(result.files_deleted),
         "files_rewritten": len(result.files_rewritten),
@@ -1017,6 +1431,8 @@ def purge_workspace_secrets(
         "remaining": len(result.remaining),
         "removed_principals": {d: list(n) for d, n in result.removed_principals.items()},
     }
+    if options.trigger == TRIGGER_RETENTION and options.retention_days:
+        record["retention_days"] = int(options.retention_days)
     _write_record(root, record)
     try:
         record["engagement_ledger"] = _write_engagement_meta(root, record)
@@ -1033,8 +1449,14 @@ __all__ = [
     "PURGED_CREDENTIAL_HASH_PREFIX",
     "PURGE_RECORD_FILENAME",
     "REMOVED_MARKER",
+    "SPRAY_HISTORY_BLANK_KEY",
+    "SPRAY_HISTORY_KEY",
+    "SPRAY_HISTORY_REMOVED_KEY",
     "SURFACE_CLI",
     "SURFACE_WEB",
+    "TRIGGERS",
+    "TRIGGER_OPERATOR",
+    "TRIGGER_RETENTION",
     "PurgeOptions",
     "PurgeRefused",
     "PurgeResult",
@@ -1046,7 +1468,10 @@ __all__ = [
     "removed_credential_principals",
     "collect_recorded_secrets",
     "find_rendered_deliverables",
+    "iter_container_members",
     "purge_workspace_secrets",
     "read_purge_records",
     "scrub_document",
+    "spray_history_passwords",
+    "strip_spray_history_passwords",
 ]

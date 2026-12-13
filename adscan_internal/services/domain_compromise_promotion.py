@@ -52,6 +52,12 @@ class CompromiseEvidence(StrEnum):
     """
 
     DOMAIN_ADMIN_MEMBERSHIP = "domain_admin_membership"
+    # A principal ADscan controls holds explicit replication (DCSync) rights on
+    # the domain through a collected ACL grant, without being a member of Domain
+    # Admins / Enterprise Admins / Administrators. Replicating the credential
+    # database is full domain compromise, so this promotes ``pwned`` exactly like
+    # DA membership.
+    REPLICATION_RIGHTS_VERIFIED = "replication_rights_verified"
     KRBTGT_HASH_EXTRACTED = "krbtgt_hash_extracted"
     TIER0_HASH_EXTRACTED = "tier0_hash_extracted"
     TIER0_PASSWORD_OBTAINED = "tier0_password_obtained"
@@ -122,6 +128,61 @@ def mark_full_ntds_replicated(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
 
+    # A completed full replication CLEARS any earlier "replication not performed"
+    # reason the verdict carries: the domain fell AND its credentials were
+    # replicated. Recorded as a technical event the verdict reads
+    # (``compromise_verdict.REPLICATION_EVENT_TYPE``), because ``promote_to_pwned``
+    # is idempotent and will not restamp the compromise event if a decline
+    # promoted the domain first. Best-effort, never raises.
+    try:
+        from adscan_internal.reporting_compat import (
+            load_optional_report_service_attr,
+        )
+
+        record_technical_event = load_optional_report_service_attr(
+            "record_technical_event",
+            action="Technical event sync",
+            debug_printer=print_info_debug,
+        )
+        if callable(record_technical_event):
+            record_technical_event(
+                shell,
+                domain,
+                event_type="credential_replication",
+                message=f"Full credential replication completed for {domain}",
+                details={"domain": domain, "executed_as": executed_as or ""},
+            )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _compromise_instant(shell) -> float:
+    """The monotonic instant the compromise counts at, operator waits removed.
+
+    Time to domain compromise measures ADscan, not the people it asked: every
+    second the scan sat on an operator question between the scan start and now
+    (an attack step to approve, a route to choose, a local prompt) is taken off,
+    through the one operator-wait clock (``adscan_core.operator_wait``). The
+    same rule covers a DCSync step that ran (its approval came before the dump)
+    and one settled without running (declined, or nobody answered: the wait
+    ended right before this call). Every consumer subtracts the scan start from
+    the instant returned here, so they all read the same figure.
+    """
+    now = time.monotonic()
+    start = getattr(shell, "scan_start_time", None)
+    if not isinstance(start, (int, float)) or isinstance(start, bool) or start <= 0:
+        return now
+    try:
+        from adscan_core.operator_wait import operator_wait_seconds  # noqa: PLC0415
+
+        waited = operator_wait_seconds(float(start), now)
+    except Exception as exc:  # noqa: BLE001 - best effort, never block the promotion
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        waited = 0.0
+    return max(float(start), now - waited)
+
 
 def promote_to_pwned(
     shell,
@@ -133,6 +194,7 @@ def promote_to_pwned(
     evidence_ref: str | None = None,
     compromise_summary: str | None = None,
     ctf_actions: set[str] | None = None,
+    replication_not_run: str | None = None,
 ) -> bool:
     """Mark ``domain`` as pwned and run the standard side-effects.
 
@@ -154,6 +216,12 @@ def promote_to_pwned(
             collection) to queue when the scan policy is for a lab. Defaults to
             ``{"flags"}``. Pass e.g. ``{"flags", "dcsync"}`` for the
             full DA-membership flow.
+        replication_not_run: Why the credential database was NOT replicated
+            although control of the domain is proven (``operator_declined`` /
+            ``excluded_by_scan_policy`` / ``operator_required``). Recorded on the
+            ``domain_compromise`` technical event so the report and the web state
+            "Domain compromised; credential replication not performed". ``None``
+            when a replication ran or is expected.
 
     Returns:
         ``True`` if this call promoted the domain, ``False`` if it was
@@ -185,8 +253,9 @@ def promote_to_pwned(
 
         duration_seconds: float | None = None
         duration_minutes: float | None = None
+        proven_instant = _compromise_instant(shell)
         if getattr(shell, "scan_start_time", None):
-            duration_seconds = max(0.0, time.monotonic() - shell.scan_start_time)
+            duration_seconds = max(0.0, proven_instant - shell.scan_start_time)
             duration_minutes = round(duration_seconds / 60.0, 2)
 
         properties: dict[str, Any] = {
@@ -228,7 +297,7 @@ def promote_to_pwned(
             hasattr(shell, "_scan_compromise_time")
             and shell._scan_compromise_time is None
         ):
-            shell._scan_compromise_time = time.monotonic()
+            shell._scan_compromise_time = proven_instant
         mark_session_domain_compromised(shell)
 
         if hasattr(shell, "_session_victories"):
@@ -276,6 +345,11 @@ def promote_to_pwned(
                         "domain": domain,
                         "evidence": str(evidence),
                         "evidence_ref": evidence_ref,
+                        **(
+                            {"replication_not_run": str(replication_not_run)}
+                            if replication_not_run
+                            else {}
+                        ),
                     },
                 )
             except Exception as exc:  # noqa: BLE001
@@ -372,8 +446,10 @@ def promote_to_pwned(
             # The session-exit rating -> star funnel owns the single star ask at
             # peak goodwill for value-moment sessions (Hormozi give:ask — one
             # primary ask). Suppress the inline star here when that funnel will
-            # run this session; keep it for the paths the funnel does not cover
-            # (non-interactive runs, or a repeat session already rated).
+            # run this session; keep it for a repeat session the funnel has
+            # already rated. The renderer itself refuses the Enterprise edition
+            # and any non-interactive run, so this call cannot put a community
+            # ask in front of a platform client reading the live console.
             from adscan_internal.services.session_rating import (
                 rating_funnel_will_run,
                 show_github_star_cta,
@@ -430,10 +506,32 @@ def promote_to_pwned(
                 actions=post_compromise_actions,
                 compromise_summary=summary_text,
             )
-            shell._ctf_execute_post_compromise_actions(domain)
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
+        else:
+            # The promotion often fires inside an attack-path step (DCSync as a
+            # route's last step). The actions (a full dump, flag collection)
+            # follow from the compromise but are not the step: run them once the
+            # step's outcome is reported, so the step does not read as running
+            # while they work. Outside a step they run at once, as before.
+            from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+                FOLLOWUP_POST_COMPROMISE_ACTIONS,
+            )
+            from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+                run_after_step_settles,
+            )
+
+            def _run_lab_post_compromise_actions() -> None:
+                try:
+                    shell._ctf_execute_post_compromise_actions(domain)
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+
+            run_after_step_settles(
+                shell, FOLLOWUP_POST_COMPROMISE_ACTIONS, _run_lab_post_compromise_actions
+            )
     else:
         # Non-CTF: render the compromise panel here so callers do not
         # have to. Matches the legacy presentation in adscan.py:22011.

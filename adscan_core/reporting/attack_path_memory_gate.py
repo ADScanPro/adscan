@@ -111,6 +111,10 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 from adscan_core.memory_guard import STOP_FRACTION, MemoryGuard
+from adscan_core.reporting.i18n import _, format_int, gettext, gettext_noop, report_language_scope, trn
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.stored import localized_stored_text
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 # --- The measured coefficients ------------------------------------------------
 #
@@ -574,6 +578,45 @@ class DfsMemoryBudget:
         return reading.crossed, measured, free
 
 
+#: Terminal lines for the operator running the scan (the real cause and the
+#: remedy). Never part of a client document, so never translated; the client
+#: coverage sentences are built by :func:`build_attack_path_coverage`.
+_OPERATOR_COPY: dict[str, str] = {
+    "dfs_rss": (
+        "Attack-path discovery reached about {rss} of memory with only {avail} "
+        "free, and was stopped before this environment would run out. The routes "
+        "found so far are kept and the rest is declared not evaluated. Give "
+        "ADscan more memory (a larger container limit, more RAM on the machine, "
+        "or fewer other programs running), then reopen this workspace and choose "
+        "Resume to compute the full set of routes."
+    ),
+    "dfs_states": (
+        "Attack-path discovery examined {examined_states:,} intermediate states and "
+        "was stopped at the configured limit before it could exhaust memory. The "
+        "routes found so far are kept and the rest is declared not evaluated. Give "
+        "ADscan more memory (or raise the state limit), then reopen this workspace "
+        "and choose Resume to compute the full set of routes."
+    ),
+    "resize": (
+        "Attack-path discovery needs about {projected} of memory but this "
+        "environment is capped at {ceiling}. Raise the container or VM "
+        "memory limit, then reopen this workspace and choose Resume to compute "
+        "the full set of routes."
+    ),
+    "free_memory": (
+        "Attack-path discovery needs about {projected} of memory but only "
+        "{available} is free right now (of {limit}). Close other running "
+        "workloads to free memory, then reopen this workspace and choose Resume "
+        "to compute the full set of routes."
+    ),
+    "unknown": (
+        "Attack-path discovery needs about {projected} of memory, more than this "
+        "environment can provide. Give ADscan more memory, then reopen this "
+        "workspace and choose Resume to compute the full set of routes."
+    ),
+}
+
+
 def _dfs_bound_operator_message(
     *,
     reason: str,
@@ -588,24 +631,8 @@ def _dfs_bound_operator_message(
     the catch site. Never names an internal module or a verdict about the directory.
     """
     if reason == "rss" and projected_bytes and available_bytes is not None:
-        rss = _mb(projected_bytes)
-        avail = _mb(available_bytes)
-        return (
-            f"Attack-path discovery reached about {rss} of memory with only {avail} "
-            "free, and was stopped before this environment would run out. The routes "
-            "found so far are kept and the rest is declared not evaluated. Give "
-            "ADscan more memory (a larger container limit, more RAM on the machine, "
-            "or fewer other programs running), then reopen this workspace and choose "
-            "Resume to compute the full set of routes."
-        )
-    return (
-        f"Attack-path discovery examined {examined_states:,} intermediate states and "
-        "was stopped at the configured limit before it could exhaust memory. The "
-        "routes found so far are kept and the rest is declared not evaluated. Give "
-        "ADscan more memory (or raise the state limit), then reopen this workspace "
-        "and choose Resume to compute the full set of routes."
-    )
-
+        return _OPERATOR_COPY["dfs_rss"].format(rss=_mb(projected_bytes), avail=_mb(available_bytes))
+    return _OPERATOR_COPY["dfs_states"].format(examined_states=examined_states)
 
 # Operator-scenario discriminator. When the projected need exceeds the TOTAL
 # ceiling, freeing RAM cannot help — the ceiling is fixed and too small. When the
@@ -972,25 +999,10 @@ def operator_message(projection: MemoryProjection) -> str:
     available = _mb(projection.available_bytes)
     if projection.scenario == SCENARIO_RESIZE:
         ceiling = limit if projection.limit_bytes else available
-        return (
-            f"Attack-path discovery needs about {projected} of memory but this "
-            f"environment is capped at {ceiling}. Raise the container or VM "
-            "memory limit, then reopen this workspace and choose Resume to compute "
-            "the full set of routes."
-        )
+        return _OPERATOR_COPY["resize"].format(projected=projected, ceiling=ceiling)
     if projection.scenario == SCENARIO_FREE_MEMORY:
-        return (
-            f"Attack-path discovery needs about {projected} of memory but only "
-            f"{available} is free right now (of {limit}). Close other running "
-            "workloads to free memory, then reopen this workspace and choose Resume "
-            "to compute the full set of routes."
-        )
-    return (
-        f"Attack-path discovery needs about {projected} of memory, more than this "
-        "environment can provide. Give ADscan more memory, then reopen this "
-        "workspace and choose Resume to compute the full set of routes."
-    )
-
+        return _OPERATOR_COPY["free_memory"].format(projected=projected, available=available, limit=limit)
+    return _OPERATOR_COPY["unknown"].format(projected=projected)
 
 # --- Client-facing coverage declaration (mirrors cracking_coverage) -----------
 #
@@ -1016,15 +1028,13 @@ COVERAGE_MODE_COMPLETE = "complete"
 COVERAGE_MODE_BOUNDED = "bounded"
 COVERAGE_MODE_SAMPLED = "sampled"
 
-_COMPLETE_STATEMENT = (
-    "Attack-path discovery evaluated the full set of candidate routes."
-)
+_COMPLETE_STATEMENT = gettext_noop("Attack-path discovery evaluated the full set of candidate routes.")
 
 #: The COMPLETE statement when the full search produced no route at all. A
 #: complete search that found nothing is a measured result (a hardened domain),
 #: so the block says so in words instead of leaving a bare zero to be read as an
 #: unmeasured one.
-_COMPLETE_NO_ROUTE_STATEMENT = (
+_COMPLETE_NO_ROUTE_STATEMENT = gettext_noop(
     "Attack-path discovery evaluated the full set of candidate routes; none "
     "reaches a high-value target."
 )
@@ -1039,14 +1049,21 @@ def _coverage_statement(examined_routes: int) -> str:
     and never lets a bounded run read as an exhaustive one.
     """
     if examined_routes > 0:
-        return (
-            f"Attack-path discovery stopped after examining {examined_routes:,} "
+        return trn(
+            "Attack-path discovery stopped after examining {count} "
             "candidate routes; routes beyond that were not evaluated. The routes "
             "reported here are exposure paths confirmed by configuration, held to the same standard "
             "as elsewhere in this report, but the set is not exhaustive. "
-            "A re-run on a larger analysis host will evaluate the remainder."
+            "A re-run on a larger analysis host will evaluate the remainder.",
+            "Attack-path discovery stopped after examining {count} "
+            "candidate routes; routes beyond that were not evaluated. The routes "
+            "reported here are exposure paths confirmed by configuration, held to the same standard "
+            "as elsewhere in this report, but the set is not exhaustive. "
+            "A re-run on a larger analysis host will evaluate the remainder.",
+            examined_routes,
+            count=format_int(examined_routes),
         )
-    return (
+    return _(
         "Attack-path discovery could not evaluate the full set of candidate routes "
         "in this run, so the set reported is not exhaustive. A re-run on a larger "
         "analysis host will evaluate the remainder."
@@ -1066,18 +1083,27 @@ def _sampled_statement(exposure_source_count: int | None) -> str:
     sampled set read as an exhaustive one.
     """
     if isinstance(exposure_source_count, int) and exposure_source_count > 0:
-        exposure = f"{exposure_source_count:,} principals can reach a high-value target"
-        return (
+        return trn(
             "This directory is large enough that attack-path discovery reports a "
             "representative sample of routes rather than every route. Every "
             "reachable high-value target is covered, and the exposure is measured "
-            f"as a count: {exposure}. That count is the figure to track across "
+            "as a count: {count} principals can reach a high-value target. That count is the figure to track across "
             "re-scans, as it is stable even though the specific routes shown are a "
             "sample and may change from one scan to the next. The routes reported "
             "here are exposure paths confirmed by configuration, held to the same standard as "
-            "elsewhere in this report."
+            "elsewhere in this report.",
+            "This directory is large enough that attack-path discovery reports a "
+            "representative sample of routes rather than every route. Every "
+            "reachable high-value target is covered, and the exposure is measured "
+            "as a count: {count} principals can reach a high-value target. That count is the figure to track across "
+            "re-scans, as it is stable even though the specific routes shown are a "
+            "sample and may change from one scan to the next. The routes reported "
+            "here are exposure paths confirmed by configuration, held to the same standard as "
+            "elsewhere in this report.",
+            exposure_source_count,
+            count=format_int(exposure_source_count),
         )
-    return (
+    return _(
         "This directory is large enough that attack-path discovery reports a "
         "representative sample of routes rather than every route. Every reachable "
         "high-value target is covered, and the exposure is measured as a count of "
@@ -1122,19 +1148,22 @@ def exposure_population_reconciliation(
         # Nothing to reconcile: every reaching principal is a user account and
         # every one of those is non-administrative, so the total already says it.
         return ""
-    user_noun = "user account" if users == 1 else "user accounts"
-    lead = f"Of that total, {users} {'is a' if users == 1 else 'are'} {user_noun}"
     if ordinary < users:
-        those = "it" if ordinary == 1 else "those"
-        lead += f" and {ordinary} of {those} {'is' if ordinary == 1 else 'are'} non-administrative"
-    if non_user > 0:
-        remainder = (
-            "1 is a group or a computer"
-            if non_user == 1
-            else f"{non_user} are groups and computers"
+        clause = trn("{n} of it is non-administrative", "{n} of those are non-administrative", ordinary)
+        lead = trn(
+            "Of that total, {n} is a user account and {ordinary_clause}.",
+            "Of that total, {n} are user accounts and {ordinary_clause}.",
+            users,
+            ordinary_clause=clause,
         )
-        return f"{lead}. The remaining {remainder}."
-    return f"{lead}."
+    else:
+        lead = trn("Of that total, {n} is a user account.", "Of that total, {n} are user accounts.", users)
+    if non_user > 0:
+        remainder = trn(
+            "The remaining {n} is a group or a computer.", "The remaining {n} are groups and computers.", non_user
+        )
+        return join_sentences((lead, remainder))
+    return lead
 
 
 def build_attack_path_coverage(
@@ -1228,9 +1257,7 @@ def build_attack_path_coverage(
         examined = (
             max(0, int(examined_routes)) if isinstance(examined_routes, int) else None
         )
-        statement = (
-            _COMPLETE_NO_ROUTE_STATEMENT if reported == 0 else _COMPLETE_STATEMENT
-        )
+        statement = gettext(_COMPLETE_NO_ROUTE_STATEMENT if reported == 0 else _COMPLETE_STATEMENT)
     return {
         "mode": mode,
         # ``complete`` stays the historical field the view/merge key on; it is True
@@ -1242,6 +1269,13 @@ def build_attack_path_coverage(
         "exposure_source_count": source_count,
         "statement": statement,
     }
+
+
+def _rebuilt_gap_statement(mode: str, examined: int, exposure_source_count: int | None) -> str:
+    """The gap sentence this module builds for a block's mode and figures."""
+    if mode == COVERAGE_MODE_SAMPLED:
+        return _sampled_statement(exposure_source_count)
+    return _coverage_statement(examined)
 
 
 def attack_path_coverage_view(coverage: Any) -> dict[str, Any]:
@@ -1301,6 +1335,12 @@ def attack_path_coverage_view(coverage: Any) -> dict[str, Any]:
         )
     except (TypeError, ValueError):
         exposure_source_count = None
+    if not complete and statement:
+        # The block stores the English (scan artifacts carry no language). A
+        # sentence this module wrote is built again in the report's language.
+        statement = localized_stored_text(
+            statement, lambda: _rebuilt_gap_statement(mode, examined, exposure_source_count)
+        )
     return {
         "has_gap": bool(not complete and statement),
         "statement": statement if not complete else "",
@@ -1309,6 +1349,37 @@ def attack_path_coverage_view(coverage: Any) -> dict[str, Any]:
         "examined_routes": examined,
         "exposure_source_count": exposure_source_count,
     }
+
+
+def attack_path_coverage_view_for_entry(entry: Any) -> dict[str, Any]:
+    """The coverage view of one domain entry: the stamped block, or the operator gap.
+
+    A discovery the operator stopped, or kept from running ("Skip phase",
+    "Finish now"), is a gap exactly like a bounded one: the route set is not
+    exhaustive, and "no route found" would read as a clean result. The stamped
+    block wins when it declares a gap; otherwise the phase-section SSOT
+    (``phase_section_coverage``) supplies the sentence, as a bounded view.
+    """
+    block = entry.get(ATTACK_PATH_COVERAGE_KEY) if isinstance(entry, Mapping) else None
+    view = attack_path_coverage_view(block)
+    if view["has_gap"]:
+        return view
+    from adscan_core.reporting.phase_section_coverage import (  # noqa: PLC0415
+        SECTION_ATTACK_PATHS,
+        section_gap,
+    )
+
+    gap = section_gap(entry, SECTION_ATTACK_PATHS)
+    if gap is None:
+        return view
+    return attack_path_coverage_view(
+        {
+            "complete": False,
+            "mode": COVERAGE_MODE_BOUNDED,
+            "statement": gap["statement"],
+            "examined_routes": 0,
+        }
+    )
 
 
 def merge_attack_path_coverage(domain_entries: Any) -> dict[str, Any]:
@@ -1341,8 +1412,7 @@ def merge_attack_path_coverage(domain_entries: Any) -> dict[str, Any]:
     for entry in domain_entries or ():
         if not isinstance(entry, Mapping):
             continue
-        block = entry.get(ATTACK_PATH_COVERAGE_KEY)
-        view = attack_path_coverage_view(block)
+        view = attack_path_coverage_view_for_entry(entry)
         if not view["has_gap"]:
             continue
         if view["mode"] == COVERAGE_MODE_SAMPLED:
@@ -1366,7 +1436,11 @@ def merge_attack_path_coverage(domain_entries: Any) -> dict[str, Any]:
         )
     if len(statements) == 1:
         merged["statement"] = statements[0]
-    return attack_path_coverage_view(merged)
+    # Every statement here is already in the report's language (each came out
+    # of a view, or was just built), so the merged block is not localized again.
+    with report_language_scope(SOURCE_LANGUAGE):
+        view = attack_path_coverage_view(merged)
+    return view
 
 
 __all__ = [
@@ -1393,6 +1467,7 @@ __all__ = [
     "operator_message",
     "build_attack_path_coverage",
     "attack_path_coverage_view",
+    "attack_path_coverage_view_for_entry",
     "merge_attack_path_coverage",
     "exposure_population_reconciliation",
 ]

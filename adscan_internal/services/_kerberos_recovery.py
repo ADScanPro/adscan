@@ -874,9 +874,15 @@ def _record_as_outcome(
     from adscan_core.auth_outcome import SUCCESS, classify_kerberos_as  # noqa: PLC0415
 
     realm, principal, secret = target
-    verdict = SUCCESS if exc is None else classify_kerberos_as(_kerberos_error_code(exc))
+    code = _kerberos_error_code(exc)
+    verdict = SUCCESS if exc is None else classify_kerberos_as(code)
     auth_attempt_guard.record_verdict(
-        realm, principal, secret, verdict, weight=max(1, rejections)
+        realm,
+        principal,
+        secret,
+        verdict,
+        weight=max(1, rejections),
+        signal=code if isinstance(code, str) else "",
     )
 
 

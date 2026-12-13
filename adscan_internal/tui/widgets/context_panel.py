@@ -13,7 +13,7 @@ from textual.app import ComposeResult
 from textual.widget import Widget
 from textual.widgets import Log, Static
 
-from adscan_internal.tui.data import empty_posture, load_workspace_summary
+from adscan_internal.tui.data import load_workspace_summary
 from adscan_internal.tui.widgets.posture_badge import PostureBadge
 
 
@@ -25,7 +25,7 @@ class ContextPanel(Widget):
         self._shell = shell
 
     def compose(self) -> ComposeResult:
-        yield PostureBadge(empty_posture(), id="posture-badge")
+        yield PostureBadge(None, id="posture-badge")
         yield _AttackPathsSection(shell=self._shell, id="attack-paths-section")
         yield _CredentialsSection(shell=self._shell, id="credentials-section")
 
@@ -51,11 +51,12 @@ class ContextPanel(Widget):
             return
 
         ws_path = self._current_workspace_path()
+        # ``None`` renders as NOT ASSESSED: a workspace with no assessment yet
+        # is never scored as a clean 100/100.
         if ws_path is None or not ws_path.exists():
-            badge.set_posture(empty_posture())
+            badge.set_posture(None)
             return
-        summary = load_workspace_summary(ws_path)
-        badge.set_posture(summary.posture or empty_posture())
+        badge.set_posture(load_workspace_summary(ws_path).posture)
 
     def _current_workspace_path(self):
         """Resolve the on-disk path of the shell's current workspace."""

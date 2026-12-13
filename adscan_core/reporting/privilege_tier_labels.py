@@ -35,6 +35,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr, trn
+
 #: The four real :class:`compromise_class.PrivilegeTier` values, as the tokens
 #: a persisted record carries. Mirrors ``PrivilegeTier.value``; a test asserts
 #: the two never diverge.
@@ -46,8 +48,9 @@ TIER_TOKEN_TIER2 = "tier2"
 #: Not a tier: the declared absence of a grade. See the module docstring.
 TIER_TOKEN_UNGRADED = "ungraded"
 
-#: The client-facing wording for :data:`TIER_TOKEN_UNGRADED`.
-UNGRADED_TIER_LABEL = "Not graded"
+#: The client-facing wording for :data:`TIER_TOKEN_UNGRADED`, in English (the
+#: web reads it as is); :func:`privilege_tier_label_for_token` translates it.
+UNGRADED_TIER_LABEL = gettext_noop("Not graded")
 
 #: The containment boundary's own name, for a figure that rolls the two Tier 0
 #: tokens together (a headline count, a cover stat). It is the boundary, not a
@@ -118,7 +121,7 @@ def privilege_tier_label_for_token(tier: Any) -> str:
     if not token:
         return ""
     if token == TIER_TOKEN_UNGRADED:
-        return UNGRADED_TIER_LABEL
+        return gettext(UNGRADED_TIER_LABEL)
     if _TIER_LABEL_PROVIDER is None:
         return ""
     try:
@@ -190,16 +193,16 @@ def tier1_remainder_sentence(count: Any, names: Any = ()) -> str:
     names_part = ""
     if listed:
         if rest > 0:
-            names_part = f" ({', '.join(listed)} and {rest} more)"
+            names_part = " ({})".format(tr("{names} and {count} more", names=", ".join(listed), count=rest))
         elif len(listed) == 1:
             names_part = f" ({listed[0]})"
         else:
-            names_part = f" ({', '.join(listed[:-1])} and {listed[-1]})"
-    if total == 1:
-        return f"The other account{names_part} is a Tier 1 server or application administrator."
-    return (
-        f"The other {total} accounts{names_part} are Tier 1 server or application "
-        "administrators."
+            names_part = " ({})".format(tr("{names} and {last}", names=", ".join(listed[:-1]), last=listed[-1]))
+    return trn(
+        "The other account{names} is a Tier 1 server or application administrator.",
+        "The other {n} accounts{names} are Tier 1 server or application administrators.",
+        total,
+        names=names_part,
     )
 
 

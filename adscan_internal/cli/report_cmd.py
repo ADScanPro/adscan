@@ -8,7 +8,7 @@ LITE purpose is to let an operator regenerate the forwardable exposure report
 without re-scanning.
 
 ROLE: ``report`` = the report (a single PDF in PRO); ``deliver`` = the full
-Client Deliverable Kit (4 PDFs + ZIP, PRO-only). They never produce the same
+Client Deliverable Kit (up to 4 PDFs + ZIP, PRO-only). They never produce the same
 output — ``report`` never calls ``run_deliver_sync``.
 """
 
@@ -19,10 +19,16 @@ from typing import Any
 
 from adscan_core import tier
 from adscan_core.compliance_frameworks import framework_keys_text
+from adscan_core.report_options import REPORT_OPTIONS
+from adscan_core.reporting.i18n import report_language_scope
 from adscan_core.reporting.technical_report import _get_technical_report_path
 from adscan_core.rich_output import print_error
 from adscan_internal.cli.ci import run_generate_report
 from adscan_internal.services.lite_html_report import generate_lite_report_artifacts
+from adscan_internal.services.report_language import (
+    document_language,
+    resolve_run_language,
+)
 from adscan_internal.services.report_memory import render_bounded
 
 
@@ -120,6 +126,7 @@ def run_report_sync(args: argparse.Namespace) -> int:
                 report_format="pdf",
                 frameworks=frameworks,
                 display_name=getattr(args, "client", "") or "",
+                language=getattr(args, "language", None),
             ),
             workspace_dir=getattr(shell, "current_workspace_dir", None),
             shell=shell,
@@ -128,8 +135,26 @@ def run_report_sync(args: argparse.Namespace) -> int:
         return 0 if result and not stopped else 1
 
     # LITE: the self-contained exposure report, with its PRO CTA intact.
+    # The language: --lang, then the workspace's report_language variable, then
+    # English. The report renders in it only when the document registry lists
+    # it for the LITE report; otherwise it renders whole in English with a notice.
+    try:
+        lite_language = document_language(
+            "lite",
+            resolve_run_language(getattr(args, "language", None), shell=shell),
+        )
+    except ValueError as exc:
+        print_error(str(exc))
+        return 1
+
+    def _render_lite() -> Any:
+        # The scope opens inside the callable, so it holds on whichever thread
+        # the bounded render runs it.
+        with report_language_scope(lite_language):
+            return generate_lite_report_artifacts(shell, asked_for_the_kit=True)
+
     stopped, artifacts = render_bounded(
-        lambda: generate_lite_report_artifacts(shell, asked_for_the_kit=True),
+        _render_lite,
         workspace_dir=getattr(shell, "current_workspace_dir", None),
         shell=shell,
         total=1,
@@ -179,6 +204,17 @@ def add_report_subparser(
             "follows none of them. There is no default: required for an audit "
             "engagement, omitted otherwise."
         ),
+    )
+    # The language option comes from the shared report-options model, so the
+    # flag, its aliases and its error text are the ones every surface has.
+    language_option = next(o for o in REPORT_OPTIONS if o.dest == "language")
+    parser.add_argument(
+        *language_option.flags,
+        dest=language_option.dest,
+        default=None,
+        type=language_option.converter,
+        metavar=language_option.metavar,
+        help=language_option.help,
     )
     # Mirrors the per-subcommand --debug on start/ci/deliver/execute/doctor.
     # The host launcher forwards --debug to the container subcommand, so

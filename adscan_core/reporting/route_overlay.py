@@ -48,7 +48,10 @@ from adscan_core.reporting.object_state_track import (
     step_semantics,
     step_source_proven,
 )
+from adscan_core.reporting.arrival_class import record_owned_arrivals, step_arrival_owned
 from adscan_core.reporting.session_held_arrivals import step_target_held_as_session
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, trn
+from adscan_core.reporting.i18n.formatting import label_then
 
 #: A node is a chokepoint when at least this many drawn routes pass THROUGH it
 #: (neither start nor end there).
@@ -58,44 +61,60 @@ CHOKEPOINT_MIN_THROUGH = 3
 #: Client copy (passes the adscan-writing gate).
 LEGEND: dict[str, tuple[str, str]] = {
     "presence": (
-        "Arrives as a session",
-        "A line ending in a bar. The route holds a session on the object and goes "
-        "no further along this line; it controls the object only after a later "
-        "step takes it over, such as a credential dump or a delegation.",
+        gettext_noop("Arrives as a session"),
+        gettext_noop(
+            "A line ending in a bar. The route holds a session on the object and goes "
+            "no further along this line; it controls the object only after a later "
+            "step takes it over, such as a credential dump or a delegation."
+        ),
     ),
     "route_end": (
-        "Route ends here",
-        "A faint line is a route that stops at a box other routes go on from. "
-        "The lines leaving that box belong to those other routes.",
+        gettext_noop("Route ends here"),
+        gettext_noop(
+            "A faint line is a route that stops at a box other routes go on from. "
+            "The lines leaving that box belong to those other routes."
+        ),
     ),
     "in_place": (
-        "Step on the object itself",
-        "A step performed on that object, such as a credential dump, drawn "
-        "inside its box between the state it starts from and the state it leaves.",
+        gettext_noop("Step on the object itself"),
+        gettext_noop(
+            "A step performed on that object, such as a credential dump, drawn "
+            "inside its box between the state it starts from and the state it leaves."
+        ),
     ),
     "access_state": (
-        "Access (control not proven)",
-        "A solid outline. ADscan used this session or login on the object, and "
-        "the route has not taken the object over.",
+        gettext_noop("Access (control not proven)"),
+        gettext_noop(
+            "A solid outline. ADscan used this session or login on the object, and "
+            "the route has not taken the object over."
+        ),
     ),
     "access_mapped": (
-        "Access (mapped)",
-        "A dashed outline. The configuration grants this session or login, and "
-        "ADscan did not use it.",
+        gettext_noop("Access (mapped)"),
+        gettext_noop(
+            "A dashed outline. The configuration grants this session or login, and "
+            "ADscan did not use it."
+        ),
     ),
     "compromised_state": (
-        "Compromised",
-        "A filled box. A step ADscan executed took the object over.",
+        gettext_noop("Compromised"),
+        gettext_noop(
+            "A filled box. A step ADscan executed took the object over."
+        ),
     ),
     "compromised_mapped": (
-        "Compromised (mapped)",
-        "A dashed box, not filled. The configuration lets a route take the "
-        "object over, and ADscan did not execute the step that would.",
+        gettext_noop("Compromised (mapped)"),
+        gettext_noop(
+            "A dashed box, not filled. The configuration lets a route take the "
+            "object over, and ADscan did not execute the step that would."
+        ),
     ),
     "object_property": (
-        "Property of the object",
-        "A mark on the box for a setting the object carries, such as an existing "
-        "shadow credential or a delegation right. It is not a step of the route.",
+        gettext_noop("Property of the object"),
+        gettext_noop(
+            "A mark on the box for a setting the object carries, such as an existing "
+            "shadow credential or a delegation right. It is not a step of the route."
+        ),
     ),
 }
 
@@ -103,12 +122,12 @@ LEGEND: dict[str, tuple[str, str]] = {
 def legend_text(key: str) -> str:
     """One legend row as a single line (``Label. Description``)."""
     label, description = LEGEND[key]
-    return f"{label}. {description}"
+    return label_then(gettext(label), gettext(description))
 
 
 def route_end_note(count: int) -> str:
     """The note a node carries when some drawn routes end there and others go on."""
-    return f"{count} route ends here" if count == 1 else f"{count} routes end here"
+    return trn("{n} route ends here", "{n} routes end here", count)
 
 
 @dataclass(frozen=True)
@@ -128,6 +147,11 @@ class OverlayRoute:
     #: decides which stages of an object's track are PROVEN. ``None`` = unknown:
     #: nothing past the route's start reads as proven.
     statuses: tuple[str, ...] | None = None
+    #: Per step: the step COMPROMISES its target (a delegation onto a writable
+    #: domain controller, a GPO immediate task onto the domain's Administrators),
+    #: so its arrival is held and never an access stage
+    #: (``adscan_core.reporting.arrival_class``). Empty = no such step.
+    owned_arrivals: tuple[bool, ...] = ()
 
 
 def overlay_route_from_record(
@@ -154,7 +178,8 @@ def overlay_route_from_record(
         _step_status(steps[i]) if i < len(steps) else "" for i in range(len(relations))
     )
     return OverlayRoute(index=int(index), node_keys=keys, relations=relations,
-                        presence=presence, statuses=statuses)
+                        presence=presence, statuses=statuses,
+                        owned_arrivals=_owned_flags(record_owned_arrivals(record)))
 
 
 def _step_status(step: Any) -> str:
@@ -249,6 +274,12 @@ class NodeOverlay:
     proven_stages: dict[str, set[int]] = field(default_factory=dict)
     #: ``stage -> {arrival state -> routes}``: the state each route arrived in.
     stage_states: dict[str, dict[str, set[int]]] = field(default_factory=dict)
+    #: ``host key -> routes``: the host(s) this object's access stages are HOSTED
+    #: on when the route arrives as a session hosted elsewhere (a user's logon
+    #: session on a host; ``object_state_track.SESSION_HOSTED_STATES``). A
+    #: compound graph node draws this object inside that host until it is taken
+    #: over. Several hosts = the object had a session on each in the drawn routes.
+    session_hosts: dict[str, set[int]] = field(default_factory=dict)
 
     def stage_proven(self, stage: str, drawn: set[int] | None = None) -> bool:
         """True when some drawn route reached ``stage`` through an executed step."""
@@ -380,7 +411,7 @@ class RouteOverlay:
             "nodes": [_node_payload(n) for n in self.nodes.values()],
             "edges": [_edge_payload(e) for e in self.edges.values()],
             "legend": [
-                {"key": key, "label": label, "description": description}
+                {"key": key, "label": gettext(label), "description": gettext(description)}
                 for key, (label, description) in LEGEND.items()
             ],
             # The state-track vocabulary (``object_state_track.STAGES`` and the
@@ -427,6 +458,14 @@ def _node_payload(node: NodeOverlay) -> dict[str, Any]:
         row["properties"] = [
             {"relation": relation, "label": _step_label(relation), "routes": sorted(routes)}
             for relation, routes in sorted(node.properties.items())
+        ]
+    # The host(s) that carry this object's session access stages, so the web and
+    # the report draw it inside the host (the compound node). Rides only on a
+    # session-hosted object, so a plain domain graph carries no extra bytes.
+    if node.session_hosts:
+        row["session_hosts"] = [
+            {"host": host, "routes": sorted(routes)}
+            for host, routes in sorted(node.session_hosts.items())
         ]
     return row
 
@@ -521,6 +560,7 @@ def _record_state_tracks(
         route.relations[:steps],
         statuses=route.statuses[:steps] if route.statuses is not None else None,
         resolver=resolver,
+        owned_arrivals=route.owned_arrivals[:steps] if route.owned_arrivals else None,
     )
     for occurrence in occurrences:
         node = overlay.nodes.get(occurrence.key)
@@ -534,6 +574,8 @@ def _record_state_tracks(
             node.stage_states.setdefault(occurrence.arrival_stage, {}).setdefault(
                 occurrence.arrival_state, set()
             ).add(route.index)
+        if occurrence.session_host:
+            node.session_hosts.setdefault(occurrence.session_host, set()).add(route.index)
         for transition in occurrence.transitions:
             node.transitions.setdefault(
                 (transition.from_stage, transition.to_stage, transition.relation), set()
@@ -586,6 +628,10 @@ def served_paths_overlay_payload(paths: Iterable[Any], *, key: str = "id") -> di
                     for edge in edges
                 ),
                 statuses=tuple(str(_field(edge, "status") or "") for edge in edges),
+                owned_arrivals=_owned_flags(
+                    step_arrival_owned(_field(edge, "relation"), _mapping(_field(edge, "details")))
+                    for edge in edges
+                ),
             )
         )
     if not routes:
@@ -615,8 +661,8 @@ def client_routes_overlay_payload(
     does for a served page, through the same :func:`build_route_overlay`.
 
     Each route is a mapping with ``index`` (the page's own route index),
-    ``nodes`` (the node keys the page draws by), ``relations`` and ``presence``
-    (one flag per step). Routes past :data:`MAX_CLIENT_ROUTES`, and steps past
+    ``nodes`` (the node keys the page draws by), ``relations``, ``presence``
+    and ``owned_arrivals`` (one flag per step each). Routes past :data:`MAX_CLIENT_ROUTES`, and steps past
     :data:`MAX_CLIENT_ROUTE_STEPS`, are dropped. ``None`` when no route has a
     step.
     """
@@ -634,6 +680,7 @@ def client_routes_overlay_payload(
             continue
         presence_raw = list(route.get("presence") or [])
         statuses_raw = route.get("statuses")
+        owned_raw = list(route.get("owned_arrivals") or [])
         step_count = min(len(relations), len(nodes) - 1)
         overlay_routes.append(
             OverlayRoute(
@@ -654,6 +701,12 @@ def client_routes_overlay_payload(
                     if isinstance(statuses_raw, list)
                     else None
                 ),
+                # An older client sends none: every arrival then reads by its
+                # relation's declared state, as before.
+                owned_arrivals=_owned_flags(
+                    bool(owned_raw[i]) if i < len(owned_raw) else False
+                    for i in range(step_count)
+                ),
             )
         )
     if not overlay_routes:
@@ -661,6 +714,16 @@ def client_routes_overlay_payload(
     payload = build_route_overlay(overlay_routes).to_payload()
     payload["key"] = key
     return payload
+
+
+def _owned_flags(flags: Iterable[bool]) -> tuple[bool, ...]:
+    """The per-step owned-arrival flags, or ``()`` when no step owns its target."""
+    values = tuple(bool(flag) for flag in flags)
+    return values if any(values) else ()
+
+
+def _mapping(value: Any) -> Mapping[str, Any] | None:
+    return value if isinstance(value, Mapping) else None
 
 
 def _field(obj: Any, name: str) -> Any:

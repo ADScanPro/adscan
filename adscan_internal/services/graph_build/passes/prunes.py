@@ -18,6 +18,9 @@ from typing import Any
 from adscan_internal.services import attack_graph_service
 from adscan_internal.services.collector.models import CollectionResult, CollectorEdge
 from adscan_internal.services.graph_build.passes.adcs import _ESC_DERIVED_RELATIONS
+from adscan_internal.services.graph_build.passes.deleted_objects import (
+    REANIMATE_TOMBSTONES_RELATION,
+)
 from adscan_internal.services.privileged_group_classifier import sid_rid
 
 
@@ -109,6 +112,13 @@ def _should_skip_attack_graph_edge(
     """
     if edge.relation in _ESC_DERIVED_RELATIONS:
         return True
+    # Only an executable step is an attack step: control over a GPO the
+    # collector observed to apply to nobody (no enabled link to the domain, a
+    # site or a populated OU) changes nothing until it is linked. It is the
+    # latent ``gpo_latent_control`` finding instead (backlog decision
+    # 2026-11-19-only-an-executable-escalation-is-an-attack-step-latent).
+    if gpo_is_latent(result.nodes.get(str(edge.target_object_id or "").upper())):
+        return True
     if edge.relation == "ADCSESC13":
         linked_dn = str((edge.notes or {}).get("linked_group_dn") or "").strip()
         if linked_dn:
@@ -121,6 +131,12 @@ def _should_skip_attack_graph_edge(
         target = result.nodes.get(edge.target_object_id.upper())
         if target is not None and str(target.kind) == "Domain":
             return True
+    # The right to restore deleted objects is evidence for the deleted-object
+    # pass (which rights over a deleted object are a restore route), never a
+    # step of its own: holding it reaches nothing until a deleted object is
+    # restored, and that object's own edge carries the route.
+    if edge.relation == REANIMATE_TOMBSTONES_RELATION:
+        return True
     # ACL edges targeting Key Admins (RID 526) / Enterprise Key Admins (RID 527)
     # are only exploitable via shadow credentials + PKINIT, which requires an
     # EnterpriseCA. Without ADCS the groups are not abusable — skip all ACL
@@ -141,6 +157,18 @@ def _should_skip_attack_graph_edge(
     if target is None:
         return False
     return str(target.kind) in _ADCS_OBJECT_KINDS
+
+
+def gpo_is_latent(node: Any) -> bool:
+    """Whether ``node`` is a GPO the collector observed to apply to nobody.
+
+    Reads the collector's stamp (``ldap_collector.stamp_gpo_effect``); a GPO
+    without one (an older collection, an undecided read) is never latent.
+    """
+    if node is None or str(getattr(node, "kind", "")) != "GPO":
+        return False
+    effect = (getattr(node, "properties", None) or {}).get("gpo_effect")
+    return isinstance(effect, dict) and effect.get("applies") is False
 
 
 def container_scope_concrete_pairs(result: CollectionResult) -> frozenset[tuple[str, str]]:
@@ -339,3 +367,103 @@ def _drop_redundant_direct_compromise_to_domain_edges(
     removed = len(edges) - len(new_edges)
     graph["edges"] = new_edges
     return removed
+
+
+#: Control relations whose ACE on a GPO's ``CN=Machine`` / ``CN=User``
+#: sub-container is, for this attack, control of the GPO itself: writing the
+#: Machine half of the policy is what plants the Immediate Scheduled Task.
+_GPO_SUBCONTAINER_CONTROL_RELATIONS: frozenset[str] = frozenset(
+    {"genericall", "genericwrite", "writedacl", "writeowner", "owns"}
+)
+
+
+def _node_distinguished_name(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    props = node.get("properties")
+    if isinstance(props, dict):
+        dn = props.get("distinguishedname") or props.get("distinguished_name")
+        if dn:
+            return str(dn)
+    return str(node.get("distinguishedname") or node.get("distinguished_name") or "")
+
+
+def fold_gpo_subcontainer_control_edges(graph: dict[str, Any]) -> int:
+    """Retarget a control edge on a GPO's ``CN=Machine`` / ``CN=User`` to the GPO.
+
+    The collector reads a GPO's ``CN=Machine`` and ``CN=User`` sub-containers as
+    their own Container nodes, so an ACE on one shows as a control edge into a
+    dead-end container that leads nowhere. But writing the Machine half of a GPO
+    is exactly how the Immediate Scheduled Task is planted, so that control IS
+    control of the GPO. Move each such edge onto the parent GPO node (``upsert``
+    dedupes it against an existing edge to the GPO) and drop the sub-container
+    edge. Returns the number of sub-container edges removed.
+    """
+    nodes = graph.get("nodes")
+    edges = graph.get("edges")
+    if not isinstance(nodes, dict) or not isinstance(edges, list):
+        return 0
+
+    gpo_id_by_dn: dict[str, str] = {}
+    for nid, node in nodes.items():
+        if isinstance(node, dict) and str(node.get("kind") or "") == "GPO":
+            dn = _node_distinguished_name(node).casefold()
+            if dn:
+                gpo_id_by_dn[dn] = nid
+
+    # Sub-container node id -> parent GPO node id, for CN=Machine / CN=User
+    # directly under a collected GPO.
+    subcontainer_to_gpo: dict[str, str] = {}
+    for nid, node in nodes.items():
+        if not isinstance(node, dict) or str(node.get("kind") or "") != "Container":
+            continue
+        dn = _node_distinguished_name(node)
+        low = dn.casefold()
+        for prefix in ("cn=machine,", "cn=user,"):
+            if low.startswith(prefix):
+                parent_dn = low[len(prefix):]
+                gpo_id = gpo_id_by_dn.get(parent_dn)
+                if gpo_id:
+                    subcontainer_to_gpo[nid] = gpo_id
+                break
+    if not subcontainer_to_gpo:
+        return 0
+
+    index = attack_graph_service.EdgeUpsertIndex()
+    edges_to_drop: list[dict[str, Any]] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        gpo_id = subcontainer_to_gpo.get(str(edge.get("to") or ""))
+        if not gpo_id:
+            continue
+        relation = str(edge.get("relation") or "")
+        if attack_graph_service._normalize_relation_key(relation) not in (  # noqa: SLF001
+            _GPO_SUBCONTAINER_CONTROL_RELATIONS
+        ):
+            continue
+        from_id = str(edge.get("from") or "")
+        if not from_id:
+            continue
+        notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+        attack_graph_service.upsert_edge(
+            graph,
+            index=index,
+            from_id=from_id,
+            to_id=gpo_id,
+            relation=relation,
+            edge_type=str(edge.get("edge_type") or "native_ldap"),
+            status=str(edge.get("status") or "discovered"),
+            notes={**notes, "folded_from_gpo_subcontainer": True},
+            log_creation=False,
+        )
+        edges_to_drop.append(edge)
+
+    if not edges_to_drop:
+        return 0
+    drop_ids = {id(e) for e in edges_to_drop}
+    before = len(graph.get("edges") or edges)
+    graph["edges"] = [
+        e for e in (graph.get("edges") or edges) if id(e) not in drop_ids
+    ]
+    return before - len(graph["edges"])

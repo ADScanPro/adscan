@@ -76,6 +76,7 @@ def close_run_workspace(
     failed: bool,
     report_path: Optional[str] = None,
     announce: bool = True,
+    keep_failure_logs: bool = True,
 ) -> str:
     """Keep or delete the run's workspace and say which.
 
@@ -88,6 +89,8 @@ def close_run_workspace(
         report_path: A report the kept workspace holds, named in the summary.
         announce: Print the outcome (``doctor`` stays quiet: its output is the
             check matrix or a JSON document).
+        keep_failure_logs: A failed run keeps its ``logs/``. ``doctor`` passes
+            False: a connection check leaves no workspace at all.
 
     Returns:
         ``"deleted"``, ``"kept_logs"``, ``"kept"`` or ``"error"``.
@@ -111,7 +114,9 @@ def close_run_workspace(
                 finish_ephemeral_workspace,
             )
 
-            outcome = finish_ephemeral_workspace(workspace_dir, failed=failed)
+            outcome = finish_ephemeral_workspace(
+                workspace_dir, failed=failed, keep_failure_logs=keep_failure_logs
+            )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_error(f"Failed to remove workspace '{marked}'.")

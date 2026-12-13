@@ -210,7 +210,11 @@ class AIOKerberosClient:
 		logger.debug('Sending TGT request to server')
 		rep = await self.ksoc.sendrecv(req.dump())
 		if rep.name == 'KRB_ERROR':
-			raise KerberosError(rep, 'Preauth failed!')
+			# ADscan vendor fix: this branch raises EVERY KRB-ERROR of the AS-REQ, not
+			# only a refused pre-authentication (a KDC that is still starting answers
+			# KDC_ERR_SVC_UNAVAILABLE here). The old 'Preauth failed!' prefix made
+			# those read as a wrong password; the error code names the real answer.
+			raise KerberosError(rep, 'The KDC refused the AS-REQ.')
 			
 		return rep
 

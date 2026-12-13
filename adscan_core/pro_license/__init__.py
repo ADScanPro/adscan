@@ -20,6 +20,7 @@ Modules:
 * :mod:`.state` — the local store (licence, pending requests, register).
 * :mod:`.evaluation` — licence status and domain admission.
 * :mod:`.client` — direct transport, relay export/import, activation.
+* :mod:`.refusal_presentation` — how a refusal is presented, one entry per notice code.
 
 Dependency-light: the standard library and ``cryptography``. Imported by the
 host launcher (``adscan license``), the engine and the licence server.

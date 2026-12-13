@@ -196,7 +196,10 @@ async def execute_cross_org_tgt_delegation(
     # Persist the forwarded TGT as a ccache and DCSync the trusting forest AS that
     # principal (a trusting-forest DC machine account => replication rights),
     # through the DCSync SSOT (which carries the SAM/LSA/DPAPI fallback + ask).
-    ccache_path = str(
+    from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
+
+    # In memory on the appliance (workspace sealing); the same path elsewhere.
+    ccache_path = ticket_file_path(
         Path(workspace_dir) / f"crossorg_{dtgt.client_name.rstrip('$')}_tgt.ccache"
     )
     try:

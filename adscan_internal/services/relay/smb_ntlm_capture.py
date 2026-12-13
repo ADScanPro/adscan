@@ -51,14 +51,19 @@ Usage
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 from dataclasses import dataclass, field
 from typing import Any
 
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_core import telemetry
 from adscan_internal.rich_output import print_info_debug
 from adscan_core.rich_output import print_exception
+
+
+#: Bound on stopping this module's own task at teardown (see
+#: ``adscan_core.async_bridge.cancel_and_settle``).
+_SERVER_TASK_STOP_GRACE_SECONDS = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +259,13 @@ class _SPNEGOCaptureAdapter:
                 # We produced a Challenge and are waiting for the Authenticate.
                 self._observer.record_stage(self._connection, "challenge")
             if not to_continue and err is None:
+                # The address the authentication came from rides the captured
+                # context: a broadcast-poisoning capture names the host that
+                # broadcast the lookup, which is what the client fixes.
+                try:
+                    self._inner.adscan_source_ip = _extract_peer_ip(self._connection) or ""
+                except Exception:  # noqa: BLE001 - context, never required
+                    pass
                 await self._capture_queue.put(self._inner)
             return result, to_continue, err
         except asyncio.CancelledError:
@@ -496,7 +508,9 @@ class SMBNtlmCaptureSource:
 
     async def _stop_server_task(self) -> None:
         if self._server_task is not None:
-            self._server_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._server_task
+            await cancel_and_settle(
+                self._server_task,
+                grace=_SERVER_TASK_STOP_GRACE_SECONDS,
+                label="SMB capture server",
+            )
             self._server_task = None

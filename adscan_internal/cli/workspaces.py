@@ -427,6 +427,13 @@ def workspace_delete(shell: WorkspaceShell, workspace_name: str) -> None:
         print_success(
             f"Workspace '{marked_workspace_name}' deleted from {workspace_path}"
         )
+        from adscan_core.console_deletion_notice import console_is_installed  # noqa: PLC0415
+
+        if console_is_installed(shell.workspaces_dir):
+            print_info(
+                "The web console on this machine removes its records of this "
+                "workspace within a few seconds, or when it next starts."
+            )
     except OSError as exc:
         telemetry.capture_exception(exc)
         print_error(f"Failed to delete workspace '{workspace_name}': {exc}")
@@ -478,6 +485,9 @@ def _clear_loaded_credential_store(shell: Any, *, keep_starting: bool) -> None:
         "username": getattr(shell, "username", None),
         "password": getattr(shell, "password", None),
         "hash": getattr(shell, "hash", None),
+        # The same dict the session holds, so the tried passwords leave memory
+        # too and the next autosave cannot write them back.
+        "password_spraying_history": getattr(shell, "password_spraying_history", None) or {},
     }
     clear_credential_store(view, keep_starting_credential=keep_starting)
     for key in ("password", "hash"):
@@ -569,6 +579,14 @@ def workspace_purge_secrets(shell: Any, args: Sequence[str]) -> None:
         print_error("The secret removal stopped part way. Run it again to finish it.")
         return
     _print_purge_result(result)
+    # An operator removing the recovered secrets is the moment to drop the
+    # downloaded copies whose retention has run out as well (the other two
+    # moments are opening a workspace and starting a scan). Never a timer.
+    from adscan_internal.services.share_content_retention import (  # noqa: PLC0415
+        sweep_workspace_downloads,
+    )
+
+    sweep_workspace_downloads(shell, trigger="purge_secrets", workspace_dir=workspace_path)
 
 
 def _print_purge_result(result: Any) -> None:

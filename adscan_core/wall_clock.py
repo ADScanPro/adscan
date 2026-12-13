@@ -186,11 +186,14 @@ def _baseline_from(data: dict[str, Any]) -> WallClockBaseline | None:
         return None
 
 
-def register_step_holder(holder: int, *, path: Path = DEFAULT_BASELINE_PATH) -> None:
+def register_step_holder(holder: int, *, path: Path = DEFAULT_BASELINE_PATH, scan_id: str = "") -> None:
     """Join the baseline before a clock-stepping operation.
 
     The FIRST holder captures the baseline, at this instant, before any step.
-    A baseline from a previous boot is discarded. Best-effort.
+    A baseline from a previous boot is discarded. ``scan_id`` (a platform scan)
+    is remembered so the record of the restore names the scans that held the
+    clock, even when it is made by the sweep after their session died.
+    Best-effort.
     """
     with contextlib.suppress(OSError):
         with _locked(path):
@@ -209,6 +212,10 @@ def register_step_holder(holder: int, *, path: Path = DEFAULT_BASELINE_PATH) -> 
             if holder not in holders:
                 holders.append(holder)
             data["holders"] = holders
+            scans = [str(s) for s in data.get("scans") or [] if str(s or "").strip()]
+            if scan_id and scan_id not in scans:
+                scans.append(scan_id)
+            data["scans"] = scans
             _write(path, data)
 
 
@@ -232,6 +239,8 @@ class ReleaseOutcome:
     last_holder: bool
     #: True when there was a baseline at all.
     had_baseline: bool
+    #: The scans that joined the baseline (only when this release ends it).
+    scan_ids: tuple[str, ...] = ()
 
 
 def release_step_holder(holder: int | None, *, path: Path = DEFAULT_BASELINE_PATH) -> ReleaseOutcome:
@@ -256,7 +265,10 @@ def release_step_holder(holder: int | None, *, path: Path = DEFAULT_BASELINE_PAT
             if baseline is None or not baseline.same_boot() or not data.get("stepped"):
                 return ReleaseOutcome(restore_to=None, last_holder=True, had_baseline=True)
             return ReleaseOutcome(
-                restore_to=baseline.restored_wall_time(), last_holder=True, had_baseline=True
+                restore_to=baseline.restored_wall_time(),
+                last_holder=True,
+                had_baseline=True,
+                scan_ids=tuple(str(s) for s in data.get("scans") or [] if str(s or "").strip()),
             )
     except OSError:
         return ReleaseOutcome(restore_to=None, last_holder=False, had_baseline=False)

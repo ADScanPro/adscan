@@ -21,6 +21,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
 
+from adscan_core.reporting.share_credential_verification import (
+    normalize_share_verification,
+    verification_rank,
+)
 from adscan_internal.services.collector.share_ntfs_verification import (
     VERIFICATION_NTFS_COMPUTED,
     VERIFICATION_SELF_MXAC,
@@ -64,7 +68,9 @@ class GraphShareACL:
     # NTFS-aware effective-access verification tier (the strongest tier seen
     # across the share's edges). ``ntfs_computed`` means the graph access was
     # confirmed against the NTFS folder ACL (share ∩ NTFS); ``share_acl_only``
-    # means it is share-ACL-only and NTFS-unverified. Default is the
+    # means it is share-ACL-only and NTFS-unverified; ``folder_acl_only`` means
+    # only the root folder's NTFS DACL was read, not the share permissions.
+    # Default is the
     # conservative ``share_acl_only`` for back-compat with graphs collected
     # before this tag existed.
     verification: str = VERIFICATION_SHARE_ACL_ONLY
@@ -118,11 +124,6 @@ _RELATION_TO_PERMISSION = {
 
 # Verification tier strength ranking (higher = stronger evidence). Used to keep
 # the strongest tier seen across a share's edges.
-_VERIFICATION_RANK = {
-    VERIFICATION_SHARE_ACL_ONLY: 0,
-    VERIFICATION_NTFS_COMPUTED: 1,
-    VERIFICATION_SELF_MXAC: 2,
-}
 
 
 # ---------------------------------------------------------------------------
@@ -191,15 +192,20 @@ def load_graph_share_snapshot(
 
         # Verification tier: keep the STRONGEST tier seen across the share's
         # edges (a single ntfs_computed edge means the NTFS ACL was read).
-        edge_verification = str(notes.get("verification") or "").strip()
-        if edge_verification in _VERIFICATION_RANK:
-            if _VERIFICATION_RANK[edge_verification] > _VERIFICATION_RANK.get(
-                acl.verification, -1
-            ):
-                acl.verification = edge_verification
+        # ``normalize_share_verification`` reads an older collection's lead
+        # built from the root folder's DACL as the folder-level tier it is.
+        edge_verification = normalize_share_verification(
+            notes.get("verification"), notes.get("sd_source")
+        )
+        if verification_rank(edge_verification) > verification_rank(acl.verification):
+            acl.verification = edge_verification
 
         sid = str(edge.get("source_object_id", "")).strip().upper()
         principal_node = nodes.get(sid)
+        if _is_tier0_principal(principal_node):
+            # Tier 0 reading or writing a share is expected, not an exposure;
+            # every reader surface withholds it through the stamped tier SSOT.
+            continue
         principal = _find_or_create_principal(acl.principals, sid, principal_node)
         # When the edge is VERIFIED (ntfs_computed or self_mxac) and carries an
         # effective mask, the principal's real permissions are that mask — NOT the
@@ -234,6 +240,15 @@ def load_graph_share_snapshot(
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _is_tier0_principal(node: Optional[Dict[str, Any]]) -> bool:
+    """Whether a share principal is Tier 0, read from the stamped privilege tier."""
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        node_is_tier0_by_stamped_label,
+    )
+
+    return node_is_tier0_by_stamped_label(node)
 
 
 def _load_graph(graph_path: str) -> Optional[Dict[str, Any]]:

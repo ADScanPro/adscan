@@ -21,6 +21,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
 
 from adscan_internal.services.cracking.crack_engine import (
+    BOUNDED_BY_DEVICE_BUSY,
+    BOUNDED_BY_ENGINE_FAILURE,
     AbortCheck,
     CrackResult,
     StatusSink,
@@ -92,6 +94,15 @@ class HashcatEngine:
 
         mode = hashcat_mode_for(HashKind(hash_kind))
         shell = SimpleNamespace(run_command=self._command_executor)
+        failures: list[str] = []
+        untried: list[str] = []
+        sources: dict[str, dict] = {}
+        found: list[frozenset] = []
+        # Why the one cracking device kept this tier from walking its candidate
+        # set, when it did. This lane is the SCAN FLOW, so its wait for the
+        # device is bounded: a refusal has to come back as a declared boundary,
+        # never as a tier that ran and found nothing, and never as a hang.
+        device: list[str] = []
         recovered = _run_hashcat_tier_impl(
             shell,
             hash_file,
@@ -101,11 +112,54 @@ class HashcatEngine:
             runtime_seconds=runtime_seconds,
             status_sink=status_sink,
             abort_check=abort_check,
+            rule_rung=tier.rule_rung,
+            failure_sink=failures.append,
+            wide_untried_sink=untried.append,
+            source_sink=sources.update,
+            tier_name=tier.name,
+            found_sink=found.append,
+            device_sink=device.append,
+            # A tier that resumes an earlier cut-short run of the same pass
+            # (hashcat ``--skip``); ``None`` starts from the first word.
+            **(
+                {"skip_words": int(tier.skip_words)}
+                if getattr(tier, "skip_words", None)
+                else {}
+            ),
+        )
+        recovered = dict(recovered or {})
+        # What the pot already held when this tier began is harvested, never
+        # credited to the tier. No report (no pot read) means nothing to split.
+        carried = (
+            frozenset(
+                str(u).strip().casefold()
+                for u in recovered
+                if str(u).strip().casefold() not in found[-1]
+            )
+            if found
+            else frozenset()
         )
         ruleset = os.path.basename(tier.rule_path) if tier.rule_path else None
+        # A pass hashcat ended in an error did not walk its candidate set. It is
+        # declared as a boundary, never read as "tested, nothing found". A pass
+        # the cracking device was not free for is the same kind of boundary with
+        # a different cause, so it gets its own token rather than being filed as
+        # an engine failure the cracker never had.
+        failed = bool(failures)
+        device_busy = bool(device)
+        boundary = ""
+        if device_busy:
+            boundary = BOUNDED_BY_DEVICE_BUSY
+        elif failed:
+            boundary = BOUNDED_BY_ENGINE_FAILURE
         return CrackResult(
-            recovered=dict(recovered or {}),
+            recovered=recovered,
+            wide_candidates_untried=untried[0] if untried else "",
             engine=self.name,
             ruleset=ruleset,
             tier_name=tier.name,
+            truncated=bool(boundary),
+            bounded_by=boundary,
+            recovered_sources=sources,
+            carried_over=carried,
         )

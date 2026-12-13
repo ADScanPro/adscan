@@ -20,13 +20,19 @@ import json
 import os
 import re
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from adscan_core import graph_secret_refs
 from adscan_core.directory_object_state import is_tombstoned
+from adscan_core.graph_suppression import (
+    active_edge_suppressions,
+    edge_is_suppressed,
+    selectors_suppress_edge,
+    suppress_edge_list,
+)
 from adscan_core.attack_graph_edge_identity import (
     SHARE_ACCESS_RELATION_KEYS,
     share_access_name_from_notes,
@@ -43,6 +49,11 @@ from adscan_core.reporting.attack_path_memory_gate import (
     DfsMemoryBudget,
     _AttackPathMemoryBudgetExceeded,
 )
+from adscan_core.reporting.route_step_actor import (
+    downgrade_route_status_for_foreign_material,
+    name_proven_elsewhere_origins,
+    stamp_route_step_actors,
+)
 from adscan_core.reporting.session_held_arrivals import (
     SESSION_HELD_DETAILS_KEY,
     SESSION_HELD_VALUE,
@@ -54,6 +65,7 @@ from adscan_core.reporting.unauthenticated_reach import (
     notes_are_unauthenticated_reachable,
     reached_via_from_entry_label,
     reached_via_from_notes,
+    reached_via_is_share_read,
 )
 from adscan_internal.services import attack_path_progress, step_actor_resolution
 from adscan_internal.services.domain_controller_classifier import (
@@ -76,6 +88,8 @@ from adscan_internal.services.attack_step_support_registry import (
     CONTEXT_ONLY_RELATIONS,
 )
 from adscan_internal.services.well_known_principals import is_non_compromisable_source
+from adscan_internal.services.graph_queries.inventories import is_account_population_member
+from adscan_internal.services.builtin_principal_identity import find_builtin_administrators_node_id
 from adscan_internal.services.path_state import COVERAGE_SAMPLE_STATUS
 from adscan_internal.services.technique_priority import path_technique_keys
 from adscan_internal.services.step_identity import (
@@ -86,8 +100,13 @@ from adscan_internal.services.step_identity import (
 from adscan_internal.services.attack_step_catalog import (
     context_requirement_satisfied,
     derive_step_display_status,
+    is_probabilistic_step,
     provides_context_for_relation,
     required_context_for_relation,
+)
+from adscan_core.reporting.collapsed_route_members import (
+    ROUTE_MEMBERS_FIELD,
+    build_route_members,
 )
 from adscan_internal.services.smb_exclusion_policy import is_globally_excluded_smb_share
 from adscan_core.graph_compact import load_graph_file
@@ -107,11 +126,25 @@ from adscan_internal.services.tier_lattice import (
 # imported here at module level because the arrival walk runs once per admitted
 # edge in every DFS engine.
 from adscan_internal.services.post_exploitation.access_followups import (
+    ARRIVAL_CLASS_RELATIONS,
     PRINCIPAL_COMPROMISE_FOLLOWUP_RELATIONS,
     AccessLane,
+    gate_relation_key,
     get_access_lane,
     grants_host_system_session,
+    stamp_arrival_classes,
 )
+
+
+def _gate_key(step: Any) -> str:
+    """The key the arrival gates read ``step``'s relation as.
+
+    A target-dependent step (a delegation, GPOImmediateTask) that arrives on a
+    member computer reads as the AdminTo lane; every other step reads as its own
+    relation (``access_followups.gate_relation_key``).
+    """
+    return gate_relation_key(step.relation, step.notes)
+
 
 # Steps after which the route holds a principal outright, so an earlier access
 # arrival no longer limits what follows: the principal-compromise follow-ups
@@ -190,14 +223,19 @@ _LOCAL_REUSE_KEY = "localadminpassreuse"
 # dump against the context held BEFORE the capability, so a dump only chains
 # when a genuine local-admin edge (AdminTo / ReadLAPSPassword) preceded it.
 #
-# NOTE (SQLAdmin, deferred): SQLAdmin CAN legitimately reach a dump via the
-# separate ``mssql_seimpersonate_escalation`` edge (SQL sysadmin -> SeImpersonate
-# -> SYSTEM -> dump). Modelling that bridge correctly (so the escalation grants
-# ``local_admin_session``) is more complex and intentionally left for later; for
-# now SQLAdmin is treated like the other capability pivots and the direct
-# ``SQLAdmin -> DumpLSA`` is suppressed. The SeImpersonate/token-theft escalation
-# edges themselves still chain — they require only ``user_credentials``, which
-# the look-back satisfies — so the proper fix is additive.
+# SQLAdmin reaches a dump only THROUGH the SYSTEM escalation, never directly. On
+# a member the route is ``SQLAdmin -> host -> XpCmdshell -> host -> <SYSTEM
+# escalation> -> host -> DumpLSA -> host -> <the host's own edges>``:
+# :func:`_build_implicit_xpcmdshell_overlay` mints the RCE channel,
+# :func:`_build_implicit_mssql_system_escalation_overlay` mints ONE escalation off
+# it, and the escalation is a target-dependent arrival (``arrival_class``): with
+# SYSTEM the executor mints a temporary local administrator, so on a member the
+# step reads as the AdminTo lane (``local_admin_session``, which satisfies DumpLSA)
+# and the host's machine credential comes from that DumpLSA; on a writable DC the
+# account goes into BUILTIN\Administrators and the route continues through that
+# group. The direct ``SQLAdmin -> DumpLSA`` stays suppressed by the transparency
+# below: the escalation must be VISIBLE in the route, because it is a step the
+# client can break.
 _CANRDP_KEY = "canrdp"
 _CANPSREMOTE_KEY = "canpsremote"
 _SQLADMIN_KEY = "sqladmin"
@@ -287,8 +325,9 @@ def _edge_continues_session(
     * A self-loop: a follow-up run inside the session on that host (xp_cmdshell,
       the SYSTEM escalations, DumpLSA). Whether the session can run it is still
       decided by the normal gates (a user-level session cannot run a dump that
-      needs local admin). A follow-up that reaches SYSTEM makes the route own
-      the host, and from then on the host's own edges are the actor's.
+      needs local admin). DumpLSA makes the route own the host, and from then on
+      the host's own edges are the actor's. An MSSQL SYSTEM escalation on a
+      member only mints a local administrator, so it is not that transition.
     * A session-scoped hop (``_SESSION_SCOPED_EDGE_KEYS``).
     * The engine-manufactured direct-replication bridge on a writable DC
       (``implicit_dc_dcsync_bridge``): the capability a SYSTEM context on the DC
@@ -310,6 +349,12 @@ def _edge_continues_session(
         return True
     rel = str(candidate_relation or "").strip().lower()
     if rel in _SESSION_SCOPED_EDGE_KEYS:
+        return True
+    # An in-session SYSTEM escalation is the session's own follow-up wherever it
+    # is drawn. On a writable domain controller it targets the domain's
+    # BUILTIN\Administrators (the account it creates is a domain account
+    # placed there), so it is not a self-loop on the host.
+    if grants_host_system_session(rel):
         return True
     if isinstance(notes, Mapping) and (
         notes.get("synthesized_from") == "implicit_dc_dcsync_bridge"
@@ -349,6 +394,102 @@ def _mssql_session_edge_withheld_off_non_mssql_arrival(
             continue
         return not lane.is_mssql_lane
     return True
+
+
+# The MSSQL OS-command-execution follow-up and the SYSTEM escalation after it.
+# Whether a route may cross them is a fact of the PRINCIPAL on the instance (its
+# ``xp_cmdshell`` verdict, ``adscan_core.reporting.mssql_rce_reach``), carried on
+# the route's ARRIVAL edge. The overlay keeps ONE generic self-loop per host, so
+# the admission has to be per arrival: two principals reach the same host with
+# different verdicts (a sysadmin through the service account, a proxy-lane login
+# through the proxy, a login that cannot reach it at all), and one arrival's notes
+# must never decide for another. :func:`_admit_mssql_rce_followup` runs inside
+# :func:`admit_frontier_edge`, the one per-frontier seam every engine calls, which
+# is where the path's steps (and so the arrival's notes) are visible.
+_MSSQL_RCE_EDGE_KEYS: frozenset[str] = frozenset({"xpcmdshell"})
+
+
+def _mssql_rce_arrival(
+    acc_steps: list["AttackPathStep"], current: str
+) -> tuple["AttackPathStep | None", Any]:
+    """The route's arrival on ``current`` and that arrival's xp_cmdshell verdict.
+
+    The arrival is the path's last step that is not a self-loop on ``current``
+    (the in-session follow-ups the route already ran there are skipped). ``None``
+    when the route starts on ``current`` or arrived by something that is not an
+    MSSQL arrival: a principal standing on its own host, or an OS session
+    (CanRDP / AdminTo / CanPSRemote), says nothing about the route's SQL rights.
+    """
+    from adscan_core.reporting.mssql_rce_reach import reach_for_arrival  # noqa: PLC0415
+
+    for step in reversed(acc_steps):
+        if step.from_id == current and step.to_id == current:
+            continue
+        if step.to_id != current:
+            return None, None
+        return step, reach_for_arrival(step.relation, step.notes)
+    return None, None
+
+
+def _admit_mssql_rce_followup(
+    acc_steps: list["AttackPathStep"],
+    current: str,
+    candidate_relation: str,
+    candidate_edge: Mapping[str, Any] | None,
+) -> tuple[bool, dict[str, Any]]:
+    """``(admit, per_path_notes)`` for the xp_cmdshell and SYSTEM-escalation steps.
+
+    Admitted only when the route's arrival on the host is an MSSQL arrival whose
+    verdict is ``reachable``: an ``observed_unreachable`` arrival is a verified
+    control and an ``unknown`` one is a declared coverage gap, and neither is a
+    route. The escalation is further admitted only for the OS identity this
+    arrival yields (the service account for a sysadmin, the proxy otherwise),
+    because which technique applies is a fact of that identity on that host.
+
+    ``per_path_notes`` carry the arrival's facts onto THIS path's step (who the
+    command runs as, whether the option must be enabled first), so the generic
+    per-host loop never carries one arrival's facts into another's route.
+    Any other relation: ``(True, {})``.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_ACCOUNT_NOTE_KEY,
+        OS_IDENTITY_NOTE_KEY,
+        REACH_NOTE_KEY,
+    )
+
+    rel = str(candidate_relation or "").strip().lower()
+    is_escalation = grants_host_system_session(rel)
+    if rel not in _MSSQL_RCE_EDGE_KEYS and not is_escalation:
+        return True, {}
+    arrival, reach = _mssql_rce_arrival(acc_steps, current)
+    if arrival is None or reach is None or not reach.admits_rce:
+        return False, {}
+    if is_escalation:
+        notes = candidate_edge.get("notes") if isinstance(candidate_edge, Mapping) else None
+        edge_identity = (
+            str(notes.get(OS_IDENTITY_NOTE_KEY) or "").strip()
+            if isinstance(notes, Mapping)
+            else ""
+        )
+        if edge_identity and edge_identity != reach.os_identity:
+            return False, {}
+    per_path: dict[str, Any] = {
+        REACH_NOTE_KEY: reach.state,
+        OS_IDENTITY_NOTE_KEY: reach.os_identity,
+    }
+    if reach.os_account:
+        per_path[OS_ACCOUNT_NOTE_KEY] = reach.os_account
+    arrival_notes = arrival.notes if isinstance(arrival.notes, Mapping) else {}
+    identity = str(
+        arrival_notes.get("remote_login") or reach.os_account or ""
+    ).strip()
+    if identity:
+        per_path["execution_identity"] = identity
+    if reach.enabled is True:
+        per_path["xp_cmdshell_already_enabled"] = True
+    elif reach.enabled is False:
+        per_path["requires_enable"] = True
+    return True, per_path
 
 
 # ── Access-edge gating — arrival != ownership ──────────────────────────────
@@ -409,8 +550,10 @@ def _route_access_arrival(
     transition seen means the route holds what it stands on:
 
     * the self-credential DumpLSA self-loop (reads the machine account secret);
-    * an in-session MSSQL SYSTEM escalation (SeImpersonate / Token-Theft):
-      running as NT AUTHORITY\\SYSTEM IS the machine account;
+    * an MSSQL SYSTEM escalation that lands as a COMPROMISE (on a writable DC,
+      onto BUILTIN\\Administrators). On a member it mints a local administrator
+      and reads as the AdminTo lane (``gate_relation_key``), so it never reaches
+      this walk as an ownership transition;
     * a step that recovers or becomes ANOTHER principal (DumpLSASS /
       ScheduledTask on a session user, DumpSAM / DumpDPAPI, a lateral DumpLSA):
       the route now acts as that principal, whose own edges are its own
@@ -446,6 +589,152 @@ def _route_owns_access_target(path_relations: list[str]) -> bool:
     return _route_access_arrival(path_relations)[0]
 
 
+def display_record_gate_relations(record: Mapping[str, Any]) -> list[str]:
+    """The gate-keyed relation chain of a display record, one key per step.
+
+    Each step is read the way the engines read it (``gate_relation_key`` over the
+    step's action and details, so a target-dependent arrival on a member reads as
+    the AdminTo lane). A record that carries no steps falls back to its
+    ``relations`` list, lower-cased.
+    """
+    steps = record.get("steps") if isinstance(record, Mapping) else None
+    if isinstance(steps, list) and steps:
+        return [
+            gate_relation_key(
+                s.get("action") if isinstance(s, dict) else "",
+                s.get("details") if isinstance(s, dict) else None,
+            )
+            for s in steps
+        ]
+    relations = record.get("relations") if isinstance(record, Mapping) else None
+    if not isinstance(relations, list):
+        return []
+    return [gate_relation_key(str(rel or ""), None) for rel in relations]
+
+
+def route_acts_as_reached_principal(path_relations: list[str]) -> bool:
+    """True when the route, after ``path_relations``, acts AS the principal it stands on.
+
+    The one answer to "does this route control the object it just reached, so
+    that the object's own rights (its group memberships first) are the route's?".
+    It is the decision the engines already take before they let a route leave
+    through the object's own ``MemberOf`` edge, read from the same functions:
+
+    * arrival != ownership (``_route_access_arrival``): a host reached through an
+      access edge (AdminTo, ReadLAPSPassword, CanRDP, CanPSRemote, ExecuteDCOM,
+      the SQL sessions, a linked-server hop) is a SESSION there until an
+      ownership transition runs (the host's DumpLSA self-loop, an in-session
+      SYSTEM escalation that lands as a compromise);
+    * a session user (``HasSession``) is not owned before its become-step
+      (``_session_user_edge_withheld_before_become``: DumpLSASS / ScheduledTask);
+    * otherwise the arriving edge must confer control over its target
+      (``edge_kind.confers_control_over_target``): a roast, a password reset,
+      shadow credentials, a credential read do; a containment or link edge and
+      an unclassified relation do not.
+
+    ``path_relations`` are gate keys (``_gate_key`` /
+    ``display_record_gate_relations``), ending with the edge that reached the
+    object or with a self-loop run on it. An empty chain is the route's origin,
+    which the route holds by definition.
+
+    Consumed by the redundant-``MemberOf`` minimisation
+    (``attack_paths_core``), so that rule and the engines cannot disagree about
+    when a principal's groups are the route's.
+    """
+    if not path_relations:
+        return True
+    if _host_control_withheld_after_access(path_relations, "memberof"):
+        return False
+    if _session_user_edge_withheld_before_become(path_relations, "memberof"):
+        return False
+    last = path_relations[-1]
+    if last in _OWNERSHIP_TRANSITION_KEYS or grants_host_system_session(last):
+        return True
+    from adscan_internal.services.edge_kind import (  # noqa: PLC0415
+        confers_control_over_target,
+    )
+
+    return confers_control_over_target(last)
+
+
+@dataclass(frozen=True)
+class RedundantMemberOfHop:
+    """One redundant ``MemberOf`` hop of a route (``redundant_memberof_hops``).
+
+    ``index`` is the position of the hop's relation (the hop goes from node
+    ``index`` to node ``index + 1``). ``group`` is the key of the group it
+    joins and ``holders`` the controlled principals that already brought that
+    group to the route before the hop.
+    """
+
+    index: int
+    group: str
+    holders: frozenset[str]
+
+
+def redundant_memberof_hops(
+    relations: Sequence[str],
+    gate_relations: Sequence[str],
+    *,
+    node_count: int,
+    is_principal: Callable[[int], bool],
+    principal_key: Callable[[int], str],
+    group_key: Callable[[int], str],
+    groups_of: Callable[[int], Iterable[str]],
+) -> list[RedundantMemberOfHop]:
+    """The ``MemberOf`` hops of a route that bring it nothing new.
+
+    A ``X -MemberOf-> G`` hop is redundant when the route already holds G through
+    ANOTHER principal it controls. A principal's groups count from the step at
+    which the route controls that principal (``route_acts_as_reached_principal``),
+    never from the step at which it merely appears; the origin is controlled.
+    The hop is checked BEFORE the groups of its own node are added, and against
+    other principals only, so a principal never makes its own hop redundant.
+    Only a hop that leaves a membership principal (a user or a computer) is
+    judged: group-to-group nesting is topology, never redundant.
+
+    The ONE implementation of the rule. The display minimisation
+    (``attack_paths_core``) reads it over a record's labels and the membership
+    snapshot, and the Tier-0 closure admission (``closure_admission_failure``)
+    reads it over node ids and the graph's membership edges, so a route the
+    engines assemble and a route the listing keeps are judged alike.
+
+    Every accessor takes a NODE index (``0 .. node_count - 1``); ``relations[i]``
+    leaves node ``i``. ``gate_relations`` is the chain as the path gates read it,
+    one key per relation.
+    """
+    held_by: dict[str, set[str]] = {}
+    controlled: set[str] = set()
+    hops: list[RedundantMemberOfHop] = []
+    for index, relation in enumerate(relations):
+        if index >= node_count:
+            break
+        if not is_principal(index):
+            continue
+        key = principal_key(index)
+        if (
+            str(relation or "").strip().lower() == "memberof"
+            and index + 1 < node_count
+        ):
+            group = group_key(index + 1)
+            holders = held_by.get(group) if group else None
+            if holders and (holders - {key}):
+                hops.append(
+                    RedundantMemberOfHop(
+                        index=index, group=group, holders=frozenset(holders - {key})
+                    )
+                )
+        if (
+            key
+            and key not in controlled
+            and route_acts_as_reached_principal(list(gate_relations[:index]))
+        ):
+            controlled.add(key)
+            for group in groups_of(index):
+                held_by.setdefault(group, set()).add(key)
+    return hops
+
+
 def stamp_session_held_targets(record: dict[str, Any]) -> None:
     """Mark the steps whose target the route holds only as an access session.
 
@@ -476,10 +765,7 @@ def stamp_session_held_targets(record: dict[str, Any]) -> None:
     nodes = record.get("nodes") if isinstance(record, dict) else None
     if not isinstance(steps, list) or not isinstance(nodes, list):
         return
-    relations = [
-        str((s.get("action") if isinstance(s, dict) else "") or "").strip().lower()
-        for s in steps
-    ]
+    relations = display_record_gate_relations(record) if steps else []
     count = min(len(relations), max(len(nodes) - 1, 0))
     held_as_session = [False] * count
     position = 1
@@ -730,6 +1016,13 @@ def materialize_engine_followup_edges(graph: dict[str, Any]) -> tuple[int, int]:
         return 0, 0
     view = _graph_without_unrecorded_followups(graph)
     derived: dict[tuple[str, str, str], dict[str, Any]] = {}
+    # Deliberately NOT the staged build ``_build_implicit_path_overlays`` runs:
+    # only the provenances in ``_PERSISTED_FOLLOWUP_PROVENANCES`` are written to
+    # disk, so an overlay that parents on another overlay (the MSSQL SYSTEM
+    # escalations, and a DumpLSA derived off one) has nothing to materialize and
+    # must not pull a speculative chain into the stored graph. An executed
+    # escalation still reaches the graph as the runtime edge the execution layer
+    # records, which the ``is_runtime_record`` branch below adopts.
     for builder in (
         _build_implicit_dumplsa_overlay,
         _build_implicit_session_followup_overlay,
@@ -771,6 +1064,13 @@ def materialize_engine_followup_edges(graph: dict[str, Any]) -> tuple[int, int]:
             continue
         kept.append(edge)
 
+    # Suppression seam (spec § 5.2 item 5): this post-overlay materialiser appends
+    # engine follow-up edges (DumpLSA/DumpLSASS/ScheduledTask/xp_cmdshell self-loops)
+    # DIRECTLY, not through ``upsert_edge``, so the active EdgeSelectors are applied
+    # here too — otherwise a suppressed follow-up relation would be resurrected into
+    # the built graph. No-op outside a simulation.
+    followup_suppressions = active_edge_suppressions()
+    followup_nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
     added = 0
     for key, twin in derived.items():
         if key in present:
@@ -780,6 +1080,10 @@ def materialize_engine_followup_edges(graph: dict[str, Any]) -> tuple[int, int]:
         }
         twin_notes[ENGINE_FOLLOWUP_ORIGIN_KEY] = ENGINE_FOLLOWUP_ORIGIN
         relation = str(twin.get("relation") or "")
+        if followup_suppressions is not None and _suppressed_view_edge(
+            followup_suppressions, followup_nodes, key[0], key[2], relation, twin_notes
+        ):
+            continue
         kept.append(
             {
                 "id": hashlib.md5(  # noqa: S324 - an identity, not a security hash
@@ -969,7 +1273,15 @@ def _edges_chain_ok(
     prev_provides: str | None = None
     for rel in reversed(path_relations):
         if rel not in _CONTEXT_TRANSPARENT_KEYS:
-            prev_provides = provides_context_for_relation(rel) or "none"
+            # A target-dependent step whose key reaches here un-aliased arrived
+            # as a COMPROMISE (an access arrival reads as the AdminTo lane): the
+            # route holds the target principal itself (the DC's machine account
+            # through its own ticket, the account placed in Administrators), so
+            # what it provides is a credential, not a session on a host.
+            if rel in ARRIVAL_CLASS_RELATIONS:
+                prev_provides = "credential_recovered"
+            else:
+                prev_provides = provides_context_for_relation(rel) or "none"
             break
     # prev_provides=None means empty path → implicit user_credentials at start.
 
@@ -1035,22 +1347,36 @@ def _closure_respects_arrival_ownership(
     * The session-scope rule, ``_session_edge_withheld_after_access``: any edge
       of the host the session does not grant (its machine account's access
       edges included), the same check ``admit_frontier_edge`` runs per edge.
+    * Gate 1.6, ``_session_user_edge_withheld_before_become``: the session
+      USER's own edges before the become-step. The session-scope rule above
+      cannot cover this one, because it asks whether the route owns the HOST and
+      a ``HasSession`` arrival lands on a DIFFERENT principal — so once any
+      ownership transition precedes the ``HasSession`` (the host's DumpLSA, or
+      an MSSQL SYSTEM escalation) it returns "owns" and admits the session
+      user's ``MemberOf`` with no become-step, the exact
+      ``… -HasSession-> USER -MemberOf-> Domain Admins -DCSync-> domain`` claim
+      that asserts control of a user the route never proved. Replaying it here
+      rejects nothing a closure legitimately carries: it withholds only an edge
+      whose nearest preceding relation is a ``HasSession`` with no intervening
+      ``DumpLSASS`` / ``ScheduledTask``, and the DFS still emits those two
+      variants from the session-follow-up overlay.
 
-    It deliberately does NOT replay the credential-context gate (Gate 2) or the
-    session-become gate (Gate 1.6). A closure elides the implicit become
-    self-loops by construction (the DumpLSA a LOCAL-ADMIN arrival unlocks, the
-    DumpLSASS on a session user, the synthetic direct-DCSync bridge), so those
-    gates would reject legitimate local-admin routes the frontier stop has always
+    It deliberately does NOT replay the credential-context gate (Gate 2). A
+    closure elides the implicit become self-loops by construction (the DumpLSA a
+    LOCAL-ADMIN arrival unlocks, the synthetic direct-DCSync bridge), so that
+    gate would reject legitimate local-admin routes the frontier stop has always
     closed. Gate 1 already lets a local-admin lane through for that same reason.
 
     Relations are compared lower-cased, matching the DFS's ``path_rels``.
     """
-    path_rels = [str(s.relation or "").strip().lower() for s in prefix_steps]
+    path_rels = [_gate_key(s) for s in prefix_steps]
     for step in closure_steps:
         cand_rel = str(step.relation or "").strip().lower()
         if _host_control_withheld_after_access(path_rels, cand_rel):
             return False
         if _mssql_session_edge_withheld_off_non_mssql_arrival(path_rels, cand_rel):
+            return False
+        if _session_user_edge_withheld_before_become(path_rels, cand_rel):
             return False
         if _session_edge_withheld_after_access(
             path_rels,
@@ -1059,7 +1385,7 @@ def _closure_respects_arrival_ownership(
             notes=step.notes,
         ):
             return False
-        path_rels.append(cand_rel)
+        path_rels.append(_gate_key(step))
     return True
 
 
@@ -1287,6 +1613,14 @@ def _is_nontraversable_attack_edge(
         # reaches it through its overlay twin, and no flood or count saw it
         # before it was persisted. See ``materialize_engine_followup_edges``.
         return True
+    if str(edge.get("relation") or "").strip().lower() == "gplink":
+        # A GPO's link to an OU/domain/site is context DATA for the report
+        # ("linked at OU=X"), not a compromise transition. Reach from a writable
+        # GPO is the derived ``GPOImmediateTask`` GPO->Computer edge; walking GPLink
+        # to the domain object would overclaim (a domain-root link reaches the
+        # DCs' computers, not the domain object directly) and duplicate the
+        # GPOImmediateTask->DC->DCSync route. The edge stays in the graph for notes.
+        return True
     if str(edge.get("relation") or "").strip().lower() == "hasshadowcredentials":
         # Existing shadow credential = persistence IoC finding, not an attack edge
         # (the operator lacks the pre-existing private key). See the class note above.
@@ -1464,6 +1798,15 @@ _EFFECTIVE_RELATION_TO_LABEL: dict[str, str] = {
 }
 
 
+def _share_principal_is_tier0(node: dict[str, Any] | None) -> bool:
+    """Whether a share PRINCIPAL is Tier 0, from the stamped privilege tier only."""
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        node_is_tier0_by_stamped_label,
+    )
+
+    return node_is_tier0_by_stamped_label(node)
+
+
 def _share_node_is_tier0(node: dict[str, Any]) -> bool:
     """Lightweight Tier-0 check suitable for graph-level share enumeration."""
     # Tier-label SSOT: prefer the stamped, membership-aware label; the legacy
@@ -1541,6 +1884,10 @@ def collect_share_exposures_from_graph(
     # Deferred import: ``collector`` package ``__init__`` pulls in
     # ``persistence`` → ``attack_graph_service`` → this module, so a top-level
     # import would create a cycle. ``share_ntfs_verification`` itself is a leaf.
+    from adscan_core.reporting.share_credential_verification import (
+        VERIFICATION_FOLDER_ACL_ONLY,
+        normalize_share_verification,
+    )
     from adscan_internal.services.collector.share_ntfs_verification import (
         VERIFICATION_NTFS_COMPUTED,
         VERIFICATION_SELF_MXAC,
@@ -1585,6 +1932,10 @@ def collect_share_exposures_from_graph(
         to_id = str(edge.get("to") or "").strip()
         if not from_id or not to_id:
             continue
+        if _share_principal_is_tier0(nodes_map.get(from_id)):
+            # A Tier 0 principal holding a share is expected, not an exposure:
+            # every reader surface withholds it (stamped privilege tier SSOT).
+            continue
 
         target_node = nodes_map.get(to_id) or {}
         host_label = str(
@@ -1620,7 +1971,6 @@ def collect_share_exposures_from_graph(
                 # primitives only, so the row serialises clean into
                 # attack_graph.json / technical_report.json / domains_data.
                 "share_access": {},
-                "choke": False,
                 "impact_rank": 0,
                 "admin_share": False,
                 # Internal accumulators (resolved into ``access`` after the
@@ -1633,11 +1983,16 @@ def collect_share_exposures_from_graph(
                 # share writable (the NETLOGON/SYSVOL false positive).
                 "_verified_access": set(),
                 "_raw_access": set(),
+                "_raw_tiers": set(),
                 "_has_verified": False,
             },
         )
 
-        verification = str(notes.get("verification") or "").strip()
+        # ``sd_source`` corrects an older collection's tag for a lead built from
+        # the root folder's DACL (``normalize_share_verification``).
+        verification = normalize_share_verification(
+            notes.get("verification"), notes.get("sd_source")
+        )
         eff_mask = notes.get("effective_mask")
         if (
             verification in (VERIFICATION_NTFS_COMPUTED, VERIFICATION_SELF_MXAC)
@@ -1650,6 +2005,11 @@ def collect_share_exposures_from_graph(
                     row["_verified_access"].add(label)  # type: ignore[union-attr]
         else:
             row["_raw_access"].add(_SHARE_ACCESS_LABEL[rel_key])  # type: ignore[union-attr]
+            row["_raw_tiers"].add(  # type: ignore[union-attr]
+                VERIFICATION_FOLDER_ACL_ONLY
+                if verification == VERIFICATION_FOLDER_ACL_ONLY
+                else VERIFICATION_SHARE_ACL_ONLY
+            )
         row["principals"].add(_principal_label(from_id))  # type: ignore[union-attr]
 
         # Per-principal read/write split (source A). Mirrors the row-level
@@ -1691,12 +2051,24 @@ def collect_share_exposures_from_graph(
                 entry["ntfs_verified"] = True
             else:
                 # Confirmed against the scanning identity's own live token
-                # (MxAc), not the NTFS DACL read — a distinct, non-admin-required
-                # method. NTFS DACL was NOT read, so ntfs_verified stays False.
+                # (MxAc), not the NTFS DACL read — a distinct method. NTFS DACL
+                # was NOT read, so ntfs_verified stays False.
+                #
+                # Fresh collections no longer tag a broad-group ACCESS edge
+                # `self_mxac`: the collector now grades a broad SID (Authenticated
+                # Users / Everyone / …) from its LITERAL DACL ACE instead of
+                # projecting the scanning token's whole-token MxAc mask onto the
+                # group (the privileged-refresh false positive fixed in
+                # host_collector._resolve_share_verification; CLAUDE.md "Who can
+                # ACCESS a share"). This branch is retained only to read a
+                # pre-fix workspace's attack_graph.json back-compatibly — and the
+                # credential-provenance side's own `self_mxac` tier (a file read
+                # over ADscan's OWN token) is a separate, still-valid concept.
                 entry["source"] = "mxac"
         else:
-            # Unverified raw share-grant lead (NTFS SD unreadable / not
-            # evaluable for this principal). Kept, flagged ntfs_verified=False.
+            # Unverified single-layer lead (NTFS SD unreadable / not evaluable
+            # for this principal, or only the root folder's DACL was read).
+            # Kept, flagged ntfs_verified=False; the row names the layer.
             if rel_key == "readshare":
                 entry["read"] = True
             elif rel_key == "writeshare":
@@ -1705,14 +2077,12 @@ def collect_share_exposures_from_graph(
                 entry["read"] = True
                 entry["write"] = True
 
-        if bool(notes.get("is_choke_point")):
-            row["choke"] = True
-
+        # Share access confers no control over the host, so a share edge is
+        # never a choke point (``choke_point_classifier``): the rank is the
+        # host's stamped tier, then plain access.
         is_t0 = _share_node_is_tier0(target_node)
         if is_t0:
             row["impact_rank"] = max(int(row.get("impact_rank") or 0), 3)
-        elif bool(row.get("choke")):
-            row["impact_rank"] = max(int(row.get("impact_rank") or 0), 2)
         else:
             row["impact_rank"] = max(int(row.get("impact_rank") or 0), 1)
 
@@ -1736,12 +2106,18 @@ def collect_share_exposures_from_graph(
         # effective (share ∩ NTFS) value — real. When none did, the access is
         # the raw share-level grant only: NTFS was not verifiable, so the level
         # may overstate (the NETLOGON/SYSVOL Full-Control-but-Read case). The
-        # view labels these "share-level only — NTFS not verified".
+        # unverified row names the single layer it was read from: folder-level
+        # when every lead came from the root folder's DACL (share permissions
+        # not read), share-level otherwise; the view words it from that tier.
         row["ntfs_verified"] = has_verified
-        row["verification"] = (
-            VERIFICATION_NTFS_COMPUTED if has_verified else VERIFICATION_SHARE_ACL_ONLY
-        )
-        for internal in ("_verified_access", "_raw_access", "_has_verified"):
+        raw_tiers = row.get("_raw_tiers") or set()
+        if has_verified:
+            row["verification"] = VERIFICATION_NTFS_COMPUTED
+        elif raw_tiers == {VERIFICATION_FOLDER_ACL_ONLY}:
+            row["verification"] = VERIFICATION_FOLDER_ACL_ONLY
+        else:
+            row["verification"] = VERIFICATION_SHARE_ACL_ONLY
+        for internal in ("_verified_access", "_raw_access", "_raw_tiers", "_has_verified"):
             row.pop(internal, None)
         if not row["access"]:
             continue
@@ -2163,14 +2539,36 @@ def compute_display_paths_for_domain_unfiltered(
     )
 
 
+#: ``meta`` flag stamped by ``attack_paths_core.apply_affected_user_metadata`` on a
+#: route whose source stands for the domain's whole account population (Everyone,
+#: Authenticated Users, BUILTIN Users, Domain Users).
+WHOLE_POPULATION_META_KEY = "affected_whole_population"
+
+
+def _record_is_whole_population(record: Mapping[str, Any]) -> bool:
+    """Whether a record's source stands for the whole account population."""
+    meta = record.get("meta")
+    return isinstance(meta, Mapping) and meta.get(WHOLE_POPULATION_META_KEY) is True
+
+
 def _record_affected_principal_count(record: dict[str, Any]) -> int:
     """Read a display record's affected-principal count (blast radius).
 
     Stamped by ``apply_affected_user_metadata`` under ``meta`` before the
     containment filter runs. Returns 0 when absent so the affected-widening
     carve-out never triggers on an un-annotated record.
+
+    A whole-population source (:func:`_record_is_whole_population`) is measured
+    in ACCOUNTS of the population, without the computers some of those
+    identities also hold, so Everyone, Authenticated Users, BUILTIN Users and
+    Domain Users compare as equals and a collector's partial computer membership
+    never decides which of them represents a route.
     """
     meta = record.get("meta")
+    if isinstance(meta, dict) and _record_is_whole_population(record):
+        accounts = meta.get("affected_user_count")
+        if isinstance(accounts, int):
+            return accounts
     if isinstance(meta, dict):
         val = meta.get("affected_principal_count")
         if isinstance(val, int):
@@ -2252,6 +2650,132 @@ def _path_proof_rank(record: dict[str, Any]) -> int:
     if token == "partial":
         return 1
     return 2
+
+
+def _route_counts(record: Mapping[str, Any]) -> tuple[int, int, int]:
+    """``(routes, walked end to end, partly proven)`` one record stands for.
+
+    A record an earlier fold already stamped stands for every route it merged, so
+    its stamped counts are read as they are; a plain route counts once, by its own
+    status. Summing these over a fold's members is what keeps a re-fold from
+    under- or over-stating how many routes were walked.
+    """
+    raw = record.get("equivalent_route_count")
+    if isinstance(raw, int) and raw > 0 and record.get("executed_route_count") is not None:
+        try:
+            executed = max(0, int(record.get("executed_route_count") or 0))
+            partial = max(0, int(record.get("partial_route_count") or 0))
+        except (TypeError, ValueError):
+            executed, partial = 0, 0
+        return raw, min(executed, raw), min(partial, raw)
+    status = str(record.get("status") or "")
+    return (
+        1,
+        1 if status in _FULLY_EXECUTED_PATH_STATUSES else 0,
+        1 if status == "partial" else 0,
+    )
+
+
+def node_kind_resolver(
+    label_to_node: Mapping[str, Mapping[str, Any]] | None,
+) -> Callable[[str], str] | None:
+    """A ``label -> directory object class`` lookup over a graph's nodes, or ``None``.
+
+    The collapse rules need a node's class (account, computer, group) before the
+    route is decorated, so they take it from the graph node itself, never from
+    the label's shape.
+    """
+    if not label_to_node:
+        return None
+
+    def _kind(label: str) -> str:
+        node = label_to_node.get(str(label))
+        return node_identity_from_node(node)["kind"] if isinstance(node, Mapping) else ""
+
+    return _kind
+
+
+def stamp_collapsed_route_fields(
+    rep: dict[str, Any],
+    members: list[Mapping[str, Any]],
+    *,
+    representative: Mapping[str, Any],
+    node_kind: Callable[[str], str] | None = None,
+) -> None:
+    """Stamp the route counts and the member model every collapse rule shares.
+
+    Called by the sibling-pivot fold (``attack_paths_core.collapse_sibling_pivot_paths``)
+    and the equivalent-fix fold (:func:`collapse_equivalent_authenticated_routes`)
+    so both leave the SAME fields on the surviving record:
+    ``equivalent_route_count`` / ``executed_route_count`` / ``partial_route_count``
+    (summed over members, an earlier fold's stamps included) and
+    ``route_members`` (:mod:`adscan_core.reporting.collapsed_route_members`), the
+    per-member outcome every client surface words through one sentence.
+    """
+    # The same chain can reach a fold twice (an engagement-scope split hands back
+    # the in-scope segment of a route that was already listed on its own): count
+    # it once, keeping the copy that stands for the most routes and the most proof.
+    def _strength(rec: Mapping[str, Any]) -> tuple[int, int, int]:
+        routes_, walked_, _ = _route_counts(rec)
+        return (-routes_, -walked_, _path_proof_rank(dict(rec)))
+
+    by_chain: dict[tuple[tuple[str, ...], tuple[str, ...]], Mapping[str, Any]] = {}
+    unique: list[Mapping[str, Any]] = []
+    for member in members:
+        chain = (
+            tuple(str(n) for n in (member.get("nodes") or [])),
+            tuple(str(r) for r in (member.get("relations") or [])),
+        )
+        if not chain[0]:
+            unique.append(member)
+            continue
+        prior = by_chain.get(chain)
+        if prior is None:
+            by_chain[chain] = member
+            continue
+        if _strength(member) < _strength(prior):
+            by_chain[chain] = member
+    unique.extend(by_chain.values())
+    # Two earlier folds that stand for the SAME members (the in-scope segment of
+    # a cross-domain fold beside the in-domain fold of the same accounts) are the
+    # same routes seen twice: keep one.
+    by_member_set: dict[frozenset[str], Mapping[str, Any]] = {}
+    deduped: list[Mapping[str, Any]] = []
+    for member in unique:
+        block = member.get(ROUTE_MEMBERS_FIELD)
+        sample = block.get("members") if isinstance(block, Mapping) else None
+        labels = (
+            frozenset(str(m.get("label") or "") for m in sample if isinstance(m, Mapping))
+            if isinstance(sample, list)
+            else frozenset()
+        )
+        if not labels or len(labels) != int(block.get("total") or 0):
+            deduped.append(member)
+            continue
+        prior = by_member_set.get(labels)
+        if prior is None or _strength(member) < _strength(prior):
+            by_member_set[labels] = member
+    deduped.extend(by_member_set.values())
+    members = deduped
+    routes = walked = partial = 0
+    for member in members:
+        r, w, p = _route_counts(member)
+        routes += r
+        walked += w
+        partial += p
+    block = build_route_members(
+        members,
+        representative=representative,
+        is_probabilistic=is_probabilistic_step,
+        node_kind=node_kind,
+    )
+    if block is None:
+        rep.pop(ROUTE_MEMBERS_FIELD, None)
+    else:
+        rep[ROUTE_MEMBERS_FIELD] = block
+    rep["equivalent_route_count"] = routes
+    rep["executed_route_count"] = min(walked, routes)
+    rep["partial_route_count"] = min(partial, routes)
 
 
 def _derive_via_alternatives(
@@ -2353,7 +2877,11 @@ def _derive_via_alternatives(
     return alternatives
 
 
-def collapse_equivalent_authenticated_routes(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def collapse_equivalent_authenticated_routes(
+    records: list[dict[str, Any]],
+    *,
+    node_kind: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
     """Collapse near-duplicate authenticated routes to one representative per key.
 
     Two display records that share an ``_authenticated_collapse_key`` differ only
@@ -2446,11 +2974,9 @@ def collapse_equivalent_authenticated_routes(records: list[dict[str, Any]]) -> l
             ),
         )
         rep = dict(rep_src)
-        rep["equivalent_route_count"] = len(members)
-        rep["executed_route_count"] = sum(
-            1 for r in members if str(r.get("status")) in _FULLY_EXECUTED_PATH_STATUSES
-        )
-        rep["partial_route_count"] = sum(1 for r in members if str(r.get("status")) == "partial")
+        # Counts summed over members (an earlier fold's stamps included) and the
+        # shared member model, the same fields the sibling-pivot fold stamps.
+        stamp_collapsed_route_fields(rep, members, representative=rep_src, node_kind=node_kind)
         affected: set[str] = set()
         interchange: set[str] = set()
         for r in members:
@@ -2505,6 +3031,29 @@ def _story_fold_key(record: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
     return (terminal, relations)
 
 
+def origin_identity(record: dict[str, Any]) -> dict[str, str]:
+    """``{"samaccountname", "kind"}`` of a route's origin, from directory data.
+
+    Read from the first step's stamped ``details`` (``source_samaccountname`` /
+    ``source_kind``), or from an ``origin_identity`` a renderer carried when it
+    rebuilt the steps without their details. Empty strings when neither is
+    present: the label is then humanized on its own.
+    """
+    carried = record.get("origin_identity") if isinstance(record, dict) else None
+    if isinstance(carried, dict) and (carried.get("samaccountname") or carried.get("kind")):
+        return {
+            "samaccountname": str(carried.get("samaccountname") or ""),
+            "kind": str(carried.get("kind") or ""),
+        }
+    steps = record.get("steps") if isinstance(record, dict) else None
+    first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
+    details = first.get("details") if isinstance(first.get("details"), dict) else {}
+    return {
+        "samaccountname": str(details.get("source_samaccountname") or ""),
+        "kind": str(details.get("source_kind") or ""),
+    }
+
+
 def _derive_origin_alternatives(
     members: list[dict[str, Any]], rep_src: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -2542,9 +3091,15 @@ def _derive_origin_alternatives(
     alternatives: list[dict[str, Any]] = []
     for origin in order:
         member = best_by_origin[origin]
+        # The origin's directory identity, so a label is rendered by what the
+        # object IS (a group keeps its directory casing) and never re-cased from
+        # the shape of its name.
+        identity = origin_identity(member)
         alternatives.append(
             {
                 "source": str(member.get("source") or origin),
+                "source_samaccountname": identity["samaccountname"],
+                "source_kind": identity["kind"],
                 "origin_node": origin,
                 "status": str(member.get("status") or ""),
                 "in_representative": origin == rep_origin,
@@ -2558,6 +3113,21 @@ def _derive_origin_alternatives(
         )
     alternatives.sort(key=lambda a: (not a["in_representative"], a["source"]))
     return alternatives
+
+
+def _record_affected_account_count(record: dict[str, Any]) -> int:
+    """Accounts of the population a route affects, as its annotation recorded them.
+
+    Read from the affected-account annotation (``meta.affected_user_count``, or the
+    length of ``meta.affected_users``), which ``apply_affected_user_metadata`` draws
+    from the account population. A record without the annotation counts 0.
+    """
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    count = meta.get("affected_user_count")
+    if isinstance(count, int) and not isinstance(count, bool):
+        return max(count, 0)
+    users = meta.get("affected_users")
+    return len(users) if isinstance(users, list) else 0
 
 
 def fold_origin_stories(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2624,11 +3194,14 @@ def fold_origin_stories(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return rep
         # Executed-preferring representative — the SAME three-level proof rank the
         # same-source fold uses (fully-executed > partial > theoretical), then the
-        # shortest chain, then stable original order.
+        # origin that affects the MOST accounts of the population (so a row whose
+        # origin no account can act as is never the one shown when another origin
+        # affects real accounts), then the shortest chain, then stable order.
         rep_src = min(
             members,
             key=lambda r: (
                 _path_proof_rank(r),
+                -_record_affected_account_count(r),
                 len(r.get("relations") or []),
                 records.index(r),
             ),
@@ -2712,6 +3285,27 @@ def _trust_relation_indices(relations: tuple[str, ...] | list[str]) -> tuple[int
     )
 
 
+def _route_passes_through_terminal(
+    route: Mapping[str, Any], other: Mapping[str, Any]
+) -> bool:
+    """Whether ``route`` reaches ``other``'s terminal (ends there or passes it).
+
+    The containment filters compare context-insensitive attack cores, which strip
+    context hops. A route whose terminal is reached by such a hop (a linked-server
+    pivot, a password-reuse group) shares its core with routes that never get
+    there; only a route that actually visits that terminal makes it redundant.
+    Read from the records' current ``nodes``.
+    """
+    other_nodes = other.get("nodes")
+    route_nodes = route.get("nodes")
+    if not isinstance(other_nodes, list) or not other_nodes:
+        return True
+    if not isinstance(route_nodes, list):
+        return True
+    terminal = str(other_nodes[-1])
+    return any(str(node) == terminal for node in route_nodes)
+
+
 def filter_contained_paths_for_domain_listing(
     records: list[dict[str, Any]],
     *,
@@ -2719,6 +3313,7 @@ def filter_contained_paths_for_domain_listing(
     is_hv_terminal: Callable[[dict[str, Any]], bool] | None = None,
     preserve_prefix_paths: bool = False,
     affected_widening_carveout: bool = False,
+    node_kind: Callable[[str], str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Remove paths that are fully contained within another path.
 
@@ -2777,7 +3372,7 @@ def filter_contained_paths_for_domain_listing(
         """
         if not affected_widening_carveout:
             return result, removed
-        collapsed = collapse_equivalent_authenticated_routes(result)
+        collapsed = collapse_equivalent_authenticated_routes(result, node_kind=node_kind)
         return collapsed, removed + (len(result) - len(collapsed))
 
     normalized: list[tuple[tuple[str, ...], tuple[str, ...], dict[str, Any]]] = []
@@ -2835,6 +3430,15 @@ def filter_contained_paths_for_domain_listing(
             tuple[tuple[str, ...], tuple[str, ...]], tuple[int, int]
         ] = {}
 
+        # Strict SUFFIXES of kept whole-population super-paths, with the widest
+        # such super's account count. A whole-population route that one of them
+        # merely passes through on its way to the same terminal is the broader
+        # finding of the two (whole-population sources are equals, and the
+        # shorter route needs no detour), so it is rescued on a TIE as well.
+        covered_by_population_suffix: dict[
+            tuple[tuple[str, ...], tuple[str, ...]], int
+        ] = {}
+
         def _mark_covered_by_trust(
             sub: tuple[tuple[str, ...], tuple[str, ...]], aff: int, rank: int
         ) -> None:
@@ -2887,6 +3491,15 @@ def filter_contained_paths_for_domain_listing(
                         # strictly-more still wins above, owned/principals never reach
                         # here (flag off).
                         rescue = True
+                    elif (
+                        _record_is_whole_population(record)
+                        and sig in covered_by_population_suffix
+                        and sub_aff >= cov_aff
+                    ):
+                        # A whole-population route that a longer whole-population
+                        # chain only passes through: the short route is the
+                        # finding, the chain a detour to the same terminal.
+                        rescue = True
                 if not rescue:
                     removed += 1
                     continue
@@ -2898,6 +3511,7 @@ def filter_contained_paths_for_domain_listing(
             aff = _record_affected_principal_count(record)
             rank = _path_proof_rank(record)
             trust_idx = _trust_relation_indices(rels_t)
+            is_population_super = affected_widening_carveout and _record_is_whole_population(record)
 
             def _mark(start: int, end: int) -> None:
                 sub = (nodes_t[start : end + 1], rels_t[start:end])
@@ -2910,6 +3524,10 @@ def filter_contained_paths_for_domain_listing(
                     return
                 else:
                     _mark_covered(sub, aff, rank)
+                    if is_population_super and end == rel_len:
+                        prev = covered_by_population_suffix.get(sub)
+                        if prev is None or aff > prev:
+                            covered_by_population_suffix[sub] = aff
 
             if preserve_prefix_paths:
                 # O(L): only strict suffixes share the same terminal by definition.
@@ -2966,6 +3584,7 @@ def filter_contained_paths_for_domain_listing(
                 a_proof = _path_proof_rank(record)
                 a_unauth = _record_is_unauthenticated_reachable(record)
                 a_has_trust = bool(_trust_relation_indices(a_rels))
+                a_population = _record_is_whole_population(record)
                 probed: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
                 for start in range(0, a_rel_len):
                     if dominated:
@@ -3002,6 +3621,16 @@ def filter_contained_paths_for_domain_listing(
                             ):
                                 b_aff = _record_affected_principal_count(other)
                                 if b_aff > a_aff:
+                                    dominated = True
+                                    break
+                                if (
+                                    a_population
+                                    and _record_is_whole_population(other)
+                                    and b_aff >= a_aff
+                                ):
+                                    # Whole-population sources are equals: the
+                                    # chain that passes through B's source to the
+                                    # same terminal yields to B.
                                     dominated = True
                                     break
                                 if (
@@ -3211,6 +3840,11 @@ def filter_contained_paths_for_domain_listing(
                             ) or attack_core_is_subsequence(kept_core, cand_core)
                             if not contained:
                                 continue
+                            # The candidate is a longer route THROUGH the kept one
+                            # only if it passes through the kept route's terminal
+                            # (the core strips the context hop that can reach it).
+                            if not _route_passes_through_terminal(record, kept_rec):
+                                continue
                             kept_tier = tiers_by_id[id(kept_rec)]
                             # Keep the longer candidate when it reaches a strictly higher
                             # domain-compromise tier than the kept sub-path.
@@ -3332,6 +3966,21 @@ def filter_contained_paths_for_domain_listing(
                         continue
                     seen_b_endpoints.add(endpoints)
                     super_by_endpoints.setdefault(endpoints, []).append((b_core, other))
+        # Every node each kept route visits, and where it ends, read from the
+        # record's CURRENT ``nodes`` (the cached exact signature can predate a
+        # stage that rewrote the record): a route that ends at a DIFFERENT
+        # terminal can only be a waypoint of B when B actually passes through it.
+        def _record_nodes(record: dict[str, Any]) -> list[str]:
+            nodes = record.get("nodes")
+            return [str(n) for n in nodes] if isinstance(nodes, list) else []
+
+        visited_by_id: dict[int, frozenset[str]] = {
+            id(record): frozenset(_record_nodes(record)) for _nt, _rt, record in normalized
+        }
+        end_by_id: dict[int, str | None] = {
+            id(record): (_record_nodes(record) or [None])[-1]
+            for _nt, _rt, record in normalized
+        }
         pass2_kept: list[dict[str, Any]] = []
         pass2_removed = 0
         for a_core, record in kept_entries:
@@ -3357,6 +4006,19 @@ def filter_contained_paths_for_domain_listing(
                     if _record_is_unauthenticated_reachable(
                         record
                     ) and not _record_is_unauthenticated_reachable(other):
+                        continue
+                    # A different-terminal route is redundant only as a WAYPOINT of
+                    # B, which requires B to pass through A's terminal. The attack
+                    # core strips context hops, so A's core can be contained in B's
+                    # even when A's terminal is reached by a context hop B never
+                    # takes (a password-reuse group behind a roasted account): then
+                    # A's terminal is a separate finding, and dropping it loses it.
+                    a_end = end_by_id.get(id(record))
+                    if (
+                        a_end is not None
+                        and end_by_id.get(id(other)) != a_end
+                        and a_end not in visited_by_id.get(id(other), frozenset())
+                    ):
                         continue
                     b_tier = tiers_by_id[id(other)]
                     if rec_is_hv:
@@ -3599,7 +4261,10 @@ def filter_domain_listing_paths(
         # before the fold exists to absorb it.
         return _hv_scope_filter(
             filter_contained_paths_for_domain_listing(
-                records, keep_shortest=False, affected_widening_carveout=True
+                records,
+                keep_shortest=False,
+                affected_widening_carveout=True,
+                node_kind=node_kind_resolver(label_to_node),
             )
         )
     # Shortest HV-aware: keep the most direct route while protecting HV / domain-object /
@@ -3615,6 +4280,7 @@ def filter_domain_listing_paths(
             # preserve an INDEPENDENT distinct terminal a higher-tier chain merely pivots
             # through. Domain scope only — owned/principals never reach this wrapper.
             affected_widening_carveout=True,
+            node_kind=node_kind_resolver(label_to_node),
         )
     )
 
@@ -3709,12 +4375,27 @@ def filter_prefix_paths_dominated_by_super_path(
     # RaiseChild) never dominates a prefix that stops before the trust: stopping
     # at a domain and crossing its trust are two root causes with two fixes. A
     # trust step is a real technique, so it survives in the attack core.
+    #
+    # A different-terminal prefix is dominated only as a WAYPOINT of B, so B must
+    # pass through A's terminal. When A's terminal is the target of its last core
+    # step, every B carrying that prefix passes through it by construction, and the
+    # O(1) max-tier lookup is exact. When A's terminal is reached by a trailing
+    # CONTEXT hop the core strips (a linked-server pivot, a password-reuse group),
+    # B can carry the prefix without ever reaching that terminal; then A is a
+    # separate finding, so it is checked against the dominators' visited nodes.
     prefix_dominator_tier: dict[tuple[str, tuple[tuple[str, str], ...]], int] = {}
+    prefix_dominators: dict[
+        tuple[str, tuple[tuple[str, str], ...]], list[tuple[int, frozenset[str]]]
+    ] = {}
     for b_core, b_tier, b_record in cores:
         if b_core is None:
             continue
         b_start, b_steps = b_core[0], b_core[1]
         b_trust_k = _first_trust_step_index(b_steps)
+        b_nodes = b_record.get("nodes")
+        b_visited = (
+            frozenset(str(n) for n in b_nodes) if isinstance(b_nodes, list) else frozenset()
+        )
         for k in range(1, len(b_steps)):
             if b_trust_k is not None and k <= b_trust_k:
                 continue
@@ -3722,6 +4403,7 @@ def filter_prefix_paths_dominated_by_super_path(
             cur = prefix_dominator_tier.get(key)
             if cur is None or b_tier > cur:
                 prefix_dominator_tier[key] = b_tier
+            prefix_dominators.setdefault(key, []).append((b_tier, b_visited))
 
     kept: list[dict[str, Any]] = []
     removed = 0
@@ -3731,8 +4413,16 @@ def filter_prefix_paths_dominated_by_super_path(
             continue
         dominated = False
         if a_core[1]:
-            best = prefix_dominator_tier.get((a_core[0], a_core[1]))
+            key = (a_core[0], a_core[1])
+            best = prefix_dominator_tier.get(key)
             dominated = best is not None and best >= a_tier
+            a_nodes = record.get("nodes")
+            a_end = str(a_nodes[-1]) if isinstance(a_nodes, list) and a_nodes else None
+            if dominated and a_end is not None and a_end != a_core[1][-1][1]:
+                dominated = any(
+                    b_tier >= a_tier and a_end in b_visited
+                    for b_tier, b_visited in prefix_dominators.get(key, ())
+                )
         if dominated:
             removed += 1
         else:
@@ -4514,6 +5204,13 @@ def couple_cross_org_tgt_delegation_edges(
         pair = (compromised_node_id, trusting_node_id)
         if pair in existing_pairs:
             continue
+        # The trust-coupling passes append edges DIRECTLY (not through
+        # ``upsert_edge``), so the suppression seam is applied here too (spec
+        # § 5.2 item 3). No-op outside a simulation.
+        if edge_is_suppressed(
+            compromised_node_id, trusting_node_id, _CROSS_ORG_TGT_DELEGATION_RELATION
+        ):
+            continue
         existing_pairs.add(pair)
         edges.append(
             {
@@ -4641,6 +5338,10 @@ def couple_raise_child_edges(
         pair = (child_node_id, parent_node_id)
         if pair in existing_pairs:
             continue
+        # Direct append (not through ``upsert_edge``): apply the suppression seam
+        # here too (spec § 5.2 item 3). No-op outside a simulation.
+        if edge_is_suppressed(child_node_id, parent_node_id, _RAISE_CHILD_RELATION):
+            continue
         existing_pairs.add(pair)
         edges.append(
             {
@@ -4716,6 +5417,23 @@ def _ensure_trusted_domain_node(
     return True
 
 
+def _escalation_landed_on_the_dc(edge: Mapping[str, Any]) -> bool:
+    """An MSSQL SYSTEM escalation drawn or recorded on the host itself.
+
+    The F6 builder below confirms the host is a writable DC. On a member the
+    same self-loop is already a local-admin arrival (the AdminTo lane), so only
+    the DC case is new here.
+    """
+    from adscan_internal.services.post_exploitation.access_followups import (  # noqa: PLC0415
+        grants_host_system_session,
+    )
+
+    src = str(edge.get("from") or "").strip()
+    return bool(src) and src == str(edge.get("to") or "").strip() and grants_host_system_session(
+        str(edge.get("relation") or "")
+    )
+
+
 def _build_implicit_dc_dcsync_overlay(
     graph: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
@@ -4724,16 +5442,20 @@ def _build_implicit_dc_dcsync_overlay(
     For every **writable Domain Controller** Computer node reached via a
     deterministic local-admin access edge (see
     :func:`_edge_grants_local_admin_session` — AdminTo, ReadLAPSPassword,
-    Ntlmv1RelayRBCD, SPNJack, AllowedToDelegate with protocol transition, and the
-    MSSQL SYSTEM-escalation self-loops MssqlSeImpersonateEscalation /
-    MssqlTokenTheftEscalation, which reach NT AUTHORITY\\SYSTEM = the DC machine
-    account), injects a synthetic ``Computer -> DCSync -> <Domain object>`` edge.
+    Ntlmv1RelayRBCD, SPNJack, AllowedToDelegate with protocol transition),
+    injects a synthetic ``Computer -> DCSync -> <Domain object>`` edge. The MSSQL
+    SYSTEM escalation is NOT among them when it lands on BUILTIN\\Administrators
+    (a compromise whose own replication right carries the route). When it lands
+    on the DC ITSELF, because the domain's Administrators group is not in the
+    graph (a foreign DC reached across a forest, whose groups were never
+    collected), the minted account still joins that group, so the DC's
+    replication is what carries the route: that self-loop is an arrival here
+    (:func:`_escalation_landed_on_the_dc`).
 
-    AD rationale: an admin/SYSTEM context on a writable DC can DCSync directly.
-    Running as SYSTEM IS the DC machine account, which is a member of Domain
-    Controllers and holds DS-Replication-Get-Changes / -All on the domain head;
-    impersonating Administrator (RID 500) likewise yields a Domain Admin with
-    replication rights. So the admin ticket replicates the domain credentials
+    AD rationale: an admin/SYSTEM context on a writable DC can DCSync directly:
+    SYSTEM on the DC holds the DC account's DS-Replication-Get-Changes / -All on
+    the domain head, and impersonating Administrator (RID 500) yields a Domain
+    Admin with replication rights. So the admin ticket replicates the domain credentials
     *immediately*, without first dumping the machine account from LSA secrets.
 
     This is injected IN ADDITION to (never replacing) the DumpLSA self-loop from
@@ -4789,7 +5511,10 @@ def _build_implicit_dc_dcsync_overlay(
     for edge in graph.get("edges") or []:
         if not isinstance(edge, dict):
             continue
-        if not _edge_grants_local_admin_session(edge, nodes_map):
+        if not (
+            _edge_grants_local_admin_session(edge, nodes_map)
+            or _escalation_landed_on_the_dc(edge)
+        ):
             continue
         to_id = str(edge.get("to") or "").strip()
         if not to_id or to_id in seen_dc_targets:
@@ -4940,32 +5665,35 @@ def _build_implicit_session_followup_overlay(
 def _build_implicit_xpcmdshell_overlay(
     graph: dict[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build virtual ``XpCmdshell`` self-loops for MSSQL sysadmin-reachable hosts.
+    """Build the virtual ``XpCmdshell`` self-loop on every SQL host someone reaches.
 
-    ``xp_cmdshell`` requires **sysadmin** on the SQL instance.  This overlay
-    injects a synthetic self-loop ``Computer -> XpCmdshell -> Computer`` (the
-    terminal MSSQL-hosted OS-command-execution technique) on every Computer node
-    reached via an MSSQL access edge that grants sysadmin on that instance:
+    ``Computer -> XpCmdshell -> Computer`` is the MSSQL OS-command-execution step.
+    It exists on a host when at least one MSSQL arrival onto it carries the
+    ``reachable`` xp_cmdshell verdict (``adscan_core.reporting.mssql_rce_reach``):
 
-      * ``SQLAdmin`` — sysadmin on the LOCAL instance (static, via the access
-        lane's ``unlocks_mssql_rce`` flag);
-      * ``MssqlLinkedServerLateral`` — sysadmin on the REMOTE instance ONLY when
-        the mapped login is sysadmin there.  That is a PER-EDGE fact
-        (``notes.remote_is_sysadmin``, set by the collector's read-only remote
-        role check); the execution identity is the mapped remote login
-        (``notes.remote_login``), carried onto the self-loop for rendering.
+      * ``SQLAdmin`` — a ``sysadmin`` member, structurally (the role bypasses
+        every permission check), through the SQL Server service account;
+      * ``MssqlLinkedServerLateral`` — when the mapped remote login was observed
+        sysadmin on the far instance (``notes.remote_is_sysadmin``);
+      * ``SQLAccess`` (or a ``CONTROL SERVER``-only ``SQLAdmin``) — a non-member
+        of the role, only when the collector OBSERVED EXECUTE on ``xp_cmdshell``,
+        the proxy account configured and the option usable; it runs as the PROXY.
 
-    ``SQLAccess`` (below sysadmin) is deliberately excluded — no local RCE.  This
-    is why the DarkZero chain terminates at DC02 (linked, sysadmin) and not at
-    DC01 (john.w is SQLAccess, not sysadmin there).
+    An ``observed_unreachable`` arrival mints nothing: the step does not exist
+    for that principal, and the client reads it as a verified control. An
+    ``unknown`` arrival mints nothing either: it is a declared coverage gap, never
+    a route.
 
-    Mirrors :func:`_build_implicit_dumplsa_overlay`: the technique is a host
-    self-loop, ``kind="derived"`` (terminal → a kill chain can END at RCE),
-    theoretical.  Computed once per DFS call, never persisted.
+    The loop is GENERIC per host and carries no principal's facts: who the
+    command runs as and whether the option must be enabled first are read from
+    the ROUTE's own arrival at admission time (:func:`_admit_mssql_rce_followup`),
+    because several principals with different verdicts reach the same host.
+
+    Mirrors :func:`_build_implicit_dumplsa_overlay`: a host self-loop,
+    ``kind="derived"``, theoretical, computed once per DFS call (and materialized
+    by the writer as an engine follow-up, ``_PERSISTED_FOLLOWUP_PROVENANCES``).
     """
-    from adscan_internal.services.post_exploitation.access_followups import (  # noqa: PLC0415
-        access_unlocks_mssql_rce,
-    )
+    from adscan_core.reporting.mssql_rce_reach import reach_for_arrival  # noqa: PLC0415
 
     nodes_map: dict[str, Any] = graph.get("nodes") or {}
     overlay: dict[str, list[dict[str, Any]]] = {}
@@ -4974,21 +5702,8 @@ def _build_implicit_xpcmdshell_overlay(
     for edge in graph.get("edges") or []:
         if not isinstance(edge, dict):
             continue
-        rel = str(edge.get("relation") or "").strip().lower()
-        exec_identity = ""
-        # Tri-state: None = unknown (key absent), True = already enabled,
-        # False = disabled-but-sysadmin-can-enable. Only the linked-server edge
-        # carries this fact; the SQLAdmin-local branch leaves it unknown.
-        xp_cmdshell_state: bool | None = None
-        if rel == _MSSQL_LINKED_KEY:
-            notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
-            unlocks = bool(notes.get("remote_is_sysadmin"))
-            exec_identity = str(notes.get("remote_login") or "").strip()
-            if "xp_cmdshell_enabled" in notes:
-                xp_cmdshell_state = bool(notes.get("xp_cmdshell_enabled"))
-        else:
-            unlocks = access_unlocks_mssql_rce(rel)
-        if not unlocks:
+        reach = reach_for_arrival(edge.get("relation"), edge.get("notes"))
+        if reach is None or not reach.admits_rce:
             continue
         to_id = str(edge.get("to") or "").strip()
         if not to_id or to_id in seen_computer_targets:
@@ -4999,33 +5714,216 @@ def _build_implicit_xpcmdshell_overlay(
         if str(target_node.get("kind") or "").strip().lower() != "computer":
             continue
         seen_computer_targets.add(to_id)
-        loop_notes: dict[str, Any] = {
-            "virtual": True,
-            "theoretical": True,
-            "synthesized_from": "implicit_xpcmdshell_bridge",
-            "parent_edge": edge_ref(edge),
-        }
-        if exec_identity:
-            loop_notes["execution_identity"] = exec_identity
-        # Propagate the xp_cmdshell config state from the linked edge, when known.
-        # True  → already enabled (commands run directly, no config change);
-        # False → disabled but the sysadmin can enable it (must be reverted).
-        # Unknown (key absent) → set neither; execution decides at runtime.
-        if xp_cmdshell_state is True:
-            loop_notes["xp_cmdshell_already_enabled"] = True
-        elif xp_cmdshell_state is False:
-            loop_notes["requires_enable"] = True
         overlay.setdefault(to_id, []).append(
             {
                 "from": to_id,
                 "to": to_id,
                 "relation": "XpCmdshell",
                 "kind": "derived",
-                "notes": loop_notes,
+                "notes": {
+                    "virtual": True,
+                    "theoretical": True,
+                    "synthesized_from": "implicit_xpcmdshell_bridge",
+                    "parent_edge": edge_ref(edge),
+                },
             }
         )
 
     return overlay
+
+
+#: The SYSTEM-escalation relation an offline route shows until execution reads
+#: which technique the host's OS identity needs. ONE step per route: SeImpersonate
+#: and token theft are the same exposure (token theft is the fallback when the
+#: privilege was stripped, and escalates to SYSTEM on its own), so drawing both
+#: would count one route twice.
+_DEFAULT_SYSTEM_ESCALATION_RELATION = "MssqlSeImpersonateEscalation"
+
+
+def _recorded_escalations_by_host(
+    graph: Mapping[str, Any],
+) -> dict[tuple[str, str], tuple[str, bool]]:
+    """``(host_id, os_identity) -> (relation, is_self_loop)`` for every escalation
+    the execution layer recorded with an outcome.
+
+    A record made before the OS identity was stamped belongs to the service
+    account: until the proxy lane existed only sysadmin routes executed it.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_IDENTITY_NOTE_KEY,
+        OS_IDENTITY_SERVICE_ACCOUNT,
+    )
+
+    recorded: dict[tuple[str, str], tuple[str, bool]] = {}
+    for edge in graph.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        relation = str(edge.get("relation") or "")
+        if not grants_host_system_session(relation):
+            continue
+        if not engine_followup_outcome_recorded(edge):
+            continue
+        host = str(edge.get("from") or "").strip()
+        if not host:
+            continue
+        notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+        identity = (
+            str(notes.get(OS_IDENTITY_NOTE_KEY) or "").strip()
+            or OS_IDENTITY_SERVICE_ACCOUNT
+        )
+        is_self_loop = host == str(edge.get("to") or "").strip()
+        recorded.setdefault((host, identity), (relation, is_self_loop))
+    return recorded
+
+
+def _build_implicit_mssql_system_escalation_overlay(
+    graph: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Build ONE virtual SYSTEM-escalation step per SQL host and OS identity.
+
+    Off the ``XpCmdshell`` channel the executor reaches ``NT AUTHORITY\\SYSTEM`` and
+    uses it to MINT A TEMPORARY ADMIN ACCOUNT, which it hands on and removes at
+    route end (``run_xpcmdshell_system_escalation_followup``). It never acts as the
+    host machine account. What that account is depends on the target, through the
+    same DC-vs-member classifier as GPOImmediateTask (``arrival_class``):
+
+    * on a MEMBER it is a local administrator: the step stays on the host, reads as
+      the AdminTo lane (``gate_relation_key``), and the route goes on through the
+      host's ``DumpLSA``, which is what recovers its machine credential;
+    * on a writable DC it is a member of the domain's ``BUILTIN\\Administrators``:
+      the step lands on that group (COMPROMISE) and the route goes on through the
+      group's replication right. No LSA read is drawn on the DC.
+
+    ONE step, not two: SeImpersonate cannot be observed read-only before execution,
+    and token theft is not a further step after it but the fallback for a service
+    account whose ``SeImpersonatePrivilege`` was stripped, run inside the same
+    escalation session with the same outcome. So the route exists whichever applies;
+    the step is ``MssqlSeImpersonateEscalation`` while nothing ran (its narrative
+    names the fallback) and the technique execution actually used once it ran.
+    Both relations share exactly the same continuation. Drawing both would count one
+    exposure twice in every figure.
+
+    Which technique applies is a fact of the OS IDENTITY the command runs as (the
+    service account for a sysadmin, the proxy otherwise), never of the SQL login,
+    so a step is emitted per ``(host, os_identity)`` among the host's reachable
+    arrivals, tagged with that identity; the admission
+    (:func:`_admit_mssql_rce_followup`) gives each route only its own identity's
+    step, and a recorded outcome folds only onto the step of the identity it was
+    recorded for (:func:`_stored_record_matches_os_identity`). A recorded escalation
+    whose target is not this self-loop (the DC case) carries the route itself, so
+    no virtual step is drawn for that identity.
+
+    Parented on the RCE channel; ``kind="derived"``, theoretical, computed per DFS,
+    NOT materialized (``_PERSISTED_FOLLOWUP_PROVENANCES``): an unexecuted copy would
+    read to every edge consumer as a capability the host holds.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_IDENTITY_NOTE_KEY,
+        reach_for_arrival,
+    )
+
+    nodes_map: dict[str, Any] = graph.get("nodes") or {}
+    edges = [e for e in graph.get("edges") or [] if isinstance(e, dict)]
+
+    channels: dict[str, dict[str, Any]] = {}
+    for edge in edges:
+        if str(edge.get("relation") or "").strip().lower() != "xpcmdshell":
+            continue
+        host_id = str(edge.get("to") or "").strip()
+        host_node = nodes_map.get(host_id)
+        if not host_id or not isinstance(host_node, dict):
+            continue
+        if str(host_node.get("kind") or "").strip().lower() != "computer":
+            continue
+        channels.setdefault(host_id, edge)
+    if not channels:
+        return {}
+
+    identities: dict[str, list[str]] = {}
+    for edge in edges:
+        host_id = str(edge.get("to") or "").strip()
+        if host_id not in channels:
+            continue
+        reach = reach_for_arrival(edge.get("relation"), edge.get("notes"))
+        if reach is None or not reach.admits_rce or not reach.os_identity:
+            continue
+        bucket = identities.setdefault(host_id, [])
+        if reach.os_identity not in bucket:
+            bucket.append(reach.os_identity)
+
+    from adscan_internal.services.post_exploitation.access_followups import (  # noqa: PLC0415
+        ARRIVAL_CLASS_NOTE_KEY,
+        ARRIVAL_COMPROMISE,
+        arrival_class_for_target,
+    )
+
+    recorded = _recorded_escalations_by_host(graph)
+    overlay: dict[str, list[dict[str, Any]]] = {}
+    for host_id, channel in channels.items():
+        host_node = nodes_map.get(host_id)
+        host_class = arrival_class_for_target(host_node)
+        # What the minted account is: local administrator on a member (the step
+        # stays on the host, ACCESS, and DumpLSA follows), a member of the
+        # domain's BUILTIN\\Administrators on a writable DC (the step lands on
+        # that group, COMPROMISE, and its replication right follows). Without the
+        # group in the graph the step lands on the DC itself, as GPOImmediateTask.
+        target_id = host_id
+        if host_class == ARRIVAL_COMPROMISE:
+            props = host_node.get("properties") if isinstance(host_node, dict) else None
+            domain = str((props or {}).get("domain") or "").strip()
+            target_id = (
+                find_builtin_administrators_node_id(nodes_map, domain=domain) or host_id
+            )
+        target_class = arrival_class_for_target(nodes_map.get(target_id))
+        for identity in identities.get(host_id, ()):
+            record = recorded.get((host_id, identity))
+            if record is not None and (not record[1] or target_id != host_id):
+                # The execution layer recorded this escalation onto its real
+                # target; that recorded edge carries the route.
+                continue
+            relation = record[0] if record is not None else _DEFAULT_SYSTEM_ESCALATION_RELATION
+            overlay.setdefault(host_id, []).append(
+                {
+                    "from": host_id,
+                    "to": target_id,
+                    "relation": relation,
+                    "kind": "derived",
+                    "notes": {
+                        "virtual": True,
+                        "theoretical": True,
+                        "synthesized_from": "implicit_mssql_system_escalation_bridge",
+                        "parent_edge": edge_ref(channel),
+                        OS_IDENTITY_NOTE_KEY: identity,
+                        ARRIVAL_CLASS_NOTE_KEY: target_class,
+                    },
+                }
+            )
+    return overlay
+
+
+def _overlay_augmented_graph_view(
+    graph: dict[str, Any],
+    overlay: Mapping[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Shallow view of ``graph`` whose edge list also carries ``overlay``'s edges.
+
+    The overlay builders read their PARENT edges from an edge LIST, so a
+    follow-up that parents another follow-up has to be visible there. This is the
+    one mechanism that makes the overlays COMPOSABLE (the DumpLSA builder firing
+    on a host whose local admin arrived through a SYSTEM escalation the MSSQL
+    overlay derived, rather than only through a persisted edge) without any
+    builder duplicating another's loop.
+
+    A no-op returning ``graph`` itself when ``overlay`` is empty, so a domain
+    with no MSSQL lane is byte-identical to the unstaged build.
+    """
+    extra = [edge for edges in overlay.values() for edge in edges]
+    if not extra:
+        return graph
+    view = dict(graph)
+    base = graph.get("edges")
+    view["edges"] = [*(base if isinstance(base, list) else []), *extra]
+    return view
 
 
 def _build_implicit_path_overlays(
@@ -5047,7 +5945,27 @@ def _build_implicit_path_overlays(
       (:func:`_build_implicit_session_followup_overlay`) —
       ``User -> ScheduledTask -> User`` and ``User -> DumpLSASS -> User`` for the
       session user a ``HasSession`` edge lands on, so the path can "become" the
-      session user and traverse their outbound edges.
+      session user and traverse their outbound edges;
+    * the MSSQL ``xp_cmdshell`` RCE channel
+      (:func:`_build_implicit_xpcmdshell_overlay`) and, off it, the two SIBLING
+      SYSTEM escalations
+      (:func:`_build_implicit_mssql_system_escalation_overlay`).
+
+    The build is STAGED, because one follow-up parents another: the SYSTEM
+    escalations parent on the RCE channel, and the DumpLSA / direct-DCSync
+    bridges parent on the local admin a SYSTEM escalation confers
+    (``tier_lattice.edge_grants_local_admin_session`` already answers True for
+    those relations). Each stage reads a view of the graph augmented with the
+    edges the earlier stages derived (:func:`_overlay_augmented_graph_view`), so
+    composability lives in ONE place and no builder re-implements another's loop.
+    The MERGE order is unchanged and the new builder is appended LAST, so the
+    per-node edge order every engine enumerates is identical for a graph with no
+    MSSQL lane.
+
+    Stage inputs are the unrecorded-follow-up-free view for the same reason as
+    before: a PERSISTED follow-up must not parent a derivation it did not parent
+    already. The derived RCE channel re-enters through the staged view instead,
+    which is the copy the DFS traverses.
 
     ``OPENROWSET(BULK ...)`` arbitrary-file-read is deliberately NOT overlaid here:
     it is a FILE READ as the SQL service account, not code execution or host
@@ -5057,16 +5975,68 @@ def _build_implicit_path_overlays(
     ``mssql_bulk_operations_overprivilege`` VULNERABILITY finding (the MSSQL
     collector emits it, suppressed for sysadmin where the capability is inherent).
     """
+    base = _graph_without_unrecorded_followups(graph)
+
+    # Stage 1 — follow-ups derived from a persisted access arrival.
+    session_followups = _build_implicit_session_followup_overlay(base)
+    xpcmdshell = _build_implicit_xpcmdshell_overlay(base)
+
+    # Stage 2 — the SYSTEM escalations, which parent on the RCE channel above.
+    escalations = _build_implicit_mssql_system_escalation_overlay(
+        _overlay_augmented_graph_view(base, xpcmdshell)
+    )
+
+    # Stage 3 — the ownership follow-ups of a host the route now holds, which
+    # include a host whose local admin came from a stage-2 SYSTEM escalation.
+    with_escalations = _overlay_augmented_graph_view(base, escalations)
+    dumplsa = _build_implicit_dumplsa_overlay(with_escalations)
+    dc_dcsync = _build_implicit_dc_dcsync_overlay(with_escalations)
+
     merged: dict[str, list[dict[str, Any]]] = {}
-    for builder in (
-        _build_implicit_dumplsa_overlay,
-        _build_implicit_dc_dcsync_overlay,
-        _build_implicit_session_followup_overlay,
-        _build_implicit_xpcmdshell_overlay,
+    for built in (
+        dumplsa,
+        dc_dcsync,
+        session_followups,
+        xpcmdshell,
+        escalations,
     ):
-        for node_id, edges in builder(_graph_without_unrecorded_followups(graph)).items():
+        for node_id, edges in built.items():
             merged.setdefault(node_id, []).extend(edges)
     return _fold_persisted_followup_twins(graph, merged)
+
+
+def _stored_record_matches_os_identity(
+    overlay_edge: Mapping[str, Any], stored: Mapping[str, Any]
+) -> bool:
+    """Whether a stored follow-up's outcome belongs on this overlay twin.
+
+    Only the MSSQL SYSTEM escalation is emitted per OS identity (the service
+    account, or the proxy), and its outcome is a fact of the identity it ran as:
+    a technique recorded for the service account says nothing about the proxy on
+    the same host. A record made before the identity was stamped is the service
+    account's (until the proxy lane existed only sysadmin routes ran it). Every
+    other follow-up carries no identity and always matches.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_IDENTITY_NOTE_KEY,
+        OS_IDENTITY_SERVICE_ACCOUNT,
+    )
+
+    notes = overlay_edge.get("notes")
+    wanted = (
+        str(notes.get(OS_IDENTITY_NOTE_KEY) or "").strip()
+        if isinstance(notes, Mapping)
+        else ""
+    )
+    if not wanted:
+        return True
+    stored_notes = stored.get("notes")
+    have = (
+        str(stored_notes.get(OS_IDENTITY_NOTE_KEY) or "").strip()
+        if isinstance(stored_notes, Mapping)
+        else ""
+    ) or OS_IDENTITY_SERVICE_ACCOUNT
+    return have == wanted
 
 
 def _fold_persisted_followup_twins(
@@ -5097,7 +6067,7 @@ def _fold_persisted_followup_twins(
         out: list[dict[str, Any]] = []
         for edge in edges:
             stored = persisted.get(_followup_key(edge))
-            if stored is None:
+            if stored is None or not _stored_record_matches_os_identity(edge, stored):
                 out.append(edge)
                 continue
             twin = dict(edge)
@@ -5464,6 +6434,107 @@ def _graph_home_domain(graph: Mapping[str, Any]) -> str | None:
     return None
 
 
+#: How many times a route may ask for another closure after its node's shortest
+#: one failed admission. Each retry adds exclusions and runs one shortest
+#: search; a route that still has no admissible closure stays a Tier-0 foothold.
+TIER0_CLOSURE_REPAIR_ATTEMPTS = 4
+
+#: One exclusion of a closure search: ``("node", node_id, "")`` keeps the
+#: closure off a node the route already stands on; ``("memberof", group_id,
+#: holder_id)`` drops the ``MemberOf`` hops of membership principals into a
+#: group the route already holds, except the hop of ``holder_id`` when that
+#: principal is the only one that brings the group (``""`` otherwise).
+ClosureExclusion = tuple[str, str, str]
+
+
+@dataclass
+class Tier0ClosureSearch:
+    """What a route needs to find ANOTHER shortest closure for a Tier-0 node.
+
+    ``_build_tier0_closures_by_domain`` computes one shortest closure per node,
+    with no route in hand. A route whose prefix makes that closure inadmissible
+    (``closure_admission_failure``) asks here for the shortest closure that
+    avoids what failed: the same reverse search over the same edges, with nodes
+    or membership hops masked. Results are cached per ``(node, exclusions)``, so
+    the routes that fail the same way share one search.
+    """
+
+    reverse: dict[str, list[tuple[str, dict[str, Any]]]]
+    domain_id_set: set[str]
+    domain_order: tuple[str, ...]
+    home_domain_id: str | None
+    become_steps: dict[str, AttackPathStep]
+    principal_ids: frozenset[str]
+    direct_groups: dict[str, tuple[str, ...]]
+    closure_cache: dict[
+        tuple[str, frozenset[ClosureExclusion]], list[AttackPathStep] | None
+    ] = field(default_factory=dict)
+    group_cache: dict[str, frozenset[str]] = field(default_factory=dict)
+    stats: dict[str, int] = field(default_factory=dict)
+
+    def count(self, key: str) -> None:
+        """Count one occurrence of ``key`` (read by the debug summary)."""
+        self.stats[key] = self.stats.get(key, 0) + 1
+
+    def groups_of(self, node_id: str) -> frozenset[str]:
+        """Every group ``node_id`` belongs to, nested membership included."""
+        cached = self.group_cache.get(node_id)
+        if cached is not None:
+            return cached
+        seen: set[str] = set()
+        stack = list(self.direct_groups.get(node_id, ()))
+        while stack:
+            group = stack.pop()
+            if group in seen:
+                continue
+            seen.add(group)
+            stack.extend(self.direct_groups.get(group, ()))
+        result = frozenset(seen)
+        self.group_cache[node_id] = result
+        return result
+
+    def shortest_closure(
+        self, node_id: str, exclusions: frozenset[ClosureExclusion]
+    ) -> list[AttackPathStep] | None:
+        """The node's shortest closure that respects ``exclusions``, or ``None``.
+
+        The home domain wins whenever it is still reachable, then the nearest
+        domain, exactly as the precomputed closure is chosen
+        (``_select_preferred_closure``).
+        """
+        key = (node_id, exclusions)
+        if key in self.closure_cache:
+            return self.closure_cache[key]
+        self.count("searches")
+        blocked_nodes = frozenset(
+            item[1] for item in exclusions if item[0] == "node"
+        )
+        blocked_memberof = {
+            item[1]: item[2] for item in exclusions if item[0] == "memberof"
+        }
+        reach: dict[str, list[AttackPathStep]] = {}
+        for domain_id in self.domain_order:
+            found = _bfs_closure_to_domain(
+                domain_id,
+                self.reverse,
+                self.domain_id_set,
+                become_steps=self.become_steps,
+                blocked_nodes=blocked_nodes,
+                blocked_memberof=blocked_memberof,
+                principal_ids=self.principal_ids,
+                stop_at=node_id,
+            ).get(node_id)
+            if found:
+                reach[domain_id] = found
+                if domain_id == self.home_domain_id:
+                    break
+        chosen = _select_preferred_closure(
+            reach, self.domain_order, self.home_domain_id
+        )
+        self.closure_cache[key] = chosen
+        return chosen
+
+
 @dataclass(frozen=True)
 class Tier0DomainClosures:
     """Phase-2 closures from every node to EACH Domain object it can reach.
@@ -5482,12 +6553,19 @@ class Tier0DomainClosures:
     node id of the listed domain, ``None`` when the graph does not name one.
     ``domain_order`` is every Domain node id in seed order
     (``_domain_seed_order_key``), the order every consumer iterates in.
+
+    ``search`` lets a route ask for another shortest closure when the node's
+    own one is not admissible after that route's prefix
+    (``select_frontier_closure``). ``None`` on a plan that carries only a
+    preferred map (legacy callers and tests): the precomputed closure is then
+    the only candidate.
     """
 
     preferred: dict[str, list[AttackPathStep]]
     by_domain: dict[str, dict[str, list[AttackPathStep]]]
     home_domain_id: str | None
     domain_order: tuple[str, ...]
+    search: Tier0ClosureSearch | None = None
 
     def other_domains_reached(
         self, node_id: str, *, exclude: "set[str] | frozenset[str]" = frozenset()
@@ -5557,6 +6635,7 @@ def _build_tier0_closures_by_domain(
     local_reuse_existing_pairs: set[tuple[str, str]],
     local_reuse_useful_nodes: set[str],
     home_domain: str | None = None,
+    edges: list[dict[str, Any]] | None = None,
 ) -> Tier0DomainClosures:
     """Shortest forward step-chain from every node to EACH AD Domain object.
 
@@ -5611,9 +6690,14 @@ def _build_tier0_closures_by_domain(
             if to_id:
                 reverse.setdefault(to_id, []).append((str(node_id), edge))
 
+    become_steps = _closure_become_steps(
+        getattr(view, "implicit_edge_overlay", None), nodes_map
+    )
     by_domain: dict[str, dict[str, list[AttackPathStep]]] = {}
     for domain_id in domain_ids:
-        closure = _bfs_closure_to_domain(domain_id, reverse, domain_id_set)
+        closure = _bfs_closure_to_domain(
+            domain_id, reverse, domain_id_set, become_steps=become_steps
+        )
         for node_id, steps in closure.items():
             by_domain.setdefault(node_id, {})[domain_id] = steps
 
@@ -5630,7 +6714,51 @@ def _build_tier0_closures_by_domain(
         by_domain=by_domain,
         home_domain_id=home_domain_id,
         domain_order=domain_order,
+        search=Tier0ClosureSearch(
+            reverse=reverse,
+            domain_id_set=domain_id_set,
+            domain_order=domain_order,
+            home_domain_id=home_domain_id,
+            become_steps=dict(become_steps or {}),
+            principal_ids=frozenset(
+                str(nid)
+                for nid, node in nodes_map.items()
+                if isinstance(node, dict)
+                and str(node.get("kind") or "").strip().lower() in {"user", "computer"}
+            ),
+            direct_groups=_direct_group_memberships(
+                edges if edges is not None else None, view.adjacency
+            ),
+        ),
     )
+
+
+def _direct_group_memberships(
+    edges: list[dict[str, Any]] | None,
+    adjacency: Mapping[str, list[dict[str, Any]]],
+) -> dict[str, tuple[str, ...]]:
+    """``node id -> the groups it is a direct member of``, from ``MemberOf`` edges.
+
+    Read from the graph's full edge list when the caller has it: the traversal
+    adjacency drops some membership edges on purpose (priority suppression), and
+    a group the route holds is held whether or not the search walks that edge.
+    """
+    source: Iterable[Any]
+    if edges is not None:
+        source = edges
+    else:
+        source = (edge for out in adjacency.values() for edge in out)
+    direct: dict[str, list[str]] = {}
+    for edge in source:
+        if not isinstance(edge, dict):
+            continue
+        if str(edge.get("relation") or "").strip().lower() != "memberof":
+            continue
+        from_id = str(edge.get("from") or "")
+        to_id = str(edge.get("to") or "")
+        if from_id and to_id and to_id not in direct.setdefault(from_id, []):
+            direct[from_id].append(to_id)
+    return {node_id: tuple(groups) for node_id, groups in direct.items()}
 
 
 def _resolve_home_domain_id(
@@ -5663,17 +6791,142 @@ def _resolve_home_domain_id(
     return by_prop
 
 
+def _closure_become_steps(
+    implicit_edge_overlay: Mapping[str, list[dict[str, Any]]] | None,
+    nodes_map: Mapping[str, Any],
+) -> dict[str, AttackPathStep]:
+    """The DumpLSA self-loop a local-admin arrival on each Computer unlocks.
+
+    Read from the SAME implicit overlay the DFS walks
+    (``_build_implicit_dumplsa_overlay``, persisted twins already folded), so a
+    closure step and a DFS step for the same follow-up carry the same status and
+    notes. Keyed by the Computer node id.
+    """
+    become: dict[str, AttackPathStep] = {}
+    for node_id, edges in (implicit_edge_overlay or {}).items():
+        for edge in edges or ():
+            if not isinstance(edge, dict):
+                continue
+            if str(edge.get("relation") or "").strip().lower() != "dumplsa":
+                continue
+            notes = edge.get("notes")
+            notes = notes if isinstance(notes, dict) else {}
+            if notes.get("synthesized_from") != "implicit_dumplsa_bridge":
+                continue
+            from_id = str(edge.get("from") or "").strip()
+            if from_id != str(node_id) or str(edge.get("to") or "").strip() != from_id:
+                continue
+            node = nodes_map.get(from_id)
+            if not isinstance(node, dict):
+                continue
+            become.setdefault(
+                from_id,
+                AttackPathStep(
+                    from_id=from_id,
+                    relation=str(edge.get("relation") or "DumpLSA"),
+                    to_id=from_id,
+                    status=str(edge.get("status") or "discovered"),
+                    notes=notes,
+                ),
+            )
+    return become
+
+
+def _closure_with_become_step(
+    step: AttackPathStep,
+    tail: list[AttackPathStep],
+    become_steps: Mapping[str, AttackPathStep] | None,
+) -> list[AttackPathStep]:
+    """``[step, *tail]``, with the elided become self-loop when the tail needs it.
+
+    A closure is built by a reverse BFS over the stored adjacency, which does not
+    carry the implicit follow-up self-loops (they are per-arrival overlays). So
+    when the closure ITSELF arrives on a host through a local-admin access lane
+    (``GPOImmediateTask``, ``AdminTo``, ``ReadLAPSPassword`` ...) and then leaves
+    through one of that host's own edges (its ``MemberOf Domain Controllers``),
+    the chain read ``GPO -GPOImmediateTask-> DC01$ -MemberOf-> ...``: the session
+    acting as the machine account. ``_closure_respects_arrival_ownership``
+    rightly refused it, so the frontier stop emitted the route BARE at the
+    frontier and every continuation through the host was lost (a writable GPO
+    linked over a domain controller ended at the GPO, never at the domain).
+
+    The fix makes the closure say what the DFS says for the same arrival
+    (``AdminTo -> DC01 -> DumpLSA -> DC01 -> MemberOf -> ...``): the host's DumpLSA
+    self-loop, the ownership transition, is inserted after the arrival. It is
+    inserted ONLY when the chain is inadmissible without it and admissible with
+    it, so every closure that was already walkable is byte-identical.
+    """
+    candidate = [step, *tail]
+    if not become_steps or not tail:
+        return candidate
+    host = step.to_id
+    become = become_steps.get(host)
+    if become is None or step.from_id == host:
+        return candidate
+    head = tail[0]
+    if head.from_id == host and head.to_id == host:
+        return candidate  # the tail already opens with a follow-up on the host
+    # Only an arrival that unlocks the host's self-credential (a LOCAL-ADMIN
+    # lane) may be followed by DumpLSA. The overlay is keyed by host, not by
+    # arrival, so a user-level session (CanRDP / CanPSRemote / SQLAccess ...)
+    # onto a host that some OTHER edge administers must not borrow it.
+    lane = get_access_lane(_gate_key(step))
+    if lane is None or not lane.unlocks_self_credential:
+        return candidate
+    if _closure_respects_arrival_ownership([], candidate):
+        return candidate
+    with_become = [step, become, *tail]
+    if _closure_respects_arrival_ownership([], with_become):
+        return with_become
+    return candidate
+
+
 def _bfs_closure_to_domain(
     domain_id: str,
     reverse: Mapping[str, list[tuple[str, dict[str, Any]]]],
     domain_id_set: set[str],
+    *,
+    become_steps: Mapping[str, AttackPathStep] | None = None,
+    blocked_nodes: frozenset[str] = frozenset(),
+    blocked_memberof: Mapping[str, str] | None = None,
+    principal_ids: frozenset[str] = frozenset(),
+    stop_at: str | None = None,
 ) -> dict[str, list[AttackPathStep]]:
-    """Reverse BFS from ONE Domain object; every other Domain object is a barrier."""
+    """Reverse BFS from ONE Domain object; every other Domain object is a barrier.
+
+    A local-admin arrival inside a closure carries its host's DumpLSA self-loop
+    when the rest of the closure needs the machine account
+    (``_closure_with_become_step``).
+
+    The exclusions are those of a route asking for another closure
+    (``Tier0ClosureSearch.shortest_closure``): a node in ``blocked_nodes`` is
+    never a hop, and a ``MemberOf`` edge of a membership principal
+    (``principal_ids``) into a group of ``blocked_memberof`` is never taken,
+    except by that group's recorded sole holder. ``stop_at`` ends the search
+    once that node's closure is final. With none of them this is the search the
+    per-node closures are built with.
+    """
     closure: dict[str, list[AttackPathStep]] = {domain_id: []}
     queue: deque[str] = deque([domain_id])
     while queue:
         current = queue.popleft()
+        # FIFO order: once a node is popped, every competing closure for it has
+        # been seen, so its value is final.
+        if stop_at is not None and current == stop_at:
+            break
+        blocked_holder = (
+            blocked_memberof.get(current) if blocked_memberof else None
+        )
         for predecessor, fwd_edge in reverse.get(current, ()):
+            if predecessor in blocked_nodes:
+                continue
+            if (
+                blocked_holder is not None
+                and predecessor != blocked_holder
+                and predecessor in principal_ids
+                and str(fwd_edge.get("relation") or "").strip().lower() == "memberof"
+            ):
+                continue
             # A Domain object is never an intermediate hop of a closure: reaching
             # this domain THROUGH another one is a cross-domain escalation, which
             # phase 3 owns (a distinct technique with a distinct fix).
@@ -5699,7 +6952,9 @@ def _bfs_closure_to_domain(
                 status=str(fwd_edge.get("status") or "discovered"),
                 notes=fwd_notes if isinstance(fwd_notes, dict) else {},
             )
-            candidate = [step, *closure[current]]
+            candidate = _closure_with_become_step(
+                step, closure[current], become_steps
+            )
             existing = closure.get(predecessor)
             if existing is not None:
                 # Already closed at this or a shorter length. Upgrade ONLY on a
@@ -5758,6 +7013,185 @@ def _build_tier0_to_domain_closure(
     ).preferred
 
 
+#: Why a closure may not follow a route's prefix (``closure_admission_failure``).
+CLOSURE_REVISITS_ROUTE = "revisits_route"
+CLOSURE_ARRIVAL_NOT_OWNERSHIP = "arrival_not_ownership"
+CLOSURE_REDUNDANT_MEMBEROF = "redundant_memberof"
+
+
+def closure_admission_failure(
+    prefix_steps: list[AttackPathStep],
+    closure: list[AttackPathStep],
+    *,
+    frontier_id: str,
+    search: Tier0ClosureSearch | None,
+) -> tuple[str, frozenset[ClosureExclusion]] | None:
+    """Why ``closure`` may not follow ``prefix_steps``, or ``None`` when it may.
+
+    The ONE admission check of a Tier-0 closure. A closure is computed once per
+    node with no route in hand, so the rules the search applies to every route
+    are applied here to ``prefix + closure`` read as a single route:
+
+    * a route never repeats a node (``CLOSURE_REVISITS_ROUTE``);
+    * arrival is not ownership (``CLOSURE_ARRIVAL_NOT_OWNERSHIP``,
+      ``_closure_respects_arrival_ownership``): a host held only as a session
+      does not lend its own edges;
+    * a ``MemberOf`` hop into a group the route already holds through another
+      controlled principal brings nothing (``CLOSURE_REDUNDANT_MEMBEROF``,
+      ``redundant_memberof_hops``, the rule the listing's minimisation reads).
+
+    The second element says what a new search must avoid so that the SAME
+    failure cannot recur: the revisited nodes, or the ``MemberOf`` hops into the
+    held groups. It is empty for arrival-not-ownership, where every closure
+    leaves through one of the host's own edges and none can be admitted.
+
+    Without ``search`` (a plan that carries only a preferred map) the membership
+    rule has no membership data to read and is not applied.
+
+    Not replayed here: the same-cluster local-admin-reuse chain rule
+    (``_is_same_local_reuse_cluster_chain``). Measured on 2026-12-01 over the
+    baseline workspaces (Goad-example, two Essos scans, Forest, Scale-Exchange):
+    none of their graphs carries a ``LocalAdminPassReuse`` edge, so the rule has
+    nothing to act on there and no effect could be shown. Add it to this
+    function, never beside it, when a workspace shows a closure that chains two
+    reuse hops of one cluster.
+    """
+    span = {frontier_id}
+    if prefix_steps:
+        span.add(prefix_steps[0].from_id)
+        span.update(step.to_id for step in prefix_steps)
+    revisited = {step.to_id for step in closure if step.to_id in span}
+    if revisited:
+        return CLOSURE_REVISITS_ROUTE, frozenset(
+            ("node", node_id, "") for node_id in revisited if node_id != frontier_id
+        )
+    if not _closure_respects_arrival_ownership(prefix_steps, closure):
+        return CLOSURE_ARRIVAL_NOT_OWNERSHIP, frozenset()
+    if search is None:
+        return None
+    steps = [*prefix_steps, *closure]
+    node_ids = [steps[0].from_id, *(step.to_id for step in steps)]
+    hops = [
+        hop
+        for hop in redundant_memberof_hops(
+            [step.relation for step in steps],
+            [_gate_key(step) for step in steps],
+            node_count=len(node_ids),
+            is_principal=lambda index: node_ids[index] in search.principal_ids,
+            principal_key=lambda index: node_ids[index],
+            group_key=lambda index: node_ids[index],
+            groups_of=lambda index: search.groups_of(node_ids[index]),
+        )
+        if hop.index >= len(prefix_steps)
+    ]
+    if not hops:
+        return None
+    return CLOSURE_REDUNDANT_MEMBEROF, frozenset(
+        (
+            "memberof",
+            hop.group,
+            next(iter(hop.holders)) if len(hop.holders) == 1 else "",
+        )
+        for hop in hops
+    )
+
+
+def _merge_closure_exclusions(
+    current: frozenset[ClosureExclusion], added: frozenset[ClosureExclusion]
+) -> frozenset[ClosureExclusion]:
+    """``current`` plus ``added``, one ``memberof`` entry per group.
+
+    Two entries for the same group that name different sole holders mean the
+    group is held by more than one principal: no hop into it is exempt.
+    """
+    nodes = {item for item in (*current, *added) if item[0] != "memberof"}
+    holder_by_group: dict[str, str] = {}
+    for kind, group, holder in (*current, *added):
+        if kind != "memberof":
+            continue
+        if group in holder_by_group and holder_by_group[group] != holder:
+            holder_by_group[group] = ""
+        else:
+            holder_by_group.setdefault(group, holder)
+    return frozenset(
+        nodes | {("memberof", group, holder) for group, holder in holder_by_group.items()}
+    )
+
+
+def select_frontier_closure(
+    plan: Tier0DomainClosures,
+    frontier_id: str,
+    *,
+    acc_steps: list[AttackPathStep],
+) -> list[AttackPathStep] | None:
+    """The closure a route appends at a Tier-0 node, or ``None`` when it has none.
+
+    The node's precomputed shortest closure when it is admissible after this
+    route's prefix (``closure_admission_failure``). Otherwise the shortest
+    closure that avoids what failed: one masked search per failure
+    (``Tier0ClosureSearch.shortest_closure``, cached per node and exclusions),
+    checked again, at most ``TIER0_CLOSURE_REPAIR_ATTEMPTS`` times. A route left
+    without a closure stays a Tier-0 foothold, and the plan's search counts it
+    (``log_tier0_closure_search``), so it never happens unseen.
+
+    Shared by every engine and by the per-terminal parity check, so they agree
+    on the closure of each route.
+    """
+    closure = plan.preferred.get(frontier_id)
+    if not closure:
+        return None
+    search = plan.search
+    exclusions: frozenset[ClosureExclusion] = frozenset()
+    for attempt in range(TIER0_CLOSURE_REPAIR_ATTEMPTS + 1):
+        failure = closure_admission_failure(
+            acc_steps, closure, frontier_id=frontier_id, search=search
+        )
+        if failure is None:
+            if search is not None and attempt:
+                search.count("routes_repaired")
+            return closure
+        reason, avoid = failure
+        if search is None:
+            return None
+        if attempt == 0:
+            search.count(f"shortest_rejected:{reason}")
+        merged = _merge_closure_exclusions(exclusions, avoid)
+        if (
+            reason == CLOSURE_ARRIVAL_NOT_OWNERSHIP
+            or merged == exclusions
+            or attempt == TIER0_CLOSURE_REPAIR_ATTEMPTS
+        ):
+            if attempt == TIER0_CLOSURE_REPAIR_ATTEMPTS:
+                search.count("attempt_limit_reached")
+            search.count(f"left_as_foothold:{reason}")
+            return None
+        exclusions = merged
+        closure = search.shortest_closure(frontier_id, exclusions)
+        if not closure:
+            search.count(f"left_as_foothold:no_closure_after_{reason}")
+            return None
+    return None
+
+
+def log_tier0_closure_search(plan: Tier0DomainClosures | None) -> None:
+    """Write the closure-repair counters of one path computation to the debug log.
+
+    How many routes found their node's shortest closure inadmissible and why,
+    how many masked searches ran, how many routes got another closure and how
+    many stayed a Tier-0 foothold. Silent when no route needed anything.
+    """
+    search = plan.search if plan is not None else None
+    if search is None or not search.stats:
+        return
+    from adscan_internal.rich_output import print_info_debug  # noqa: PLC0415
+
+    summary = ", ".join(f"{key}={value}" for key, value in sorted(search.stats.items()))
+    print_info_debug(
+        f"[attack-paths] tier0 closure admission: {summary} "
+        f"(cached closures={len(search.closure_cache)})"
+    )
+
+
 def _frontier_closure_branches(
     plan: Tier0DomainClosures,
     frontier_id: str,
@@ -5782,27 +7216,14 @@ def _frontier_closure_branches(
       a different root cause from the direct closure (the trust attribute), so
       it is reported alongside it, never instead of it.
 
-    An empty list means "emit the prefix as is": no closure, the preferred
-    closure would revisit a node already on the route (a path never repeats a
-    node), or the preferred closure is not admissible after THIS route's prefix
-    (``_closure_respects_arrival_ownership``: a Tier-0 host reached through a
-    user-level access edge, whose own edges are not the actor's).
+    An empty list means "emit the prefix as is": the node has no closure, or no
+    closure is admissible after THIS route's prefix (``select_frontier_closure``:
+    the shortest one would repeat a node of the route, re-enter a group the
+    route already holds, or leave through the own edges of a Tier-0 host the
+    route holds only as a session, and no other closure avoids that).
     """
-    closure = plan.preferred.get(frontier_id)
+    closure = select_frontier_closure(plan, frontier_id, acc_steps=acc_steps)
     if not closure:
-        return []
-    span = {acc_steps[0].from_id} | {s.to_id for s in acc_steps}
-    if any(s.to_id in span for s in closure):
-        return []
-    # Arrival != ownership: a Tier-0 HOST reached through a user-level access
-    # edge (CanRDP / CanPSRemote / ExecuteDCOM / SQLAccess / SQLAdmin) gives a
-    # session there, not the machine account, so its own membership/control
-    # edges are not the actor's. The closure was built with no prefix and never
-    # saw that gate, so it is checked here against THIS route's prefix. Like the
-    # revisit rule above, an unusable preferred closure ends the route AT the
-    # frontier (a Tier-0 foothold, control pending): every closure out of this
-    # node leaves through one of the host's own edges.
-    if not _closure_respects_arrival_ownership(acc_steps, closure):
         return []
     branches: list[tuple[list[AttackPathStep], bool, str | None]] = []
     preferred_domain = closure[-1].to_id
@@ -5824,9 +7245,9 @@ def _frontier_closure_branches(
         if dom_id in (preferred_domain, home_id) or dom_id not in reach:
             continue
         foreign = reach[dom_id]
-        if not foreign or any(s.to_id in span for s in foreign):
-            continue
-        if not _closure_respects_arrival_ownership(acc_steps, foreign):
+        if not foreign or closure_admission_failure(
+            acc_steps, foreign, frontier_id=frontier_id, search=plan.search
+        ):
             continue
         if _domain_has_cross_domain_escalation_out(
             dom_id, adjacency, visited | {s.to_id for s in foreign}
@@ -5859,7 +7280,7 @@ def frontier_session_continues(
     """
     if not acc_steps:
         return False
-    rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+    rels = [_gate_key(s) for s in acc_steps]
     if not _route_owns_access_target(rels):
         return True
     last = acc_steps[-1]
@@ -5888,7 +7309,7 @@ def _arrival_continues_to_ownership(
     if not acc_steps or not has_closure:
         return False
     owns, lane = _route_access_arrival(
-        [str(s.relation or "").strip().lower() for s in acc_steps]
+        [_gate_key(s) for s in acc_steps]
     )
     return (not owns) and lane is not None and lane.unlocks_self_credential
 
@@ -5928,7 +7349,7 @@ def _close_route_at_frontier(
             ):
                 emit(acc_steps)
         elif _route_owns_access_target(
-            [str(s.relation or "").strip().lower() for s in acc_steps]
+            [_gate_key(s) for s in acc_steps]
         ):
             # The in-session follow-up reached SYSTEM: that is a finding even
             # when nothing further is admissible.
@@ -6004,6 +7425,9 @@ def annotate_also_reaches_domains(
     own listing does not show. Pure, engine-independent post-pass: every engine
     feeds it the same plan.
     """
+    # Every engine ends here once, so this is where the closure-admission
+    # counters of the computation are written to the debug log.
+    log_tier0_closure_search(plan)
     # A graph with one Domain object has no OTHER domain to name.
     if len(plan.domain_order) <= 1 or not plan.by_domain or not paths:
         return paths
@@ -6071,6 +7495,17 @@ def _build_high_value_reachable_node_ids(
         if not from_id or not to_id or not relation:
             continue
         adjacency.setdefault(from_id, []).append(edge)
+    # The DFS also walks the implicit overlay, so the flood that seeds it must
+    # see the overlay edges that create reachability: the non-self-loop ones (a
+    # self-loop adds none). Without this a route that exists only through an
+    # overlay step onto a NEW node (an MSSQL escalation on a writable DC, drawn
+    # onto BUILTIN\Administrators) is never seeded, and silently never computed.
+    for overlay_edges in _build_implicit_path_overlays(graph).values():
+        for edge in overlay_edges:
+            from_id = str(edge.get("from") or "").strip()
+            to_id = str(edge.get("to") or "").strip()
+            if from_id and to_id and from_id != to_id:
+                adjacency.setdefault(from_id, []).append(edge)
 
     local_reuse_by_node, local_reuse_existing_pairs = _build_local_reuse_virtual_state(
         nodes_map, edges
@@ -6336,7 +7771,7 @@ def _dfs_sources_batch_worker(
                 emit(acc_steps)
             return
         extended = False
-        _path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+        _path_rels = [_gate_key(s) for s in acc_steps]
         for edge in next_edges:
             verdict, is_self_loop, step_notes = admit_frontier_edge(
                 edge,
@@ -6516,6 +7951,14 @@ _STRUCTURAL_RELATIONS_LOWER: frozenset[str] = frozenset(
     {
         "memberof",
         "contains",
+        # A GPO's link to its OU/domain/site is structural context (the
+        # edge-detail "linked at" fact), so it is excluded from the actionable
+        # depth budget and stripped as a trailing suffix exactly like MemberOf.
+        # This set is NOT a traversal gate (traversal is gated by
+        # ``_is_nontraversable_attack_edge``, which also refuses GPLink): reach
+        # from a writable GPO is carried by the derived ``GPOImmediateTask``
+        # GPO->Computer edge, never by walking GPLink to the domain object. Both
+        # facts hold at once: GPLink is structural for counting AND non-traversable.
         "gplink",
         "trustedby",
         "hassidhistory",
@@ -6952,6 +8395,41 @@ class AttackPathExpansionView:
     gentime_representatives: dict[tuple[str, str], list[str]]
 
 
+def _suppressed_view_edge(
+    selectors: tuple[Any, ...],
+    nodes_map: dict[str, Any],
+    from_id: str,
+    to_id: str,
+    relation: str,
+    notes: Any = None,
+) -> bool:
+    """Whether the active EdgeSelector set suppresses this edge of the expansion view.
+
+    Resolves each endpoint's label from ``nodes_map`` so a selector naming an
+    endpoint by label still matches (the build-write seam matches by id only).
+    ``notes`` carry what the edge rests on beyond its endpoints: the hosts it
+    depends on (a capture step goes once every one is selected) and the
+    certificate templates it rests on (an AD CS step goes once every one is
+    fixed), both judged by ``selectors_suppress_edge``, the one decision.
+    Called only inside a simulation (``selectors`` is never ``None`` here).
+    """
+    def _label(node_id: str) -> str:
+        node = nodes_map.get(node_id)
+        if isinstance(node, dict):
+            return str(node.get("label") or node.get("name") or node_id)
+        return node_id
+
+    return selectors_suppress_edge(
+        selectors,
+        from_id=from_id,
+        to_id=to_id,
+        relation=relation,
+        from_label=_label(from_id),
+        to_label=_label(to_id),
+        notes=notes,
+    )
+
+
 def build_expansion_view(
     graph: dict[str, Any],
     *,
@@ -6982,11 +8460,29 @@ def build_expansion_view(
     Returns:
         A populated :class:`AttackPathExpansionView`.
     """
+    # Target-dependent arrivals (a delegation, GPOImmediateTask) carry their
+    # class on the edge notes before any overlay or gate reads them.
+    stamp_arrival_classes(graph)
     suppressed_memberof = _build_priority_memberof_suppression(edges, nodes_map)
+    # Suppression seam (spec § 5.2 item 6): a simulated "what if" plan's
+    # EdgeSelectors are the BACKSTOP that stops a suppressed relationship from
+    # re-entering the DFS frontier even when the build never wrote it to the
+    # graph — snapshot-expanded memberships (injected into ``graph["edges"]`` at
+    # compute time, not through ``upsert_edge``), the implicit follow-up overlay,
+    # the local-reuse virtual edges and the synthetic replication bridge. Read
+    # ONCE here; ``None`` outside a simulation, so the per-edge cost is one
+    # ``is None`` check and the real path is byte-identical.
+    edge_suppressions = active_edge_suppressions()
     # The implicit follow-ups, with any stored record folded onto its overlay
     # twin; that stored record stays out of the adjacency so the step is
     # traversed once (see ``materialize_engine_followup_edges``).
     implicit_edge_overlay = _build_implicit_path_overlays(graph)
+    if edge_suppressions is not None:
+        implicit_edge_overlay = {
+            node_id: kept
+            for node_id, synthetic in implicit_edge_overlay.items()
+            if (kept := suppress_edge_list(synthetic, edge_suppressions, nodes_map=nodes_map))
+        }
     folded_followup_keys = followup_overlay_keys(implicit_edge_overlay)
 
     adjacency: dict[str, list[dict[str, Any]]] = {}
@@ -7004,6 +8500,10 @@ def build_expansion_view(
         to_id = str(edge.get("to") or "")
         rel = str(edge.get("relation") or "")
         if not from_id or not to_id or not rel:
+            continue
+        if edge_suppressions is not None and _suppressed_view_edge(
+            edge_suppressions, nodes_map, from_id, to_id, rel, edge.get("notes")
+        ):
             continue
         if rel.lower() == "memberof" and (from_id, to_id) in suppressed_memberof:
             continue
@@ -7025,6 +8525,12 @@ def build_expansion_view(
     local_reuse_by_node, local_reuse_existing_pairs = _build_local_reuse_virtual_state(
         nodes_map, edges
     )
+    if edge_suppressions is not None and local_reuse_by_node:
+        local_reuse_by_node = {
+            node_id: kept
+            for node_id, virtual in local_reuse_by_node.items()
+            if (kept := suppress_edge_list(virtual, edge_suppressions, nodes_map=nodes_map))
+        }
     local_reuse_useful_nodes = _build_local_reuse_useful_node_ids(nodes_map, edges)
 
     gentime_suppressed: set[tuple[str, str]] = set()
@@ -7129,6 +8635,14 @@ def admit_frontier_edge(
     if not _edges_chain_ok(path_rels, cand_rel, candidate_edge=edge):
         return "skip", False, empty_notes
 
+    # The MSSQL RCE / SYSTEM follow-ups are admitted per ARRIVAL (the principal
+    # the route reached the SQL host as), never per host.
+    rce_admitted, rce_path_notes = _admit_mssql_rce_followup(
+        acc_steps, current, cand_rel, edge
+    )
+    if not rce_admitted:
+        return "skip", False, empty_notes
+
     to_id = str(edge.get("to") or "")
     if not to_id:
         return "skip", False, empty_notes
@@ -7182,6 +8696,8 @@ def admit_frontier_edge(
             return "skip", is_self_loop, empty_notes
 
     step_notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+    if rce_path_notes:
+        step_notes = {**step_notes, **rce_path_notes}
     # Stamp the representative pivot's INCOMING step with its suppressed sibling
     # ids so the shallow re-expansion can rebuild the K sibling rows.
     if view.gentime_representatives:
@@ -7264,7 +8780,7 @@ def _perterminal_path_respects_tier0_frontier(
         # Tier-0 foothold) or continues along an edge that session grants; a
         # self-loop re-enters the node and is re-checked with the longer prefix.
         prefix_owns, prefix_lane = _route_access_arrival(
-            [str(s.relation or "").strip().lower() for s in steps[:idx]]
+            [_gate_key(s) for s in steps[:idx]]
         )
         if (not prefix_owns and idx > 0) or (
             tier0_plan is not None
@@ -7287,10 +8803,21 @@ def _perterminal_path_respects_tier0_frontier(
             ):
                 return False
             continue
-        if closure and not _closure_respects_arrival_ownership(steps[:idx], closure):
-            if following_steps:
-                return False
-            continue
+        if closure:
+            # The closure THIS route takes: the node's shortest one, or the
+            # shortest admissible after this prefix (``select_frontier_closure``,
+            # the selection every engine uses). None: the route stops here.
+            if tier0_plan is not None and tier0_plan.preferred.get(node_id):
+                closure = (
+                    select_frontier_closure(
+                        tier0_plan, node_id, acc_steps=steps[:idx]
+                    )
+                    or []
+                )
+            elif closure_admission_failure(
+                steps[:idx], closure, frontier_id=node_id, search=None
+            ):
+                closure = []
         if not closure:
             if following_steps:
                 return False
@@ -7666,7 +9193,7 @@ def compute_perterminal_attack_paths(
                 next_edges = iter_view_frontier(view, current, acc_steps)
                 if not next_edges:
                     return
-                path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+                path_rels = [_gate_key(s) for s in acc_steps]
                 for edge in next_edges:
                     to_id = str(edge.get("to") or "")
                     if not to_id:
@@ -7787,7 +9314,7 @@ def compute_perterminal_attack_paths(
                 next_edges = iter_view_frontier(view, current, acc_steps)
                 if not next_edges:
                     return None
-                path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+                path_rels = [_gate_key(s) for s in acc_steps]
                 for edge in next_edges:
                     to_id = str(edge.get("to") or "")
                     if not to_id:
@@ -7966,9 +9493,19 @@ def _prepend_unauthenticated_entry_nodes(graph: dict[str, Any]) -> set[str]:
     well-known-group sources are never DFS starts — so the ONLY new start is the
     synthetic node.
 
+    An entry the graph already STORES (a network-position origin such as broadcast
+    poisoning, recorded by its writer with the entry node as the edge source) is
+    not synthesized again: its id is returned with the synthesized ones so both are
+    admitted as starts the same way.
+
+    ``authorized_by_acl`` is the read-set of a SHARE read only, and only readers the
+    ACL actually names: the fallback position principals (Anonymous Logon, Guests)
+    a read is attributed to when no read-set was measured hold no ACE, so they never
+    enter it.
+
     Mutates ``graph["nodes"]`` / ``graph["edges"]`` in place. Returns the set of
-    synthetic entry node ids (empty when no proven edge exists, so every other
-    graph is byte-identical).
+    entry node ids (empty when no proven edge exists, so every other graph is
+    byte-identical).
     """
     nodes_map = graph.get("nodes")
     edges = graph.get("edges")
@@ -7979,6 +9516,7 @@ def _prepend_unauthenticated_entry_nodes(graph: dict[str, Any]) -> set[str]:
     # technique, same secret, same artifact = ONE foothold read with N allowed
     # readers. The read-set labels are accumulated per group as authorized_by_acl.
     groups: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    stored_entry_ids: set[str] = set()
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -7989,6 +9527,11 @@ def _prepend_unauthenticated_entry_nodes(graph: dict[str, Any]) -> set[str]:
         relation = str(edge.get("relation") or "").strip()
         if not to_id or not relation:
             continue
+        from_id = str(edge.get("from") or "")
+        from_node = nodes_map.get(from_id)
+        if _node_is_synthetic_unauthenticated_entry(from_node):
+            stored_entry_ids.add(from_id)
+            continue
         secret = note_secret_group_key(notes)
         artifact = str(notes.get("artifact") or "").strip()
         key = (to_id, relation, secret, artifact)
@@ -7996,13 +9539,16 @@ def _prepend_unauthenticated_entry_nodes(graph: dict[str, Any]) -> set[str]:
         if bucket is None:
             bucket = {"notes": dict(notes), "acl": [], "via": _unauth_entry_reached_via(notes)}
             groups[key] = bucket
-        from_node = nodes_map.get(str(edge.get("from") or ""))
+        if not reached_via_is_share_read(bucket["via"]):
+            continue
+        if _node_is_unmeasured_position_reader(from_node, notes):
+            continue
         reader_label = _unauth_entry_reader_label(from_node)
         if reader_label and reader_label not in bucket["acl"]:
             bucket["acl"].append(reader_label)
 
     if not groups:
-        return set()
+        return stored_entry_ids
 
     synthetic_domain = _unauth_entry_domain(graph)
     synthetic_start_ids: set[str] = set()
@@ -8044,7 +9590,34 @@ def _prepend_unauthenticated_entry_nodes(graph: dict[str, Any]) -> set[str]:
         )
         synthetic_start_ids.add(entry_id)
 
-    return synthetic_start_ids
+    return synthetic_start_ids | stored_entry_ids
+
+
+#: Well-known principals a credential-less read is attributed to when no read-set
+#: was measured: Anonymous Logon (null session) and Guests (guest session). They
+#: name the attacker's position, not an ACE.
+_UNMEASURED_POSITION_READER_SIDS = frozenset({"S-1-5-7", "S-1-5-32-546"})
+
+
+def _node_is_unmeasured_position_reader(
+    node: dict[str, Any] | None, notes: Mapping[str, Any]
+) -> bool:
+    """Whether ``node`` is a fallback position principal with no measured ACE.
+
+    A read whose read-set was measured carries a ``verification`` tier on its notes;
+    one that fell back to the position principal does not. Only the fallback is
+    excluded: a measured ACE that genuinely names Anonymous Logon stays.
+    """
+    if not isinstance(node, dict) or str(notes.get("verification") or "").strip():
+        return False
+    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    sid = str(
+        node.get("objectId") or node.get("objectid") or props.get("objectid") or ""
+    ).strip().upper()
+    if sid in _UNMEASURED_POSITION_READER_SIDS:
+        return True
+    name = str(node.get("label") or props.get("name") or "").split("@", 1)[0].strip().lower()
+    return name in {"anonymous logon", "guests"}
 
 
 def _unauth_entry_reader_label(node: dict[str, Any] | None) -> str:
@@ -8101,7 +9674,9 @@ def derive_domain_scope_source_ids(
 
     SSOT for "which nodes seed the domain-wide DFS": every node with an outbound
     edge that is EITHER the synthetic ``Unauthenticated`` entry OR an enabled,
-    non-effectively-high-value user. This is the exact predicate
+    non-effectively-high-value user of the account population
+    (:func:`node_is_domain_route_start_account`: no computer, no gMSA/sMSA, no
+    inter-domain trust account). This is the exact predicate
     :func:`compute_maximal_attack_paths` applies for its ``sources`` when no
     explicit ``start_node_ids`` set is supplied, factored into one place so the
     reachability basis the explosion-routing predictor
@@ -8133,7 +9708,7 @@ def derive_domain_scope_source_ids(
         if _node_is_synthetic_unauthenticated_entry(node):
             result.add(str(node_id))
             continue
-        if not _node_is_enabled_user(node):
+        if not node_is_domain_route_start_account(node):
             continue
         if _node_is_effectively_high_value(node):
             continue
@@ -8248,6 +9823,7 @@ def compute_maximal_attack_paths(
         local_reuse_existing_pairs=view.local_reuse_existing_pairs,
         local_reuse_useful_nodes=view.local_reuse_useful_nodes,
         home_domain=_graph_home_domain(graph),
+        edges=edges,
     )
     tier0_closure = tier0_plan.preferred
     # The Tier-0 predicate result, precomputed once and shipped to the parallel
@@ -8578,7 +10154,7 @@ def compute_maximal_attack_paths(
         extended = False
         new_targets: set[str] = set()
         self_loop_extended = False
-        _path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+        _path_rels = [_gate_key(s) for s in acc_steps]
         for edge in next_edges:
             # Shared per-frontier prefix predicates (concern 2). The domain DFS
             # uses the plain reachability form (terminal_set=None) and passes the
@@ -8751,6 +10327,7 @@ def compute_maximal_attack_paths_from_start(
         local_reuse_existing_pairs=view.local_reuse_existing_pairs,
         local_reuse_useful_nodes=view.local_reuse_useful_nodes,
         home_domain=_graph_home_domain(graph),
+        edges=edges,
     )
     tier0_closure = tier0_plan.preferred
     tier0_ids: frozenset[str] = frozenset(
@@ -8909,7 +10486,7 @@ def compute_maximal_attack_paths_from_start(
             return
 
         extended = False
-        _path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+        _path_rels = [_gate_key(s) for s in acc_steps]
         for edge in next_edges:
             # Shared per-frontier prefix predicates (concern 2). The per-start DFS
             # uses the plain reachability form (terminal_set=None) and has no
@@ -9042,6 +10619,18 @@ _node_identity_from_node = node_identity_from_node
 _stamp_step_identity = stamp_step_identity
 
 
+def _keep_graph_endpoints(details: dict[str, Any], from_label: str, to_label: str) -> None:
+    """Keep a step's ``from`` / ``to`` naming the graph nodes after its notes merge.
+
+    The route id (``adscan_core.engagement.identity.path_hops``) and the ledger
+    step lookup read these two keys as the graph endpoints, so an edge note that
+    happened to use either name must never replace them. Assignment keeps the
+    keys' position, so the details read exactly as before when no note collides.
+    """
+    details["from"] = from_label
+    details["to"] = to_label
+
+
 def path_to_display_record(
     graph: dict[str, Any], path: AttackPath, *, decorate: bool = True
 ) -> dict[str, Any]:
@@ -9151,10 +10740,17 @@ def path_to_display_record(
             _facts_cache[node_id] = principal_facts_from_node(nodes_map.get(node_id))
         return _facts_cache[node_id]
 
-    def remediability_of(relation: str, from_id: str, to_id: str) -> dict[str, str]:
+    def remediability_of(
+        relation: str, from_id: str, to_id: str, notes: Any = None
+    ) -> dict[str, str]:
         try:
+            # The share a share-access step is on decides whether its read is a
+            # grant or how a domain controller works (SYSVOL, NETLOGON).
             return classify_edge_remediability(
-                relation, source=_facts(from_id), target=_facts(to_id)
+                relation,
+                source=_facts(from_id),
+                target=_facts(to_id),
+                share_name=_extract_share_access_name_from_notes(notes),
             ).as_dict()
         except Exception:  # pragma: no cover - a verdict is never fatal
             return {}
@@ -9243,7 +10839,7 @@ def path_to_display_record(
         }
         if decorate:
             step_record["remediability"] = remediability_of(
-                step.relation, step.from_id, step.to_id
+                step.relation, step.from_id, step.to_id, getattr(step, "notes", None)
             )
             # The SOURCE's granted Privilege Tier (axis 1), resolved HERE for the
             # same reason ``remediability`` is: this is a layer that holds both
@@ -9269,6 +10865,7 @@ def path_to_display_record(
                 nodes_map.get(step.to_id),
             )
             step_details.update(step.notes or {})
+            _keep_graph_endpoints(step_details, label(step.from_id), label(step.to_id))
             _stamp_env(step_details)
         else:
             # Light build: fold the notes now (needed for the share-name signature
@@ -9278,6 +10875,7 @@ def path_to_display_record(
             # re-walk. These private keys are ignored by every signature/slicing
             # stage and are removed by ``decorate_display_record``.
             step_details.update(step.notes or {})
+            _keep_graph_endpoints(step_details, label(step.from_id), label(step.to_id))
             _stamp_env(step_details)
             step_record["_decorate_from_id"] = step.from_id
             step_record["_decorate_to_id"] = step.to_id
@@ -9339,6 +10937,8 @@ def path_to_display_record(
     # routes into one graph). Recomputed at the deferred decorate seam on the
     # final, post-minimisation step list.
     stamp_session_held_targets(record)
+    stamp_route_step_actors(record)
+    downgrade_route_status_for_foreign_material(record)
     return record
 
 
@@ -9453,7 +11053,7 @@ def decorate_display_record(
             "action": step.get("action"),
             "status": step.get("status"),
             "remediability": caches.remediability(
-                str(step.get("action") or ""), from_id, to_id
+                str(step.get("action") or ""), from_id, to_id, new_details
             ),
             "details": new_details,
         }
@@ -9473,6 +11073,9 @@ def decorate_display_record(
     refine_chain_remediability(decorated_steps)
     # Session-held arrivals, recomputed on the same final chain.
     stamp_session_held_targets(record)
+    stamp_route_step_actors(record)
+    name_proven_elsewhere_origins(record, caches.node_for_label)
+    downgrade_route_status_for_foreign_material(record)
     return record
 
 
@@ -9499,6 +11102,32 @@ class _DecorationCaches:
         self._facts_cache: dict[str, Any] = {}
         self._tier_cache: dict[str, Any] = {}
         self._identity_cache: dict[str, dict[str, str]] = {}
+        self._by_label: dict[str, dict[str, str]] | None = None
+
+    def node_for_label(self, label: str) -> dict[str, str] | None:
+        """``{"label", "kind", "samaccountname"}`` of the node a lower-cased label
+        names, or None. The index is built once per batch, on first use (only a
+        step proven by another route asks, to name that route's endpoints)."""
+        if self._by_label is None:
+            index: dict[str, dict[str, str]] = {}
+            for node in self._nodes_map.values():
+                if not isinstance(node, dict):
+                    continue
+                raw = str(node.get("label") or "").strip()
+                if not raw:
+                    continue
+                props = node.get("properties")
+                sam = (
+                    str(props.get("samaccountname") or "").strip()
+                    if isinstance(props, dict)
+                    else ""
+                )
+                index.setdefault(
+                    raw.lower(),
+                    {"label": raw, "kind": str(node.get("kind") or ""), "samaccountname": sam},
+                )
+            self._by_label = index
+        return self._by_label.get(str(label or "").strip().lower())
 
     def identity(self, node_id: str) -> dict[str, str]:
         cached = self._identity_cache.get(node_id, _MISSING)
@@ -9521,10 +11150,15 @@ class _DecorationCaches:
             self._tier_cache[node_id] = cached
         return cached
 
-    def remediability(self, relation: str, from_id: str, to_id: str) -> dict[str, str]:
+    def remediability(
+        self, relation: str, from_id: str, to_id: str, notes: Any = None
+    ) -> dict[str, str]:
         try:
             return self._classify_edge_remediability(
-                relation, source=self._facts(from_id), target=self._facts(to_id)
+                relation,
+                source=self._facts(from_id),
+                target=self._facts(to_id),
+                share_name=_extract_share_access_name_from_notes(notes),
             ).as_dict()
         except Exception:  # pragma: no cover - a verdict is never fatal
             return {}
@@ -9587,6 +11221,21 @@ def _find_user_node_id(
     return None
 
 
+def _node_is_listing_high_value(node: Mapping[str, Any], *, mode: str) -> bool:
+    """Whether ``node`` is a high-value TARGET of a listing in ``mode``.
+
+    The one definition of "the terminal belongs to a ``target=highvalue``
+    listing": the search reads it when it builds its records
+    (``_path_target_is_high_value``) and the listing reads it again after the
+    post-processing rules have rewritten routes (``enforce_listing_target``).
+    """
+    if mode == "domain":
+        return _node_is_domain(node)
+    if mode == "impact":
+        return _node_is_impact_high_value(node)
+    return _node_is_tier0(node)
+
+
 def _path_target_is_high_value(
     graph: dict[str, Any], target_id: str, *, mode: str
 ) -> bool:
@@ -9594,11 +11243,56 @@ def _path_target_is_high_value(
     node = nodes_map.get(str(target_id or "")) if isinstance(nodes_map, dict) else None
     if not isinstance(node, dict):
         return False
-    if mode == "domain":
-        return _node_is_domain(node)
-    if mode == "impact":
-        return _node_is_impact_high_value(node)
-    return _node_is_tier0(node)
+    return _node_is_listing_high_value(node, mode=mode)
+
+
+def enforce_listing_target(
+    records: list[dict[str, Any]],
+    *,
+    target: str,
+    target_mode: str,
+    label_to_node: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop the records whose terminal is outside the listing's target class.
+
+    The search only emits routes that end at the requested target, but the
+    post-processing rules rewrite routes afterwards: cutting a route at a
+    redundant ``MemberOf`` leaves a prefix that ends at the principal before
+    the hop, which need not be a target of the listing. This is the one place
+    the target is applied again, after those rules, with the search's own
+    definition (``_node_is_listing_high_value``):
+
+    * ``target="highvalue"``: a terminal that is provably not high-value is
+      dropped;
+    * ``target="lowpriv"``: a terminal that is provably high-value is dropped;
+    * ``target="all"``: nothing is dropped.
+
+    A terminal the index cannot resolve is kept: unknown is never treated as
+    out of target. Called by the non-domain listing collapse; the domain
+    listing applies its own high-value scope (which also keeps a stepping
+    stone on a longer chain) in ``filter_domain_listing_paths``.
+    """
+    target_norm = str(target or "").strip().lower()
+    if target_norm not in {"highvalue", "lowpriv"} or not records:
+        return records
+    mode = normalize_target_mode(target_mode)
+    kept: list[dict[str, Any]] = []
+    for record in records:
+        nodes = record.get("nodes")
+        terminal = str(
+            record.get("terminal_target_label")
+            or record.get("target")
+            or (nodes[-1] if isinstance(nodes, list) and nodes else "")
+            or ""
+        )
+        node = label_to_node.get(terminal) if terminal else None
+        if not isinstance(node, Mapping):
+            kept.append(record)
+            continue
+        is_high_value = _node_is_listing_high_value(node, mode=mode)
+        if is_high_value == (target_norm == "highvalue"):
+            kept.append(record)
+    return kept
 
 
 def _node_is_domain(node: dict[str, Any]) -> bool:
@@ -9775,6 +11469,31 @@ def _node_is_enabled_user(node: dict[str, Any]) -> bool:
     return enabled is True
 
 
+def node_is_domain_route_start_account(node: dict[str, Any]) -> bool:
+    """Return True when an account may START a domain-scope route.
+
+    The account half of the domain-scope start rule, shared by every surface that
+    decides who begins a route in ``scope=domain`` (the DFS sources of
+    :func:`derive_domain_scope_source_ids`, the rustworkx engine's source loop and
+    the CLI service's start allow-list), so the CLI, the canonical listing (report,
+    snapshot, remediation plan) and the web's live recompute apply ONE rule.
+
+    It ANDs two conditions: an enabled ``User`` node (:func:`_node_is_enabled_user`)
+    and a member of the domain's account population
+    (``graph_queries.inventories.is_account_population_member``: live, enabled, no
+    inter-domain trust account, no gMSA/sMSA). A managed service account or a trust
+    account is a real graph principal and stays traversable MID-route (a route that
+    reads a gMSA password, a trust edge); it is just never the account a route
+    starts from, because no person signs in as it and no account-population figure
+    counts it. A computer is never a ``User`` node, so it never starts one either.
+    Callers keep their other conditions (not high value, in the domain, not exposed
+    to direct domain control); this predicate only adds to them.
+    """
+    if not _node_is_enabled_user(node):
+        return False
+    return is_account_population_member(node)
+
+
 def _node_is_impact_high_value(node: dict[str, Any]) -> bool:
     return _node_is_effectively_high_value(node)
 
@@ -9898,6 +11617,13 @@ def _node_target_terminal_class(node: dict[str, Any]) -> str:
 
     if node_is_rodc_computer(node):
         return "followup_terminal"
+    # Tier 0 BY DELEGATION (``compromise_class.stamp_tier0_by_delegation``): a
+    # group whose members are all Tier 0. Its Tier 0 grade says its rights are no
+    # Tier 2 exposure; it is not a domain-takeover sink. Reaching it is a step
+    # whose value is the rights it holds, so discovery continues through them
+    # (and its edges stay in the graph, carrying ``client_finding: false``).
+    if isinstance(props.get("tier0_delegation"), dict):
+        return "graph_extension"
     if is_graph_extension_group(
         sid=sid_upper,
         name=group_name,
@@ -9910,6 +11636,16 @@ def _node_target_terminal_class(node: dict[str, Any]) -> str:
         return "future_followup"
     if is_dependency_only_tier_zero_group(sid=sid_upper, name=group_name):
         return "dependency_only"
+    if str(node.get("kind") or "").strip().lower() == "gpo" and priority_class == "tierzero":
+        # A writable GPO graded Tier 0 by its REACH (gpo_reach_effect) is one
+        # technique from the domain (the GPOImmediateTask -> DC -> DCSync closure),
+        # never a direct-compromise sink: reaching the GPO is not owning the
+        # domain. followup_terminal stops phase-1 discovery at the GPO (the
+        # two-phase engine) while keeping it OUT of ``direct_compromise`` so the
+        # Tier-0-source prune (_edge_has_tier0_source) never strips its reach
+        # edge, which IS the closure phase 2 appends. A non-Tier-0 GPO falls
+        # through to ``pivot`` below, unchanged.
+        return "followup_terminal"
     if priority_class == "tierzero":
         return "direct_compromise"
     if priority_class != "highvalue":

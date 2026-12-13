@@ -49,7 +49,9 @@ from adscan_internal.services.collector.models import (
     PasswordSettingsObject,
     UserPasswordCompliance,
 )
-from adscan_internal.services.graph_queries.filters import is_active
+from adscan_internal.services.graph_queries.inventories import (
+    is_account_population_member,
+)
 
 _FILETIME_EPOCH_OFFSET = 116_444_736_000_000_000
 _100NS_PER_SECOND = 10_000_000
@@ -132,18 +134,17 @@ def _is_admin_like(node: CollectorNode) -> bool:
 
 
 def _enabled_users(result: CollectionResult) -> list[CollectorNode]:
-    """Return the ACTIVE user population the password-policy report measures.
+    """Return the enabled-account population the password-policy report measures.
 
-    ``is_active`` rather than ``node.enabled``: a deleted account preserves both
-    its ``userAccountControl`` and its ``pwdLastSet``, so a tombstone would be
-    counted as a live account out of compliance with a policy that no longer
-    applies to it.
+    The shared population (``is_account_population_member``): live and enabled,
+    so a tombstone is never counted as an account out of compliance with a policy
+    that no longer applies to it, and without inter-domain trust accounts or
+    managed service accounts, whose passwords the directory rotates. Counting
+    those made the hygiene panel read "13/12 enabled users" (a trust account in
+    the numerator) and the recovered-password ratio divide by 11 on a domain
+    whose exposure figures counted 9.
     """
-    return [
-        node
-        for node in result.nodes.values()
-        if node.kind == "User" and is_active(node)
-    ]
+    return [node for node in result.nodes.values() if is_account_population_member(node)]
 
 
 def ad_duration_to_days(raw: object) -> int | None:

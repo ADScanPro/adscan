@@ -42,6 +42,16 @@ every surface (founder decisions, 2026-11-08 and 2026-11-09):
    engagement scope (``adscan_core.reporting.engagement_scope``). Scope is
    contractual, so the route is mapped and never executed, in any run mode.
 
+A route walked only in part stopped for a reason of its own, read from the
+route itself (``route_execution_gap``) and never from the run-wide policy
+figure: a step that ran and did not complete (``step_attempted``), a step ADscan
+did not execute for a reason stated on the route, such as a safeguard
+(``step_not_executed``), or a step run with another route's credential
+(``foreign_material``). The engine stamps the per-route split as
+:data:`ROUTE_CAUSES_KEY`; the release-candidate SAR once read "13 routes were
+not executed because your scan policy excludes a step on them" when none of
+them carried an excluded step (nine had a step that failed, four a safeguard).
+
 A route can also be unexecuted for none of them (an operator never reached it,
 or only its entry step ran); that is stated as "in this assessment".
 
@@ -53,6 +63,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n import _, format_list, gettext, gettext_noop, npgettext, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
 from adscan_core.reporting.reach_claim import awaiting_approval_cause
 
 __all__ = [
@@ -62,12 +74,20 @@ __all__ = [
     "NOT_EXECUTED_POLICY_EXCLUDED",
     "NOT_EXECUTED_THIS_RUN",
     "OPERATOR_DECISION_ROUTES_KEY",
+    "ROUTE_CAUSES_KEY",
+    "ROUTE_FOREIGN_MATERIAL",
+    "ROUTE_STEP_ATTEMPTED",
+    "ROUTE_STEP_NOT_EXECUTED",
+    "unproven_route_causes",
     "OUTSIDE_SCOPE_DOMAINS_KEY",
     "OUTSIDE_SCOPE_OBJECTS_KEY",
     "OUTSIDE_SCOPE_UNCONFIRMED_KEY",
     "outside_scope_domains_of",
     "outside_scope_objects_of",
     "unconfirmed_scope_objects_of",
+    "COMPROMISE_EVENT_TYPE",
+    "REPLICATION_EVENT_TYPE",
+    "REPLICATION_NOT_RUN_KEY",
     "REACH_ATTEMPTED",
     "REACH_ENTRY_PROVEN",
     "REACH_MAPPED",
@@ -86,9 +106,12 @@ __all__ = [
     "scope_headline",
     "operator_awaiting_wait_seconds",
     "OPERATOR_AWAITING_WAIT_KEY",
+    "compromise_proven_from_events",
     "derive_compromise_verdict",
+    "statement_sentences",
     "not_executed_reason_from_coverage",
     "operator_decision_route_counts",
+    "replication_not_run_from_events",
     "verdict_from_kpis",
     "verdict_from_report_entry",
 ]
@@ -112,6 +135,14 @@ NOT_EXECUTED_OPERATOR_DECLINED = "operator_declined"
 #: ``adscan_core.reporting.engagement_scope.NOT_EXECUTED_OUTSIDE_SCOPE``.
 NOT_EXECUTED_OUTSIDE_SCOPE = "outside_engagement_scope"
 NOT_EXECUTED_THIS_RUN = ""
+#: A route walked only in part because a step on it ran and did not complete.
+ROUTE_STEP_ATTEMPTED = "step_attempted"
+#: A route that stopped at a step ADscan did not execute for a reason the route
+#: itself states (a safeguard, no credential for the acting account, a step
+#: ADscan does not automate): never a scan-policy exclusion.
+ROUTE_STEP_NOT_EXECUTED = "step_not_executed"
+#: A route every step of which ran, one with a credential another route produced.
+ROUTE_FOREIGN_MATERIAL = "foreign_material"
 #: Reasons the engine notes on the step itself; counted per route into
 #: :data:`OPERATOR_DECISION_ROUTES_KEY`.
 _STEP_NOTED_REASONS = (
@@ -125,11 +156,33 @@ _STEP_NOTED_REASONS = (
 #: ``operator_required`` / ``outside_engagement_scope``). Absent when there are
 #: none. The key keeps its historical name so persisted blocks still read.
 OPERATOR_DECISION_ROUTES_KEY = "operator_decision_routes"
+#: ``exposure_kpis`` key: ``{cause: routes}`` for EVERY unproven route to full
+#: domain compromise (status partial or not run), each counted once under the
+#: cause read from the route itself (:func:`unproven_route_causes`). Always
+#: stamped by an engine that knows it (``{}`` when there are none), so its
+#: presence tells the verdict to stop applying the run-wide policy figure.
+ROUTE_CAUSES_KEY = "unproven_route_causes"
 #: ``exposure_kpis`` key: how long the relayed approval requests behind the
 #: routes awaiting approval waited before they timed out (seconds, the longest).
 #: Absent when no request timed out, which is how the verdict tells "nobody
 #: answered in time" from "nobody was there to ask".
 OPERATOR_AWAITING_WAIT_KEY = "operator_awaiting_wait_seconds"
+#: ``exposure_kpis`` key: why the domain's credential database was NOT replicated
+#: although the domain was proven compromised (the DCSync step was reached with a
+#: verified replication-capable account we control, then declined by the operator,
+#: excluded by the scan policy, or left awaiting an approval). One of
+#: ``operator_declined`` / ``excluded_by_scan_policy`` / ``operator_required``.
+#: Absent when a replication ran, or the compromise came another way. Stamped from
+#: the domain's technical events (:func:`replication_not_run_from_events`).
+REPLICATION_NOT_RUN_KEY = "replication_not_run"
+#: Technical event the ``promote_to_pwned`` SSOT records; its ``details`` carry
+#: ``replication_not_run`` when the promotion came without a replication.
+COMPROMISE_EVENT_TYPE = "domain_compromise"
+#: Technical event recorded when a full credential replication completed.
+REPLICATION_EVENT_TYPE = "credential_replication"
+_REPLICATION_NOT_RUN_REASONS = frozenset(
+    {"operator_declined", "excluded_by_scan_policy", "operator_required"}
+)
 #: ``exposure_kpis`` key: the out-of-scope domains the unexecuted routes to full
 #: domain compromise pass through, so the verdict can name them. Absent when
 #: there are none.
@@ -157,6 +210,9 @@ _REASON_ORDER = (
     NOT_EXECUTED_OPERATOR_DECLINED,
     NOT_EXECUTED_AWAITING_OPERATOR,
     NOT_EXECUTED_POLICY_EXCLUDED,
+    ROUTE_STEP_ATTEMPTED,
+    ROUTE_STEP_NOT_EXECUTED,
+    ROUTE_FOREIGN_MATERIAL,
     NOT_EXECUTED_THIS_RUN,
 )
 
@@ -178,60 +234,143 @@ def _int(value: Any) -> int:
         return 0
 
 
-def _plural(count: int, one: str, many: str) -> str:
-    return one if count == 1 else many
+def _recap_reason_phrase(reason: str, count: int, *, awaiting_cause: str, entry_only: bool) -> str:
+    """The CLI recap line for one reason: ``"N routes to domain compromise <why>"``."""
+    if reason == NOT_EXECUTED_POLICY_EXCLUDED:
+        return trn(
+            "{n} route to domain compromise not executed, your scan policy excludes a step",
+            "{n} routes to domain compromise not executed, your scan policy excludes a step",
+            count,
+        )
+    if reason == NOT_EXECUTED_AWAITING_OPERATOR:
+        return trn(
+            "{n} route to domain compromise mapped, awaiting approval ({cause})",
+            "{n} routes to domain compromise mapped, awaiting approval ({cause})",
+            count,
+            cause=awaiting_cause,
+        )
+    if reason == NOT_EXECUTED_OPERATOR_DECLINED:
+        return trn(
+            "{n} route to domain compromise not executed, the operator chose not to run it",
+            "{n} routes to domain compromise not executed, the operator chose not to run them",
+            count,
+        )
+    if reason == NOT_EXECUTED_OUTSIDE_SCOPE:
+        return trn(
+            "{n} route to domain compromise not executed, outside the engagement scope",
+            "{n} routes to domain compromise not executed, outside the engagement scope",
+            count,
+        )
+    if reason == ROUTE_STEP_ATTEMPTED:
+        return trn(
+            "{n} route to domain compromise walked in part, a step on it ran and did not complete",
+            "{n} routes to domain compromise walked in part, a step on each ran and did not complete",
+            count,
+        )
+    if reason == ROUTE_STEP_NOT_EXECUTED:
+        return trn(
+            "{n} route to domain compromise not walked end to end, ADscan did not execute a step on it",
+            "{n} routes to domain compromise not walked end to end, ADscan did not execute a step on each",
+            count,
+        )
+    if reason == ROUTE_FOREIGN_MATERIAL:
+        return trn(
+            "{n} route to domain compromise ran with a credential from another route",
+            "{n} routes to domain compromise ran with a credential from another route",
+            count,
+        )
+    if entry_only:
+        return trn(
+            "{n} route to domain compromise not walked end to end in this run",
+            "{n} routes to domain compromise not walked end to end in this run",
+            count,
+        )
+    return trn(
+        "{n} route to domain compromise mapped, not executed in this run",
+        "{n} routes to domain compromise mapped, not executed in this run",
+        count,
+    )
 
 
-def _routes(count: int) -> str:
-    return f"{count} {_plural(count, 'route', 'routes')}"
-
-
-#: Short CLI clause per reason, after "N routes to domain compromise ...".
-_RECAP_REASON: dict[str, str] = {
-    NOT_EXECUTED_POLICY_EXCLUDED: "not executed, your scan policy excludes a step",
-    NOT_EXECUTED_AWAITING_OPERATOR: "mapped, awaiting approval (no operator was present to decide)",
-    NOT_EXECUTED_OPERATOR_DECLINED: "not executed, the operator chose not to run them",
-    NOT_EXECUTED_OUTSIDE_SCOPE: "not executed, outside the engagement scope",
-    NOT_EXECUTED_THIS_RUN: "mapped, not executed in this run",
-}
-#: Client sentence fragment per reason, after "N routes to full domain compromise ...".
-_SENTENCE_REASON: dict[str, tuple[str, str]] = {
-    # (singular verb phrase, plural verb phrase)
-    NOT_EXECUTED_POLICY_EXCLUDED: (
-        "was not executed because your scan policy excludes a step on it",
-        "were not executed because your scan policy excludes a step on them",
-    ),
-    NOT_EXECUTED_AWAITING_OPERATOR: (
-        "was mapped and awaits approval, because no operator was present to decide",
-        "were mapped and await approval, because no operator was present to decide",
-    ),
-    NOT_EXECUTED_OPERATOR_DECLINED: (
-        "was not executed because the operator chose not to run it",
-        "were not executed because the operator chose not to run them",
-    ),
-    NOT_EXECUTED_OUTSIDE_SCOPE: (
-        "was mapped and not executed because a step on it is outside the engagement scope",
-        "were mapped and not executed because a step on them is outside the engagement scope",
-    ),
-    NOT_EXECUTED_THIS_RUN: (
-        "was mapped and not executed in this assessment",
-        "were mapped and not executed in this assessment",
-    ),
-}
+def _reason_sentence(reason: str, count: int, *, awaiting_cause: str, entry_only: bool) -> str:
+    """``"N routes to full domain compromise <why>"`` for one reason, as a sentence."""
+    if reason == NOT_EXECUTED_POLICY_EXCLUDED:
+        return trn(
+            "{n} route to full domain compromise was not executed because your scan policy excludes a step on it",
+            "{n} routes to full domain compromise were not executed because your scan policy excludes a step on "
+            "them",
+            count,
+        )
+    if reason == NOT_EXECUTED_AWAITING_OPERATOR:
+        return trn(
+            "{n} route to full domain compromise was mapped and awaits approval, because {cause}",
+            "{n} routes to full domain compromise were mapped and await approval, because {cause}",
+            count,
+            cause=awaiting_cause,
+        )
+    if reason == NOT_EXECUTED_OPERATOR_DECLINED:
+        return trn(
+            "{n} route to full domain compromise was not executed because the operator chose not to run it",
+            "{n} routes to full domain compromise were not executed because the operator chose not to run them",
+            count,
+        )
+    if reason == NOT_EXECUTED_OUTSIDE_SCOPE:
+        return trn(
+            "{n} route to full domain compromise was mapped and not executed because a step on it is outside the "
+            "engagement scope",
+            "{n} routes to full domain compromise were mapped and not executed because a step on them is outside "
+            "the engagement scope",
+            count,
+        )
+    if reason == ROUTE_STEP_ATTEMPTED:
+        return trn(
+            "{n} route to full domain compromise was walked only in part, because a step on it ran and did not "
+            "complete",
+            "{n} routes to full domain compromise were walked only in part, because a step on each ran and did not "
+            "complete",
+            count,
+        )
+    if reason == ROUTE_STEP_NOT_EXECUTED:
+        return trn(
+            "{n} route to full domain compromise was not walked end to end, because ADscan did not execute one of "
+            "its steps, for the reason stated on the route",
+            "{n} routes to full domain compromise were not walked end to end, because ADscan did not execute a "
+            "step on each, for the reason stated on that route",
+            count,
+        )
+    if reason == ROUTE_FOREIGN_MATERIAL:
+        return trn(
+            "{n} route to full domain compromise ran every step, one of them with a credential ADscan obtained "
+            "through another route",
+            "{n} routes to full domain compromise ran every step, one of them with a credential ADscan obtained "
+            "through another route",
+            count,
+        )
+    if entry_only:
+        return trn(
+            "{n} route to full domain compromise was walked only in part",
+            "{n} routes to full domain compromise were walked only in part",
+            count,
+        )
+    return trn(
+        "{n} route to full domain compromise was mapped and not executed in this assessment",
+        "{n} routes to full domain compromise were mapped and not executed in this assessment",
+        count,
+    )
 
 
 #: The headline beside the exposure-to-domain-compromise figure, one per
 #: outcome. "Validated" is reserved for a route walked end to end: the release
 #: gate found the platform printing "Validated exposure to domain compromise"
 #: beside "Proven exposure 0%" for a scan that executed no route.
-HEADLINE_VALIDATED = "Validated exposure to domain compromise"
-HEADLINE_COMPROMISE_PROVEN = "Full domain compromise proven"
-HEADLINE_MAPPED_AWAITING = "Mapped exposure to domain compromise, awaiting approval"
-HEADLINE_MAPPED_NOT_EXECUTED = "Mapped exposure to domain compromise, not walked end to end"
-HEADLINE_HELD_ATTEMPTED = "Every route to domain compromise was attempted, none completed"
-HEADLINE_HELD_CLOSED = "Every route to domain compromise is closed by configuration"
-HEADLINE_NO_ROUTE = "No route to domain compromise found"
-HEADLINE_INCOMPLETE = "Assessment incomplete, so the outcome cannot be stated"
+HEADLINE_VALIDATED = gettext_noop("Validated exposure to domain compromise")
+HEADLINE_COMPROMISE_PROVEN = gettext_noop("Full domain compromise proven")
+HEADLINE_MAPPED_AWAITING = gettext_noop("Mapped exposure to domain compromise, awaiting approval")
+HEADLINE_MAPPED_NOT_EXECUTED = gettext_noop("Mapped exposure to domain compromise, not walked end to end")
+HEADLINE_HELD_ATTEMPTED = gettext_noop("Every route to domain compromise was attempted, none completed")
+HEADLINE_HELD_CLOSED = gettext_noop("Every route to domain compromise is closed by configuration")
+HEADLINE_NO_ROUTE = gettext_noop("No route to domain compromise found")
+HEADLINE_INCOMPLETE = gettext_noop("Assessment incomplete, so the outcome cannot be stated")
 #: Statement order when several domains share one headline (strongest first).
 _HEADLINE_KIND_ORDER = (
     VERDICT_DOMAIN_COMPROMISED,
@@ -241,6 +380,20 @@ _HEADLINE_KIND_ORDER = (
     VERDICT_HELD,
     VERDICT_NO_ROUTE_FOUND,
 )
+
+
+def _join_clauses(clauses: list[str]) -> str:
+    """Join cause clauses as sentences in the report language; the last one is left open.
+
+    The caller's template closes the last sentence, so a language whose full
+    stop is not "." (Chinese "。") never receives a half-width stop between two
+    of its own sentences.
+    """
+    capitalised = [c[0].upper() + c[1:] for c in clauses if c]
+    if not capitalised:
+        return ""
+    closed = [tr("{clause}.", clause=c) for c in capitalised[:-1]]
+    return join_sentences([*closed, capitalised[-1]])
 
 
 @dataclass(frozen=True)
@@ -270,6 +423,9 @@ class CompromiseVerdict:
     #: The recorded wait of the approval requests that timed out (seconds); 0
     #: when the routes awaiting approval had nobody to ask.
     awaiting_wait_seconds: int = 0
+    #: Why the credential replication did not run on a domain proven compromised
+    #: (:data:`REPLICATION_NOT_RUN_KEY`); empty when it ran or does not apply.
+    replication_not_run: str = ""
 
     @property
     def not_completed(self) -> int:
@@ -296,38 +452,34 @@ class CompromiseVerdict:
         """The short outcome line the CLI recap prints beside the domain name."""
         if self.kind == VERDICT_HELD:
             if self.closed and not self.attempted:
-                return (
-                    "no full compromise: every route to domain compromise is closed "
-                    "by configuration"
+                return _("no full compromise: every route to domain compromise is closed by configuration")
+            if self.closed:
+                return _(
+                    "no full compromise: every route to domain compromise was attempted or closed by "
+                    "configuration, none completed"
                 )
-            tail = " or closed by configuration" if self.closed else ""
-            return (
-                "no full compromise: every route to domain compromise was "
-                f"attempted{tail}, none completed"
-            )
+            return _("no full compromise: every route to domain compromise was attempted, none completed")
         if self.kind in UNEXECUTED_VERDICTS:
             if len(self.causes) == 1:
                 reason, count = self.causes[0]
-                clause = _RECAP_REASON[reason]
-                if reason == NOT_EXECUTED_AWAITING_OPERATOR:
-                    clause = (
-                        "mapped, awaiting approval "
-                        f"({awaiting_approval_cause(self.awaiting_wait_seconds)})"
-                    )
-                if reason == NOT_EXECUTED_OPERATOR_DECLINED and count == 1:
-                    clause = clause.replace("run them", "run it")
-                if reason == NOT_EXECUTED_THIS_RUN and self.entry_proven and not self.not_executed:
-                    clause = "not walked end to end in this run"
-                return f"{_routes(count)} to domain compromise {clause}"
-            parts = ", ".join(
-                f"{count} {_short_reason(reason)}" for reason, count in self.causes
+                return _recap_reason_phrase(
+                    reason,
+                    count,
+                    awaiting_cause=awaiting_approval_cause(self.awaiting_wait_seconds),
+                    entry_only=bool(self.entry_proven and not self.not_executed),
+                )
+            parts = ", ".join(_short_reason(reason, count) for reason, count in self.causes)
+            return trn(
+                "{n} route to domain compromise not executed ({parts})",
+                "{n} routes to domain compromise not executed ({parts})",
+                self.not_completed,
+                parts=parts,
             )
-            return f"{_routes(self.not_completed)} to domain compromise not executed ({parts})"
         if self.kind == VERDICT_NO_ROUTE_FOUND:
-            return "no route to domain compromise found"
+            return _("no route to domain compromise found")
         if self.kind == VERDICT_ASSESSMENT_INCOMPLETE:
-            return "assessment incomplete"
-        return "full domain compromise"
+            return _("assessment incomplete")
+        return _("full domain compromise")
 
     def headline(self) -> str:
         """The short headline a surface prints beside the exposure figure.
@@ -337,72 +489,106 @@ class CompromiseVerdict:
         reasons are stated by :meth:`sentence`, beside the headline.
         """
         if self.proven > 0:
-            return HEADLINE_VALIDATED
+            return gettext(HEADLINE_VALIDATED)
         if self.kind == VERDICT_DOMAIN_COMPROMISED:
             # Domain Admin control proven by other evidence; no route was walked
             # end to end, so the figure beside it is not "validated".
-            return HEADLINE_COMPROMISE_PROVEN
+            return gettext(HEADLINE_COMPROMISE_PROVEN)
         if self.kind == VERDICT_ASSESSMENT_INCOMPLETE:
-            return HEADLINE_INCOMPLETE
+            return gettext(HEADLINE_INCOMPLETE)
         if self.kind == VERDICT_ROUTES_AWAITING_OPERATOR:
-            return HEADLINE_MAPPED_AWAITING
+            return gettext(HEADLINE_MAPPED_AWAITING)
         if self.kind == VERDICT_ROUTES_NOT_EXECUTED:
-            return HEADLINE_MAPPED_NOT_EXECUTED
+            return gettext(HEADLINE_MAPPED_NOT_EXECUTED)
         if self.kind == VERDICT_HELD:
             if self.closed and not self.attempted:
-                return HEADLINE_HELD_CLOSED
-            return HEADLINE_HELD_ATTEMPTED
-        return HEADLINE_NO_ROUTE
+                return gettext(HEADLINE_HELD_CLOSED)
+            return gettext(HEADLINE_HELD_ATTEMPTED)
+        return gettext(HEADLINE_NO_ROUTE)
 
-    def sentence(self) -> str:
-        """A full client sentence (or two) for a report or the platform."""
+    @property
+    def states_detail(self) -> bool:
+        """Whether :meth:`sentence` says more than a headline can.
+
+        True for a verdict whose routes were left unexecuted or whose outcome is
+        not determined, and for a compromised domain whose credential
+        replication did not run or whose other routes were left unexecuted for a
+        stated reason. A surface that lists the verdict sentences under its
+        headline lists exactly these (:func:`statement_sentences`).
+        """
+        if self.kind in UNEXECUTED_VERDICTS:
+            return True
         if self.kind == VERDICT_DOMAIN_COMPROMISED:
-            return "Full domain compromise was proven."
-        if self.kind == VERDICT_ASSESSMENT_INCOMPLETE:
-            return (
-                "The assessment did not complete, so it cannot show whether the "
-                "domain resisted compromise."
-            )
-        if self.kind == VERDICT_NO_ROUTE_FOUND:
-            return "No route to full domain compromise was found."
-        if self.kind == VERDICT_HELD:
-            if self.closed and not self.attempted:
-                return (
-                    "Every route to full domain compromise is closed by the "
-                    "domain's own configuration."
-                )
-            closed = " or closed by configuration" if self.closed else ""
-            return (
-                "Every route to full domain compromise was attempted"
-                f"{closed}, and none completed."
-            )
+            return bool(self.replication_not_run or self._stated_open_causes())
+        return False
+
+    def _stated_open_causes(self) -> tuple[tuple[str, int], ...]:
+        """The unexecuted routes of a compromised domain that carry a stated reason.
+
+        A route a compromised domain left "not executed in this assessment" has
+        nothing to tell the reader once the domain fell, so it is not stated.
+        """
+        return tuple((r, n) for r, n in self.causes if n and r != NOT_EXECUTED_THIS_RUN)
+
+    def _cause_clauses(self, causes: Iterable[tuple[str, int]]) -> list[str]:
+        """One clause per reason a group of routes did not run, in statement order."""
         clauses = []
-        for reason, count in self.causes:
-            one, many = _SENTENCE_REASON[reason]
-            if reason == NOT_EXECUTED_AWAITING_OPERATOR:
-                cause = awaiting_approval_cause(self.awaiting_wait_seconds)
-                one = f"was mapped and awaits approval, because {cause}"
-                many = f"were mapped and await approval, because {cause}"
+        entry_only = bool(self.entry_proven and not self.not_executed)
+        for reason, count in causes:
             if reason == NOT_EXECUTED_OUTSIDE_SCOPE and self.outside_scope_domains:
-                one, many = _outside_scope_clauses(
-                    self.outside_scope_domains, entry_proven=self.entry_proven > 0
+                clause = _outside_scope_sentence(
+                    count, self.outside_scope_domains, entry_proven=self.entry_proven > 0
                 )
             elif reason == NOT_EXECUTED_OUTSIDE_SCOPE and (
                 self.outside_scope_objects or self.unconfirmed_scope_objects
             ):
-                one, many = _asset_scope_clauses(
+                clause = _asset_scope_sentence(
+                    count,
                     self.outside_scope_objects,
                     self.unconfirmed_scope_objects,
                     entry_proven=self.entry_proven > 0,
                 )
-            if reason == NOT_EXECUTED_THIS_RUN and self.entry_proven and not self.not_executed:
-                one = "was walked only as far as its entry step"
-                many = "were walked only as far as their entry step"
-            clauses.append(
-                f"{_routes(count)} to full domain compromise {one if count == 1 else many}"
-            )
-        lead = ". ".join(c[0].upper() + c[1:] for c in clauses)
-        return f"{lead}. The assessment cannot say whether the domain held."
+            else:
+                clause = _reason_sentence(
+                    reason,
+                    count,
+                    awaiting_cause=awaiting_approval_cause(self.awaiting_wait_seconds),
+                    entry_only=entry_only,
+                )
+            clauses.append(clause)
+        return clauses
+
+    def sentence(self) -> str:
+        """A full client sentence (or two) for a report or the platform."""
+        if self.kind == VERDICT_DOMAIN_COMPROMISED:
+            if self.replication_not_run:
+                outcome = _replication_not_run_sentence(
+                    self.replication_not_run, self.awaiting_wait_seconds
+                )
+            else:
+                outcome = _("Full domain compromise was proven.")
+            open_causes = self._stated_open_causes()
+            if not open_causes:
+                return outcome
+            # The domain fell; the routes left unexecuted are stated for what
+            # they are, never as a doubt about the outcome.
+            routes = _join_clauses(self._cause_clauses(open_causes))
+            return tr("{outcome} {routes}.", outcome=outcome, routes=routes)
+        if self.kind == VERDICT_ASSESSMENT_INCOMPLETE:
+            return _("The assessment did not complete, so it cannot show whether the domain resisted compromise.")
+        if self.kind == VERDICT_NO_ROUTE_FOUND:
+            return _("No route to full domain compromise was found.")
+        if self.kind == VERDICT_HELD:
+            if self.closed and not self.attempted:
+                return _("Every route to full domain compromise is closed by the domain's own configuration.")
+            if self.closed:
+                return _(
+                    "Every route to full domain compromise was attempted or closed by configuration, and none "
+                    "completed."
+                )
+            return _("Every route to full domain compromise was attempted, and none completed.")
+        lead = _join_clauses(self._cause_clauses(self.causes))
+        return tr("{routes}. The assessment cannot say whether the domain held.", routes=lead)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON shape for a persisted block or an API response."""
@@ -419,6 +605,7 @@ class CompromiseVerdict:
             "outside_scope_objects": list(self.outside_scope_objects),
             "unconfirmed_scope_objects": list(self.unconfirmed_scope_objects),
             "awaiting_wait_seconds": self.awaiting_wait_seconds,
+            "replication_not_run": self.replication_not_run,
             "reach_evidence": self.reach_evidence,
             "recap_phrase": self.recap_phrase(),
             "headline": self.headline(),
@@ -426,14 +613,95 @@ class CompromiseVerdict:
         }
 
 
-def _join_names(names: list[str]) -> str:
-    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+def _replication_not_run_sentence(reason: str, awaiting_wait_seconds: int = 0) -> str:
+    """The verdict sentence for a domain proven compromised without a replication.
+
+    An approval nobody gave names what happened (``awaiting_approval_cause``):
+    the operator did not answer within the recorded wait, or nobody was there to
+    ask.
+    """
+    if reason == NOT_EXECUTED_OPERATOR_DECLINED:
+        return _(
+            "Full domain compromise was proven: ADscan controls an account that can replicate the domain's "
+            "credentials. The credential replication itself was not performed because the operator chose not "
+            "to run it."
+        )
+    if reason == NOT_EXECUTED_POLICY_EXCLUDED:
+        return _(
+            "Full domain compromise was proven: ADscan controls an account that can replicate the domain's "
+            "credentials. The credential replication itself was not performed because your scan policy "
+            "excludes it."
+        )
+    return tr(
+        "Full domain compromise was proven: ADscan controls an account that can replicate the domain's "
+        "credentials. The credential replication itself was not performed because {cause}.",
+        cause=awaiting_approval_cause(awaiting_wait_seconds),
+    )
 
 
-def _asset_scope_clauses(
-    excluded: tuple[str, ...], unconfirmed: tuple[str, ...], *, entry_proven: bool
-) -> tuple[str, str]:
-    """The fourth reason's clauses for objects inside an in-scope domain.
+def compromise_proven_from_events(events: Iterable[Any] | None) -> bool:
+    """Whether the domain's technical events record its compromise.
+
+    The ``promote_to_pwned`` SSOT records a :data:`COMPROMISE_EVENT_TYPE` event
+    when it promotes the domain, and only then, so a report entry that carries
+    no ``auth`` marker (the persisted ``technical_report.json``) still knows the
+    domain fell.
+    """
+    for event in events or ():
+        if isinstance(event, Mapping) and str(event.get("type") or "") == COMPROMISE_EVENT_TYPE:
+            return True
+    return False
+
+
+def statement_sentences(
+    verdicts: Iterable[CompromiseVerdict], *, include_incomplete: bool = False
+) -> list[str]:
+    """The verdict sentences a surface lists under its headline, one per domain.
+
+    The domains whose routes were left unexecuted, the compromised domains whose
+    credential replication did not run or whose other routes were left
+    unexecuted for a stated reason (:attr:`CompromiseVerdict.states_detail`),
+    and, with ``include_incomplete``, the domains whose outcome is not
+    determined. The SAR, the LITE report and the platform read this list.
+    """
+    out: list[str] = []
+    for verdict in verdicts:
+        if not isinstance(verdict, CompromiseVerdict):
+            continue
+        if verdict.states_detail or (
+            include_incomplete and verdict.kind == VERDICT_ASSESSMENT_INCOMPLETE
+        ):
+            out.append(verdict.sentence())
+    return out
+
+
+def replication_not_run_from_events(events: Iterable[Any] | None) -> str:
+    """Why the domain was proven compromised without a credential replication.
+
+    Reads the domain's technical events in order: the latest
+    :data:`COMPROMISE_EVENT_TYPE` event that carries a ``replication_not_run``
+    reason sets it, and any later :data:`REPLICATION_EVENT_TYPE` (a full
+    replication that completed) clears it. Returns ``""`` when none applies.
+    """
+    reason = ""
+    for event in events or ():
+        if not isinstance(event, Mapping):
+            continue
+        kind = str(event.get("type") or "")
+        if kind == REPLICATION_EVENT_TYPE:
+            reason = ""
+        elif kind == COMPROMISE_EVENT_TYPE:
+            details = event.get("details")
+            value = str((details or {}).get("replication_not_run") or "") if isinstance(details, Mapping) else ""
+            if value in _REPLICATION_NOT_RUN_REASONS:
+                reason = value
+    return reason
+
+
+def _asset_scope_sentence(
+    count: int, excluded: tuple[str, ...], unconfirmed: tuple[str, ...], *, entry_proven: bool
+) -> str:
+    """The fourth reason's sentence for objects inside an in-scope domain.
 
     ``excluded`` are the hosts and accounts the client excluded ("excluded from
     the engagement scope"); ``unconfirmed`` those the engine could not confirm as
@@ -443,45 +711,77 @@ def _asset_scope_clauses(
     """
     parts: list[str] = []
     if excluded:
-        verb = "is" if len(excluded) == 1 else "are"
-        parts.append(f"{_join_names(list(excluded))}, which {verb} excluded from the engagement scope")
-    if unconfirmed:
-        verb = "was" if len(unconfirmed) == 1 else "were"
         parts.append(
-            f"{_join_names(list(unconfirmed))}, which {verb} not confirmed as within the "
-            "engagement scope"
+            trn(
+                "{names}, which is excluded from the engagement scope",
+                "{names}, which are excluded from the engagement scope",
+                len(excluded),
+                names=format_list(list(excluded)),
+            )
         )
-    where = ", or ".join(parts)
+    if unconfirmed:
+        parts.append(
+            trn(
+                "{names}, which was not confirmed as within the engagement scope",
+                "{names}, which were not confirmed as within the engagement scope",
+                len(unconfirmed),
+                names=format_list(list(unconfirmed)),
+            )
+        )
+    where = tr("{excluded}, or {unconfirmed}", excluded=parts[0], unconfirmed=parts[1]) if len(parts) == 2 else parts[0]
     if entry_proven:
-        return (
-            f"was walked up to {where}, and not executed past it",
-            f"were walked up to {where}, and not executed past it",
+        return trn(
+            "{n} route to full domain compromise was walked up to {where}, and not executed past it",
+            "{n} routes to full domain compromise were walked up to {where}, and not executed past it",
+            count,
+            where=where,
         )
-    return (
-        f"was mapped and not executed because it passes through {where}",
-        f"were mapped and not executed because they pass through {where}",
+    return trn(
+        "{n} route to full domain compromise was mapped and not executed because it passes through {where}",
+        "{n} routes to full domain compromise were mapped and not executed because they pass through {where}",
+        count,
+        where=where,
     )
 
 
-def _outside_scope_clauses(
-    domains: tuple[str, ...], *, entry_proven: bool
-) -> tuple[str, str]:
-    """The fourth reason's clauses, naming the out-of-scope domains it crosses."""
+def _outside_scope_sentence(count: int, domains: tuple[str, ...], *, entry_proven: bool) -> str:
+    """The fourth reason's sentence, naming the out-of-scope domains it crosses."""
     names = list(domains)
-    where = _join_names(names)
-    verb = "is" if len(names) == 1 else "are"
-    if entry_proven:
-        return (
-            f"was walked up to {where}, which {verb} outside the engagement scope, "
-            "and not executed past it",
-            f"were walked up to {where}, which {verb} outside the engagement scope, "
-            "and not executed past it",
+    where = format_list(names)
+    if len(names) == 1:
+        if entry_proven:
+            return trn(
+                "{n} route to full domain compromise was walked up to {where}, which is outside the engagement "
+                "scope, and not executed past it",
+                "{n} routes to full domain compromise were walked up to {where}, which is outside the engagement "
+                "scope, and not executed past it",
+                count,
+                where=where,
+            )
+        return trn(
+            "{n} route to full domain compromise was mapped and not executed because it passes through {where}, "
+            "which is outside the engagement scope",
+            "{n} routes to full domain compromise were mapped and not executed because they pass through {where}, "
+            "which is outside the engagement scope",
+            count,
+            where=where,
         )
-    return (
-        f"was mapped and not executed because it passes through {where}, which "
-        f"{verb} outside the engagement scope",
-        f"were mapped and not executed because they pass through {where}, which "
-        f"{verb} outside the engagement scope",
+    if entry_proven:
+        return trn(
+            "{n} route to full domain compromise was walked up to {where}, which are outside the engagement "
+            "scope, and not executed past it",
+            "{n} routes to full domain compromise were walked up to {where}, which are outside the engagement "
+            "scope, and not executed past it",
+            count,
+            where=where,
+        )
+    return trn(
+        "{n} route to full domain compromise was mapped and not executed because it passes through {where}, "
+        "which are outside the engagement scope",
+        "{n} routes to full domain compromise were mapped and not executed because they pass through {where}, "
+        "which are outside the engagement scope",
+        count,
+        where=where,
     )
 
 
@@ -558,14 +858,36 @@ def _asset_objects_of(records: Iterable[Any], *, unconfirmed: bool) -> list[str]
     return asset_objects_display(found)
 
 
-def _short_reason(reason: str) -> str:
-    return {
-        NOT_EXECUTED_POLICY_EXCLUDED: "excluded by your scan policy",
-        NOT_EXECUTED_AWAITING_OPERATOR: "awaiting approval",
-        NOT_EXECUTED_OPERATOR_DECLINED: "declined by the operator",
-        NOT_EXECUTED_OUTSIDE_SCOPE: "outside the engagement scope",
-        NOT_EXECUTED_THIS_RUN: "not reached in this run",
-    }.get(reason, "not executed")
+def _short_reason(reason: str, count: int) -> str:
+    """``"2 excluded by your scan policy"``: one reason's part of the CLI recap split."""
+    if reason == NOT_EXECUTED_POLICY_EXCLUDED:
+        text = npgettext("route count", "{n} excluded by your scan policy", "{n} excluded by your scan policy", count)
+    elif reason == NOT_EXECUTED_AWAITING_OPERATOR:
+        text = npgettext("route count", "{n} awaiting approval", "{n} awaiting approval", count)
+    elif reason == NOT_EXECUTED_OPERATOR_DECLINED:
+        text = npgettext("route count", "{n} declined by the operator", "{n} declined by the operator", count)
+    elif reason == NOT_EXECUTED_OUTSIDE_SCOPE:
+        text = npgettext("route count", "{n} outside the engagement scope", "{n} outside the engagement scope", count)
+    elif reason == ROUTE_STEP_ATTEMPTED:
+        text = npgettext(
+            "route count", "{n} with a step that did not complete", "{n} with a step that did not complete", count
+        )
+    elif reason == ROUTE_STEP_NOT_EXECUTED:
+        text = npgettext(
+            "route count", "{n} with a step ADscan did not execute", "{n} with a step ADscan did not execute", count
+        )
+    elif reason == ROUTE_FOREIGN_MATERIAL:
+        text = npgettext(
+            "route count",
+            "{n} run with another route's credential",
+            "{n} run with another route's credential",
+            count,
+        )
+    elif reason == NOT_EXECUTED_THIS_RUN:
+        text = npgettext("route count", "{n} not reached in this run", "{n} not reached in this run", count)
+    else:
+        text = npgettext("route count", "{n} not executed", "{n} not executed", count)
+    return text.format(n=count)
 
 
 def operator_decision_route_counts(records: Iterable[Any]) -> dict[str, int]:
@@ -588,6 +910,109 @@ def operator_decision_route_counts(records: Iterable[Any]) -> dict[str, int]:
         cause = route_not_executed_cause(record)
         if cause in _STEP_NOTED_REASONS:
             counts[cause] = counts.get(cause, 0) + 1
+    return counts
+
+
+#: Step reasons that are the scan policy's own switches: the check is off, or a
+#: switch keeps the account or grant the step needs from being created
+#: (``scan_policy.account_effects``), or the step waited behind an excluded one.
+_POLICY_STEP_REASONS = frozenset(
+    {
+        NOT_EXECUTED_POLICY_EXCLUDED,
+        "depends_on_step_excluded_by_scan_policy",
+        "local_admin_creation_off",
+        "tier0_account_creation_off",
+        "tier0_group_grant_off",
+        "computer_account_creation_off",
+    }
+)
+#: Step reasons that say nothing about why THIS route stopped short (the route
+#: was mapped and not reached, its first step is the account the assessment
+#: started from, or the post-compromise phase's own scope stated elsewhere).
+_UNSTATED_STEP_REASONS = frozenset(
+    {
+        "",
+        "not_run_in_assessment",
+        "depends_on_incomplete_step",
+        "assessment_start_credential",
+        "objective_reached",
+        "post_compromise_route_limit",
+        "post_compromise_phase_off",
+    }
+)
+_PROVEN_STEP = frozenset({"success", "succeeded", "exploited", "domain_compromised"})
+_STRUCTURAL_STEP_RELATIONS = frozenset({"memberof", "contains", "trustedby"})
+
+
+def _first_unrun_step_reason(record: Mapping[str, Any]) -> str:
+    """The noted reason of the first real step of ``record`` that did not succeed."""
+    steps = record.get("steps")
+    for step in steps if isinstance(steps, list) else ():
+        if not isinstance(step, Mapping):
+            continue
+        relation = str(step.get("action") or step.get("relation") or "").strip().lower()
+        status = str(step.get("status") or "").strip().lower()
+        if relation in _STRUCTURAL_STEP_RELATIONS or status == "structural" or status in _PROVEN_STEP:
+            continue
+        details = step.get("details") if isinstance(step.get("details"), Mapping) else {}
+        return str(details.get("not_executed_reason") or "").strip().lower()
+    return ""
+
+
+def unproven_route_cause(record: Any) -> str:
+    """Why one unproven route to full domain compromise stopped short, from the route.
+
+    Reads where the route's first gap is (``route_execution_gap``): a step that
+    ran and did not complete, a step another route's credential ran, a policy
+    switch, an operator decision or the engagement scope (through
+    ``annotate.route_not_executed_cause``, which knows the decision-dependent
+    forms), or a step ADscan did not execute for a reason the route states.
+    ``""`` when the route itself states none (mapped and not reached). Pass
+    records annotated with the policy exclusions when the caller has them.
+    """
+    if not isinstance(record, Mapping):
+        return NOT_EXECUTED_THIS_RUN
+    from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+        REASON_FOREIGN_MATERIAL,
+        route_execution_gap,
+    )
+    from adscan_core.scan_policy.annotate import route_not_executed_cause  # noqa: PLC0415
+
+    gap_reason = str(route_execution_gap(record).get("reason") or "").strip().lower()
+    if gap_reason == "attempted":
+        return ROUTE_STEP_ATTEMPTED
+    if gap_reason == REASON_FOREIGN_MATERIAL:
+        return ROUTE_FOREIGN_MATERIAL
+    reason = gap_reason or _first_unrun_step_reason(record)
+    if reason in _POLICY_STEP_REASONS:
+        return NOT_EXECUTED_POLICY_EXCLUDED
+    noted = route_not_executed_cause(record)
+    if reason in _UNSTATED_STEP_REASONS or reason in _STEP_NOTED_REASONS or reason.startswith("depends_on_"):
+        # An operator decision, the scope, or nothing of its own: the annotated
+        # step notes say which (a later excluded step on a mapped route included).
+        return noted if noted in _REASON_ORDER else NOT_EXECUTED_THIS_RUN
+    return ROUTE_STEP_NOT_EXECUTED
+
+
+def unproven_route_causes(records: Iterable[Any]) -> dict[str, int]:
+    """``{cause: routes}`` over the unproven routes to full domain compromise.
+
+    Counts each route whose status is partial or not run (proven, attempted and
+    configuration-closed routes are counted by status already) under
+    :func:`unproven_route_cause`, so the verdict words every route by its own
+    cause and never by the run-wide policy figure. ``{}`` when there are none.
+    """
+    known = _PROVEN | _ATTEMPTED | _CLOSED
+    counts: dict[str, int] = {}
+    for record in records or ():
+        if not isinstance(record, Mapping):
+            continue
+        if str(record.get("compromise_class") or "").strip().lower() != "domain_breaker":
+            continue
+        if str(record.get("status") or "").strip().lower() in known:
+            continue
+        cause = unproven_route_cause(record)
+        counts[cause] = counts.get(cause, 0) + 1
     return counts
 
 
@@ -643,6 +1068,8 @@ def derive_compromise_verdict(
     awaiting_wait_seconds: int = 0,
     outside_scope_objects: Iterable[str] = (),
     unconfirmed_scope_objects: Iterable[str] = (),
+    replication_not_run: str = "",
+    route_causes: Mapping[str, Any] | None = None,
 ) -> CompromiseVerdict:
     """Return the verdict for one domain's ``path_axis.domain_breaker`` bucket.
 
@@ -662,6 +1089,15 @@ def derive_compromise_verdict(
         awaiting_wait_seconds: The stamped :data:`OPERATOR_AWAITING_WAIT_KEY`,
             so "awaits approval" names an unanswered request rather than an
             absent operator when one was asked.
+        replication_not_run: The stamped :data:`REPLICATION_NOT_RUN_KEY`; worded
+            only on a ``domain_compromised`` verdict.
+        route_causes: The stamped :data:`ROUTE_CAUSES_KEY` (``{cause: routes}``
+            for every unproven route). When present it is the whole split: the
+            run-wide ``not_executed_reason`` and ``operator_decisions`` are not
+            applied, so no route is worded by a cause it does not carry. When
+            absent (a block stamped before the key existed), the run-wide reason
+            applies only to routes nothing of which ran; a route walked in part
+            is never attributed to it.
     """
     bucket = domain_breaker if isinstance(domain_breaker, Mapping) else {}
     counts = {
@@ -690,16 +1126,33 @@ def derive_compromise_verdict(
     # their steps first, then the run-wide reason for the rest.
     remaining = not_executed + entry_proven
     by_reason: dict[str, int] = {}
-    for reason in _STEP_NOTED_REASONS:
-        n = min(_int((operator_decisions or {}).get(reason)), remaining)
-        if n:
-            by_reason[reason] = by_reason.get(reason, 0) + n
-            remaining -= n
-    if remaining:
-        run_reason = str(not_executed_reason or "")
-        if run_reason not in _SENTENCE_REASON:
-            run_reason = NOT_EXECUTED_THIS_RUN
-        by_reason[run_reason] = by_reason.get(run_reason, 0) + remaining
+    if isinstance(route_causes, Mapping):
+        # Every unproven route counted under its own cause by the engine.
+        for reason in _REASON_ORDER:
+            n = min(_int(route_causes.get(reason)), remaining)
+            if n:
+                by_reason[reason] = by_reason.get(reason, 0) + n
+                remaining -= n
+        if remaining:
+            by_reason[NOT_EXECUTED_THIS_RUN] = by_reason.get(NOT_EXECUTED_THIS_RUN, 0) + remaining
+    else:
+        for reason in _STEP_NOTED_REASONS:
+            n = min(_int((operator_decisions or {}).get(reason)), remaining)
+            if n:
+                by_reason[reason] = by_reason.get(reason, 0) + n
+                remaining -= n
+        if remaining:
+            run_reason = str(not_executed_reason or "")
+            if run_reason not in _REASON_ORDER:
+                run_reason = NOT_EXECUTED_THIS_RUN
+            # The run-wide reason says nothing about a route walked in part:
+            # only routes nothing of which ran may take it.
+            mapped_only = min(remaining, not_executed)
+            if mapped_only:
+                by_reason[run_reason] = by_reason.get(run_reason, 0) + mapped_only
+                remaining -= mapped_only
+            if remaining:
+                by_reason[NOT_EXECUTED_THIS_RUN] = by_reason.get(NOT_EXECUTED_THIS_RUN, 0) + remaining
     causes = tuple((r, by_reason[r]) for r in _REASON_ORDER if by_reason.get(r))
     scope_domains = tuple(
         dict.fromkeys(
@@ -733,6 +1186,12 @@ def derive_compromise_verdict(
             outside_scope_objects=scope_objects,
             unconfirmed_scope_objects=unconfirmed_objects,
             awaiting_wait_seconds=_int(awaiting_wait_seconds),
+            replication_not_run=(
+                str(replication_not_run or "")
+                if kind == VERDICT_DOMAIN_COMPROMISED
+                and str(replication_not_run or "") in _REPLICATION_NOT_RUN_REASONS
+                else ""
+            ),
         )
 
     if domain_compromised or proven > 0:
@@ -759,19 +1218,45 @@ def verdict_from_report_entry(
 
     Reads ``exposure_kpis`` (the ``domain_breaker`` bucket and the operator
     decision counts) and ``scan_policy_coverage``. ``domain_compromised``
-    defaults to the entry's own ``auth == "pwned"`` marker.
+    defaults to the entry's own ``auth == "pwned"`` marker, or the
+    promotion event among its ``events`` (the persisted report shape).
     """
     entry = entry if isinstance(entry, Mapping) else {}
+    if domain_compromised is None:
+        # The live ``domains_data`` carries ``auth == "pwned"``; the persisted
+        # report entry carries the promotion's own event instead.
+        domain_compromised = str(entry.get("auth") or "").strip().lower() == "pwned" or (
+            compromise_proven_from_events(entry.get("events"))
+        )
+    if not tuple(missing_phases or ()):
+        # The phases the entry itself records as not completed (an operator
+        # stop, a lost domain controller): a verdict never claims "held" over them.
+        from adscan_core.reporting.phase_section_coverage import (  # noqa: PLC0415
+            verdict_missing_phases,
+        )
+
+        missing_phases = verdict_missing_phases(entry)
+    kpis = entry.get("exposure_kpis")
+    kpis_map = kpis if isinstance(kpis, Mapping) else {}
+    if REPLICATION_NOT_RUN_KEY not in kpis_map:
+        # An entry whose KPI block was stamped before its events (or has no KPI
+        # block at all): derive the reason from the events themselves, the source
+        # the stamp reads.
+        reason = replication_not_run_from_events(entry.get("events"))
+        if reason:
+            kpis = {**kpis_map, REPLICATION_NOT_RUN_KEY: reason}
     return verdict_from_kpis(
-        entry.get("exposure_kpis"),
+        kpis,
         entry.get("scan_policy_coverage"),
-        domain_compromised=(
-            str(entry.get("auth") or "").strip().lower() == "pwned"
-            if domain_compromised is None
-            else bool(domain_compromised)
-        ),
+        domain_compromised=bool(domain_compromised),
         missing_phases=missing_phases,
     )
+
+
+#: Key the engine stamps into ``exposure_kpis``: the titles of the core phases
+#: (``phase_section_coverage.VERDICT_PHASES``) the domain did not complete.
+#: Read by :func:`verdict_from_kpis`, so the web's persisted KPI block carries it.
+INCOMPLETE_CORE_PHASES_KEY = "incomplete_core_phases"
 
 
 def verdict_from_kpis(
@@ -781,14 +1266,24 @@ def verdict_from_kpis(
     domain_compromised: bool = False,
     missing_phases: Iterable[str] = (),
 ) -> CompromiseVerdict:
-    """The verdict from the two stamped blocks (the web's persisted shape)."""
+    """The verdict from the two stamped blocks (the web's persisted shape).
+
+    ``missing_phases`` defaults to the core phases the engine stamped into the
+    KPI block as not completed (:data:`INCOMPLETE_CORE_PHASES_KEY`), so a domain
+    a "Skip phase" or "Finish now" stopped short of never reads "held" on any
+    surface that reads the stamped KPIs.
+    """
     kpis = exposure_kpis if isinstance(exposure_kpis, Mapping) else {}
+    if not tuple(missing_phases or ()):
+        stamped = kpis.get(INCOMPLETE_CORE_PHASES_KEY)
+        missing_phases = tuple(str(p) for p in stamped) if isinstance(stamped, (list, tuple)) else ()
     path_axis = kpis.get("path_axis")
     bucket = path_axis.get("domain_breaker") if isinstance(path_axis, Mapping) else None
     decisions = kpis.get(OPERATOR_DECISION_ROUTES_KEY)
     scope_domains = kpis.get(OUTSIDE_SCOPE_DOMAINS_KEY)
     scope_objects = kpis.get(OUTSIDE_SCOPE_OBJECTS_KEY)
     unconfirmed_objects = kpis.get(OUTSIDE_SCOPE_UNCONFIRMED_KEY)
+    route_causes = kpis.get(ROUTE_CAUSES_KEY)
     return derive_compromise_verdict(
         bucket,
         domain_compromised=domain_compromised,
@@ -801,6 +1296,8 @@ def verdict_from_kpis(
         unconfirmed_scope_objects=(
             unconfirmed_objects if isinstance(unconfirmed_objects, (list, tuple)) else ()
         ),
+        replication_not_run=str(kpis.get(REPLICATION_NOT_RUN_KEY) or ""),
+        route_causes=route_causes if isinstance(route_causes, Mapping) else None,
     )
 
 
@@ -821,7 +1318,7 @@ def scope_headline(verdicts: Iterable[CompromiseVerdict]) -> str:
             # Among held domains, an attempted route outranks a configuration close.
             match.sort(key=lambda v: 0 if v.attempted else 1)
             return match[0].headline()
-    return HEADLINE_NO_ROUTE
+    return gettext(HEADLINE_NO_ROUTE)
 
 
 def aggregate_awaiting_wait_seconds(verdicts: Iterable[CompromiseVerdict]) -> int:

@@ -122,6 +122,14 @@ class NtlmCaptureObservation:
     clean_user: str
     ntlm_version: str
     fullhash: str
+    #: The address the authentication came from ("" when the listener did not
+    #: see it). Raw: callers apply ``mark_sensitive`` before rendering it.
+    source_ip: str = ""
+    #: The coercion consumers of the shared capture that declared this capture's
+    #: source as a host they coerced while they were joined (set by the shared
+    #: capture's fan-out, ``SharedCaptureListenerBroker``). Non-empty means the
+    #: authentication belongs to that coercion, never to broadcast poisoning.
+    coerced_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -667,6 +675,7 @@ class NativeListenerCapture:
                     clean_user=result.username or "",
                     ntlm_version=result.ntlm_version,
                     fullhash=result.fullhash,
+                    source_ip=str(getattr(gssapi, "adscan_source_ip", "") or ""),
                 )
                 with self._observed_lock:
                     self._observed.append(observation)
@@ -764,7 +773,11 @@ def _run_probe_via_broker(
         except Exception:  # noqa: BLE001 — a bad sink must never break the broker fan-out
             pass
 
-    if not broker.acquire(consumer_id, bind_ip=bind_ip, on_capture=_sink):
+    # The coerced target is declared, so its callback is attributed to this
+    # probe and never to broadcast poisoning sharing the capture.
+    if not broker.acquire(
+        consumer_id, bind_ip=bind_ip, on_capture=_sink, expected_sources=(target,)
+    ):
         return NtlmCaptureProbeResult(
             success=False, auth_type=None, observation=None,
             reason="listener_start_failed", trigger_command=[],

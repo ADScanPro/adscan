@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n import _, pgettext, tr
+
 #: Key this block is stamped under, on the ESC8 attack-graph edge's ``notes`` /
 #: ``evidence`` and in the report's per-step details. One name so the writer, the
 #: PDF and the web platform cannot drift apart on where the record lives.
@@ -93,7 +95,7 @@ def _available_label(http: Any, https: Any) -> str:
 
     both = http is True and https is True
     if both:
-        return "HTTP and HTTPS"
+        return _("HTTP and HTTPS")
     if http is True:
         return "HTTP"
     if https is True:
@@ -105,10 +107,10 @@ def _epa_label(epa: Any) -> str:
     """Render the client-facing EPA-state phrase (never a port number)."""
 
     if epa is True:
-        return "enforced"
+        return pgettext("channel binding state", "enforced")
     if epa is False:
-        return "not enforced"
-    return "not determined"
+        return pgettext("channel binding state", "not enforced")
+    return pgettext("channel binding state", "not determined")
 
 
 def _remediation_lines(scheme: str, http: Any, https: Any, epa: Any) -> list[str]:
@@ -133,33 +135,41 @@ def _remediation_lines(scheme: str, http: Any, https: Any, epa: Any) -> list[str
     disable_http = http is True or scheme == "http"
     if disable_http:
         lines.append(
-            "Disable the HTTP web-enrollment interface on this CA and require HTTPS "
-            "for certificate enrollment. HTTP carries no TLS channel to bind, so it "
-            "accepts relayed authentication and channel binding cannot protect it."
+            _(
+                "Disable the HTTP web-enrollment interface on this CA and require HTTPS "
+                "for certificate enrollment. HTTP carries no TLS channel to bind, so it "
+                "accepts relayed authentication and channel binding cannot protect it."
+            )
         )
         # EPA is defense-in-depth here, not a co-equal fix: it only helps the HTTPS
         # endpoint the client keeps after disabling HTTP.
         lines.append(
-            "As defense in depth, enforce Extended Protection for Authentication "
-            "(channel binding) on the HTTPS enrollment site you keep, so a relayed "
-            "session there is bound to its TLS channel and rejected."
+            _(
+                "As defense in depth, enforce Extended Protection for Authentication "
+                "(channel binding) on the HTTPS enrollment site you keep, so a relayed "
+                "session there is bound to its TLS channel and rejected."
+            )
         )
         return lines
     # HTTPS was the avenue and EPA is not enforced: enabling EPA is the observed fix.
     https_avenue = https is True or scheme == "https"
     if https_avenue and epa is not True:
         lines.append(
-            "Enforce Extended Protection for Authentication (channel binding) on "
-            "the HTTPS certificate-enrollment site so a relayed session is bound to "
-            "its TLS channel and rejected."
+            _(
+                "Enforce Extended Protection for Authentication (channel binding) on "
+                "the HTTPS certificate-enrollment site so a relayed session is bound to "
+                "its TLS channel and rejected."
+            )
         )
         return lines
     # No observation strong enough to specialise: fall back to the enrollment-
     # endpoint hardening, still native and client-runnable.
     lines.append(
-        "Restrict certificate web enrollment: require HTTPS with Extended "
-        "Protection for Authentication (channel binding), and disable the HTTP "
-        "enrollment interface where it is not required."
+        _(
+            "Restrict certificate web enrollment: require HTTPS with Extended "
+            "Protection for Authentication (channel binding), and disable the HTTP "
+            "enrollment interface where it is not required."
+        )
     )
     return lines
 
@@ -204,25 +214,51 @@ def esc8_transport_view(block: Any) -> dict[str, Any]:
     available = _available_label(http, https)
     epa_label = _epa_label(epa)
 
-    # For an HTTP endpoint there is no TLS channel to bind, so EPA is not "undetermined"
-    # — it is inapplicable. Say so, rather than implying we failed to measure it.
-    http_epa_inapplicable = "channel binding (EPA) does not apply to an HTTP endpoint"
-
+    # Each summary is one whole sentence per (avenue, EPA state), so a
+    # translation never stitches an English clause onto its own. For an HTTP
+    # endpoint there is no TLS channel to bind, so EPA is not "undetermined":
+    # it is inapplicable, and the sentence says so rather than implying we
+    # failed to measure it.
     summary = ""
     if observed and scheme_label:
-        epa_clause = (
-            http_epa_inapplicable
-            if scheme == "http"
-            else f"channel binding (EPA) is {epa_label}"
-        )
-        summary = f"Web enrollment was relayed over {scheme_label}; {epa_clause}."
+        if scheme == "http":
+            summary = tr(
+                "Web enrollment was relayed over {scheme}; channel binding (EPA) does not apply to an HTTP endpoint.",
+                scheme=scheme_label,
+            )
+        elif epa is True:
+            summary = tr(
+                "Web enrollment was relayed over {scheme}; channel binding (EPA) is enforced.", scheme=scheme_label
+            )
+        elif epa is False:
+            summary = tr(
+                "Web enrollment was relayed over {scheme}; channel binding (EPA) is not enforced.", scheme=scheme_label
+            )
+        else:
+            summary = tr(
+                "Web enrollment was relayed over {scheme}; channel binding (EPA) is not determined.",
+                scheme=scheme_label,
+            )
     elif available:
-        epa_clause = (
-            http_epa_inapplicable
-            if available == "HTTP"
-            else f"channel binding (EPA) is {epa_label}"
-        )
-        summary = f"Web enrollment is exposed over {available}; {epa_clause}."
+        if http is True and https is not True:
+            summary = tr(
+                "Web enrollment is exposed over {available}; channel binding (EPA) does not apply to an HTTP endpoint.",
+                available=available,
+            )
+        elif epa is True:
+            summary = tr(
+                "Web enrollment is exposed over {available}; channel binding (EPA) is enforced.", available=available
+            )
+        elif epa is False:
+            summary = tr(
+                "Web enrollment is exposed over {available}; channel binding (EPA) is not enforced.",
+                available=available,
+            )
+        else:
+            summary = tr(
+                "Web enrollment is exposed over {available}; channel binding (EPA) is not determined.",
+                available=available,
+            )
 
     return {
         "has_observation": observed or bool(available),

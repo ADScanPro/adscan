@@ -33,6 +33,10 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: The figure was computed and renders as its value, zero included.
 CAUSE_MEASURED = "measured"
 
@@ -46,7 +50,7 @@ _CAUSES: frozenset[str] = frozenset({CAUSE_MEASURED, CAUSE_NOT_MEASURABLE})
 
 #: What a surface prints in place of the number. Short enough for a KPI cell,
 #: and it reads as a state rather than as a value, which "0" or "n/a" do not.
-NOT_MEASURED_DISPLAY = "Not measured"
+NOT_MEASURED_DISPLAY = gettext_noop("Not measured")
 
 
 def build_measured_figure(
@@ -62,7 +66,9 @@ def build_measured_figure(
         figure: The figure's client-facing name as the document labels it (e.g.
             ``"count of findings on a validated attack path"``). It reads inside
             the client sentence, so write it as a noun phrase in the document's
-            own register.
+            own register. A translated name carries its own article where the
+            language needs one (Spanish: "el recuento de hallazgos..."), since
+            the English sentence supplies "The" itself.
         cause: :data:`CAUSE_MEASURED` or :data:`CAUSE_NOT_MEASURABLE`.
         value: The measured value. Carried only when the cause is
             :data:`CAUSE_MEASURED`; forced to ``None`` otherwise, so no reader
@@ -84,23 +90,24 @@ def build_measured_figure(
     statement = ""
     if resolved == CAUSE_NOT_MEASURABLE:
         value = None
-        name = str(figure or "").strip() or "figure"
-        statement = (
-            f"The {name} could not be computed for this assessment, so it is "
+        name = str(figure or "").strip() or gettext("figure")
+        statement = tr(
+            "The {name} could not be computed for this assessment, so it is "
             "reported as not measured. A zero here would be a measured result "
-            "about your directory, and this is not one."
+            "about your directory, and this is not one.",
+            name=name,
         )
         closing = str(reference or "").strip()
         if closing:
-            statement = f"{statement} {closing}"
+            statement = join_sentences((statement, closing))
     return {
         "cause": resolved,
         "figure": str(figure or ""),
         "value": value,
         "display": (
-            NOT_MEASURED_DISPLAY
+            gettext(NOT_MEASURED_DISPLAY)
             if resolved == CAUSE_NOT_MEASURABLE
-            else ("" if value is None else f"{value:,}" if isinstance(value, int) else str(value))
+            else ("" if value is None else format_int(value) if isinstance(value, int) else str(value))
         ),
         "statement": statement,
     }
@@ -145,7 +152,7 @@ def measured_figure_view(figure: Any) -> dict[str, Any]:
         "display": (
             str(figure.get("display") or "")
             if measured
-            else NOT_MEASURED_DISPLAY
+            else gettext(NOT_MEASURED_DISPLAY)
         ),
         "statement": "" if measured else str(figure.get("statement") or "").strip(),
         "cause": cause,

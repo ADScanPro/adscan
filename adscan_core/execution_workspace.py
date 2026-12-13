@@ -70,6 +70,22 @@ _SCAN_ID_SUFFIX_RE = re.compile(r"^[0-9a-fA-F]{1,12}$")
 #: costs nothing, while removing a live one destroys an engagement mid-run.
 EXECUTION_WORKSPACE_QUIET_SECONDS = 1800
 
+#: The quiet window when the caller's own record already shows the scan ended
+#: (the platform's database). That record is the liveness signal; this only
+#: covers a last write from an engine that just exited. Used by the scan
+#: delete, the run-directory sweep and the secret purge, never without a record.
+FINISHED_RUN_QUIET_SECONDS = 120.0
+
+#: How far ahead of this process's clock a file may be dated and still count as
+#: a write of the present clock (a filesystem's timestamp granularity, a few
+#: seconds between processes). A file dated further ahead was written while the
+#: clock read later than it does now: ADscan steps the machine's clock to a
+#: domain controller for a scan and puts it back at the end, so files written
+#: meanwhile stay dated up to hours in the future. That is evidence of a clock
+#: that moved, never of a run writing now (gate T4: a purge refused for an hour
+#: after the scans had ended).
+FUTURE_WRITE_TOLERANCE_SECONDS = 120.0
+
 
 def execution_workspace_name(logical_workspace: str, scan_id: str) -> str:
     """Return the execution workspace name for one scan run.
@@ -264,22 +280,23 @@ def orphaned_execution_workspaces(
     return orphans
 
 
-def _newest_mtime_within(path: Path, *, cutoff: float) -> bool:
-    """Whether anything at or under ``path`` was modified at/after ``cutoff``.
+def _newest_mtime_within(path: Path, *, cutoff: float, ceiling: float = float("inf")) -> bool:
+    """Whether anything at or under ``path`` was modified within ``[cutoff, ceiling]``.
 
     Returns as soon as one recent file is found, so the expensive case is the
     quiet directory we are about to remove and the cheap case is the live one we
-    must not touch.
+    must not touch. A time past ``ceiling`` is a file dated in the future
+    (:data:`FUTURE_WRITE_TOLERANCE_SECONDS`) and does not count.
     """
     try:
-        if path.stat().st_mtime >= cutoff:
+        if cutoff <= path.stat().st_mtime <= ceiling:
             return True
     except OSError:
         return False
     try:
         for child in path.rglob("*"):
             try:
-                if child.stat().st_mtime >= cutoff:
+                if cutoff <= child.stat().st_mtime <= ceiling:
                     return True
             except OSError:
                 continue
@@ -292,20 +309,29 @@ def execution_workspace_is_quiescent(
     entry: ExecutionWorkspace,
     *,
     quiet_seconds: float = EXECUTION_WORKSPACE_QUIET_SECONDS,
+    run_ended: bool = False,
 ) -> bool:
     """Whether no run is using this execution workspace any more.
 
-    Two independent signals, because neither is available everywhere:
+    Up to two independent signals, because neither is available everywhere:
 
     * its workspace lock. Authoritative, and it is what the host-side launcher
       has. In the Docker deployment ``run/locks`` is host-only, so from inside
       the container there is no lock file to read and this signal abstains.
-    * recent write activity. A running scan writes log lines continuously, so a
-      directory untouched for ``quiet_seconds`` is finished with. This is the
-      signal that carries the container, and it also covers the window where a
-      scan holds no lock yet.
+    * ``run_ended``: the caller's record says the run's process is gone. On the
+      platform that is the scan-liveness SSOT (``adscan_core.scan_liveness``): a
+      terminal scan row AND no live process lease, which the worker releases
+      last, after its promote and its removal of this directory. The record
+      then decides; no file time is read, because a scan steps the machine's
+      clock and leaves files dated in the future (gate T4).
+    * otherwise, recent write activity. A running scan writes log lines
+      continuously, so a directory untouched for ``quiet_seconds`` is finished
+      with. Only a write the present clock could have made counts
+      (:data:`FUTURE_WRITE_TOLERANCE_SECONDS`). This is the signal that carries
+      a caller with no record (the CLI, a run whose scan row was deleted), and
+      it also covers the window where a scan holds no lock yet.
 
-    Both must say "finished" for the answer to be yes.
+    Every signal used must say "finished" for the answer to be yes.
     """
     from adscan_core.workspace_locks import workspace_lock_is_held  # noqa: PLC0415
 
@@ -314,7 +340,14 @@ def execution_workspace_is_quiescent(
             return False
     except Exception:  # noqa: BLE001 - an unreadable lock is not a licence to delete
         return False
-    return not _newest_mtime_within(entry.path, cutoff=time.time() - quiet_seconds)
+    if run_ended:
+        return True
+    now = time.time()
+    return not _newest_mtime_within(
+        entry.path,
+        cutoff=now - quiet_seconds,
+        ceiling=now + FUTURE_WRITE_TOLERANCE_SECONDS,
+    )
 
 
 @dataclass(frozen=True)
@@ -347,17 +380,51 @@ def _execution_workspace_domains(path: Path) -> list[str]:
         return []
 
 
+def _run_changes_secured(entry: ExecutionWorkspace) -> bool:
+    """Fold the run's still-in-place changes into its logical workspace before removal.
+
+    A run that was never promoted (a partial run the downgrade guard kept out, a
+    failed or refused run, a lost worker) can hold the only record of a change
+    still in the client's environment. Removing its directory would erase it, so
+    the change is folded into the logical workspace's ledger first, where the
+    operator's revert reads it (``adscan_core.change_ledger_fold``). When the
+    logical workspace is gone (a workspace delete, an orphan) there is nothing to
+    fold into and the removal goes ahead, as the operator asked.
+    """
+    from adscan_core.change_ledger_fold import fold_run_changes_into_logical  # noqa: PLC0415
+
+    logical = entry.logical_workspace
+    if not logical:
+        return True
+    logical_root = entry.path.parent / logical
+    try:
+        if not logical_root.is_dir():
+            return True
+    except OSError:
+        return True
+    result = fold_run_changes_into_logical(logical_root, entry.path)
+    return result.secured
+
+
 def remove_execution_workspaces(
     entries: list[ExecutionWorkspace],
     *,
     quiet_seconds: float = EXECUTION_WORKSPACE_QUIET_SECONDS,
+    ended: frozenset[str] = frozenset(),
 ) -> ExecutionWorkspaceRemoval:
     """Remove each execution workspace that no run is using, and its lock file.
+
+    ``ended`` names the directories whose run the caller's record shows ended
+    (``run_ended`` of :func:`execution_workspace_is_quiescent`).
 
     A directory a run still appears to be using is LEFT IN PLACE and returned in
     ``kept_in_use`` so the caller can say so: silently deleting the directory a
     running engine is writing into would destroy that engagement mid-scan, and
     the next delete or sweep of the same name collects it once the run ends.
+
+    A directory holding a change still in the client's environment that cannot
+    be folded into its logical workspace's ledger is kept too (and returned in
+    ``kept_in_use``): it is then the only record of that change.
 
     Best-effort throughout: a directory that cannot be removed must never turn a
     successful delete into an error.
@@ -371,7 +438,12 @@ def remove_execution_workspaces(
     domains: list[str] = []
     for entry in entries:
         try:
-            if not execution_workspace_is_quiescent(entry, quiet_seconds=quiet_seconds):
+            if not execution_workspace_is_quiescent(
+                entry, quiet_seconds=quiet_seconds, run_ended=entry.name in ended
+            ):
+                kept.append(entry.name)
+                continue
+            if not _run_changes_secured(entry):
                 kept.append(entry.name)
                 continue
             found = _execution_workspace_domains(entry.path)
@@ -439,6 +511,47 @@ def execution_workspace_was_promoted(
     if not isinstance(data, dict):
         return False
     return str(data.get("execution_workspace") or "").strip() == execution_workspace
+
+
+#: Written into a run directory when the platform ends a scan whose process was
+#: lost (a killed worker, a restart): the run never reached its own end, so this
+#: directory is the only record of what it did on disk.
+PROCESS_LOST_MARKER = ".adscan-process-lost.json"
+
+
+def mark_execution_workspace_process_lost(
+    workspaces_dir: str | os.PathLike[str],
+    execution_workspace: str,
+    *,
+    scan_id: str,
+    recorded_at: str,
+) -> bool:
+    """Mark a run directory as left by a lost process, so it is kept as evidence.
+
+    Best-effort: ``False`` when the directory is missing or cannot be written.
+    """
+    if not is_execution_workspace_name(execution_workspace):
+        return False
+    root = Path(workspaces_dir) / execution_workspace
+    if not root.is_dir():
+        return False
+    try:
+        (root / PROCESS_LOST_MARKER).write_text(
+            json.dumps({"scan_id": str(scan_id), "recorded_at": recorded_at}, sort_keys=True),
+            encoding="utf-8",
+        )
+    except OSError:
+        return False
+    return True
+
+
+def execution_workspace_process_lost(
+    workspaces_dir: str | os.PathLike[str], execution_workspace: str
+) -> bool:
+    """Whether the platform recorded this run directory's process as lost."""
+    if not is_execution_workspace_name(execution_workspace):
+        return False
+    return (Path(workspaces_dir) / execution_workspace / PROCESS_LOST_MARKER).is_file()
 
 
 def select_artifact_workspace(
@@ -512,8 +625,11 @@ def select_artifact_workspace(
 __all__ = [
     "EXECUTION_WORKSPACE_PREFIX",
     "EXECUTION_WORKSPACE_QUIET_SECONDS",
+    "FINISHED_RUN_QUIET_SECONDS",
+    "FUTURE_WRITE_TOLERANCE_SECONDS",
     "ExecutionWorkspace",
     "ExecutionWorkspaceRemoval",
+    "PROCESS_LOST_MARKER",
     "ScanRunState",
     "declared_logical_workspace",
     "execution_workspace_was_promoted",
@@ -521,6 +637,8 @@ __all__ = [
     "execution_workspace_belongs_to",
     "execution_workspace_is_quiescent",
     "execution_workspace_name",
+    "execution_workspace_process_lost",
+    "mark_execution_workspace_process_lost",
     "execution_workspaces_for",
     "is_execution_workspace_name",
     "iter_execution_workspaces",

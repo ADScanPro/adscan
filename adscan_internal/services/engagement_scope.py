@@ -33,12 +33,16 @@ Verdict ladder for one domain (first match wins):
 2. the synthetic well-known placeholder -> IN (it is not a domain);
 3. an origin (the domain the scan targets, or one the trust decision started
    from) -> IN;
-4. a recorded trust decision -> its answer (an explicit exclusion always wins);
-5. the domain the route itself was computed for -> IN (computing a route there
+4. a recorded engagement DOMAIN list (``AssetScope.domains``) -> its answer: a
+   domain it names is IN, any other domain is OUT. This is the one declarative
+   allow-list of domains for the workspace; it decides in or out on its own and
+   wins over the trust record, the route's own domain and an expanding policy;
+5. a recorded trust decision -> its answer (an explicit exclusion always wins);
+6. the domain the route itself was computed for -> IN (computing a route there
    needed that domain enumerated, which was itself a scope decision);
-6. a policy that follows trusts on its own (``scope_expansion = automatic``,
+7. a policy that follows trusts on its own (``scope_expansion = automatic``,
    Lab / CTF only) -> IN;
-7. otherwise -> OUT: a domain nobody put in scope is not in scope.
+8. otherwise -> OUT: a domain nobody put in scope is not in scope.
 
 An attack step is checked on BOTH axes the step-domain SSOT
 (``attack_step_domain_resolution``) defines: the acting object and the target.
@@ -121,6 +125,8 @@ SCOPE_FILENAME = "scope.json"
 BASIS_UNDETERMINED = "undetermined"
 BASIS_PLACEHOLDER = "not_a_domain"
 BASIS_ORIGIN = "origin"
+BASIS_SCOPE_DOMAIN = "scope_domains"
+BASIS_NOT_IN_SCOPE_DOMAINS = "not_in_scope_domains"
 BASIS_SELECTED = "selected"
 BASIS_EXCLUDED = "excluded"
 BASIS_PATH_DOMAIN = "path_domain"
@@ -306,6 +312,10 @@ def record_trust_scope_decision(
     record["trust_record_lost"] = False
     _bump_asset_version(shell)
     _save(shell)
+    # A domain the decision keeps out is refused at the socket from now on
+    # (the domain wire); the guard is armed or disarmed to match.
+    if shell is _scope_shell():
+        _sync_egress_guard()
 
 
 def _save(shell: Any, *, strict: bool = False) -> bool:
@@ -802,6 +812,14 @@ def domain_scope_verdict(
         # write that failed): the record is one thing, so nothing beyond the
         # scan's own target is in scope until it is recorded again.
         return ScopeVerdict(name, False, BASIS_RECORD_UNREADABLE)
+    if isinstance(asset_state, _AssetState) and asset_state.scope.domains:
+        # A recorded engagement DOMAIN list is the authoritative allow-list of
+        # domains: a domain it names is in scope, any other domain is out (this
+        # decision wins over the trust record, the route's own domain and an
+        # expanding policy). The origin is already in scope above it.
+        if name in asset_state.scope.domains:
+            return ScopeVerdict(name, True, BASIS_SCOPE_DOMAIN)
+        return ScopeVerdict(name, False, BASIS_NOT_IN_SCOPE_DOMAINS)
     recorded = _record(shell)["entries"].get(name)
     if isinstance(recorded, Mapping):
         if recorded.get("in_scope") is True:
@@ -828,6 +846,57 @@ def domain_in_engagement_scope(
 ) -> bool:
     """Boolean form of :func:`domain_scope_verdict`."""
     return domain_scope_verdict(shell, domain, path_domain=path_domain).in_scope
+
+
+#: The verdict bases that are a recorded DECISION keeping a domain out (the
+#: domain list does not name it, or the trust decision excluded it). An
+#: undecided domain (``not_confirmed``) is not among them.
+KEPT_OUT_BASES = frozenset({BASIS_EXCLUDED, BASIS_NOT_IN_SCOPE_DOMAINS})
+
+
+def domain_kept_out_of_scope(shell: Any, domain: str | None) -> bool:
+    """True when a recorded scope decision keeps ``domain`` out of the engagement.
+
+    For the steps that run before any decision is taken in this session (a
+    workspace load restoring a domain's resolver, for instance): they may still
+    touch an undecided domain, never one the engagement already excluded.
+    """
+    verdict = domain_scope_verdict(shell, domain)
+    return not verdict.in_scope and verdict.basis in KEPT_OUT_BASES
+
+
+#: Operator wording of each verdict basis (``scope domains``, ``scope show``,
+#: ``scope verify``). One sentence fragment per basis; never a raw token.
+_BASIS_LABELS: dict[str, str] = {
+    BASIS_ORIGIN: "the scan's target",
+    BASIS_SCOPE_DOMAIN: "named in the domain list",
+    BASIS_NOT_IN_SCOPE_DOMAINS: "not in the domain list",
+    BASIS_SELECTED: "selected in the trust decision",
+    BASIS_EXCLUDED: "excluded in the trust decision",
+    BASIS_PATH_DOMAIN: "the domain a route was computed for",
+    BASIS_POLICY_AUTOMATIC: "the scan policy follows trusts",
+    BASIS_NOT_CONFIRMED: "nobody put it in scope",
+    BASIS_RECORD_UNREADABLE: "the recorded scope could not be read",
+    BASIS_UNDETERMINED: "its domain could not be determined",
+    BASIS_PLACEHOLDER: "not a domain",
+}
+
+
+def domain_basis_label(basis: str) -> str:
+    """Operator wording of why a domain is in or out of the engagement scope."""
+    return _BASIS_LABELS.get(str(basis or ""), str(basis or "unknown"))
+
+
+def domain_scope_rows(shell: Any) -> list[ScopeVerdict]:
+    """Every domain this session knows of, plus the recorded domain list, with its verdict.
+
+    The verdict of each comes from :func:`domain_scope_verdict` (never derived
+    again here); a listed domain nothing was collected for is included so the
+    operator sees the whole list. Sorted: in scope first, then by name.
+    """
+    names = list(dict.fromkeys([*_known_domains(shell), *recorded_scope_domains(shell)]))
+    rows = [domain_scope_verdict(shell, name) for name in names if name]
+    return sorted(rows, key=lambda v: (not v.in_scope, v.domain))
 
 
 def _domain_from_dn(dn: Any) -> str:
@@ -912,8 +981,19 @@ def step_scope_verdict(
     from_label: str | None,
     to_label: str | None,
     details: Mapping[str, Any] | None = None,
+    affected_hosts: Iterable[Any] | None = None,
 ) -> StepScopeVerdict:
-    """Check one attack step on both axes: the acting object and the target."""
+    """Check one attack step on both axes: the acting object and the target.
+
+    ``affected_hosts``: the computers the step's change reaches, when the
+    caller knows them by construction (the GPOImmediateTask plant is item-level
+    targeted to the computers it names, so a Group Policy object changed by
+    that route reaches those computers and no other). It is handed to the
+    object verdict of either side, and only changes the answer for an object
+    whose change reaches hosts (``HOST_REACHING_KINDS``): each named host is
+    judged as a host, and an excluded one refuses the step. ``None`` keeps the
+    conservative rule (the reach is unknown, the change is not made).
+    """
     details = details if isinstance(details, Mapping) else {}
     source_domain = object_domain(
         shell,
@@ -932,7 +1012,7 @@ def step_scope_verdict(
     source = domain_scope_verdict(shell, source_domain, path_domain=path_domain)
     target = domain_scope_verdict(shell, target_domain, path_domain=path_domain)
     allowed = source.in_scope and target.in_scope
-    if not allowed or _asset_state(shell) is None:
+    if not allowed or _host_scope_inactive(shell):
         return StepScopeVerdict(allowed=allowed, source=source, target=target)
     # The step carries what the graph knows about both objects (their kind,
     # SID, DN and DNS host name): the verdict reads those, never looks them up.
@@ -945,6 +1025,7 @@ def step_scope_verdict(
         dnshostname=details.get("target_dnshostname"),
         kind=_step_kind(details.get("target_kind")),
         path_domain=path_domain,
+        affected_hosts=affected_hosts,
     )
     source_asset = principal_scope_verdict(
         shell,
@@ -955,6 +1036,7 @@ def step_scope_verdict(
         dnshostname=details.get("source_dnshostname"),
         kind=_step_kind(details.get("source_kind")),
         path_domain=path_domain,
+        affected_hosts=affected_hosts,
     )
     return StepScopeVerdict(
         allowed=target_asset.allowed and source_asset.allowed,
@@ -1077,10 +1159,16 @@ def collection_host_verdict(
     seam inherits the deny- and allow-lists unchanged.
     """
     collecting = _norm(collecting_domain)
+    host_text = str(host or "").strip()
+    if shell is None:
+        # No session means no engagement scope to read, and no knowledge of
+        # the other domains a name could belong to: the host's owner cannot be
+        # determined, so it is never contacted (fail closed). Every collection
+        # path of a scan carries its shell; one that does not is the defect.
+        return CollectionHostVerdict(host_text, "", collecting, False, HOST_UNDETERMINED)
     owner = host_owner_domain(
         shell, host, collecting_domain=collecting, host_dn=host_dn
     )
-    host_text = str(host or "").strip()
     if not owner or owner == collecting:
         asset = host_scope_verdict(
             shell,
@@ -1195,6 +1283,69 @@ def current_collecting_domain() -> str:
     return _COLLECTING_DOMAIN.get()
 
 
+#: The domain controllers a directory replication (DRSUAPI, DCSync) is running
+#: against in this context, as the addresses and names the caller connects to.
+#: The async bridge copies it into worker threads and tasks, so the socket
+#: backstop sees it on the connections the replication itself opens, and on no
+#: other.
+_DIRECTORY_REPLICATION: ContextVar[frozenset[str]] = ContextVar(
+    "adscan_directory_replication", default=frozenset()
+)
+#: The RPC endpoint mapper, asked for the DRSUAPI endpoint before replication.
+RPC_ENDPOINT_MAPPER_PORT = 135
+#: The lowest port a DRSUAPI endpoint is registered on (the endpoint mapper
+#: hands out a port of the RPC dynamic range, or a fixed port an administrator
+#: set, never a well-known service port).
+_RPC_DYNAMIC_PORT_FLOOR = 1024
+
+
+@contextmanager
+def directory_replication(*targets: Any) -> Iterator[None]:
+    """Mark the code inside as a directory replication (DCSync) against ``targets``.
+
+    Directory replication is a directory operation: it reads the directory
+    through the domain controller and runs nothing on it, so a controller the
+    scope keeps to directory operations (``dc_access = directory_only``) serves
+    it. Its transport is RPC (the endpoint mapper, then the DRSUAPI endpoint on
+    a dynamic port), which the socket backstop otherwise treats as host work on
+    such a controller. Inside this block, and only for the controllers named
+    here, the backstop lets the endpoint mapper and the dynamic RPC range
+    through; any other RPC to that controller outside the block (service
+    control, task scheduler, WMI, remote registry) stays refused.
+
+    Only the seams that drive the replication open it
+    (``NativeDumpService.dcsync`` and the child-domain replication); the scope
+    verdict of the step itself judges the controller with
+    ``Contact("drsuapi")``. Whether replication runs at all is the scan
+    policy's decision (a technique), never the scope's (machines).
+    """
+    names: set[str] = set(_DIRECTORY_REPLICATION.get())
+    for target in targets:
+        text = _norm(target)
+        if text:
+            names.add(text)
+    previous = _DIRECTORY_REPLICATION.get()
+    _DIRECTORY_REPLICATION.set(frozenset(names))
+    try:
+        yield
+    finally:
+        # ``set``, never ``reset``: the block may span an async generator's
+        # yields, so it can end in another context than it began in.
+        _DIRECTORY_REPLICATION.set(previous)
+
+
+def _replication_declared_for(state: Any, addr: str, here: Any) -> bool:
+    """True when a directory replication in this context targets ``addr``."""
+    declared = _DIRECTORY_REPLICATION.get()
+    if not declared:
+        return False
+    if _norm(addr) in declared:
+        return True
+    if any(_norm(name) in declared for name in (getattr(here, "names", ()) or ())):
+        return True
+    return any(addr in state.addresses_of(name) for name in declared)
+
+
 def register_scope_shell(shell: Any) -> None:
     """Bind this session's shell to the transport seams that consult the scope."""
     import weakref  # noqa: PLC0415
@@ -1242,7 +1393,7 @@ def _install_inbound_source_check(shell: Any) -> None:
 
     def _source_allowed(peer_ip: str) -> bool:
         # No recorded scope: one attribute read, everything is served.
-        if _asset_state(shell) is None:
+        if _host_scope_inactive(shell):
             return True
         return host_scope_verdict(shell, host=peer_ip, connect_address=peer_ip).allowed
 
@@ -1503,7 +1654,10 @@ _DIRECTORY_PLANE = frozenset(
 DIRECTORY_PLANE_PORTS = frozenset({53, 88, 123, 389, 445, 464, 636, 3268, 3269})
 
 #: Protocols that are the directory plane by nature.
-_DIRECTORY_PROTOCOLS = frozenset({"ldap", "ldaps", "gc", "gcs", "kerberos", "kpasswd"})
+#: ``drsuapi`` is directory replication (DCSync): it reads the directory through
+#: the controller and runs nothing on it. Its RPC ports are let through by the
+#: socket backstop only inside :func:`directory_replication`.
+_DIRECTORY_PROTOCOLS = frozenset({"ldap", "ldaps", "gc", "gcs", "kerberos", "kpasswd", "drsuapi"})
 
 #: Every ``Contact.protocol`` string the derivation reads (lower case). Any
 #: other string (``rpc``, ``winrm``, ``rdp``, ``mssql``, ``http``, ``dcom``,
@@ -1513,6 +1667,12 @@ CONTACT_PROTOCOLS = frozenset({*_DIRECTORY_PROTOCOLS, "dns", "ntp", "smb"})
 #: SMB shares that are part of the directory plane (domain-wide data every
 #: member reads: Group Policy, logon scripts, GPP files).
 DIRECTORY_SHARES = frozenset({"sysvol", "netlogon"})
+#: Of those, the share a directory CHANGE writes to: a Group Policy object's
+#: files live in SYSVOL, and the hosts such a change reaches are judged at the
+#: step (``affected_hosts``), never at the controller that stores the file. A
+#: write to NETLOGON (a logon script runs wherever its users sign in, which no
+#: step can name) stays a host contact.
+_DIRECTORY_WRITE_SHARES = frozenset({"sysvol"})
 #: Named pipes on IPC$ that are part of the directory plane. Kept short on
 #: purpose: SAMR serves account and group reads and password change. Every
 #: other pipe (lsarpc, efsrpc, spoolss, netdfs, netlogon, svcctl, winreg, atsvc,
@@ -1551,8 +1711,10 @@ class Contact:
             form ``\\\\dc01.corp.example\\SYSVOL``. A path below a share is not
             a share.
         pipe: For SMB on ``IPC$``, the named pipe: ``samr`` or ``\\pipe\\samr``.
-        write: The operation writes to the share (a file dropped in SYSVOL or
-            NETLOGON changes what hosts run, so it is a host contact).
+        write: The operation writes to the share. A write to SYSVOL (a Group
+            Policy object's files) is a directory change, judged by the hosts
+            the change reaches at the step; a write to NETLOGON is a host
+            contact.
         negotiate_only: For SMB, a pre-authentication NEGOTIATE with no session
             (the clock read).
     """
@@ -1609,7 +1771,7 @@ def contact_purpose_for(
     if not share_name:
         return ContactPurpose.HOST
     if share_name in DIRECTORY_SHARES:
-        if pipe or write:
+        if pipe or (write and share_name not in _DIRECTORY_WRITE_SHARES):
             return ContactPurpose.HOST
         return ContactPurpose.DIRECTORY_SHARE
     if share_name == "ipc$" and isinstance(pipe, str):
@@ -2370,6 +2532,21 @@ def asset_scope(shell: Any) -> AssetScope | None:
     return state.scope
 
 
+def recorded_scope_domains(shell: Any = None) -> list[str]:
+    """The engagement DOMAIN list recorded for this session (empty when none).
+
+    The declarative allow-list of domains (:attr:`AssetScope.domains`), in the
+    order it was recorded. Empty when no domain list is recorded: the domain
+    scope is then settled by the origin, the trust decision or the policy. A
+    record that cannot be read answers empty (the broken state already keeps
+    every non-origin domain out through :func:`domain_scope_verdict`).
+    """
+    scope = asset_scope(_session(shell))
+    if scope is None or getattr(scope, "unreadable", False):
+        return []
+    return list(getattr(scope, "domains", ()) or ())
+
+
 def invalidate_scope_verdicts(shell: Any = None) -> None:
     """Drop every cached verdict of the session (and the socket guard's passes).
 
@@ -2382,6 +2559,12 @@ def invalidate_scope_verdicts(shell: Any = None) -> None:
     once.
     """
     shell = _session(shell)
+    if shell is not None:
+        from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+            bump_domain_wire,
+        )
+
+        bump_domain_wire(shell)
     state = _asset_state(shell)
     if state is None:
         return
@@ -2389,14 +2572,31 @@ def invalidate_scope_verdicts(shell: Any = None) -> None:
     state.bump()
 
 
+def _host_scope_inactive(shell: Any) -> bool:
+    """True when no host/account scope applies to this session.
+
+    No record at all, or a readable record that names only domains (no
+    allow-list, no deny-list): the domain list is enforced by the domain
+    verdict, and every host-level seam keeps its unscoped fast path. An
+    unreadable record is never inactive (it fails closed).
+    """
+    state = _asset_state(shell)
+    return state is None or (not state.broken and state.scope.empty)
+
+
 def asset_scope_recorded(shell: Any = None) -> bool:
-    """Whether this session runs under an asset scope (readable or not).
+    """Whether this session runs under a HOST/ACCOUNT scope (readable or not).
 
     ``shell=None`` falls back to the registered session. For a seam that
     cannot attribute its peer to a host (a link-local IPv6 client with no name)
     and therefore has to stay silent as soon as ANY asset scope exists.
+
+    A record that names only DOMAINS (no allow-list, no deny-list) restricts no
+    host or account, so it is not one: the domain list is enforced by the
+    domain verdict, and every host-level seam keeps its unscoped behaviour. A
+    record that cannot be read still counts (it fails closed).
     """
-    return _asset_state(_session(shell)) is not None
+    return not _host_scope_inactive(_session(shell))
 
 
 def _ip_text(value: Any) -> str:
@@ -3905,6 +4105,15 @@ def note_host_addresses(shell: Any, *, host: str | None, addresses: Iterable[Any
     these addresses are invalidated.
     """
     shell = _session(shell)
+    addresses = list(addresses or ())
+    if shell is not None:
+        # The domain scope's attribution (``engagement_scope_wire``): which
+        # domain's name an address answers to, latest report wins.
+        from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+            note_resolution,
+        )
+
+        note_resolution(shell, _host_name_key(host), addresses)
     state = _asset_state(shell)
     if state is None or state.broken:
         return
@@ -6033,7 +6242,7 @@ def asset_refusal_line(
     elif verdict.outcome is ScopeOutcome.UNDETERMINED:
         tail = f"ADscan could not confirm the {noun} is inside the engagement scope."
     elif verdict.reason == ASSET_REASON_DC_DIRECTORY_ONLY:
-        tail = "this domain controller is used for directory reads only under the engagement scope."
+        tail = "this domain controller is used for directory operations only under the engagement scope."
     elif verdict.reason == ASSET_REASON_DOMAIN_OUTSIDE:
         owner = verdict.domain or (verdict.identity.domain if verdict.identity else "")
         where = (mark_sensitive(escape(owner), "domain") if marked else owner) or "its domain"
@@ -6308,6 +6517,77 @@ def partition_principals_in_scope(
     return ScopePartition(allowed=allowed, refused=refused)
 
 
+def partition_hosts_in_domain_scope(
+    shell: Any,
+    targets: Iterable[Any],
+    *,
+    key: Callable[[Any], Any] = str,
+    domain: str | None,
+    surface: str,
+    what: str,
+    item_domain: Callable[[Any], Any] | None = None,
+) -> ScopePartition:
+    """The DOMAIN half of the scope for a host list, asked with or without an asset scope.
+
+    :func:`partition_targets_in_scope` judges a host's domain only while an
+    asset scope is recorded (rule 4 of :func:`host_scope_verdict`). Without one
+    it returns the list untouched, and the domain half rests on the socket
+    guard, which covers only a domain a recorded decision keeps out and a name
+    this process resolved itself. A host fan-out run for a domain (a credential
+    dump campaign, a vulnerability probe) asks this first, then the asset
+    partition on what it kept.
+
+    Each host belongs to :func:`host_owner_domain`: a named host to the longest
+    known domain suffix of its name, anything else (an address, a bare name) to
+    the domain the list was built for (``item_domain`` of the item when each
+    carries its own, else ``domain``). The host is kept only when that domain
+    is in the engagement scope (:func:`domain_scope_verdict`); a domain that
+    cannot be determined is out, never assumed in.
+
+    A READ plus an in-memory record: one verdict per owning domain, one
+    collapsed operator line per refusing domain (names under ``--verbose``),
+    and the refusals join ``scope.json`` when an asset scope is recorded.
+    """
+    items = list(targets or ())
+    collecting = _norm(domain)
+    verdicts: dict[str, ScopeVerdict] = {}
+    allowed: list[Any] = []
+    refused: list[tuple[Any, AssetScopeVerdict]] = []
+    outside: dict[str, list[str]] = {}
+    for item in items:
+        host = str(key(item) or "").strip()
+        hint = _norm(item_domain(item)) if item_domain is not None else collecting
+        owner = host_owner_domain(shell, host, collecting_domain=hint or collecting)
+        verdict = verdicts.get(owner)
+        if verdict is None:
+            verdict = domain_scope_verdict(shell, owner or None)
+            verdicts[owner] = verdict
+        if verdict.in_scope:
+            allowed.append(item)
+            continue
+        if verdict.domain:
+            asset = AssetScopeVerdict(
+                ScopeOutcome.REFUSED, ASSET_REASON_DOMAIN_OUTSIDE, _COMPUTER, domain=verdict.domain
+            )
+        else:
+            asset = AssetScopeVerdict(ScopeOutcome.UNDETERMINED, ASSET_REASON_UNDETERMINED, _COMPUTER)
+        refused.append((item, asset))
+        outside.setdefault(verdict.domain, []).append(host)
+    if refused:
+        from rich.markup import escape  # noqa: PLC0415
+
+        for owner, hosts in outside.items():
+            noun = "host" if len(hosts) == 1 else "hosts"
+            print_info(outside_scope_line(f"{what} of {len(hosts)} {noun}", "", owner))
+            print_info_verbose(
+                f"{escape(what)}, not contacted: "
+                + mark_sensitive(escape(", ".join(sorted(hosts)[:50])), "hostname")
+                + (f" and {len(hosts) - 50} more" if len(hosts) > 50 else "")
+            )
+        record_scope_refusals(shell, refused, surface=surface, domain=collecting or None, key=key)
+    return ScopePartition(allowed=allowed, refused=refused)
+
+
 def _announce_partition(
     what: str,
     refused: list[tuple[Any, AssetScopeVerdict]],
@@ -6428,7 +6708,7 @@ def session_host_verdict(
     operator. ``purpose`` is accepted for one release and ignored.
     """
     shell = _scope_shell()
-    if shell is None or _asset_state(shell) is None:
+    if shell is None or _host_scope_inactive(shell):
         return _ALLOWED_NO_SCOPE
     if contact is None and port is not None:
         contact = contact_for_port(port)
@@ -6884,7 +7164,9 @@ def egress_address_refused(ip: Any, port: Any = None) -> str | None:
     """The socket-level backstop verdict: is this ADDRESS definitely excluded?
 
     Returns the deny entry that excludes it (``d2``), a reason token
-    (``not_in_allow_list``, ``scope_record_unreadable``), or ``None`` when the
+    (``not_in_allow_list``, ``scope_record_unreadable``, and
+    ``domain_outside_scope`` for an address of a domain a recorded decision
+    keeps out, see ``engagement_scope_wire``), or ``None`` when the
     address may be contacted or its status is not known. Asked by the egress
     guard (``adscan_core.net_egress_guard``) for every outbound connection of
     the registered session.
@@ -6931,9 +7213,32 @@ def egress_address_refused(ip: Any, port: Any = None) -> str | None:
 
 
 def _egress_decide(ip: Any, port: Any = None) -> tuple[str | None, bool]:
-    """``(token, cacheable)``: ``cacheable`` is False for a pass the guard must
-    not remember (it holds for this port only, or only while time-limited
-    evidence is fresh)."""
+    """``(token, cacheable)`` of the whole engagement scope for one address.
+
+    The asset scope first (a deny entry keeps its own token), then the domain
+    scope (``engagement_scope_wire``: an address attributed to a domain a
+    recorded decision keeps out). A pass is cacheable only when both halves say so.
+    """
+    token, cacheable = _asset_egress_decide(ip, port)
+    if token is not None:
+        return token, cacheable
+    shell = _scope_shell()
+    if shell is None:
+        return None, cacheable
+    from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+        domain_wire_verdict,
+    )
+
+    domain_token, domain_cacheable = domain_wire_verdict(shell, ip, port)
+    if domain_token is not None:
+        return domain_token, True
+    return None, cacheable and domain_cacheable
+
+
+def _asset_egress_decide(ip: Any, port: Any = None) -> tuple[str | None, bool]:
+    """``(token, cacheable)`` of the ASSET scope: ``cacheable`` is False for a
+    pass the guard must not remember (it holds for this port only, or only while
+    time-limited evidence is fresh)."""
     shell = _scope_shell()
     state = _asset_state(shell)
     addr = _ip_text(ip) if state is not None else ""
@@ -7059,6 +7364,12 @@ def _egress_match(
             if state.scope.dc_access == asset_model.DC_ACCESS_FULL or not port:
                 return None, False
             if port in DIRECTORY_PLANE_PORTS:
+                return None, True
+            if (
+                port == RPC_ENDPOINT_MAPPER_PORT or port >= _RPC_DYNAMIC_PORT_FLOOR
+            ) and _replication_declared_for(state, addr, here):
+                # Directory replication declared by its seam: the endpoint
+                # mapper and the DRSUAPI endpoint. Never remembered.
                 return None, True
         if _purpose_of(contact_for_port(port)) in _DIRECTORY_PLANE:
             # An address only reported for its name: directory traffic alone.
@@ -7201,18 +7512,52 @@ def _egress_on_resolve(name: Any, addresses: Iterable[Any]) -> None:
     resolves to, with no cooperation from the caller. In-memory, O(addresses).
     """
     shell = _scope_shell()
-    if shell is None or _asset_state(shell) is None:
+    if shell is None:
         return
     try:
+        # ``note_host_addresses`` tells the domain wire too; without a host
+        # scope it is told directly.
+        if _host_scope_inactive(shell):
+            from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+                note_resolution,
+            )
+
+            note_resolution(shell, name, addresses)
+            return
         note_host_addresses(shell, host=str(name or ""), addresses=addresses)
     except Exception as exc:  # noqa: BLE001 - an observer never breaks a lookup
         telemetry.capture_exception(exc)
 
 
 def _egress_scope_version() -> Any:
-    """What the egress guard keys its cached answers on (``None``: no scope)."""
-    state = _asset_state(_scope_shell())
-    return (state, state.version, state.kb_version) if state is not None else None
+    """What the egress guard keys its cached answers on (``None``: no scope).
+
+    The asset half's version, alone when the domain half refuses nothing (so an
+    asset-only run keys exactly as before), else paired with the domain wire's
+    generation.
+    """
+    shell = _scope_shell()
+    state = _asset_state(shell)
+    asset = (state, state.version, state.kb_version) if state is not None else None
+    if shell is None:
+        return asset
+    wire = _wire_module().domain_wire_version(shell)
+    if wire is None:
+        return asset
+    return (asset, wire)
+
+
+_WIRE_MODULE: Any = None
+
+
+def _wire_module() -> Any:
+    """``engagement_scope_wire``, imported once (it imports this module)."""
+    global _WIRE_MODULE  # noqa: PLW0603 - a module reference, set once
+    if _WIRE_MODULE is None:
+        from adscan_internal.services import engagement_scope_wire  # noqa: PLC0415
+
+        _WIRE_MODULE = engagement_scope_wire
+    return _WIRE_MODULE
 
 
 #: Operator kill switch of the socket guard (the primary checks stay on).
@@ -7231,8 +7576,10 @@ def install_asset_scope_egress_guard(shell: Any = None) -> bool:
 
     Called once at session start, beside :func:`register_scope_shell`. From then
     on the guard is installed whenever the registered session has an asset
-    scope (recorded, reloaded or rehydrated) and removed when it has none; a
-    process that never calls this (a unit test, a lab script) is never patched.
+    scope (recorded, reloaded or rehydrated) or a recorded decision keeps a
+    domain out of the scope (``engagement_scope_wire``), and removed when
+    neither holds; a process that never calls this (a unit test, a lab script)
+    is never patched.
 
     Returns:
         True when the guard is installed now.
@@ -7251,21 +7598,25 @@ def install_asset_scope_egress_guard(shell: Any = None) -> bool:
 
 
 def _sync_egress_guard() -> bool:
-    """Install the egress guard when the registered session has an asset scope.
+    """Install the egress guard while the registered session has a scope to hold.
 
-    Arming runs the guard's self-test: a verdict that cannot answer is found
-    here, before any connection, and reported as a configuration error
-    (:func:`asset_scope_errors`), never discovered one refused connection at a
-    time.
+    An asset scope, or a recorded decision that keeps a domain out (the domain
+    wire, ``engagement_scope_wire``). Arming runs the guard's self-test: a
+    verdict that cannot answer is found here, before any connection, and
+    reported as a configuration error (:func:`asset_scope_errors`), never
+    discovered one refused connection at a time.
     """
     global _GUARD_OFF_ANNOUNCED  # noqa: PLW0603 - one warning per process
     from adscan_core import net_egress_guard  # noqa: PLC0415
+    from adscan_internal.services import engagement_scope_wire  # noqa: PLC0415
 
     if not net_egress_guard.has_address_verdict_provider():
         return False
     shell = _scope_shell()
     state = _asset_state(shell)
-    if state is None:
+    wire_state = engagement_scope_wire.domain_wire_state(shell)
+    domain_armed = shell is not None and engagement_scope_wire.domain_wire_armed(shell)
+    if state is None and not domain_armed:
         net_egress_guard.uninstall()
         return False
     if egress_guard_disabled_by_operator():
@@ -7284,8 +7635,9 @@ def _sync_egress_guard() -> bool:
     net_egress_guard.reset_cache()
     installed = net_egress_guard.install()
     fault = net_egress_guard.self_test()
-    if fault != state.guard_fault:
-        state.guard_fault = fault
+    holder = state if state is not None else wire_state
+    if holder is not None and fault != holder.guard_fault:
+        holder.guard_fault = fault
         if fault:
             print_error(
                 "Engagement scope: the connection guard failed its own check "
@@ -7294,16 +7646,26 @@ def _sync_egress_guard() -> bool:
     return installed
 
 
-def record_backstop_hit(*, module: str) -> None:
+def record_backstop_hit(*, module: str, address: str = "", entry: str = "") -> None:
     """Count one connection the egress backstop refused (a missed primary seam).
 
     Counted IN MEMORY, from whichever thread was refused; the count reaches
     ``scope.json`` -> ``asset_scope.backstop_hits`` with the next
     :func:`flush_engagement_scope`, through the same atomic writer as every
-    other change. Never a file write per hit.
+    other change. Never a file write per hit. A refusal of the domain half
+    (``entry`` is ``domain_outside_scope``) is also counted per refused domain
+    by the domain wire, with or without an asset scope.
     """
     shell = _scope_shell()
-    if shell is None or _asset_block(shell) is None:
+    if shell is None:
+        return
+    if entry == ASSET_REASON_DOMAIN_OUTSIDE:
+        from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+            note_domain_backstop_hit,
+        )
+
+        note_domain_backstop_hit(shell, address=address, module=module)
+    if _asset_block(shell) is None:
         return
     record = _record(shell)
     with _RECORD_LOCK:
@@ -7646,7 +8008,7 @@ def record_asset_scope(
     if record.get("unreadable"):
         _set_aside_unreadable_file(shell, record)
     previous = _asset_block(shell)
-    if scope.empty and previous is None and not recovering:
+    if scope.restricts_nothing and previous is None and not recovering:
         return {}
     digest = scope.digest()
     if previous is not None and previous.get("digest") == digest and not recovering:
@@ -7700,7 +8062,7 @@ def record_asset_scope(
         "backstop_hits": backstop_hits,
         "revisions": revisions[-_REVISIONS_KEPT:],
     }
-    new_state = None if scope.empty else _AssetState(scope)
+    new_state = None if scope.restricts_nothing else _AssetState(scope)
     if new_state is not None and old_state is not None and not old_state.broken:
         new_state.adopt_knowledge(old_state)
     with _RECORD_LOCK:
@@ -7791,9 +8153,10 @@ def _state_from_block(block: Mapping[str, Any] | None) -> _AssetState | None:
             f"{problem}. No host will be contacted until the scope is recorded again."
         )
         return _broken_state(problem)
-    if scope.empty:
-        # A VALID block with both lists empty: the scope was cleared on purpose
-        # (a revision of its own), which is "no asset scope".
+    if scope.restricts_nothing:
+        # A VALID block that names nothing at all (no domain, host or account):
+        # the scope was cleared on purpose (a revision of its own), i.e. "no
+        # asset scope".
         return None
     resolution: dict[str, dict[str, Any]] = {}
     rows = (block.get("resolution") or {}).get("entries") or ()
@@ -7852,12 +8215,21 @@ def _digest_holds(block: Mapping[str, Any], scope: AssetScope) -> bool:
                 for r in rows
             )
 
-        canonical = {
-            "format": asset_model.ASSET_SCOPE_FORMAT,
+        block_domains = asset_model.normalise_scope_domains(block.get("domains") or ())
+        canonical: dict[str, Any] = {
+            # A block with no domains digests as format 1 (byte-identical to a
+            # pre-domains scope); one with domains as format 2, domains included.
+            "format": (
+                asset_model.ASSET_SCOPE_FORMAT
+                if block_domains
+                else asset_model.ASSET_SCOPE_FORMAT_LEGACY
+            ),
             "dc_access": str(block.get("dc_access") or ""),
             "allow": _keys(block.get("allow") or ()),
             "deny": _keys(block.get("deny") or ()),
         }
+        if block_domains:
+            canonical["domains"] = sorted(block_domains)
         blob = json_module.dumps(canonical, sort_keys=True, separators=(",", ":"))
         as_written = "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
     except Exception:  # noqa: BLE001 - rows that cannot be read do not hold
@@ -8189,13 +8561,26 @@ def gate_cross_domain_technique(
     source_domain: str,
     target_domain: str,
     surface: str,
+    note_edge: bool = True,
 ) -> bool:
     """Seam for a technique runner acting from one domain INTO another.
 
-    Returns True when both domains are in the engagement scope; otherwise
-    refuses (one line, a ``withheld`` record) and returns False so the runner
-    returns its own "nothing done" result.
+    Returns True when both domains are in the engagement scope and, under an
+    asset scope, the target domain's recorded controller may be contacted for
+    host work; otherwise refuses (one line, a ``withheld`` record) and returns
+    False so the runner returns its own "nothing done" result.
+
+    Also the seam of a runner that acts on ONE domain from a credential that
+    may live in another (DCSync: ``source_domain`` is the credential's domain,
+    ``target_domain`` the replicated one; both are contacted).
+
+    ``note_edge`` notes the refusal on the escalation edge that joins the two
+    domain objects (RaiseChild, the cross-organisation delegation). A runner
+    with no such edge passes False: DCSync acts on the domain object from a
+    principal, and noting it would write a domain-to-domain edge that does not
+    exist (a self-loop when both domains are the same).
     """
+    edge_from = str(source_domain or "").strip().upper() if note_edge else ""
     for domain in (target_domain, source_domain):
         verdict = domain_scope_verdict(shell, domain)
         if not verdict.in_scope:
@@ -8207,7 +8592,7 @@ def gate_cross_domain_technique(
                 out_domain=verdict.domain or _norm(domain),
                 surface=surface,
                 path_domain=_norm(source_domain),
-                from_label=str(source_domain or "").strip().upper(),
+                from_label=edge_from,
                 source_domain=source_domain,
                 to_label=str(target_domain or "").strip().upper(),
             )
@@ -8222,7 +8607,7 @@ def gate_cross_domain_technique(
                 out_domain="",
                 surface=surface,
                 path_domain=_norm(source_domain),
-                from_label=str(source_domain or "").strip().upper(),
+                from_label=edge_from,
                 source_domain=source_domain,
                 to_label=str(target_domain or "").strip().upper(),
                 asset_verdict=asset,
@@ -8233,7 +8618,7 @@ def gate_cross_domain_technique(
 
 def _target_domain_dc(shell: Any, domain: str) -> str:
     """The recorded DC a cross-domain runner will contact in ``domain``."""
-    if _asset_state(shell) is None:
+    if _host_scope_inactive(shell):
         return ""
     domains_data = getattr(shell, "domains_data", None)
     data = domains_data.get(_norm(domain)) if isinstance(domains_data, Mapping) else None
@@ -8268,6 +8653,7 @@ __all__ = (
     "contact_for_port",
     "contact_purpose_for",
     "DIRECTORY_PLANE_PORTS",
+    "RPC_ENDPOINT_MAPPER_PORT",
     "HOST_OUTSIDE_ASSET_SCOPE",
     "ScopeOutcome",
     "ScopePartition",
@@ -8295,6 +8681,7 @@ __all__ = (
     "on_directory_committed",
     "partition_address_space_in_scope",
     "partition_principals_in_scope",
+    "partition_hosts_in_domain_scope",
     "partition_targets_in_scope",
     "prepare_scope_principals",
     "prepare_scope_targets",
@@ -8314,12 +8701,17 @@ __all__ = (
     "step_scope_refusal_line",
     "BASIS_EXCLUDED",
     "BASIS_NOT_CONFIRMED",
+    "BASIS_NOT_IN_SCOPE_DOMAINS",
     "BASIS_RECORD_UNREADABLE",
     "BASIS_ORIGIN",
     "BASIS_PATH_DOMAIN",
     "BASIS_POLICY_AUTOMATIC",
+    "BASIS_SCOPE_DOMAIN",
     "BASIS_SELECTED",
     "BASIS_UNDETERMINED",
+    "recorded_scope_domains",
+    "domain_basis_label",
+    "domain_scope_rows",
     "HOST_IN_OTHER_DOMAIN",
     "HOST_IN_SCOPE",
     "HOST_UNDETERMINED",
@@ -8331,8 +8723,11 @@ __all__ = (
     "domain_in_engagement_scope",
     "domain_scope_verdict",
     "collecting_domain_context",
+    "directory_replication",
     "collection_host_skip_line",
     "collection_host_verdict",
+    "domain_kept_out_of_scope",
+    "KEPT_OUT_BASES",
     "gate_cross_domain_technique",
     "current_collecting_domain",
     "host_owner_domain",

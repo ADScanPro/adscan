@@ -1,12 +1,16 @@
-"""Engagement-scope egress guard: the socket-level backstop of the asset scope.
+"""Engagement-scope egress guard: the socket-level backstop of the engagement scope.
 
-A client can declare hosts an assessment must never contact. The primary checks
-sit where each target list is built (``services/engagement_scope.py``). This
-module is the net under them: while an asset scope is recorded, every outbound
-connection or datagram this PROCESS attempts is checked against the scope
-inside the process, and one aimed at an excluded address is refused before any
-packet leaves, even when a call site forgot its own check. It restricts the
-tool's own network activity; it never touches another program's traffic.
+A client can declare hosts an assessment must never contact, and the domains it
+covers. The primary checks sit where each target list is built
+(``services/engagement_scope.py``). This module is the net under them: while an
+asset scope is recorded, or a recorded decision keeps a domain out of the scope,
+every outbound connection or datagram this PROCESS attempts is checked against
+the scope inside the process, and one aimed at an excluded address (a deny entry,
+outside the allow list, or an address of a domain outside the scope) is refused
+before any packet leaves, even when a call site forgot its own check. It
+restricts the tool's own network activity; it never touches another program's
+traffic. Design of the domain half:
+``docs/superpowers/specs/2026-11-17-domain-scope-wire-backstop.md``.
 
 Design rules:
 
@@ -73,6 +77,7 @@ from urllib.parse import urlsplit
 
 __all__ = (
     "AssetScopeEgressRefused",
+    "DOMAIN_OUTSIDE_SCOPE",
     "GUARD_ERROR",
     "NOT_ALLOWED_REASONS",
     "PASS_THIS_PORT_ONLY",
@@ -118,6 +123,11 @@ DC_DIRECTORY_ONLY = "dc_directory_only"
 
 #: Verdict token for an address outside the scope's host allow-list.
 NOT_IN_ALLOW_LIST = "not_in_allow_list"
+
+#: Verdict token for an address attributed to a domain a recorded decision keeps
+#: out of the engagement scope (the trust decision, or the engagement domain
+#: list). A deny-like decision: it never yields to the product's own endpoints.
+DOMAIN_OUTSIDE_SCOPE = "domain_outside_scope"
 
 #: Verdict tokens that mean "could not be confirmed inside the scope" (the
 #: knowledge that would cover the address has lapsed and could not be
@@ -168,6 +178,11 @@ def describe_refusal(entry: str) -> tuple[str, str]:
         return (
             "an address outside the scope's allow list",
             "the address is not in the engagement scope's allow list.",
+        )
+    if entry == DOMAIN_OUTSIDE_SCOPE:
+        return (
+            "an address of a domain outside the engagement scope",
+            "the address belongs to a domain outside the engagement scope.",
         )
     return (
         "an address the scope excludes",
@@ -252,6 +267,7 @@ _verdict_fn: AddressVerdict | None = None
 _verdict_takes_port = False
 _version_fn: Callable[[], Any] = _no_version
 _on_hit: Callable[..., Any] | None = None
+_on_hit_takes_detail = False
 _on_resolve: Callable[[str, list[str]], Any] | None = None
 _exempt_override: Callable[[Any], bool] | None = None
 
@@ -296,6 +312,19 @@ def _takes_port(verdict: Any) -> bool:
     return len(positional) >= 2 or any(p.kind is p.VAR_POSITIONAL for p in positional)
 
 
+def _takes_hit_detail(recorder: Any) -> bool:
+    """Whether a hit recorder accepts ``address=`` and ``entry=`` besides ``module=``."""
+    import inspect  # noqa: PLC0415
+
+    try:
+        parameters = list(inspect.signature(recorder).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is p.VAR_KEYWORD for p in parameters):
+        return True
+    return {"address", "entry"} <= {p.name for p in parameters}
+
+
 def set_address_verdict_provider(
     verdict: AddressVerdict | None,
     *,
@@ -318,12 +347,15 @@ def set_address_verdict_provider(
             pass or a learned address changes, and ``None`` when no scope is
             active (the guard then lets everything through). Cached answers are
             dropped when it changes.
-        on_hit: Called as ``on_hit(module=<calling module>)`` for every refusal.
+        on_hit: Called as ``on_hit(module=<calling module>)`` for every refusal;
+            a recorder that also accepts ``address`` and ``entry`` keywords is
+            handed the refused address and the token that decided it.
         on_resolve: Called as ``on_resolve(name, addresses)`` whenever this
             process resolves a host name through the system resolver, so the
             engine knows which name an address belongs to. In-memory only.
     """
     global _verdict_fn, _version_fn, _on_hit, _on_resolve, _verdict_takes_port  # noqa: PLW0603
+    global _on_hit_takes_detail  # noqa: PLW0603
     with _lock:
         if verdict is None:
             uninstall()
@@ -331,12 +363,14 @@ def set_address_verdict_provider(
             _verdict_takes_port = False
             _version_fn = _no_version
             _on_hit = None
+            _on_hit_takes_detail = False
             _on_resolve = None
             return
         _verdict_fn = verdict
         _verdict_takes_port = _takes_port(verdict)
         _version_fn = version or (lambda: 0)
         _on_hit = on_hit
+        _on_hit_takes_detail = on_hit is not None and _takes_hit_detail(on_hit)
         _on_resolve = on_resolve
         reset_cache()
 
@@ -712,7 +746,10 @@ def _record_hit(address: str, operation: str, entry: str) -> None:
     if recorder is not None:
         try:
             with _hit_lock:
-                recorder(module=module)
+                if _on_hit_takes_detail:
+                    recorder(module=module, address=address, entry=entry)
+                else:
+                    recorder(module=module)
         except Exception as exc:  # noqa: BLE001
             _report_exception(exc)
     try:

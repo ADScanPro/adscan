@@ -215,6 +215,18 @@ def _persist_myip_update(shell: Any, *, context: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _known_asset_ips(shell: Any) -> list[str]:
+    """In-scope AD asset IPs known so far, so an on-link lab NIC is judged usable."""
+    try:
+        from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            collect_in_scope_asset_ips,
+        )
+
+        return collect_in_scope_asset_ips(shell)
+    except Exception:  # noqa: BLE001 - judge by kind only
+        return []
+
+
 def check_and_refresh_myip(
     shell: Any,
     *,
@@ -273,17 +285,21 @@ def check_and_refresh_myip(
     current_ip = staleness["current_ip"]
 
     if staleness["is_missing"]:
-        # Only a REAL interface's address is worth recording as the session myip.
-        # A container bridge, a veth end (which is what a bridge-mode container's
-        # own eth0 is), a host-only hypervisor adapter or a Hyper-V vEthernet
-        # carries an address no AD target can dial back to, so recording it would
+        # Only an address a target can call back to is worth recording as the
+        # session myip. A container bridge, a veth end (which is what a
+        # bridge-mode container's own eth0 is) or a Hyper-V vEthernet with no AD
+        # host on its subnet carries an address no AD target can dial back to (a
+        # hypervisor vmnet/virbr the DCs sit on is accepted: an on-link asset
+        # reached us there with no router), so recording it would
         # seed the whole listener-IP ladder with a wrong value AND announce a
         # configuration decision ADscan never actually made. The ladder resolves
         # the callback address per target instead (the kernel route toward each
         # host), so leaving myip unset here is strictly more honest than guessing.
         # The verdict comes from the kernel, not from the interface's name: see
         # listener_ip.resolve_interface_kind.
-        if not interface_can_receive_callback(interface):
+        if not interface_can_receive_callback(
+            interface, asset_ips=_known_asset_ips(shell)
+        ):
             kind = resolve_interface_kind(interface)
             print_info_debug(
                 f"[myip] Not auto-configuring from {interface!r} ({current_ip}): the "

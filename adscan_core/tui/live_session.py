@@ -195,6 +195,25 @@ def _is_noninteractive_env() -> bool:
     return os.environ.get("ADSCAN_SESSION_ENV", "").strip().lower() == "ci"
 
 
+def _is_tee_console(console: Console) -> bool:
+    try:
+        from adscan_core.output._state import _TeeConsole
+
+        return isinstance(console, _TeeConsole)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _without_transcript_state(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop the transcript-state keyword a plain Console would reject."""
+    try:
+        from adscan_core.output._transcript import TRANSCRIPT_STATE_KW
+
+        return {k: v for k, v in kwargs.items() if k != TRANSCRIPT_STATE_KW}
+    except Exception:  # noqa: BLE001
+        return kwargs
+
+
 def _renderable_summary_text(renderable: "RenderableType", console: Console) -> str:
     """Best-effort one-line digest of a Rich renderable for non-TTY logs.
 
@@ -394,6 +413,16 @@ class LiveSession:
                     self._live.__exit__(exc_type, exc, tb)
                 self._live = None
                 self._is_live = False
+                # An inline (non alt-screen, non transient) view leaves its
+                # final frame in the scrollback: record that frame once in the
+                # console transcript. Live renders it without Console.print.
+                if not self._config.alt_screen and not self._config.transient:
+                    with suppress(Exception):
+                        from adscan_core.output._transcript import capture_print
+
+                        capture_print(
+                            (self._renderable,), {}, width=getattr(self._console, "width", None)
+                        )
 
             # Stop capturing the instant the alt-screen has popped, and
             # retain the entries for the flush below. Doing this BEFORE the
@@ -567,6 +596,8 @@ class LiveSession:
         for entry in entries:
             try:
                 args, kwargs = entry
+                if not _is_tee_console(self._console):
+                    kwargs = _without_transcript_state(kwargs)
                 self._console.print(*args, **kwargs)
             except Exception:  # noqa: BLE001
                 # One malformed entry must not abort the rest of the flush.
@@ -796,6 +827,12 @@ class LiveSession:
         # ``print_*`` output; we keep stdout to match the rest of
         # ADscan's logging conventions.
         print(line, file=sys.stdout, flush=True)
+        # Written with the builtin print (not the console): record it in the
+        # console transcript as the terminal shows it.
+        with suppress(Exception):
+            from adscan_core.output._transcript import capture_text
+
+            capture_text(line + "\n")
 
 
 # ---------------------------------------------------------------------------

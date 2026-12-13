@@ -1,21 +1,19 @@
-"""The "Start here" remediation per scope, read verbatim from what the scan stamped.
+"""The remediation view per scope, read verbatim from what the scan stamped.
 
-The engine stamps the "Start here" remediation model twice:
+No scan-time surface ranks fixes by the routes they close any more ("Start
+here" is gone): a "closes N routes" figure comes only from a generated
+remediation plan (founder decision
+``backlog/decisions/2026-11-28-remediation-the-sar-diagnoses-the-client-s-plan-from-the.md``,
+Addendum 2). What a scope still carries is "Most exposed accounts"
+(``user_exposure``), stamped per domain in the choke block and once for the
+whole workspace at the top-level :data:`WORKSPACE_REMEDIATION_KEY`.
 
-* per domain, at ``domains[<d>]["chokepoint_cardinality"]["remediation_start_here"]``
-  (``chokepoint_cardinality.stamp_chokepoint_cardinality_for_domain``);
-* once for the whole workspace, at the top-level :data:`WORKSPACE_REMEDIATION_KEY`
-  (``scan_headline_blocks.stamp_workspace_remediation``), through the same
-  composition the Security Assessment Report uses for its own "Start here"
-  section: every domain's listing, concatenated, ranked once.
-
-This module is the read side both surfaces share. It never ranks, counts, sums or
-re-words anything: a scope either carries the block the engine stamped, copied
-verbatim, or it says why it does not. In particular it never adds domain rows
-together into a workspace ranking, because the SAR does not do that either (it
-ranks the union of the paths, which reorders ties and re-derives every
-percentage), and a sum would be a third ranking that neither the report nor the
-engine produced.
+This is the read side every surface shares. A ``remediation_start_here`` lead an
+older engine stamped is never served (:func:`start_here_from_block` returns
+``None``), so the Remediation page, the progress report and the notifications
+cannot quote a scan-time ranking. The field stays in each view, empty, for one
+release so an existing client reads the absence, with the reason
+:data:`REASON_PLAN_ON_DEMAND`.
 
 Dependency-light by contract (stdlib only), so the web backend imports it in the
 appliance, where ``adscan_internal`` is absent, and its tests run anywhere.
@@ -52,22 +50,18 @@ WORKSPACE_SCOPE = "workspace"
 REASON_NOT_COMPUTED = "not_computed"
 REASON_NO_ATTACK_PATHS = "no_attack_paths"
 REASON_NOTHING_TO_RANK = "nothing_to_rank"
+#: The scan stamps no fix ranking: the measured plan is generated on demand.
+REASON_PLAN_ON_DEMAND = "plan_on_demand"
 
 
-def start_here_from_block(block: Any) -> dict[str, Any] | None:
-    """Return the stamped "Start here" lead of a per-domain choke block, as-is.
+def start_here_from_block(block: Any) -> dict[str, Any] | None:  # noqa: ARG001
+    """Retired: no scan-time fix ranking is served, from any block.
 
-    ``None`` when the block is absent, predates the lead, or carries no rows.
+    Always ``None``. A ``remediation_start_here`` lead an older engine stamped
+    stays on disk until the next scan re-stamps the block, and is never served
+    in the meantime. Kept for one release so callers read the absence.
     """
-    if not isinstance(block, Mapping):
-        return None
-    lead = block.get("remediation_start_here")
-    if not isinstance(lead, dict):
-        return None
-    rows = lead.get("rows")
-    if not isinstance(rows, list) or not rows:
-        return None
-    return lead
+    return None
 
 
 def user_exposure_from_block(block: Any) -> dict[str, Any] | None:
@@ -81,13 +75,6 @@ def user_exposure_from_block(block: Any) -> dict[str, Any] | None:
     if isinstance(exposure, dict) and exposure.get("top_users"):
         return exposure
     return None
-
-
-def _considered(value: Any) -> int:
-    try:
-        return max(int(value or 0), 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _view(
@@ -113,20 +100,13 @@ def _view(
 
 def domain_remediation_view(domain: str, block: Any) -> dict[str, Any]:
     """Return one domain's scope view from its persisted choke block."""
-    start_here = start_here_from_block(block)
     reason = REASON_NOT_COMPUTED
-    if start_here is None and isinstance(block, Mapping):
-        marker = block.get(PATH_DERIVED_BLOCKS_KEY)
-        if isinstance(marker, Mapping):
-            reason = (
-                REASON_NOTHING_TO_RANK
-                if _considered(marker.get("attack_paths_considered"))
-                else REASON_NO_ATTACK_PATHS
-            )
+    if isinstance(block, Mapping) and isinstance(block.get(PATH_DERIVED_BLOCKS_KEY), Mapping):
+        reason = REASON_PLAN_ON_DEMAND
     return _view(
         domain,
         [domain],
-        start_here=start_here,
+        start_here=None,
         user_exposure=user_exposure_from_block(block),
         reason=reason,
     )
@@ -134,18 +114,12 @@ def domain_remediation_view(domain: str, block: Any) -> dict[str, Any]:
 
 def _workspace_view_from_block(block: Mapping[str, Any]) -> dict[str, Any]:
     domains = [str(d) for d in block.get("domains") or [] if isinstance(d, str)]
-    start_here = start_here_from_block(block)
-    reason = (
-        REASON_NOTHING_TO_RANK
-        if _considered(block.get("attack_paths_considered"))
-        else REASON_NO_ATTACK_PATHS
-    )
     return _view(
         WORKSPACE_SCOPE,
         domains,
-        start_here=start_here,
+        start_here=None,
         user_exposure=user_exposure_from_block(block),
-        reason=reason,
+        reason=REASON_PLAN_ON_DEMAND,
     )
 
 
@@ -170,7 +144,7 @@ def build_remediation_scopes(
     """
     domain_views = [domain_remediation_view(name, block) for name, block in domain_blocks]
 
-    if isinstance(workspace_block, Mapping) and "remediation_start_here" in workspace_block:
+    if isinstance(workspace_block, Mapping) and workspace_block.get("schema_version"):
         workspace = _workspace_view_from_block(workspace_block)
     else:
         stamped = [
@@ -194,58 +168,19 @@ def build_remediation_scopes(
     return {"workspace": workspace, "domains": domain_views}
 
 
-def start_here_top_actions(scopes: Any, *, limit: int = 3) -> list[dict[str, Any]]:
-    """Return the leading "Start here" rows of the workspace scope, as stamped.
+def start_here_top_actions(scopes: Any, *, limit: int = 3) -> list[dict[str, Any]]:  # noqa: ARG001
+    """Retired: no scan-time fix ranking exists to quote, so always ``[]``.
 
-    Read from the SAME workspace view the Remediation page serves
-    (:func:`build_remediation_scopes`), in the stamped order, never ranked
-    again, each copied as ``{label, line, proven}``. The executive progress
-    report lists these as the open risks to fix first. Empty when the workspace
-    scope carries no stamped ranking.
+    The executive progress report and the assessment notifications quoted the
+    leading "Start here" rows; with no ranking stamped they quote none. Kept for
+    one release so callers read the absence.
     """
-    if not isinstance(scopes, Mapping):
-        return []
-    workspace = scopes.get("workspace")
-    if not isinstance(workspace, Mapping) or not workspace.get("present"):
-        return []
-    lead = start_here_from_block(workspace)
-    if lead is None:
-        return []
-    actions: list[dict[str, Any]] = []
-    for row in lead["rows"]:
-        if len(actions) >= max(limit, 0):
-            break
-        if not isinstance(row, Mapping) or not row.get("label"):
-            continue
-        actions.append(
-            {
-                "label": str(row.get("label") or ""),
-                "line": str(row.get("item_line") or ""),
-                "proven": bool(row.get("proven")),
-            }
-        )
-    return actions
+    return []
 
 
-def start_here_top_action(scopes: Any) -> dict[str, Any] | None:
-    """Return the first "Start here" row of the workspace scope, as stamped.
-
-    The assessment notifications quote this one action: the first entry of
-    :func:`start_here_top_actions`. ``None`` when the workspace scope carries no
-    stamped ranking (or its first row has no label).
-    """
-    if not isinstance(scopes, Mapping):
-        return None
-    workspace = scopes.get("workspace")
-    if not isinstance(workspace, Mapping) or not workspace.get("present"):
-        return None
-    lead = start_here_from_block(workspace)
-    if lead is None:
-        return None
-    first = lead["rows"][0]
-    if not isinstance(first, Mapping) or not first.get("label"):
-        return None
-    return start_here_top_actions(scopes, limit=1)[0]
+def start_here_top_action(scopes: Any) -> dict[str, Any] | None:  # noqa: ARG001
+    """Retired: no scan-time fix ranking exists to quote, so always ``None``."""
+    return None
 
 
 __all__ = [
@@ -253,6 +188,7 @@ __all__ = [
     "REASON_NOTHING_TO_RANK",
     "REASON_NOT_COMPUTED",
     "REASON_NO_ATTACK_PATHS",
+    "REASON_PLAN_ON_DEMAND",
     "WORKSPACE_REMEDIATION_KEY",
     "WORKSPACE_REMEDIATION_SCHEMA_VERSION",
     "WORKSPACE_SCOPE",

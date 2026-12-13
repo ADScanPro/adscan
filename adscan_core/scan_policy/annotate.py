@@ -41,6 +41,11 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.scan_policy_copy import english as copy_english
+from adscan_core.reporting.scan_policy_copy import policy_unlock_line as copy_policy_unlock_line
+from adscan_core.reporting.scan_policy_copy import route_unlock_line as copy_route_unlock_line
+from adscan_core.reporting.scan_policy_copy import step_chip, stored_route_unlock_line
+
 from adscan_core.reporting.attack_path_execution_events import (
     DECLINED_REASONS,
     NOT_NEEDED_REASONS,
@@ -57,6 +62,10 @@ from adscan_core.reporting.engagement_scope import (
     split_route_at_scope,
     step_target_domain,
 )
+from adscan_core.scan_policy.cleanup_dependent import (
+    is_cleanup_step_label,
+    step_label_for as cleanup_step_label_for,
+)
 from adscan_core.scan_policy.execution import (
     AWAITING_APPROVAL_NOT_ASKED_LABEL,
     DEPENDS_ON_INCOMPLETE_STEP_LABEL,
@@ -64,7 +73,15 @@ from adscan_core.scan_policy.execution import (
     INHERITED_STEP_REASONS,
     MAP_ONLY_STEP_LABEL,
     NOT_RUN_IN_ASSESSMENT_LABEL,
+    POST_COMPROMISE_DERIVED_REASONS,
+    REASON_ASSESSMENT_START_CREDENTIAL,
     REASON_AWAITING_APPROVAL,
+    REASON_NO_SOURCE_CREDENTIAL,
+    REASON_NOT_AUTOMATED,
+    REASON_OBJECTIVE_REACHED,
+    REASON_POST_COMPROMISE_PHASE_OFF,
+    REASON_POST_COMPROMISE_ROUTE_LIMIT,
+    REASON_RESERVED_CLEANUP_ACCOUNT,
     REASON_DEPENDS_ON_INCOMPLETE_STEP,
     REASON_DEPENDS_ON_POLICY_EXCLUDED,
     REASON_NOT_RUN_IN_ASSESSMENT,
@@ -73,6 +90,14 @@ from adscan_core.scan_policy.execution import (
     dependent_step_label,
     operator_declined_label,
 )
+from adscan_core.reporting.route_execution_gap import (
+    POST_COMPROMISE_KEY,
+    REASON_LABELS as _ROUTE_GAP_REASON_LABELS,
+    STATE_OBJECTIVE_REACHED,
+    STATE_PHASE_DISABLED,
+    reason_label as _route_gap_reason_label,
+    route_signature,
+)
 
 #: Step-note keys the engine writes at the operator decision seam
 #: (``operator_decisions``): who declined, when, and how long a relayed
@@ -80,12 +105,30 @@ from adscan_core.scan_policy.execution import (
 NOTE_DECLINED_BY_KEY = "declined_by"
 NOTE_DECLINED_AT_KEY = "declined_at"
 NOTE_AWAITING_TIMEOUT_KEY = "awaiting_timeout_seconds"
+#: Step note: the question was put while the operator was absent (an earlier
+#: question went unanswered); ISO-8601 UTC of that earlier question.
+NOTE_AWAITING_ABSENT_SINCE_KEY = "awaiting_operator_absent_since"
 #: Step-note key the engine writes with the decision: ``True`` on a later step
 #: of the route the decision stopped (it was never put to the operator itself),
 #: ``False`` on the step the operator was asked about. A note without it (a
 #: workspace written before it existed) is read from the route: a step whose
 #: route already carries the same decision on an earlier step is a dependent.
 NOTE_DECISION_DEPENDENT_KEY = "operator_decision_dependent"
+#: Step note: which question went unanswered (:data:`QUESTION_STEP_APPROVAL`
+#: for the approval of one step of a chosen route, :data:`QUESTION_ROUTE_CHOICE`
+#: for the choice of which route to run). Written with an awaiting-approval
+#: decision; absent on a workspace written before it existed.
+NOTE_AWAITING_QUESTION_KEY = "awaiting_question"
+QUESTION_STEP_APPROVAL = "step_approval"
+QUESTION_ROUTE_CHOICE = "route_choice"
+#: Step note: ``True`` when the decision was taken over several routes at once
+#: (the answer to a route choice, "Don't run a route now", a stop that kept
+#: the remaining routes from starting), not about this step itself. Such a
+#: decision never replaces one the operator took about this very step: a
+#: decline at 13:38 stays a decline at 13:38, and a step approval nobody
+#: answered stays "awaiting approval", whatever the operator chose for every
+#: route afterwards. Absent on a workspace written before it existed.
+NOTE_DECISION_BULK_KEY = "operator_decision_bulk"
 #: Step-note key the ANNOTATION writes on a step of an attended run that no
 #: operator was asked about (reason 2 by the map-only rule). It keeps the
 #: wording apart from a relayed request that got no answer, and marks the note
@@ -115,18 +158,75 @@ NOTE_LABEL_KEY = "not_executed_label"
 NOT_EXECUTED_BY_POLICY_LABEL = "Not executed: your scan policy excludes it."
 
 
+#: On a held-back write's note: the relation of the LATER excluded step that
+#: makes the change pointless. The note sits on an edge every route crossing it
+#: shares, so it is this route's reason only when this route has that step after
+#: it (:func:`held_back_applies_to_route`).
+NOTE_HELD_BACK_BY_KEY = "scan_policy_held_back_by"
+#: The title of that later excluded check, as the held-back label names it.
+NOTE_HELD_BACK_TITLE_KEY = "scan_policy_held_back_title"
+HELD_BACK_NOTE_KEYS: tuple[str, ...] = (NOTE_HELD_BACK_BY_KEY, NOTE_HELD_BACK_TITLE_KEY)
+
+
+def held_back_applies_to_route(steps: Iterable[Any], position: int, held_back_by: str) -> bool:
+    """True when a step after ``position`` (1-based) of ``steps`` has relation ``held_back_by``."""
+    wanted = _compact(held_back_by)
+    if not wanted:
+        return False
+    for index, step in enumerate(steps or (), start=1):
+        if index <= position or not isinstance(step, dict):
+            continue
+        if _compact(_step_relation(step)) == wanted:
+            return True
+    return False
+
+
+def step_excluded_by_policy(details: Any) -> bool:
+    """Whether the scan policy itself excluded this step (the route's count).
+
+    True for a step whose note says ``excluded_by_scan_policy`` and that is NOT
+    a write held back because a later step is excluded: that write carries the
+    same reason (its chip says why) but the policy did not exclude it, so it is
+    never counted in "the scan policy excluded N steps of this route". The ONE
+    predicate every surface counts with.
+    """
+    if not isinstance(details, Mapping):
+        return False
+    if details.get(NOTE_REASON_KEY) != NOT_EXECUTED_REASON:
+        return False
+    return not str(details.get(NOTE_HELD_BACK_BY_KEY) or "").strip()
+
+
+def _drop_held_back_note(details: dict[str, Any]) -> None:
+    """Remove a held-back note (and the policy note it wrote) from ``details``."""
+    for key in HELD_BACK_NOTE_KEYS:
+        details.pop(key, None)
+    if details.get(NOTE_REASON_KEY) == NOT_EXECUTED_REASON and str(
+        details.get(NOTE_LABEL_KEY) or ""
+    ).startswith(_HELD_BACK_LABEL_PREFIX):
+        details.pop(NOTE_REASON_KEY, None)
+        details.pop(NOTE_CHECK_KEY, None)
+        details.pop(NOTE_LABEL_KEY, None)
+
+
+_HELD_BACK_LABEL_PREFIX = "Not executed, "
+
+
 def held_back_write_label(excluded_check_title: str) -> str:
     """Label of a directory write held back because a LATER step is excluded.
 
     The write itself is allowed, but the route cannot reach its end under the
     policy, so making the change would alter the client's directory without
-    proving anything. Every surface prints this sentence on that step.
+    proving anything. Every surface prints this sentence on that step. Stored in
+    English (worded in :func:`adscan_core.reporting.scan_policy_copy.held_back_write_label`);
+    a render reads it in its language from the title stored beside it
+    (:data:`NOTE_HELD_BACK_TITLE_KEY`).
     """
-    title = str(excluded_check_title or "").strip() or "a later step"
-    return (
-        f"Not executed, {title} later in this route is excluded by the scan "
-        "policy, so this change would lead nowhere"
+    from adscan_core.reporting.scan_policy_copy import (  # noqa: PLC0415
+        held_back_write_label as copy_held_back_write_label,
     )
+
+    return copy_english(lambda: copy_held_back_write_label(excluded_check_title))
 
 #: ``meta`` key carrying the sentence of a route's out-of-scope continuation
 #: ("From here, <domain> is reachable. It was not tested because it is outside
@@ -142,6 +242,9 @@ META_NOT_EXECUTED_KEY = "scan_policy_not_executed"
 #: The sentence every surface prints beside such a route: which checks, once
 #: enabled, would let the route be proven (:func:`policy_unlock_line`).
 META_UNLOCK_LINE_KEY = "scan_policy_unlock_line"
+#: The check titles the unlock sentence names (``{"policy": [...], "cleanup": [...]}``),
+#: so a render rebuilds the sentence in its own language (:func:`route_unlock_line`).
+META_UNLOCK_TITLES_KEY = "scan_policy_unlock_titles"
 #: ``meta.execution_support_status`` the engine's readiness overlay writes on a
 #: path whose first pending step is excluded.
 EXECUTION_SUPPORT_EXCLUDED = NOT_EXECUTED_REASON
@@ -211,9 +314,16 @@ class ExcludedRelations(dict):
     say. The annotation reads it to word a step nobody was asked about. Kept on
     the mapping so the four seams that pass the block's relations through
     (engine disclosure, report, web listing, web snapshot) carry it for free.
+
+    ``post_compromise`` is the domain's post-compromise record
+    (``route_execution_gap.build_post_compromise_record``), ``None`` when the
+    block carries none (an older run): it lets a not-run step say the policy
+    stopped at compromise, the route limit left it out, or that it obtains the
+    assessment's own starting account.
     """
 
     attended: bool | None = None
+    post_compromise: Mapping[str, Any] | None = None
 
 
 def excluded_relations_from_block(block: Any) -> dict[str, dict[str, str]]:
@@ -230,6 +340,9 @@ def excluded_relations_from_block(block: Any) -> dict[str, dict[str, str]]:
     mode = str(block.get("execution_mode") or "").strip().lower()
     if mode:
         out.attended = mode == "attended"
+    post = block.get(POST_COMPROMISE_KEY)
+    if isinstance(post, Mapping):
+        out.post_compromise = post
     labels = block.get("excluded_relation_labels")
     # The block lists a per-relation label only for a step a map-only run left
     # to an operator (``coverage.build_scan_policy_coverage``). The wording is
@@ -242,6 +355,14 @@ def excluded_relations_from_block(block: Any) -> dict[str, dict[str, str]]:
         if isinstance(labels, Mapping)
         else {}
     )
+    # A relation off for want of a cleanup account carries its cause; its chip
+    # is worded NOW from the cleanup SSOT (never "your scan policy excludes it",
+    # whose fix, including it in the policy, does not run it).
+    causes = block.get("excluded_relation_causes")
+    if isinstance(causes, Mapping):
+        for rel, cause in causes.items():
+            if str(cause or "").strip() and rel not in labels:
+                labels[rel] = cleanup_step_label_for(cause)
     mapping = block.get("excluded_relation_checks")
     if isinstance(mapping, Mapping) and mapping:
         for relation, check_id in mapping.items():
@@ -281,6 +402,76 @@ def is_policy_exclusion_note(notes: Any) -> bool:
     return isinstance(notes, Mapping) and notes.get(NOTE_REASON_KEY) == NOT_EXECUTED_REASON
 
 
+#: The edge-note keys one operator decision writes (``operator_decisions``).
+OPERATOR_DECISION_NOTE_KEYS: tuple[str, ...] = (
+    NOTE_REASON_KEY,
+    NOTE_DECISION_DEPENDENT_KEY,
+    NOTE_DECLINED_BY_KEY,
+    NOTE_DECLINED_AT_KEY,
+    NOTE_AWAITING_TIMEOUT_KEY,
+    NOTE_AWAITING_ABSENT_SINCE_KEY,
+    NOTE_AWAITING_QUESTION_KEY,
+    NOTE_DECISION_BULK_KEY,
+)
+
+
+def _is_direct_decision_note(notes: Any) -> bool:
+    """An operator decision written on the step the operator was asked about."""
+    return (
+        isinstance(notes, Mapping)
+        and str(notes.get(NOTE_REASON_KEY) or "").strip().lower() in _OPERATOR_DECISION_REASONS
+        and notes.get(NOTE_DECISION_DEPENDENT_KEY) is not True
+    )
+
+
+def keeps_existing_operator_decision(existing: Any, incoming: Any) -> bool:
+    """Whether an edge keeps the operator decision it carries over an incoming one.
+
+    An edge note is shared by every route that crosses the edge, and the latest
+    write used to win. So when the operator was asked about a step and did not
+    answer, a later decision on ANOTHER route that merely waited on that edge
+    (a dependent note) replaced the fact, and the step read "it was not put to
+    an operator" although it was. The rules, on the edge-note merge seam:
+
+    * a dependent note never replaces a direct one: the step WAS put to the
+      operator, and that stays its reason;
+    * an awaiting note recorded while the operator was already absent (a
+      shortened re-ask) never replaces a direct awaiting note that recorded the
+      full wait of the question itself.
+
+    * a decision taken over several routes at once (:data:`NOTE_DECISION_BULK_KEY`:
+      a route choice, "Don't run a route now", a stop before the routes left)
+      never replaces a decision taken about this step itself: the earlier
+      answer, or the approval nobody gave, is the more specific fact; and an
+      approval nobody gave is never turned into a decline by such an answer,
+      even when the question that lapsed was itself a route choice.
+
+    A direct "no" about the step always applies (it is an answer), as does any
+    note on an edge with no direct decision yet.
+    """
+    if not isinstance(incoming, Mapping) or not _is_direct_decision_note(existing):
+        return False
+    reason = str(incoming.get(NOTE_REASON_KEY) or "").strip().lower()
+    if reason not in _OPERATOR_DECISION_REASONS:
+        return False
+    if incoming.get(NOTE_DECISION_DEPENDENT_KEY) is True:
+        return True
+    if incoming.get(NOTE_DECISION_BULK_KEY) is True:
+        if existing.get(NOTE_DECISION_BULK_KEY) is not True:
+            return True
+        # An approval nobody gave stays awaiting: a later answer over several
+        # routes is not an answer to the question that lapsed.
+        if str(existing.get(NOTE_REASON_KEY) or "").strip().lower() == REASON_AWAITING_APPROVAL:
+            return True
+    return bool(
+        reason == REASON_AWAITING_APPROVAL
+        and str(existing.get(NOTE_REASON_KEY) or "").strip().lower() == REASON_AWAITING_APPROVAL
+        and incoming.get(NOTE_AWAITING_ABSENT_SINCE_KEY)
+        and not existing.get(NOTE_AWAITING_ABSENT_SINCE_KEY)
+        and existing.get(NOTE_AWAITING_TIMEOUT_KEY)
+    )
+
+
 def _label_not_needed_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
     """Label a step the engine did not run because its result was already held.
 
@@ -307,7 +498,10 @@ _OPERATOR_NOTE_KEYS: tuple[str, ...] = (
     NOTE_DECLINED_BY_KEY,
     NOTE_DECLINED_AT_KEY,
     NOTE_AWAITING_TIMEOUT_KEY,
+    NOTE_AWAITING_ABSENT_SINCE_KEY,
+    NOTE_AWAITING_QUESTION_KEY,
     NOTE_DECISION_DEPENDENT_KEY,
+    NOTE_DECISION_BULK_KEY,
 )
 
 
@@ -381,7 +575,10 @@ def _label_operator_decision(
             timeout = int(details.get(NOTE_AWAITING_TIMEOUT_KEY) or 0)
         except (TypeError, ValueError):
             timeout = 0
-        label = awaiting_approval_label(timeout or None)
+        label = awaiting_approval_label(
+            timeout or None,
+            absent_since=str(details.get(NOTE_AWAITING_ABSENT_SINCE_KEY) or ""),
+        )
     details[NOTE_LABEL_KEY] = label
     step["details"] = details
     return reason
@@ -446,15 +643,14 @@ def policy_unlock_line(check_titles: Iterable[str]) -> str:
     title is given. A white-label deliverable substitutes the product name at
     its own render boundary.
     """
-    names: list[str] = []
-    for title in check_titles or ():
-        text = str(title or "").strip()
-        if text and text not in names:
-            names.append(text)
-    if not names:
+    return copy_english(lambda: copy_policy_unlock_line(check_titles))
+
+
+def route_unlock_line(meta: Any) -> str:
+    """A route's unlock sentence (``META_UNLOCK_LINE_KEY``) in the report language, or ``""``."""
+    if not isinstance(meta, Mapping):
         return ""
-    joined = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
-    return f"Enabling {joined} in the scan policy would let ADscan prove this route."
+    return stored_route_unlock_line(meta, META_UNLOCK_LINE_KEY, META_UNLOCK_TITLES_KEY)
 
 
 def _check_titles(entries: Iterable[Mapping[str, Any]]) -> list[str]:
@@ -498,9 +694,21 @@ def step_reason_chip(details: Any) -> str:
     """The chip a renderer draws beside a not-run step, or ``""`` for none."""
     if not isinstance(details, Mapping):
         return ""
-    if not reason_draws_chip(details.get(NOTE_REASON_KEY)):
+    reason = details.get(NOTE_REASON_KEY)
+    if not reason_draws_chip(reason):
         return ""
-    return str(details.get(NOTE_LABEL_KEY) or "").strip()
+    owned = _route_gap_reason_label(reason)
+    if owned:
+        # Worded and translated at render by its owner (a stored English label
+        # would print English in a Spanish report).
+        return owned
+    # Every other chip carries its label stored in English on the step. Translate
+    # it at render the same way the route-gap owner does: a label already in the
+    # active language (re-derived this render) is kept, one stored in English is
+    # looked up. A dynamic label with no table entry passes through unchanged.
+    # Labels with a detail of their own (who declined and when, how long the
+    # approval waited) are rebuilt from the fields stored beside them.
+    return step_chip(details, str(details.get(NOTE_LABEL_KEY) or ""))
 
 
 def _label_declined_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
@@ -527,10 +735,118 @@ def _label_declined_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
     return True
 
 
+#: Engine notes about the step's ACTOR: no credential for the account that takes
+#: it, or that account is the cleanup account ADscan never acts as.
+_ACTOR_GAP_REASONS: frozenset[str] = frozenset(
+    {REASON_NO_SOURCE_CREDENTIAL, REASON_RESERVED_CLEANUP_ACCOUNT}
+)
+
+
+def _label_no_source_credential(step: dict[str, Any], details: dict[str, Any]) -> bool:
+    """Label a step the engine could not start: no usable actor for its source.
+
+    The reserved cleanup account (``reserved_cleanup_account``) is labelled the
+    same way: a credential is held, and ADscan does not act as it.
+
+    The executor notes it on the step's edge when it held no credential for the
+    account that takes the step (``no_source_credential``). The note is a fact
+    about that edge's source, so every route crossing the edge shares it. A
+    stale note on a step that ran since is removed. Returns True when the step
+    carried such a note.
+    """
+    reason = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
+    if reason not in _ACTOR_GAP_REASONS:
+        return False
+    if _step_status(step) not in _NOT_RUN_STATUSES:
+        details.pop(NOTE_REASON_KEY, None)
+        details.pop(NOTE_LABEL_KEY, None)
+        return True
+    details[NOTE_LABEL_KEY] = _ROUTE_GAP_REASON_LABELS[reason]
+    step["details"] = details
+    return True
+
+
+def _label_not_automated_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
+    """Label a step ADscan does not automate, and keep its reason.
+
+    The executor stamps ``not_automated`` on the edge when the automated chain
+    for this step's variant is not available, so nothing was sent to the domain
+    controller (the decisive case: an ``AllowedToDelegate`` edge with no protocol
+    transition, whose plain S4U chain cannot work and whose Kerberos-only variant
+    is not automated yet). The step was mapped and not run; the chip is the shared
+    route-gap label and the manual command validates it by hand. It is an engine
+    note like ``no_source_credential``, not an annotation-derived reason, so it is
+    preserved across passes and the steps after it wait on it. A stale note on a
+    step that ran since is removed. Returns True when the step carried the note.
+    """
+    reason = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
+    if reason != REASON_NOT_AUTOMATED:
+        return False
+    if _step_status(step) not in _NOT_RUN_STATUSES:
+        details.pop(NOTE_REASON_KEY, None)
+        details.pop(NOTE_LABEL_KEY, None)
+        return True
+    details[NOTE_LABEL_KEY] = _ROUTE_GAP_REASON_LABELS[REASON_NOT_AUTOMATED]
+    step["details"] = details
+    return True
+
+
+def account_token(label: Any) -> str:
+    """``ADSCAN@NORTH.EXAMPLE`` / ``NORTH\\adscan`` -> ``adscan``.
+
+    The one normalization the start-credential reason compares accounts with:
+    the annotation (labelling a step) and the executor (refusing one) both use
+    it, so they can never disagree on which step obtains the starting account.
+    """
+    text = str(label or "").strip().lower()
+    if "\\" in text:
+        text = text.rsplit("\\", 1)[1]
+    return text.split("@", 1)[0]
+
+
+_account_token = account_token
+
+
+def _post_compromise_reason(
+    step: Mapping[str, Any],
+    details: Mapping[str, Any],
+    post: Mapping[str, Any] | None,
+    signature: str,
+    behind: str,
+) -> str:
+    """The reason the post-compromise record gives an un-noted, not-run step, or ``""``."""
+    if not isinstance(post, Mapping):
+        return ""
+    if not behind:
+        principals = post.get("start_principals")
+        if isinstance(principals, list) and principals:
+            target = _account_token(details.get("to") or step.get("target"))
+            if target and target in {str(p).strip().lower() for p in principals}:
+                return REASON_ASSESSMENT_START_CREDENTIAL
+    if behind and behind not in {
+        REASON_OBJECTIVE_REACHED,
+        REASON_POST_COMPROMISE_ROUTE_LIMIT,
+        REASON_POST_COMPROMISE_PHASE_OFF,
+    }:
+        return ""
+    if str(post.get("state") or "") == STATE_OBJECTIVE_REACHED:
+        return REASON_OBJECTIVE_REACHED
+    if str(post.get("state") or "") == STATE_PHASE_DISABLED:
+        return REASON_POST_COMPROMISE_PHASE_OFF
+    limited = post.get("routes_not_validated_by_limit")
+    if signature and isinstance(limited, list) and signature in limited:
+        return REASON_POST_COMPROMISE_ROUTE_LIMIT
+    return ""
+
+
 def _drop_derived_reason(details: dict[str, Any]) -> None:
     """Remove a reason an earlier annotation pass derived (never an engine note)."""
     reason = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
-    if reason in INHERITED_STEP_REASONS or details.get(NOTE_NOT_ASKED_KEY) is True:
+    if (
+        reason in INHERITED_STEP_REASONS
+        or reason in POST_COMPROMISE_DERIVED_REASONS
+        or details.get(NOTE_NOT_ASKED_KEY) is True
+    ):
         for key in (
             NOTE_REASON_KEY,
             NOTE_LABEL_KEY,
@@ -603,6 +919,7 @@ def annotate_policy_exclusions(
     """
     index = _relation_index(excluded_relations)
     attended = getattr(excluded_relations, "attended", None)
+    post_compromise = getattr(excluded_relations, "post_compromise", None)
     annotated = 0
     for record in records or ():
         if not isinstance(record, dict):
@@ -610,11 +927,13 @@ def annotate_policy_exclusions(
         steps = record.get("steps")
         if not isinstance(steps, list):
             continue
+        signature = route_signature(record) if post_compromise else ""
         excluded_steps: list[dict[str, Any]] = []
         #: Excluded steps a policy change would unlock. A map-only stop (the
         #: policy left the step to an operator and none was present) is not one:
         #: enabling the check changes nothing there.
         unlockable: list[dict[str, Any]] = []
+        cleanup_unlockable: list[dict[str, Any]] = []
         decided: list[dict[str, Any]] = []
         continuation = _mark_scope_continuation(steps)
         #: The operator decision that stopped this route, from its first step
@@ -637,6 +956,15 @@ def annotate_policy_exclusions(
             # A reason this annotation derived on an earlier pass is derived
             # again from the route as it stands now, never replayed.
             _drop_derived_reason(details)
+            held_back_by = str(details.get(NOTE_HELD_BACK_BY_KEY) or "")
+            if held_back_by and (
+                _step_status(step) not in _NOT_RUN_STATUSES
+                or not held_back_applies_to_route(steps, position, held_back_by)
+            ):
+                # Another route held this shared edge's write back for a later
+                # step THIS route does not have (or the step has run since):
+                # that is not this route's reason.
+                _drop_held_back_note(details)
             if _label_not_needed_step(step, details):
                 behind = behind or REASON_DEPENDS_ON_INCOMPLETE_STEP
                 continue
@@ -644,6 +972,27 @@ def annotate_policy_exclusions(
             hit = index.get(_norm(relation)) if index else None
             if hit is None and index:
                 hit = index.get(_compact(relation))
+            if hit is None and index:
+                # An ACL right is excluded on the kinds where every technique it
+                # runs through is off (coverage.excluded_relation_checks).
+                kind = _norm(details.get("target_kind"))
+                if kind:
+                    hit = index.get(f"{_norm(relation)}@{kind}") or index.get(
+                        f"{_compact(relation)}@{kind}"
+                    )
+            if hit is None and _label_no_source_credential(step, details):
+                # No credential for the account that takes this step: the steps
+                # after it wait on it.
+                if _step_status(step) in _NOT_RUN_STATUSES:
+                    behind = behind or REASON_DEPENDS_ON_INCOMPLETE_STEP
+                continue
+            if hit is None and _label_not_automated_step(step, details):
+                # ADscan does not automate this step's variant, so nothing ran:
+                # it keeps its own reason and the steps after it wait on it. A
+                # step the policy also excludes keeps the policy's label.
+                if _step_status(step) in _NOT_RUN_STATUSES:
+                    behind = behind or REASON_DEPENDS_ON_INCOMPLETE_STEP
+                continue
             if hit is None and _label_declined_step(step, details):
                 # Withheld before any change (reversal not proven): the chip
                 # says why, and the steps after it wait on it. A step the
@@ -719,9 +1068,24 @@ def annotate_policy_exclusions(
                     relation.strip().lower() not in _STRUCTURAL_RELATIONS
                     and not str(details.get(NOTE_REASON_KEY) or "").strip()
                 ):
-                    # No reason of its own: it inherits the earlier step's, or,
-                    # when everything before it ran, says it was mapped and not
-                    # run (awaiting approval where an operator decides).
+                    # No reason of its own. The post-compromise record may give
+                    # it one (it obtains the assessment's starting account, the
+                    # policy stops at compromise, the route limit left it out);
+                    # otherwise it inherits the earlier step's, or, when
+                    # everything before it ran, says it was mapped and not run
+                    # (awaiting approval where an operator decides).
+                    derived = _post_compromise_reason(
+                        step, details, post_compromise, signature, behind
+                    )
+                    if derived:
+                        details[NOTE_REASON_KEY] = derived
+                        details[NOTE_LABEL_KEY] = _ROUTE_GAP_REASON_LABELS[derived]
+                        step["details"] = details
+                        if derived != REASON_ASSESSMENT_START_CREDENTIAL:
+                            # The account a start-credential step obtains is
+                            # held, so it blocks nothing after it.
+                            behind = derived
+                        continue
                     stamped = _stamp_inherited_reason(details, behind, attended)
                     step["details"] = details
                     if stamped == REASON_AWAITING_APPROVAL and not behind:
@@ -742,13 +1106,25 @@ def annotate_policy_exclusions(
                 label if hit is not None else details.get(NOTE_LABEL_KEY) or label
             )
             step["details"] = details
+            if details.get(NOTE_HELD_BACK_BY_KEY):
+                # A write held back because a LATER step of this route is
+                # excluded: the policy did not exclude it, so it is not counted
+                # as an excluded step (the later step is, and it carries the
+                # unlock). The steps after it still wait on it.
+                behind = NOT_EXECUTED_REASON
+                continue
             entry = {
                 "step": int(step.get("step") or position),
                 "relation": relation,
                 "check_id": resolved_check,
             }
             excluded_steps.append(entry)
-            if details.get(NOTE_LABEL_KEY) != MAP_ONLY_STEP_LABEL:
+            if is_cleanup_step_label(details.get(NOTE_LABEL_KEY)):
+                # Off for want of a cleanup account: the way to prove the route
+                # is the account (or listing the change), never a policy include.
+                cleanup_unlockable.append(entry)
+                behind = NOT_EXECUTED_REASON
+            elif details.get(NOTE_LABEL_KEY) != MAP_ONLY_STEP_LABEL:
                 unlockable.append(entry)
                 behind = NOT_EXECUTED_REASON
             else:
@@ -768,11 +1144,15 @@ def annotate_policy_exclusions(
                 record["meta"] = meta
             meta[META_EXCLUDED_STEPS_KEY] = excluded_steps
             meta[META_NOT_EXECUTED_KEY] = True
-            unlock = policy_unlock_line(_check_titles(unlockable))
+            policy_titles = _check_titles(unlockable)
+            cleanup_titles = _check_titles(cleanup_unlockable)
+            unlock = copy_english(lambda: copy_route_unlock_line(policy_titles, cleanup_titles))
             if unlock:
                 meta[META_UNLOCK_LINE_KEY] = unlock
+                meta[META_UNLOCK_TITLES_KEY] = {"policy": policy_titles, "cleanup": cleanup_titles}
             else:
                 meta.pop(META_UNLOCK_LINE_KEY, None)
+                meta.pop(META_UNLOCK_TITLES_KEY, None)
             annotated += 1
         elif isinstance(meta, dict):
             meta.pop(META_EXCLUDED_STEPS_KEY, None)
@@ -889,6 +1269,30 @@ def route_awaiting_wait_seconds(record: Any) -> int:
     return 0
 
 
+def route_awaiting_question(record: Any) -> str:
+    """Which question the approval that stopped this route was (``QUESTION_*``).
+
+    Read from the same step :func:`route_awaiting_wait_seconds` reads. ``""``
+    when the route did not stop on an unanswered request, or the note predates
+    the question kind.
+    """
+    if route_awaiting_wait_seconds(record) <= 0:
+        return ""
+    for step in record.get("steps") or ():
+        if not isinstance(step, Mapping) or not status_is_not_run(step.get("status")):
+            continue
+        details = step.get("details")
+        if not isinstance(details, Mapping):
+            continue
+        if str(details.get(NOTE_REASON_KEY) or "").strip().lower() != REASON_AWAITING_APPROVAL:
+            continue
+        if details.get(NOTE_DECISION_DEPENDENT_KEY) is True:
+            continue
+        question = str(details.get(NOTE_AWAITING_QUESTION_KEY) or "").strip().lower()
+        return question if question in (QUESTION_STEP_APPROVAL, QUESTION_ROUTE_CHOICE) else ""
+    return ""
+
+
 def count_routes_not_executed(records: Iterable[Any]) -> int:
     """How many routes the scan policy kept from being walked end to end."""
     return sum(1 for record in records or () if record_has_policy_exclusion(record))
@@ -902,7 +1306,15 @@ __all__ = (
     "META_NOT_EXECUTED_KEY",
     "META_OPERATOR_DECISION_KEY",
     "META_UNLOCK_LINE_KEY",
+    "NOTE_AWAITING_ABSENT_SINCE_KEY",
+    "NOTE_AWAITING_QUESTION_KEY",
     "NOTE_AWAITING_TIMEOUT_KEY",
+    "NOTE_DECISION_BULK_KEY",
+    "OPERATOR_DECISION_NOTE_KEYS",
+    "QUESTION_ROUTE_CHOICE",
+    "QUESTION_STEP_APPROVAL",
+    "keeps_existing_operator_decision",
+    "route_awaiting_question",
     "NOTE_CHECK_KEY",
     "NOTE_DECLINED_AT_KEY",
     "NOTE_DECLINED_BY_KEY",
@@ -918,8 +1330,14 @@ __all__ = (
     "excluded_relation_index",
     "excluded_relations_from_block",
     "held_back_write_label",
+    "held_back_applies_to_route",
+    "HELD_BACK_NOTE_KEYS",
+    "step_excluded_by_policy",
+    "NOTE_HELD_BACK_BY_KEY",
+    "NOTE_HELD_BACK_TITLE_KEY",
     "is_policy_exclusion_note",
     "policy_unlock_line",
+    "route_unlock_line",
     "record_has_policy_exclusion",
     "status_is_not_run",
 )

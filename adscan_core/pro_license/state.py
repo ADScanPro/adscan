@@ -121,9 +121,19 @@ class ProLicenseStore:
         return self.licence_path.exists()
 
     def load_licence(
-        self, *, trusted_keys: Mapping[str, str] | None = None
+        self,
+        *,
+        trusted_keys: Mapping[str, str] | None = None,
+        check_binding: bool = True,
     ) -> tuple[ProLicense | None, LicenseError | None]:
-        """Return ``(licence, None)``, ``(None, error)`` or ``(None, None)`` (absent)."""
+        """Return ``(licence, None)``, ``(None, error)`` or ``(None, None)`` (absent).
+
+        ``check_binding=False`` skips the comparison with this machine's
+        installation, which needs the installation file (it holds the
+        installation key). Only a reader that must never open that file uses it
+        (the web console); the engine and the launcher, which act on the
+        licence, always check the binding.
+        """
         try:
             raw = self.licence_path.read_bytes()
         except FileNotFoundError:
@@ -134,6 +144,8 @@ class ProLicenseStore:
             licence = parse_pro_license(raw, trusted_keys=trusted_keys)
         except LicenseError as exc:
             return None, exc
+        if not check_binding:
+            return licence, None
         installation = self.existing_installation()
         if licence.bound and (
             installation is None
@@ -332,7 +344,11 @@ class ProLicenseStore:
             return entry
 
     def verified_receipt(
-        self, code: str, *, trusted_keys: Mapping[str, str] | None = None
+        self,
+        code: str,
+        *,
+        trusted_keys: Mapping[str, str] | None = None,
+        installation_id: str | None = None,
     ) -> dict[str, Any] | None:
         """The payload of ``code``'s registration receipt, or None when it does not prove a registration.
 
@@ -340,7 +356,10 @@ class ProLicenseStore:
         carries the receipt, the receipt is signed by a trusted licence-server
         key, and it names this domain code and this installation. A status
         written into ``pro-register.json`` by hand passes none of that.
-        Never raises.
+        ``installation_id`` names the installation to check against without
+        opening the installation file (a reader that must never hold the
+        installation key, such as the web console, passes the id the signed
+        licence carries). Never raises.
         """
         entry = self.register_entries().get(code) or {}
         receipt = entry.get("receipt")
@@ -352,16 +371,27 @@ class ProLicenseStore:
             )
         except (LicenseError, ValueError, TypeError, KeyError):
             return None
-        installation = self.existing_installation()
-        if installation is None or payload.get("installation_id") != installation.installation_id:
+        if installation_id is None:
+            installation = self.existing_installation()
+            installation_id = installation.installation_id if installation is not None else None
+        if not installation_id or payload.get("installation_id") != installation_id:
             return None
         if payload.get("domain_code") != code:
             return None
         return payload
 
-    def is_registered(self, code: str, *, trusted_keys: Mapping[str, str] | None = None) -> bool:
+    def is_registered(
+        self,
+        code: str,
+        *,
+        trusted_keys: Mapping[str, str] | None = None,
+        installation_id: str | None = None,
+    ) -> bool:
         """True when ``code`` holds a receipt that verifies (:meth:`verified_receipt`)."""
-        return self.verified_receipt(code, trusted_keys=trusted_keys) is not None
+        return (
+            self.verified_receipt(code, trusted_keys=trusted_keys, installation_id=installation_id)
+            is not None
+        )
 
     def last_contact(self) -> str | None:
         value = self._register_doc().get("last_contact")
@@ -386,20 +416,27 @@ class ProLicenseStore:
         """Add or replace the line of ``record`` (one line per run, code and kind).
 
         ``supersedes``: the provisional code this run recorded before the
-        forest root answered; its line for this run is replaced.
+        forest root answered; its line for this run is replaced. A collection
+        instant the replaced line already holds is kept: a re-admission of the
+        same run never erases that the run collected the domain.
         """
         with state_file_lock(self.directory):
             lines = self.assessment_lines()
             keep = []
+            collected_at = None
             for line in lines:
                 same_run = record.run_id and line.get("run_id") == record.run_id
                 if same_run and line.get("run_kind") == record.run_kind and line.get("domain_code") in (
                     record.domain_code,
                     supersedes,
                 ):
+                    collected_at = collected_at or line.get("collected_at")
                     continue
                 keep.append(line)
-            keep.append(record.to_dict())
+            new_line = record.to_dict()
+            if collected_at and not new_line.get("collected_at"):
+                new_line["collected_at"] = collected_at
+            keep.append(new_line)
             self._write_register_doc(assessments=keep)
 
     def _update_line(self, run_id: str, code: str, **fields: Any) -> bool:
@@ -410,6 +447,26 @@ class ProLicenseStore:
                 if line.get("run_id") == run_id and line.get("domain_code") == code:
                     line.update(fields)
                     changed = True
+            if changed:
+                self._write_register_doc(assessments=lines)
+            return changed
+
+    def set_assessment_collected(self, run_id: str, code: str, instant: datetime) -> bool:
+        """Record that this run completed the collection of ``code`` (first time only).
+
+        Returns True only when the line changed: a second collection of the
+        same domain in the same run keeps the first instant.
+        """
+        with state_file_lock(self.directory):
+            lines = self.assessment_lines()
+            changed = False
+            for line in lines:
+                if line.get("run_id") != run_id or line.get("domain_code") != code:
+                    continue
+                if line.get("run_kind") not in (None, "full_scan") or line.get("collected_at"):
+                    continue
+                line["collected_at"] = docs.format_instant(instant)
+                changed = True
             if changed:
                 self._write_register_doc(assessments=lines)
             return changed

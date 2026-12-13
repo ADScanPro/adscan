@@ -13,9 +13,13 @@ reach by cabling. So ADscan must be able to answer, for every local interface:
   a subnet comparison. It is deliberately NOT derived from "can this interface
   receive a callback": a management NIC can receive one and still have no AD
   asset behind it, and a bridge can route to a container that is no AD asset.
-* **Can a target call back to it?** The kernel-first verdict from
-  :mod:`adscan_internal.services.listener_ip` (a container bridge, a veth end or
-  loopback cannot; a real NIC, a VLAN, a bond and a tunnel can).
+* **Can a target call back to it?** The verdict from
+  :mod:`adscan_core.callback_interfaces`: a real NIC, a VLAN, a bond and a tunnel
+  can; loopback cannot; a container bridge or other virtual interface cannot
+  UNLESS an in-scope AD asset is on-link on it (same subnet, routed with no
+  gateway), which is the VMware ``vmnet`` / libvirt ``virbr`` network a lab's
+  domain controllers live on. A bridge-mode container's veth reaches its assets
+  only through a gateway, so it stays non-callback.
 * **Which of its addresses to announce?** An interface can carry several IPv4
   addresses (management plus segment, or secondaries), so taking the first one is
   a guess. The announced address is the one the kernel itself uses as the source
@@ -46,8 +50,10 @@ operator lines at scan end and is not written to disk. Shape (``schema`` 1)::
                                "routed_asset_count": <int>,
                                "advertise_ip": "<ipv4>" | null,
                                "roles": ["poisoning" | "capture_callback", ...],
+                               "on_link_asset_count": <int>,
                                "status": "used" | "no_ad_asset"
-                                         | "not_callback_capable"}}}
+                                         | "not_callback_capable"
+                                         | "excluded_gateway_only_virtual"}}}
 
 Bounded computation, declared: at most :data:`MAX_ASSETS_MAPPED` assets are
 routed (one connected UDP socket each, no packet sent); a larger estate records
@@ -84,6 +90,18 @@ ROLE_CAPTURE_CALLBACK = "capture_callback"
 STATUS_USED = "used"
 STATUS_NO_AD_ASSET = "no_ad_asset"
 STATUS_NOT_CALLBACK_CAPABLE = "not_callback_capable"
+#: AD assets ARE routed through it, but only through a gateway, and the kernel
+#: types it as a bridge, veth or other virtual interface (a bridge-mode container,
+#: a WSL2 NAT, a lab reached through a router VM). Left out of AUTOMATIC
+#: selection because a callback may not arrive there, and always DECLARED with
+#: how to force it; an explicit ``--interface`` is honoured whatever the kind.
+STATUS_EXCLUDED_GATEWAY_ONLY = "excluded_gateway_only_virtual"
+
+#: Operator hint naming how to override the automatic exclusion.
+_FORCE_HINT = (
+    "to use it anyway, pass --interface {name} for poisoning, or run "
+    "'set listener-ip <address on {name}>' for coercion"
+)
 
 #: Upper bound on assets routed per mapping. A route lookup costs microseconds,
 #: so this only bites on very large estates, and the overflow is recorded.
@@ -93,6 +111,7 @@ _ENABLED_COMPUTER_IP_FILES = ("enabled_computers_ips.txt",)
 
 RouteLookup = Callable[[str], "str | None"]
 KindLookup = Callable[[str], InterfaceKind]
+NetworksLookup = Callable[[str], "list[str]"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +125,29 @@ class InterfaceSegment:
     routed_asset_count: int
     advertise_ip: str | None
     advertise_reason: str
+    #: In-scope AD assets directly connected to this interface (same subnet,
+    #: routed through it with no gateway). Decides callback capability for a
+    #: bridge or virtual interface.
+    on_link_asset_count: int = 0
 
     @property
     def has_ad_segment(self) -> bool:
         """True when at least one in-scope AD asset is routed through it."""
         return self.routed_asset_count > 0
+
+    @property
+    def excluded_gateway_only(self) -> bool:
+        """AD is routed through it only via a gateway, on a virtual interface.
+
+        The one interface automatic selection leaves out although AD traffic
+        uses it, so it must be declared (see :data:`STATUS_EXCLUDED_GATEWAY_ONLY`).
+        Loopback is plumbing, never declared.
+        """
+        return (
+            self.has_ad_segment
+            and not self.can_receive_callback
+            and self.kind is not InterfaceKind.LOOPBACK
+        )
 
 
 def _ipv4(value: object) -> str | None:
@@ -134,14 +171,72 @@ def _local_interfaces() -> dict[str, list[str]]:
     return out
 
 
-def collect_in_scope_asset_ips(shell: Any, *, domain: str | None = None) -> list[str]:
+def _scope_representative_ips(shell: Any) -> list[str]:
+    """One representative IPv4 per IN-SCOPE address range the client authorised.
+
+    Read from the recorded engagement asset scope's allow-list (``scope.json``,
+    through the engagement-scope SSOT): a client who authorised a workstation
+    VLAN with no domain controller has named a segment worth poisoning, but its
+    computers are not in ``domains_data`` until collection resolves them, so an
+    unauthenticated scan would otherwise never route to that NIC. One address
+    per entry is enough to ask the kernel which interface the range leaves by
+    (no packet is sent); a ``cidr`` yields its first host, a ``range`` its first
+    end, an ``ip`` itself. Order-preserving, de-duplicated, bounded. Empty when
+    no asset scope is recorded (DCs and resolved computers only, as before).
+    Never raises.
+    """
+    from adscan_core.engagement_scope_model import (  # noqa: PLC0415
+        TYPE_CIDR,
+        TYPE_IP,
+        TYPE_RANGE,
+    )
+    from adscan_internal.services.engagement_scope import asset_scope  # noqa: PLC0415
+
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        scope = asset_scope(shell)
+        if scope is None or getattr(scope, "unreadable", False):
+            return []
+        for entry in getattr(scope, "allow", ()) or ():
+            if len(out) >= MAX_ASSETS_MAPPED:
+                break
+            etype = getattr(entry, "type", "")
+            value = str(getattr(entry, "value", "") or "")
+            representative: str | None = None
+            if etype == TYPE_IP:
+                representative = _ipv4(value)
+            elif etype == TYPE_CIDR:
+                try:
+                    net = ipaddress.ip_network(value, strict=False)
+                    if net.version == 4:
+                        host = net.network_address + (1 if net.num_addresses > 1 else 0)
+                        representative = _ipv4(str(host))
+                except ValueError:
+                    representative = None
+            elif etype == TYPE_RANGE:
+                representative = _ipv4(value.split("-", 1)[0])
+            if representative and representative not in seen:
+                seen.add(representative)
+                out.append(representative)
+    except Exception:  # noqa: BLE001 - the scope is an aid here, never a blocker
+        return out
+    return out
+
+
+def collect_in_scope_asset_ips(
+    shell: Any, *, domain: str | None = None, include_scope_ranges: bool = False
+) -> list[str]:
     """Return the IPv4 addresses of the in-scope AD assets the workspace knows.
 
     Recorded domain controllers of every domain in ``domains_data`` (or of
     ``domain`` only) through the ``resolve_dc_ip`` ladder plus the ``dcs`` list,
     and the enabled computers the collection resolved to an IP. Hostnames are
-    skipped: an unresolved name says nothing about the route. Order-preserving,
-    de-duplicated. Never raises.
+    skipped: an unresolved name says nothing about the route. With
+    ``include_scope_ranges`` a representative address per recorded engagement
+    asset-scope range is appended (:func:`_scope_representative_ips`), so a
+    client-authorised segment with no DC still selects its NIC before collection
+    has run. Order-preserving, de-duplicated. Never raises.
     """
     from adscan_internal.models.domain import resolve_dc_ip  # noqa: PLC0415
 
@@ -177,6 +272,9 @@ def collect_in_scope_asset_ips(shell: Any, *, domain: str | None = None) -> list
                         _add(line)
             except OSError:
                 continue
+    if include_scope_ranges:
+        for ip in _scope_representative_ips(shell):
+            seen.setdefault(ip, None)
     return list(seen)
 
 
@@ -187,6 +285,7 @@ def map_interface_segments(
     interfaces: Mapping[str, list[str]] | None = None,
     kind_lookup: KindLookup | None = None,
     route_lookup: RouteLookup | None = None,
+    networks_lookup: NetworksLookup | None = None,
 ) -> tuple[InterfaceSegment, ...]:
     """Map every local interface to the in-scope AD assets routed through it.
 
@@ -201,11 +300,15 @@ def map_interface_segments(
         route_lookup: ``target -> source ip`` (defaults to
             ``listener_ip.kernel_source_ip_toward``). A failure is inconclusive
             for that asset, never a verdict.
+        networks_lookup: ``name -> [cidr, ...]`` connected networks (defaults
+            to ``pal.net.interface_ipv4_networks_for``), used to tell an asset
+            on-link on the interface from one reached through a gateway.
 
     Returns:
         One :class:`InterfaceSegment` per interface, in enumeration order.
         Never raises.
     """
+    from adscan_core.callback_interfaces import count_on_link_assets  # noqa: PLC0415
     from adscan_internal.services.listener_ip import (  # noqa: PLC0415
         kernel_source_ip_toward,
         kind_can_receive_callback,
@@ -215,6 +318,7 @@ def map_interface_segments(
     iface_map = dict(interfaces) if interfaces is not None else _local_interfaces()
     kinds = kind_lookup or resolve_interface_kind
     route = route_lookup or kernel_source_ip_toward
+    networks_of = networks_lookup or pal_net.interface_ipv4_networks_for
     assets = list(asset_ips) if asset_ips is not None else collect_in_scope_asset_ips(shell)
 
     owner_of: dict[str, str] = {}
@@ -225,14 +329,21 @@ def map_interface_segments(
                 owner_of.setdefault(ip, name)
 
     sources: dict[str, Counter[str]] = {name: Counter() for name in iface_map}
+    routed_assets: dict[str, list[str]] = {name: [] for name in iface_map}
+    route_results: dict[str, str | None] = {}
     for asset in assets[:MAX_ASSETS_MAPPED]:
         try:
             source = _ipv4(route(asset))
         except Exception:  # noqa: BLE001 - inconclusive for this asset
             source = None
+        asset_ip = _ipv4(asset)
+        if asset_ip:
+            route_results[asset_ip] = source
         owner = owner_of.get(source or "")
         if owner is not None:
             sources[owner][source] += 1  # type: ignore[index]
+            if asset_ip:
+                routed_assets[owner].append(asset_ip)
 
     segments: list[InterfaceSegment] = []
     for name, addresses in iface_map.items():
@@ -253,15 +364,32 @@ def map_interface_segments(
                 f"kernel source address toward {used_by} of the {routed} AD "
                 f"asset(s) routed through {name}"
             )
+        on_link = 0
+        if routed_assets.get(name):
+            try:
+                nets = list(networks_of(name) or [])
+            except Exception:  # noqa: BLE001 - no netmask, judge by kind only
+                nets = []
+            # The route was already asked above: reuse its answer, never re-ask.
+            on_link = count_on_link_assets(
+                name,
+                routed_assets[name],
+                networks=nets,
+                addresses=ipv4s,
+                route_lookup=route_results.get,
+            )
         segments.append(
             InterfaceSegment(
                 interface=name,
                 kind=kind,
                 addresses=ipv4s,
-                can_receive_callback=kind_can_receive_callback(kind),
+                can_receive_callback=kind_can_receive_callback(
+                    kind, on_link_assets=on_link
+                ),
                 routed_asset_count=routed,
                 advertise_ip=advertise_ip,
                 advertise_reason=reason,
+                on_link_asset_count=on_link,
             )
         )
     return tuple(segments)
@@ -313,7 +441,9 @@ def idle_interfaces(
     A configured adapter on a segment where no scanned asset lives: never chosen,
     so it must be declared. ``{name, address}`` rows (addresses comma-joined),
     for the coverage block's ``idle_interfaces``. Bridges, veth ends and loopback
-    are plumbing, not configured segments, and are left out. Never raises.
+    with no on-link AD asset are plumbing, not configured segments, and are left
+    out (one WITH an on-link asset is routed to, so it is never idle). Never
+    raises.
     """
     try:
         if segments is None:
@@ -325,6 +455,61 @@ def idle_interfaces(
         ]
     except Exception:  # noqa: BLE001 - a declaration aid, never a blocker
         return []
+
+
+def excluded_interfaces(
+    shell: Any, *, segments: Iterable[InterfaceSegment] | None = None
+) -> list[dict[str, str]]:
+    """Interfaces AD traffic uses that automatic selection left out.
+
+    ``{name, address, reason}`` rows: the AD assets are reached through the
+    interface only via a gateway, and the kernel types it as a bridge, veth or
+    other virtual interface, so a coerced callback may not arrive there. For the
+    coverage block's ``excluded_interface_count`` and the operator lines. Never
+    raises.
+    """
+    try:
+        if segments is None:
+            segments = map_interface_segments(shell)
+        return [
+            {
+                "name": s.interface,
+                "address": ", ".join(s.addresses),
+                "reason": STATUS_EXCLUDED_GATEWAY_ONLY,
+            }
+            for s in segments
+            if s.excluded_gateway_only
+        ]
+    except Exception:  # noqa: BLE001 - a declaration aid, never a blocker
+        return []
+
+
+def excluded_interface_line(name: str, addresses: Iterable[str], routed: int) -> str:
+    """One operator line naming an excluded interface, why, and how to force it."""
+    from adscan_internal.rich_output import mark_sensitive  # noqa: PLC0415
+
+    shown = ", ".join(str(mark_sensitive(a, "ip")) for a in addresses or []) or "no IPv4"
+    return (
+        f"{name} ({shown}): {routed} AD asset(s) are routed through it, but only "
+        "through a gateway, and it is a virtual interface, so a callback from them "
+        "may not arrive. Left out of automatic poisoning and callback selection; "
+        + _FORCE_HINT.format(name=name)
+        + "."
+    )
+
+
+def excluded_interface_lines(record: Mapping[str, Any] | None) -> list[str]:
+    """Operator lines for every interface the record marks as excluded."""
+    lines: list[str] = []
+    for name, entry in ((record or {}).get("interfaces") or {}).items():
+        if not isinstance(entry, dict) or entry.get("status") != STATUS_EXCLUDED_GATEWAY_ONLY:
+            continue
+        lines.append(
+            excluded_interface_line(
+                str(name), entry.get("addresses") or [], int(entry.get("routed_asset_count") or 0)
+            )
+        )
+    return lines
 
 
 def poisoning_interfaces(segments: Iterable[InterfaceSegment]) -> tuple[InterfaceSegment, ...]:
@@ -386,6 +571,8 @@ def record_callback_address(
 
 
 def _status(segment: InterfaceSegment) -> str:
+    if segment.excluded_gateway_only:
+        return STATUS_EXCLUDED_GATEWAY_ONLY
     if not segment.can_receive_callback:
         return STATUS_NOT_CALLBACK_CAPABLE
     if segment.has_ad_segment:
@@ -421,6 +608,7 @@ def write_network_interface_usage(
             "routed_asset_count": segment.routed_asset_count,
             "advertise_ip": segment.advertise_ip,
             "advertise_reason": segment.advertise_reason,
+            "on_link_asset_count": segment.on_link_asset_count,
             "roles": list(roles.get(segment.interface, [])),
             "status": _status(segment),
         }
@@ -485,17 +673,69 @@ def unpoisoned_segment_lines(record: Mapping[str, Any] | None) -> list[str]:
     return lines
 
 
+def _has_private_address(entry: Mapping[str, Any]) -> bool:
+    for address in entry.get("addresses") or []:
+        try:
+            if ipaddress.ip_address(str(address)).is_private:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def interface_usage_summary_line(record: Mapping[str, Any] | None, note_count: int) -> str:
+    """One normal-level line for the interfaces a scan did not use for every segment.
+
+    Names at most three interfaces, those with an address on a private network
+    first (the ones a client segment can sit behind), then "and N more". The full
+    per-interface list is the verbose view's.
+    """
+    interfaces = (record or {}).get("interfaces") or {}
+    poisoning_ran = any(
+        ROLE_POISONING in (e or {}).get("roles", []) for e in interfaces.values()
+    )
+    entries = [
+        (str(name), entry)
+        for name, entry in interfaces.items()
+        if isinstance(entry, dict)
+        and (
+            entry.get("status") in (STATUS_EXCLUDED_GATEWAY_ONLY, STATUS_NO_AD_ASSET)
+            or (
+                poisoning_ran
+                and entry.get("status") == STATUS_USED
+                and ROLE_POISONING not in (entry.get("roles") or [])
+            )
+        )
+    ]
+    ordered = sorted(entries, key=lambda item: (not _has_private_address(item[1]), item[0]))
+    names = [name for name, _entry in ordered]
+    total = len(names) or note_count
+    shown = names[:3]
+    plural = "s" if total != 1 else ""
+    line = f"{total} network interface{plural} not used for every segment"
+    if shown:
+        line += f": {', '.join(shown)}"
+        if total > len(shown):
+            line += f" and {total - len(shown)} more"
+    return line + ". Run with --verbose for the full list."
+
+
 __all__ = [
+    "interface_usage_summary_line",
     "InterfaceSegment",
     "MAX_ASSETS_MAPPED",
     "ROLE_CAPTURE_CALLBACK",
     "ROLE_POISONING",
+    "STATUS_EXCLUDED_GATEWAY_ONLY",
     "STATUS_NOT_CALLBACK_CAPABLE",
     "STATUS_NO_AD_ASSET",
     "STATUS_USED",
     "USAGE_ATTR",
     "collect_in_scope_asset_ips",
     "coverage_vantage",
+    "excluded_interface_line",
+    "excluded_interface_lines",
+    "excluded_interfaces",
     "idle_interfaces",
     "map_interface_segments",
     "poisoning_interfaces",

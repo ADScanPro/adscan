@@ -19,6 +19,7 @@ import os
 from typing import Any
 
 from adscan_core import telemetry
+from adscan_core.workspace_sealing import SealingKeyUnavailable, WorkspaceSealedError, sealing_active
 from adscan_internal.services.credential_harvest_record import HarvestedPrincipal
 from adscan_internal.workspaces.io import read_json_file, write_json_file
 from adscan_core.rich_output import print_exception
@@ -35,7 +36,11 @@ def _artifact_path(shell: Any) -> str | None:
 
 
 def load_harvest_records(shell: Any) -> list[HarvestedPrincipal]:
-    """Load every persisted harvested principal. Never raises."""
+    """Load every persisted harvested principal.
+
+    Never raises, except :class:`WorkspaceSealedError` for a sealed record this
+    process cannot open (a sealed store is never read as an empty one).
+    """
     path = _artifact_path(shell)
     if not path or not os.path.exists(path):
         return []
@@ -48,11 +53,26 @@ def load_harvest_records(shell: Any) -> list[HarvestedPrincipal]:
     principals = raw.get("principals") if isinstance(raw, dict) else None
     if not isinstance(principals, list):
         return []
+    # ``secret`` is sealed on the Enterprise appliance; opened here, in memory.
     return [
-        HarvestedPrincipal.from_dict(entry)
+        HarvestedPrincipal.from_dict(_secret_mapped(entry, opening=True))
         for entry in principals
         if isinstance(entry, dict)
     ]
+
+
+def _secret_mapped(entry: dict[str, Any], *, opening: bool) -> dict[str, Any]:
+    from adscan_core import workspace_sealing as sealing
+
+    value = entry.get("secret")
+    if not isinstance(value, str) or not value:
+        return entry
+    mapped = (
+        sealing.open_value(value, sealing.CTX_HARVEST)
+        if opening
+        else sealing.seal_value(value, sealing.CTX_HARVEST)
+    )
+    return {**entry, "secret": mapped}
 
 
 def append_harvest_records(shell: Any, records: list[HarvestedPrincipal]) -> None:
@@ -80,10 +100,17 @@ def append_harvest_records(shell: Any, records: list[HarvestedPrincipal]) -> Non
             by_key[key] = record
         payload = {
             "schema": _SCHEMA_VERSION,
-            "principals": [rec.to_dict() for rec in by_key.values()],
+            "principals": [
+                _secret_mapped(rec.to_dict(), opening=False) if sealing_active() else rec.to_dict()
+                for rec in by_key.values()
+            ],
         }
         os.makedirs(os.path.dirname(path), exist_ok=True)
         write_json_file(path, payload)
+    except (SealingKeyUnavailable, WorkspaceSealedError):
+        # Never swallowed: losing a record silently, or writing it in clear, are
+        # both worse than stopping the run.
+        raise
     except Exception as exc:  # noqa: BLE001 — persistence is best-effort
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

@@ -42,6 +42,7 @@ import errno as _errno
 import ipaddress
 import socket
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, Sequence, Union
 
@@ -398,6 +399,11 @@ class ListenerBroker:
         self._bound: dict[tuple[int, str], _Bound] = {}
         self._claims: dict[int, dict[str, ArmedClaim]] = {}
         self._order = 0
+        #: Throttle state for the routed-connection debug line. A coercion makes
+        #: one source reconnect many times to the SAME claim, so logging every
+        #: delivery floods the debug console with identical lines. Keyed by
+        #: (port, source, claim) -> (last_log_monotonic, suppressed_since).
+        self._route_log_state: dict[tuple[int, str, str], tuple[float, int]] = {}
 
     # ── public API ──────────────────────────────────────────────────────────
 
@@ -644,6 +650,31 @@ class ListenerBroker:
                 with contextlib.suppress(OSError):
                     conn.close()
 
+    #: Coalesce identical routed-connection debug lines within this window (s).
+    _ROUTE_LOG_WINDOW = 10.0
+
+    def _log_routed(self, port: int, peer_ip: str, claim_id: str) -> None:
+        """Log a routed connection, coalescing identical repeats in a burst.
+
+        Logs the first delivery for a (port, source, claim) triple, then
+        suppresses identical repeats within ``_ROUTE_LOG_WINDOW`` and folds their
+        count into the next line that fires. Debug-only noise control for a
+        coercion that reconnects many times from one source. Duration measured
+        with ``monotonic`` (the host clock is stepped for DC sync mid-scan).
+        """
+        key = (int(port), peer_ip, claim_id)
+        now = time.monotonic()
+        with self._lock:
+            last, suppressed = self._route_log_state.get(key, (0.0, 0))
+            if last and (now - last) < self._ROUTE_LOG_WINDOW:
+                self._route_log_state[key] = (last, suppressed + 1)
+                return
+            self._route_log_state[key] = (now, 0)
+        extra = f" (+{suppressed} more in the last {int(self._ROUTE_LOG_WINDOW)}s)" if suppressed else ""
+        print_info_debug(
+            f"listener-broker: :{port} connection from {peer_ip} routed to {claim_id}{extra}"
+        )
+
     def _dispatch(self, bound: _Bound, conn: socket.socket, peer: Any) -> None:
         peer_ip = normalize_peer(peer[0] if isinstance(peer, tuple) and peer else peer)
         check = _INBOUND_SOURCE_CHECK
@@ -653,11 +684,14 @@ class ListenerBroker:
             except Exception:  # noqa: BLE001 - an unanswerable check fails closed
                 served = False
             if not served:
-                with contextlib.suppress(OSError):
-                    conn.close()
+                # Count before closing: the close is what the peer observes, so
+                # anything that reads the counts after seeing the connection end
+                # (the coverage statement, a test) must already find it counted.
                 with _EXCLUDED_LOCK:
                     first = peer_ip not in _EXCLUDED_COUNTS
                     _EXCLUDED_COUNTS[peer_ip] = _EXCLUDED_COUNTS.get(peer_ip, 0) + 1
+                with contextlib.suppress(OSError):
+                    conn.close()
                 if first:
                     print_info_debug(
                         f"listener-broker: :{bound.port} connection from "
@@ -688,10 +722,7 @@ class ListenerBroker:
                 print_exception(exception=exc, visible=False)
                 delivered = False
             if delivered:
-                print_info_debug(
-                    f"listener-broker: :{bound.port} connection from {peer_ip or '?'} "
-                    f"routed to {choice.claim_id}"
-                )
+                self._log_routed(bound.port, peer_ip or "?", choice.claim_id)
                 return
             print_info_debug(
                 f"listener-broker: {choice.claim_id} can no longer take connections; dropped"

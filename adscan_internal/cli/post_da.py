@@ -115,7 +115,6 @@ def _prompt_opt_in_privileged_refresh(
         "[bold]Tradeoffs[/bold]",
         "- Extra runtime (one additional privileged collection cycle)",
         "- Additional directory/graph collection traffic (more noise)",
-        "- Requires your BloodHound ingestion path to be configured",
         "",
         "[dim]Tip: In audit mode this is usually worth it; in time-boxed runs you may skip.[/dim]",
     ]
@@ -337,6 +336,130 @@ def queue_audit_post_compromise(
     }
 
 
+#: Prompt put to the operator, under "Decide during scan", before the
+#: post-compromise replication of the domain's credential database.
+POST_COMPROMISE_REPLICATION_PROMPT = (
+    "Replicate the domain's credential database now (DCSync)?"
+)
+
+
+def _post_compromise_replication_approved(
+    shell: PostDAShell, domain: str, username: str
+) -> bool:
+    """Whether the post-compromise full replication may run in this run.
+
+    The replication is the DCSync attack step against the domain (it records
+    that edge as executed), so it follows the run's execution decision like any
+    other step:
+
+    * unattended, legacy (no policy) or an interactive entry: run as before
+      (an interactive operator answers ``ask_for_dcsync``'s own prompt; a
+      map-only run is refused by the scan-policy gate inside ``run_dcsync``);
+    * an unattended entry whose policy asks an operator to decide each attack
+      step ("Decide during scan"): the replication is put to that operator
+      through the relay, and silence or a refusal means it does not run.
+
+    The domain may have been promoted by a recovered, verified Domain Admin
+    credential without any DCSync step being approved (the operator may have
+    skipped that route), so the compromise alone never stands in for the
+    operator's decision. Never raises; an unreadable decision does not run.
+    """
+    try:
+        from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+            DECISION_ATTENDED,
+            ENTRY_INTERACTIVE,
+            execution_decision,
+            run_entry,
+        )
+
+        if execution_decision(shell) != DECISION_ATTENDED:
+            return True
+        if run_entry(shell) == ENTRY_INTERACTIVE:
+            return True
+        confirm = getattr(shell, "_questionary_confirm", None)
+        answer = (
+            confirm(
+                POST_COMPROMISE_REPLICATION_PROMPT,
+                default=False,
+                timeout_result=False,
+                context={
+                    "remote_interaction": True,
+                    "category": "attack_path_execution",
+                    "domain": domain,
+                    "relation": "DCSync",
+                    "step_from": username,
+                    "step_to": domain,
+                },
+            )
+            if callable(confirm)
+            else None
+        )
+    except Exception as exc:  # noqa: BLE001 - an unanswered decision never runs
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        answer = None
+    if answer is True:
+        return True
+    print_info(
+        "Credential database replication not run: the scan policy leaves this "
+        f"step to an operator, and it was not approved for {mark_sensitive(domain, 'domain')}."
+    )
+    # The domain is already proven compromised; record WHY the replication did
+    # not run so the verdict says "Domain compromised; credential replication
+    # not performed". The prompt helper returns the same ``False`` for an
+    # operator's "no" and for a relayed question that timed out, so the reason
+    # comes from the operator-decision SSOT, which reads how the request ended:
+    # ``operator_declined`` only for an answer, ``operator_required`` when
+    # nobody answered.
+    _record_replication_not_run(shell, domain, _replication_decision_reason(shell, answer))
+    return False
+
+
+def _replication_decision_reason(shell: PostDAShell, answer: bool | None) -> str:
+    """Why the replication question came back without a "yes", as a reason token."""
+    if answer is None:
+        return "operator_required"
+    try:
+        from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+            resolve_negative_decision,
+        )
+
+        return resolve_negative_decision(shell).reason
+    except Exception as exc:  # noqa: BLE001 - never claim a decision nobody made
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return "operator_required"
+
+
+def _record_replication_not_run(shell: PostDAShell, domain: str, reason: str) -> None:
+    """Record on the domain's compromise event WHY the replication did not run.
+
+    Reads by ``compromise_verdict.replication_not_run_from_events``; latest wins,
+    and a later full replication clears it. Best-effort, never raises.
+    """
+    try:
+        from adscan_internal.reporting_compat import (  # noqa: PLC0415
+            load_optional_report_service_attr,
+        )
+
+        record_technical_event = load_optional_report_service_attr(
+            "record_technical_event",
+            action="Technical event sync",
+            debug_printer=print_info_debug,
+        )
+        if callable(record_technical_event):
+            record_technical_event(
+                shell,
+                domain,
+                event_type="domain_compromise",
+                message=f"Credential replication not performed for {domain}",
+                details={"domain": domain, "replication_not_run": reason},
+            )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def execute_audit_post_compromise(
     shell: PostDAShell,
     domain: str,
@@ -410,7 +533,9 @@ def execute_audit_post_compromise(
         is_full_ntds_replicated,
     )
 
-    if not is_full_ntds_replicated(shell, domain):
+    if not is_full_ntds_replicated(shell, domain) and _post_compromise_replication_approved(
+        shell, domain, picked_user or resolved_user
+    ):
         try:
             shell.ask_for_dcsync(domain, picked_user, picked_secret)
         except Exception as exc:  # noqa: BLE001

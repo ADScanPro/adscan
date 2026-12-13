@@ -886,6 +886,21 @@ def _persist_ntlm_probe_result(
     domain_state["dc_ntlm_auth_type"] = auth_type
     domain_state["dc_ntlm_auth_probe"] = probe_state
 
+    # Coverage: a captured version is the NTLMv1 family's definitive answer; a
+    # probe that captured nothing (or never fired) is a declared gap, so an
+    # NTLMv1 finding of an earlier run never reads as fixed on a probe that
+    # learned nothing about the domain controller.
+    from adscan_internal.services.engagement.source_gap_observations import (  # noqa: PLC0415
+        observe_ntlmv1_probe,
+    )
+
+    observe_ntlmv1_probe(
+        shell,
+        domain,
+        auth_type,
+        skip_reason=reason if status == "skipped" else None,
+    )
+
     if auth_type in {"NTLMv1", "NTLMv2"}:
         record_technical_finding = load_optional_report_service_attr(
             "record_technical_finding",
@@ -2277,7 +2292,14 @@ def _plan_sweep_callbacks(
 
     for local_address, ips in groups.items():
         consumer_id = f"ntlm_sweep@{domain}#{local_address}"
-        if not broker.acquire(consumer_id, bind_ip=local_address, on_capture=lambda _obs: None):
+        # The swept hosts are declared, so their coerced callbacks are attributed
+        # to the sweep and never to broadcast poisoning sharing the capture.
+        if not broker.acquire(
+            consumer_id,
+            bind_ip=local_address,
+            on_capture=lambda _obs: None,
+            expected_sources=tuple(ips),
+        ):
             refusal = broker.last_refusal(consumer_id) or (
                 "other",
                 "the shared SMB capture listener could not be acquired",

@@ -277,6 +277,18 @@ async def _do_authenticate_with_cert(
         domain=config.domain,
     )
 
+    # Authenticating AS the client's cleanup account (a shadow credential or a
+    # certificate naming it) is acting as it: refused before the AS-REQ.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        acting_identity_refusal,
+    )
+
+    identity_refusal = acting_identity_refusal(
+        config.domain, cred.username, config.username, cert_upn
+    )
+    if identity_refusal is not None:
+        return CertAuthResult(success=False, error=identity_refusal)
+
     target = KerberosTarget(config.kdc_ip)
     kcomm = AIOKerberosClient(cred, target)
 
@@ -288,7 +300,10 @@ async def _do_authenticate_with_cert(
     # Save ccache
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = (cred.username or "cert").replace("\\", "_").replace("/", "_")
-    ccache_path = output_dir / f"{safe_name}.ccache"
+    from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
+
+    # In memory on the appliance (workspace sealing); the same path elsewhere.
+    ccache_path = Path(ticket_file_path(output_dir / f"{safe_name}.ccache"))
     kcomm.ccache.to_file(str(ccache_path))
 
     # Attempt UnPAC-the-hash (best-effort, non-fatal). Skipped when posture

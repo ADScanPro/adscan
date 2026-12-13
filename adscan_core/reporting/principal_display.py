@@ -914,17 +914,54 @@ def format_graph_node_label(
     return node_value
 
 
+def graph_edge_endpoint_label(
+    notes: Mapping[str, Any] | None,
+    node: Mapping[str, Any] | None,
+    node_id: str,
+    *,
+    side: str,
+    domain: str | None,
+) -> str:
+    """Display label of one endpoint (``side`` = ``source`` or ``target``) of a graph edge.
+
+    The edge's own endpoint node is the source of truth for its name. An edge's
+    notes carry a ``<side>_label`` only when some producer stamped one (the AD CS
+    display contract, an older graph's choke-point record); that stamp wins, so a
+    graph written before 15.x renders exactly as it did. Otherwise the endpoint
+    node's label is humanized through :func:`format_graph_node_label` with its
+    object class, so a group keeps the directory's casing. The bare node id is the
+    last resort. Never reads a label the notes do not carry, and never writes one.
+
+    Returns:
+        The display label, or ``""`` when nothing names the endpoint.
+    """
+    if isinstance(notes, Mapping):
+        noted = str(notes.get(f"{side}_label") or "").strip()
+        if noted:
+            return noted
+    raw = ""
+    kind = ""
+    sam = ""
+    if isinstance(node, Mapping):
+        raw = str(node.get("label") or node.get("name") or "").strip()
+        kind = str(node.get("kind") or "").strip()
+        props = node.get("properties")
+        if isinstance(props, Mapping):
+            sam = str(props.get("samaccountname") or "").strip()
+    raw = raw or strip_graph_node_id_prefix(str(node_id or ""))
+    if not raw:
+        return ""
+    display = format_graph_node_label(raw, domain, kind=kind, samaccountname=sam)
+    return "" if display == "N/A" else display
+
+
 def humanize_chokepoint_node_label(node_label: str, domain: str | None = None) -> str:
     """Return the client-facing display for a choke-point object / target label.
 
-    The ONE humanizer both report tiers share for the choke-point remediation
-    table — LITE (``lite_html_report._build_chokepoint_remediation``) and PRO
-    (``html_pdf_generator.build_chokepoint_section``) both render the persisted
-    ``ranked_chokepoints`` rows, whose ``node_label`` / ``protected_terminal_label``
-    are the RAW attack-graph labels (a shouting UPN, a machine account, a
-    ``@WELLKNOWN`` sentinel, a locale-translated built-in group). Routing both
-    tiers through this SSOT is what keeps the free and paid choke-point tables
-    from naming the same object differently, and keeps a raw label out of either.
+    The ONE humanizer the report surfaces share for an object label the engine
+    stored RAW (a shouting UPN, a machine account, a ``@WELLKNOWN`` sentinel, a
+    locale-translated built-in group), so two surfaces never name the same
+    object differently and a raw label reaches neither.
 
     The raw label is humanized through the node-label SSOT
     :func:`format_graph_node_label` (shouting UPN de-shouted, ``@WELLKNOWN``

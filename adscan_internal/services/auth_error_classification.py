@@ -16,6 +16,7 @@ classifier here answers ``False`` for it.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -131,6 +132,71 @@ def exception_chain_text(exc_or_msg: Any) -> str:
         parts.append(str(current))
         current = current.__cause__ or current.__context__
     return " | ".join(part for part in parts if part)
+
+
+#: The NT statuses a rejected sign-in most often carries, named for the operator.
+_AUTH_REJECTION_STATUS_NAMES: dict[str, str] = {
+    "0xc000006a": "STATUS_WRONG_PASSWORD",
+    "0xc000006d": "STATUS_LOGON_FAILURE",
+    "0xc0000022": "STATUS_ACCESS_DENIED",
+    "0xc000015b": "STATUS_LOGON_TYPE_NOT_GRANTED",
+    "0xc0000133": "STATUS_TIME_DIFFERENCE_AT_DC",
+}
+
+#: Kerberos AP errors that are a clock or lifetime problem, not a verdict on the
+#: ticket itself: a retry after a clock sync can succeed with the same ticket.
+_AP_CLOCK_ERROR_MARKERS: tuple[str, ...] = (
+    "krb_ap_err_skew",
+    "krb_ap_err_tkt_nyv",
+    "krb_ap_err_tkt_expired",
+    "0xc0000133",
+)
+
+
+def describe_auth_rejection(exc_or_msg: Any) -> str:
+    """Name the Kerberos error and the NT status a refused sign-in returned.
+
+    E.g. ``"KRB_ERR_GENERIC, NT status 0xC000006A (STATUS_WRONG_PASSWORD)"``.
+    Reads the whole cause chain. Protocol error names and status codes only,
+    never a credential; ``"the sign-in was refused"`` when neither is present.
+    """
+    blob = exception_chain_text(exc_or_msg)
+    parts: list[str] = []
+    name = re.search(r"Error Name:\s*([A-Z0-9_]+)", blob)
+    if name:
+        parts.append(name.group(1))
+    else:
+        bare = re.search(r"\b(KRB_AP_ERR_[A-Z0-9_]+|STATUS_[A-Z0-9_]+|SEC_E_[A-Z0-9_]+)\b", blob)
+        if bare:
+            parts.append(bare.group(1))
+    status = re.search(r"NTStatus:\s*(0x[0-9A-Fa-f]{8})", blob) or re.search(
+        r"\b(0x[Cc]0[0-9A-Fa-f]{6})\b", blob
+    )
+    if status:
+        code = "0x" + status.group(1)[2:].upper()
+        known = _AUTH_REJECTION_STATUS_NAMES.get(code.lower())
+        parts.append(f"NT status {code} ({known})" if known else f"NT status {code}")
+    return ", ".join(parts) or "the sign-in was refused"
+
+
+def is_service_ticket_rejection(exc_or_msg: Any) -> bool:
+    """Whether a service REFUSED the Kerberos ticket it was presented.
+
+    True when the AP exchange itself was rejected (the service answered the
+    AP-REQ with a Kerberos error) for a reason that belongs to the ticket: it is
+    encrypted for another account, was altered, or names another service. A
+    clock or lifetime error is excluded (the same ticket can work after a clock
+    sync), and so is a logon-type denial, which is a verdict on the principal
+    and has its own handling (``status_is_logon_type_denied``).
+    """
+    blob = exception_chain_text(exc_or_msg).lower()
+    if not ("ap exchange rejected" in blob or "krb_ap_err_" in blob):
+        return False
+    if any(marker in blob for marker in _AP_CLOCK_ERROR_MARKERS):
+        return False
+    return not any(
+        marker in blob for marker in ("logon_type_not_granted", "0xc000015b")
+    )
 
 
 #: How a target the egress guard refused is reported: it was not checked. Never
@@ -414,9 +480,10 @@ UNREACHABLE_FOREIGN_REALM_ERROR_MARKERS: tuple[str, ...] = (
     "KDC_ERR_ETYPE_NOTSUPP",
     "KDC HAS NO SUPPORT FOR ENCRYPTION TYPE",
     # Foreign-realm preauth we cannot satisfy (no shared trust key / wrong creds
-    # for that realm).
+    # for that realm). Matched by the KDC's own error name only: the vendored
+    # Kerberos client used to prefix EVERY error of a pre-authenticated AS-REQ
+    # with "Preauth failed!", a KDC that was merely starting included.
     "KDC_ERR_PREAUTH_FAILED",
-    "PREAUTH FAILED",
 )
 
 
@@ -452,7 +519,6 @@ CREDENTIAL_REJECTION_ERROR_MARKERS: tuple[str, ...] = (
     # KDC_ERR_PREAUTH_FAILED (0x18) — wrong password / NT hash / AES key.
     "ERROR NAME: KDC_ERR_PREAUTH_FAILED",
     "KDC_ERR_PREAUTH_FAILED",
-    "PREAUTH FAILED",
     "PRE-AUTHENTICATION INFORMATION WAS INVALID",
     # KDC_ERR_C_PRINCIPAL_UNKNOWN — the client principal does not exist.
     "ERROR NAME: KDC_ERR_C_PRINCIPAL_UNKNOWN",
@@ -482,16 +548,15 @@ CREDENTIAL_REJECTION_ERROR_MARKERS: tuple[str, ...] = (
 # is the ESC9 mitigation working, not an ADscan fault — the honest outcome is a
 # hardened positive control, never a compromise claim and never a crash.
 #
-# RFC COLLISION — Kerberos error-code 66 means TWO different things, and kerbad
-# decodes it with the wrong one:
-#   * RFC 4120 (classic):  66 == KRB_AP_ERR_USER_TO_USER_REQUIRED
-#   * RFC 4556 (PKINIT):   66 == KDC_ERR_CERTIFICATE_MISMATCH
-# kerbad's flat ``KerberosErrorCode`` enum carries only the RFC-4120 name, so a
-# PKINIT certificate-mismatch refusal is mis-decoded as "User-to-user
-# authorization is required". We disambiguate HERE, where the caller KNOWS it is
-# in a PKINIT certificate-auth flow (``pkinit_context=True``): in that context
-# code 66 is a certificate-binding refusal, NOT a U2U requirement. A genuine
-# RFC-4120 U2U (non-PKINIT context) is left untouched.
+# Code 66 is KDC_ERR_CERTIFICATE_MISMATCH in RFC 4120 7.5.9 ("reserved for
+# PKINIT") and RFC 4556; KRB_AP_ERR_USER_TO_USER_REQUIRED is 69. The vendored
+# kerbad table used to decode 66 as the user-to-user error (it followed a
+# Microsoft table), and now follows the RFC (locked by
+# tests/unit/vendor/test_kerbad_error_codes_rfc4120.py), so a refusal names
+# KDC_ERR_CERTIFICATE_MISMATCH and matches the name markers in any context. The
+# user-to-user wording below stays recognised in a PKINIT flow
+# (``pkinit_context=True``) for an error text produced by an older build or
+# another tool that still carries the old name.
 # ---------------------------------------------------------------------------
 
 #: Kerberos error-code 66 — ``KDC_ERR_CERTIFICATE_MISMATCH`` in PKINIT (RFC 4556).
@@ -592,5 +657,99 @@ def is_credential_rejection_error(exc_or_msg: Any) -> bool:
     Deliberately conservative: it matches ONLY errors where the server named a
     credential/account cause. A generic transport failure or an unclassifiable
     refusal is NOT matched, so a genuine ADscan bug keeps the full-traceback path.
+
+    A Kerberos error code in the chain decides on its own
+    (:data:`CREDENTIAL_REJECTION_KERBEROS_CODES`): the KDC named its answer, and
+    any other code (a service that is not available yet, a clock skew, an
+    encryption type) is not about the credential, whatever words surround it.
     """
+    if is_scope_egress_refusal(exc_or_msg):
+        return False
+    code = _kerberos_error_code(exc_or_msg)
+    if code is not None:
+        return code in CREDENTIAL_REJECTION_KERBEROS_CODES
     return _matches_any_marker(exc_or_msg, CREDENTIAL_REJECTION_ERROR_MARKERS)
+
+
+#: The Kerberos error codes that answer for the credential itself (RFC 4120
+#: 7.5.9): the secret is wrong, the account does not exist, is disabled or
+#: locked, or its password has expired. Every other code is the KDC declining to
+#: judge it.
+CREDENTIAL_REJECTION_KERBEROS_CODES: dict[int, str] = {
+    6: "KDC_ERR_C_PRINCIPAL_UNKNOWN",
+    18: "KDC_ERR_CLIENT_REVOKED",
+    23: "KDC_ERR_KEY_EXPIRED",
+    24: "KDC_ERR_PREAUTH_FAILED",
+}
+
+
+def _chain_text_with_bind_diagnostics(exc: BaseException) -> str:
+    """The chain's text plus each LDAP bind's raw ``diagnosticMessage``.
+
+    badldap's formatted message drops the ``data`` sub-status a domain
+    controller puts in the diagnostic, and that sub-status is what tells a wrong
+    secret (``data 52e``) from a bind refused for another reason.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(str(current))
+        raw = getattr(current, "diagnostic_message", None)
+        if isinstance(raw, (bytes, bytearray)):
+            parts.append(bytes(raw).decode("utf-8", errors="ignore"))
+        elif raw:
+            parts.append(str(raw))
+        current = current.__cause__ or current.__context__
+    return " ".join(part for part in parts if part)
+
+
+def definitive_credential_rejection(exc_or_msg: Any) -> str | None:
+    """What the domain controller said about the credential, when it said so.
+
+    The VERDICT counterpart of the shape classifier
+    :func:`is_credential_rejection_error`: a Kerberos credential code
+    (:data:`CREDENTIAL_REJECTION_KERBEROS_CODES`), or an LDAP bind whose
+    diagnostic carries a credential sub-status, read through the same classifier
+    the sign-in lockout guard uses (``adscan_core.auth_outcome.classify_ldap_bind``:
+    ``data 52e`` wrong secret, ``533``/``775``/``701``/``532``/``773`` the
+    account's state). Returns the Kerberos code name or the bind's reason, or
+    ``None``. A bare ``invalidCredentials`` / ``SEC_E_LOGON_DENIED`` is not a
+    verdict: a domain controller answers it too while it is starting, or when
+    NTLM is disabled by policy.
+    """
+    if not isinstance(exc_or_msg, BaseException) or is_scope_egress_refusal(exc_or_msg):
+        return None
+    code = _kerberos_error_code(exc_or_msg)
+    if code is not None:
+        return CREDENTIAL_REJECTION_KERBEROS_CODES.get(code)
+    from adscan_core.auth_outcome import AuthOutcome, classify_ldap_bind  # noqa: PLC0415
+
+    verdict = classify_ldap_bind(_chain_text_with_bind_diagnostics(exc_or_msg))
+    if verdict.outcome in (AuthOutcome.WRONG_SECRET, AuthOutcome.ACCOUNT_STATE):
+        return verdict.reason or "the credential was refused"
+    return None
+
+
+#: Kerberos error-code 29 (RFC 4120 7.5.9): the KDC answered but its service is
+#: not available, which a domain controller reports while it is still starting
+#: or after it resumed in a bad state.
+KDC_ERR_SVC_UNAVAILABLE_CODE = 29
+
+KDC_SERVICE_UNAVAILABLE_MARKERS: tuple[str, ...] = (
+    "KDC_ERR_SVC_UNAVAILABLE",
+    "A SERVICE IS NOT AVAILABLE",
+)
+
+
+def is_kdc_service_unavailable(exc_or_msg: Any) -> bool:
+    """True when the domain controller's Kerberos service said it is not available.
+
+    Neither a verdict on the credential nor a clock problem: the KDC did not
+    judge the request at all. Matched by the numeric code anywhere in the
+    exception chain, or by the error name in its text.
+    """
+    if _kerberos_error_code(exc_or_msg) == KDC_ERR_SVC_UNAVAILABLE_CODE:
+        return True
+    return _matches_any_marker(exc_or_msg, KDC_SERVICE_UNAVAILABLE_MARKERS)

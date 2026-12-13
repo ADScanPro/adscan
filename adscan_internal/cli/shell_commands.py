@@ -117,27 +117,21 @@ def _parse_tui_args(args: str) -> argparse.Namespace:
 
 
 def _parse_deliver_args(args: str) -> argparse.Namespace:
-    """Parse a shell-side ``deliver`` arg string."""
+    """Parse a shell-side ``deliver`` arg string.
+
+    Every option that describes the deliverable (selection, frameworks, theme,
+    branding, client identity, composition seams, outputs, language) comes from
+    the shared model, so the REPL accepts exactly what ``adscan deliver`` does.
+    """
+    from adscan_core.report_options import add_report_arguments
+
     parser = argparse.ArgumentParser(prog="deliver", add_help=False)
     parser.add_argument("--workspace", dest="workspace", default=None)
-    parser.add_argument("--client", dest="client", default=None)
-    parser.add_argument("--engagement", dest="engagement", default=None)
     parser.add_argument("--output", dest="output", default=None)
-    parser.add_argument("--only", dest="only", default=None)
-    parser.add_argument("--frameworks", dest="frameworks", default=None)
-    parser.add_argument("--no-navigator", dest="no_navigator", action="store_true")
-    parser.add_argument(
-        "--report-theme",
-        dest="report_theme",
-        default="",
-    )
-    parser.add_argument(
-        "--theme",
-        dest="theme",
-        default="",
-        # No ``choices``: a retired name or a .css skin is resolved (and a
-        # retired one noticed) by ``resolve_report_theme``, not rejected here.
-    )
+    add_report_arguments(parser)
+    # ``deliver`` reads an empty theme as "not chosen" (no argparse ``choices``:
+    # a retired name or a .css skin is resolved by ``resolve_report_theme``).
+    parser.set_defaults(theme="", report_theme="")
     return parser.parse_args(shlex.split(args) if args.strip() else [])
 
 
@@ -236,8 +230,13 @@ def _run_deliver(shell: Any, args: str) -> None:
             generate_report_with_telemetry,
         )
 
+        from adscan_internal.services.report_language import language_from_repl_args
+
         generate_report_with_telemetry(
-            shell, trigger=TRIGGER_REPL_DELIVER, asked_for_the_kit=True
+            shell,
+            trigger=TRIGGER_REPL_DELIVER,
+            asked_for_the_kit=True,
+            language=language_from_repl_args(args),
         )
         return
 
@@ -480,15 +479,17 @@ REGISTRY: tuple[ShellCommandSpec, ...] = (
     ShellCommandSpec(
         verb="deliver",
         category=_DELIVERABLES_CATEGORY,
-        short_help="Generate full Client Deliverable Kit (4 PDFs + ZIP).",
+        short_help="Generate full Client Deliverable Kit (up to 4 PDFs + ZIP).",
         long_help=(
             "Usage:\n"
             "  deliver [--client NAME] [--engagement CODE] [--output DIR]\n"
             f"          [--only SLUGS] [--frameworks {framework_keys_text(',')}|none]\n"
             "          [--no-navigator]\n"
             "          [--theme corporate_light|editorial]\n\n"
-            "Generates the four PDFs in parallel and packages them into a single ZIP\n"
-            "under the active workspace's deliverables/ folder.\n\n"
+            "Generates up to four PDFs in parallel and packages them into a single ZIP\n"
+            "under the active workspace's deliverables/ folder. Coverage needs a mapped\n"
+            "control area and Password Hygiene needs the password hashes read from the\n"
+            "directory; a document the scan cannot support is left out and named.\n\n"
             "Inside the shell, the workspace is auto-detected — no flag needed.\n\n"
             "--only:        report, playbook, coverage-matrix, password-hygiene (default: all).\n"
             "--frameworks:  comma-separated compliance set rendered in the kit.\n"

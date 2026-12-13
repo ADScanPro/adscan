@@ -31,6 +31,15 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.environment_language import (
+    LANGUAGE_REPORT_LABELS,
+    compact_profile,
+    profile_statement,
+)
+from adscan_core.reporting.i18n import _, format_int, gettext, gettext_noop, tr, trn
+from adscan_core.reporting.i18n.stored import localized_stored_text
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: Per-domain key this block is stamped under, in ``technical_report.json`` and
 #: in the renderer's ``report_data``. One name, so the writer, the PDF and the
 #: web platform cannot drift apart on where the record lives.
@@ -42,6 +51,12 @@ AUDIT_BASE_WORDLIST = "combined_audit_base.txt"
 
 #: Client-facing name for that corpus, as the report brands it.
 AUDIT_BASE_LABEL = "ADscan AD Audit Wordlist"
+
+# The public corpora the shipped audit base is merged from. Must match the merge
+# inputs of ``scripts/build_combined_audit_wordlist.sh`` (locked by
+# ``tests/unit/pro/reporting/test_report_wordlist_provenance.py``); the report
+# prints this tuple so its attribution cannot drift from what the build ships.
+AUDIT_BASE_SOURCES = ("hashmob", "kerberoast_pws")
 
 #: The fast/CTF base. Missing on its own it narrows coverage without touching
 #: the advertised audit claim.
@@ -130,30 +145,32 @@ def client_wordlist_label(name: Any) -> str:
         return ""
     return _CLIENT_WORDLIST_LABELS.get(raw.lower(), raw)
 
-_FULL_STATEMENT = (
-    "Password recovery ran at full strength: every recovered hash was tested "
-    f"against the {AUDIT_BASE_LABEL}."
-)
+def _full_statement() -> str:
+    return tr(
+        "Password recovery ran at full strength: every recovered hash was tested against the {wordlist}.",
+        wordlist=AUDIT_BASE_LABEL,
+    )
+
 
 #: Vendor-neutral name for each cracking backend class. The client deliverable
 #: never names the offensive tool that produced the result — a GPU result is
 #: described as GPU-accelerated cracking, a CPU result as CPU-based cracking.
 _CRACKER_CLASS_BY_ENGINE: dict[str, str] = {
-    "hashcat": "GPU-accelerated password cracking",
-    "john": "CPU-based password cracking",
+    "hashcat": gettext_noop("GPU-accelerated password cracking"),
+    "john": gettext_noop("CPU-based password cracking"),
 }
 
 #: Vendor-neutral effort description for each internal rule set. The client
 #: reads the *strength of the attempt*, never the internal ruleset identifier.
 #: ``None`` (a tier that ran without rules) maps to the wordlist-only phrasing.
 _RULE_EFFORT_BY_RULESET: dict[str, str] = {
-    "adscan_r1": "a standard rule set",
-    "adscan_r2": "an extended rule set",
-    "adscan_r3": "an exhaustive rule set",
+    "adscan_r1": gettext_noop("a standard rule set"),
+    "adscan_r2": gettext_noop("an extended rule set"),
+    "adscan_r3": gettext_noop("an exhaustive rule set"),
 }
 
 #: The phrasing for a tier that ran the wordlist alone, with no rule mutation.
-_NO_RULE_EFFORT = "wordlist only (no rule mutation)"
+_NO_RULE_EFFORT = gettext_noop("wordlist only (no rule mutation)")
 
 #: Rank each rule set by effort strength, so a report-wide fold can credit the
 #: assessment with the STRONGEST attempt it made across its domains. Engine
@@ -165,6 +182,238 @@ _RULE_EFFORT_RANK: dict[str | None, int] = {
     "adscan_r2": 2,
     "adscan_r3": 3,
 }
+
+
+#: The report's name for each password language (the codes of
+#: ``adscan_core.password_locales`` and of the environment language profile).
+#: One table, owned by :mod:`adscan_core.reporting.environment_language`; a
+#: drift test checks every pack has an entry.
+LOCALE_PACK_REPORT_LABELS: dict[str, str] = LANGUAGE_REPORT_LABELS
+
+
+def _clean_locale_packs(packs: Any) -> tuple[str, ...]:
+    """Known pack codes, deduplicated, in registry order."""
+    if not isinstance(packs, (list, tuple, set, frozenset)):
+        return ()
+    from adscan_core.password_locales import resolve_packs  # noqa: PLC0415
+
+    return tuple(pack.code for pack in resolve_packs(packs))
+
+
+def _locale_report_label(code: str) -> str:
+    label = LOCALE_PACK_REPORT_LABELS.get(code)
+    if label:
+        return gettext(label)
+    from adscan_core.password_locales import pack_label  # noqa: PLC0415
+
+    return pack_label(code)
+
+
+def licensed_sources_statement(packs: Any) -> str:
+    """The attribution sentence for the published password lists the packs used.
+
+    Names each upstream source once with its licence and the people it credits
+    (CC BY 4.0 asks for that). ``""`` when no active language carries one.
+    """
+    from adscan_core.password_locales import licensed_sources, resolve_packs  # noqa: PLC0415
+
+    if not isinstance(packs, (list, tuple, set, frozenset)):
+        return ""
+    sources = licensed_sources(resolve_packs(packs))
+    if not sources:
+        return ""
+    return tr(
+        "The password candidates also drew on published password lists, used under their licences: {sources}.",
+        sources="; ".join(f"{entry.title} ({entry.licence}, {entry.holder}, {entry.url})" for entry in sources),
+    )
+
+
+def _join_sentences(*parts: str) -> str:
+    return join_sentences(part for part in parts if part)
+
+
+def locale_statement(packs: Any, language_profile: Any = None) -> str:
+    """The client sentence naming the languages the candidates covered.
+
+    With the environment language profile it says which languages ran, whether
+    each was detected, chosen or both and why, and what was detected but not
+    used (:func:`adscan_core.reporting.environment_language.profile_statement`).
+    Without it (a block an earlier release wrote), the pack names alone. It ends
+    with the attribution of the published password lists those languages carry.
+    ``""`` when only English habits were used and nothing was left out.
+    """
+    sources = licensed_sources_statement(packs)
+    if isinstance(language_profile, Mapping):
+        return _join_sentences(profile_statement(language_profile), sources)
+    labels = [_locale_report_label(code) for code in _clean_locale_packs(packs)]
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        lead = tr(
+            "The password candidates also covered {language} password habits, "
+            "chosen from the directory or the scan policy.",
+            language=labels[0],
+        )
+    else:
+        lead = tr(
+            "The password candidates also covered {first} and {second} password habits, "
+            "chosen from the directory or the scan policy.",
+            first=", ".join(labels[:-1]),
+            second=labels[-1],
+        )
+    return _join_sentences(lead, sources)
+
+
+#: How each context class is named in the client sentence (spec 2026-11-18
+#: §11.1: the report says which class of context recovered passwords). Counts
+#: only: the sentence never names an account, a word or a password.
+CONTEXT_CLASS_REPORT_LABELS: dict[str, str] = {
+    "service": gettext_noop("the services accounts run"),
+    "site": gettext_noop("office sites and addresses"),
+    "organisation": gettext_noop("the organisation's own names"),
+    "account": gettext_noop("account holders' own names"),
+    "account_identifier": gettext_noop("accounts' own employee identifiers"),
+    "culture": gettext_noop("local places, clubs and holidays"),
+    "operator": gettext_noop("words supplied by the assessor"),
+    "other": gettext_noop("local language and keyboard habits"),
+}
+
+
+def _clean_context_attribution(value: Any) -> dict[str, int]:
+    """Known classes with a positive count, in report order."""
+    if not isinstance(value, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for cls in CONTEXT_CLASS_REPORT_LABELS:
+        try:
+            count = int(value.get(cls) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            out[cls] = count
+    return out
+
+
+def context_statement(attribution: Any) -> str:
+    """The client sentence naming which classes of context recovered passwords.
+
+    ``""`` when no context tier recovered anything.
+    """
+    counts = _clean_context_attribution(attribution)
+    if not counts:
+        return ""
+    breakdown = ", ".join(
+        tr(
+            "{count} from {label}",
+            count=format_int(count),
+            label=gettext(CONTEXT_CLASS_REPORT_LABELS[cls]),
+        )
+        for cls, count in counts.items()
+    )
+    total = sum(counts.values())
+    return trn(
+        "{n} recovered password came from candidates built from this organisation's own context: {breakdown}.",
+        "{n} recovered passwords came from candidates built from this organisation's own context: {breakdown}.",
+        total,
+        n=format_int(total),
+        breakdown=breakdown,
+    )
+
+
+def context_coverage_statement(accounts_not_reached: Any) -> str:
+    """The client sentence for accounts the per-account context budget did not reach.
+
+    ``""`` when every account was reached. Counts only: it never names an account.
+    """
+    try:
+        count = max(0, int(accounts_not_reached or 0))
+    except (TypeError, ValueError):
+        count = 0
+    if not count:
+        return ""
+    return trn(
+        "The per-account context attack did not reach {n} account within the chosen effort; "
+        "those accounts were still cracked by the generic corpus.",
+        "The per-account context attack did not reach {n} accounts within the chosen effort; "
+        "those accounts were still cracked by the generic corpus.",
+        count,
+        n=format_int(count),
+    )
+
+
+#: The extra password-list tiers whose own recoveries are counted, by the tier name
+#: the crack ladder uses. Today only the Kaonashi14M list, run after the audit
+#: base at balanced and thorough (spec: founder decision 2026-11-18).
+KAONASHI_TIER = "kaonashi"
+CORPUS_TIER_NAMES = (KAONASHI_TIER,)
+
+def _kaonashi_citation() -> str:
+    """The list, its licence, its authors and its source, as a client reads them.
+
+    Proper names and the URL are parameters of the translated string, so they are
+    never translated and the template itself goes through the report language.
+    """
+    return tr(
+        "{name}, {licence}, {authors}, {event}, {url}",
+        name="Kaonashi14M",
+        licence="GNU GPL v3",
+        authors="Jaime S\u00e1nchez, Pablo Caro",
+        event="RootedCON 2019",
+        url="https://github.com/kaonashi-passwords/Kaonashi",
+    )
+
+
+def _clean_corpus_tiers(value: Any) -> dict[str, dict[str, Any]]:
+    """Known tiers that RAN, as ``{tier: {"ran": True, "recovered": n}}``.
+
+    ``recovered`` is a count only. A tier that recovered something ran by
+    definition; a tier whose record says it did not run is dropped, so nothing
+    downstream can name a list that was never tried.
+    """
+    if not isinstance(value, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for name in CORPUS_TIER_NAMES:
+        entry = value.get(name)
+        if not isinstance(entry, Mapping):
+            continue
+        try:
+            recovered = max(0, int(entry.get("recovered") or 0))
+        except (TypeError, ValueError):
+            recovered = 0
+        if bool(entry.get("ran")) or recovered > 0:
+            out[name] = {"ran": True, "recovered": recovered}
+    return out
+
+
+def corpus_tier_statement(tiers: Any) -> str:
+    """The client sentence naming the extra password list, when its tier ran.
+
+    Names the list with its licence and authors, and how many recovered
+    passwords it accounted for (counts only). ``""`` when the tier did not run:
+    the report never names a list that was not tried.
+    """
+    entry = _clean_corpus_tiers(tiers).get(KAONASHI_TIER)
+    if not entry:
+        return ""
+    count = int(entry["recovered"])
+    if count <= 0:
+        return tr(
+            "Password recovery also tried an additional list of common passwords ({citation}), "
+            "filtered to remove entries already in the {wordlist}. It recovered no further password.",
+            citation=_kaonashi_citation(),
+            wordlist=AUDIT_BASE_LABEL,
+        )
+    return trn(
+        "{n} recovered password came from an additional list of common passwords ({citation}), "
+        "filtered to remove entries already in the {wordlist}.",
+        "{n} recovered passwords came from an additional list of common passwords ({citation}), "
+        "filtered to remove entries already in the {wordlist}.",
+        count,
+        n=format_int(count),
+        citation=_kaonashi_citation(),
+        wordlist=AUDIT_BASE_LABEL,
+    )
 
 
 def _effort_rank(engine: Any, ruleset: Any) -> int:
@@ -193,7 +442,8 @@ def cracker_class_label(engine: Any) -> str:
         cracking"``, or ``""`` when the engine is unknown.
     """
 
-    return _CRACKER_CLASS_BY_ENGINE.get(str(engine or "").strip().lower(), "")
+    label = _CRACKER_CLASS_BY_ENGINE.get(str(engine or "").strip().lower(), "")
+    return gettext(label) if label else ""
 
 
 def rule_effort_label(ruleset: Any) -> str:
@@ -215,8 +465,9 @@ def rule_effort_label(ruleset: Any) -> str:
         # ``None`` / empty is a real, meaningful state: the tier ran the
         # wordlist with no rule mutation. Distinguish it from an *unknown*
         # engine, which yields "" (see ``effort_statement``).
-        return _NO_RULE_EFFORT if ruleset is None or ruleset == "" else ""
-    return _RULE_EFFORT_BY_RULESET.get(name, "")
+        return gettext(_NO_RULE_EFFORT) if ruleset is None or ruleset == "" else ""
+    label = _RULE_EFFORT_BY_RULESET.get(name, "")
+    return gettext(label) if label else ""
 
 
 def effort_statement(engine: Any, ruleset: Any) -> str:
@@ -241,8 +492,8 @@ def effort_statement(engine: Any, ruleset: Any) -> str:
         return ""
     effort = rule_effort_label(ruleset)
     if not effort:
-        return f"Password recovery used {cracker}."
-    return f"Password recovery used {cracker} with {effort}."
+        return tr("Password recovery used {cracker}.", cracker=cracker)
+    return tr("Password recovery used {cracker} with {effort}.", cracker=cracker, effort=effort)
 
 
 def _clean_names(names: Any) -> tuple[str, ...]:
@@ -274,21 +525,29 @@ def _breach_lookup_clause(count: int, *, standalone: bool) -> str:
     """
     if count <= 0:
         return ""
-    hashes_noun = "hash" if count == 1 else "hashes"
     if standalone:
-        return (
-            "Password recovery did not run at one strength for every hash. "
-            f"{count:,} {hashes_noun} replicated from the directory were checked "
-            "against a public breach-password corpus by lookup, which identifies "
-            "a password that is already exposed in a public breach but does not "
-            f"test its strength against the {AUDIT_BASE_LABEL}. An account not "
-            "named here was not shown to have a strong password, only to be "
-            "absent from that public corpus."
+        return trn(
+            "Password recovery did not run at one strength for every hash. {n} hash replicated from the "
+            "directory were checked against a public breach-password corpus by lookup, which identifies a "
+            "password that is already exposed in a public breach but does not test its strength against the "
+            "{wordlist}. An account not named here was not shown to have a strong password, only to be absent "
+            "from that public corpus.",
+            "Password recovery did not run at one strength for every hash. {n} hashes replicated from the "
+            "directory were checked against a public breach-password corpus by lookup, which identifies a "
+            "password that is already exposed in a public breach but does not test its strength against the "
+            "{wordlist}. An account not named here was not shown to have a strong password, only to be absent "
+            "from that public corpus.",
+            count,
+            n=format_int(count),
+            wordlist=AUDIT_BASE_LABEL,
         )
-    return (
-        f"Separately, {count:,} {hashes_noun} replicated from the directory were "
-        "checked against a public breach-password corpus by lookup, which reports "
-        "a password already exposed in a public breach and does not test strength."
+    return trn(
+        "Separately, {n} hash replicated from the directory were checked against a public breach-password "
+        "corpus by lookup, which reports a password already exposed in a public breach and does not test strength.",
+        "Separately, {n} hashes replicated from the directory were checked against a public breach-password "
+        "corpus by lookup, which reports a password already exposed in a public breach and does not test strength.",
+        count,
+        n=format_int(count),
     )
 
 
@@ -322,53 +581,143 @@ def _local_attack_clause(
 
     if count <= 0 or status not in _LOCAL_ATTACK_STATUSES:
         return ""
-    hashes_noun = "hash" if count == 1 else "hashes"
-    were = "was" if count == 1 else "were"
     corpus = (
-        f"the {AUDIT_BASE_LABEL}"
+        tr("the {wordlist}", wordlist=AUDIT_BASE_LABEL)
         if audit_available
-        else "the narrower password corpus this assessment carried"
+        else _("the narrower password corpus this assessment carried")
     )
+    figures = {"n": format_int(count), "corpus": corpus}
     if status == LOCAL_ATTACK_COMPLETED:
-        tested = (
-            f"{count:,} recovered password {hashes_noun} {were} tested "
-            f"locally against {corpus}."
-        )
         if standalone:
-            return tested
-        return f"Separately, {tested[0].lower()}{tested[1:]}"
-    if status == LOCAL_ATTACK_TRUNCATED:
-        stopped = (
-            f"{count:,} recovered password {hashes_noun} {were} tested locally "
-            f"against {corpus}, and that test reached its time budget and "
-            "stopped before working through the whole candidate set. Any "
-            "password it had not reached is unproven: an account not named in "
-            "this report was not shown to have a strong password."
-        )
-        if standalone:
-            return stopped
-        return f"Separately, {stopped[0].lower()}{stopped[1:]}"
-    if status == LOCAL_ATTACK_RUNNING:
-        running = (
-            f"a password-strength attack against {corpus} was still "
-            f"running over {count:,} recovered password {hashes_noun}, "
-            "so any password it recovers after this point is not reflected here."
-        )
-        if standalone:
-            return (
-                "Password recovery was still underway when this assessment was "
-                f"written: {running}"
+            return trn(
+                "{n} recovered password hash was tested locally against {corpus}.",
+                "{n} recovered password hashes were tested locally against {corpus}.",
+                count,
+                **figures,
             )
-        return f"Separately, {running}"
-    unavailable = (
-        f"{count:,} recovered password {hashes_noun} could not be "
-        "tested against a password corpus, because the host running this "
-        "assessment had no password-recovery engine available. Their strength is "
-        "therefore unproven either way."
-    )
+        return trn(
+            "Separately, {n} recovered password hash was tested locally against {corpus}.",
+            "Separately, {n} recovered password hashes were tested locally against {corpus}.",
+            count,
+            **figures,
+        )
+    if status == LOCAL_ATTACK_TRUNCATED:
+        if standalone:
+            return trn(
+                "{n} recovered password hash was tested locally against {corpus}, and that test reached its time "
+                "budget and stopped before working through the whole candidate set. Any password it had not reached "
+                "is unproven: an account not named in this report was not shown to have a strong password.",
+                "{n} recovered password hashes were tested locally against {corpus}, and that test reached its time "
+                "budget and stopped before working through the whole candidate set. Any password it had not reached "
+                "is unproven: an account not named in this report was not shown to have a strong password.",
+                count,
+                **figures,
+            )
+        return trn(
+            "Separately, {n} recovered password hash was tested locally against {corpus}, and that test reached its "
+            "time budget and stopped before working through the whole candidate set. Any password it had not "
+            "reached is unproven: an account not named in this report was not shown to have a strong password.",
+            "Separately, {n} recovered password hashes were tested locally against {corpus}, and that test reached "
+            "its time budget and stopped before working through the whole candidate set. Any password it had not "
+            "reached is unproven: an account not named in this report was not shown to have a strong password.",
+            count,
+            **figures,
+        )
+    if status == LOCAL_ATTACK_RUNNING:
+        if standalone:
+            return trn(
+                "Password recovery was still underway when this assessment was written: a password-strength "
+                "attack against {corpus} was still running over {n} recovered password hash, so any password it "
+                "recovers after this point is not reflected here.",
+                "Password recovery was still underway when this assessment was written: a password-strength "
+                "attack against {corpus} was still running over {n} recovered password hashes, so any password it "
+                "recovers after this point is not reflected here.",
+                count,
+                **figures,
+            )
+        return trn(
+            "Separately, a password-strength attack against {corpus} was still running over {n} recovered password "
+            "hash, so any password it recovers after this point is not reflected here.",
+            "Separately, a password-strength attack against {corpus} was still running over {n} recovered password "
+            "hashes, so any password it recovers after this point is not reflected here.",
+            count,
+            **figures,
+        )
     if standalone:
-        return unavailable
-    return f"Separately, {unavailable[0].lower()}{unavailable[1:]}"
+        return trn(
+            "{n} recovered password hash could not be tested against a password corpus, because the host running "
+            "this assessment had no password-recovery engine available. Their strength is therefore unproven either "
+            "way.",
+            "{n} recovered password hashes could not be tested against a password corpus, because the host running "
+            "this assessment had no password-recovery engine available. Their strength is therefore unproven either "
+            "way.",
+            count,
+            **figures,
+        )
+    return trn(
+        "Separately, {n} recovered password hash could not be tested against a password corpus, because the host "
+        "running this assessment had no password-recovery engine available. Their strength is therefore unproven "
+        "either way.",
+        "Separately, {n} recovered password hashes could not be tested against a password corpus, because the host "
+        "running this assessment had no password-recovery engine available. Their strength is therefore unproven "
+        "either way.",
+        count,
+        **figures,
+    )
+
+
+def time_capped_clause(count: int, *, standalone: bool) -> str:
+    """Declare the accounts whose recovery pass stopped at its time budget.
+
+    A per-hash cap (the rules pass on a slow Kerberos encryption type, for
+    example) ends one account's pass before it has tried every candidate. That
+    account was not shown to have a strong password, and the deliverable says
+    so rather than reporting the pass as a full-strength attempt it never was.
+    ``""`` for a zero count.
+    """
+    if count <= 0:
+        return ""
+    if standalone:
+        return trn(
+            "For {n} account, a password recovery pass stopped at its time budget before trying every "
+            "candidate, so that password is not shown to be strong.",
+            "For {n} accounts, a password recovery pass stopped at its time budget before trying every "
+            "candidate, so those passwords are not shown to be strong.",
+            count,
+            n=format_int(count),
+        )
+    return trn(
+        "Separately, for {n} account a password recovery pass stopped at its time budget before trying "
+        "every candidate, so that password is not shown to be strong.",
+        "Separately, for {n} accounts a password recovery pass stopped at its time budget before trying "
+        "every candidate, so those passwords are not shown to be strong.",
+        count,
+        n=format_int(count),
+    )
+
+
+def wide_character_clause(*, standalone: bool) -> str:
+    """Declare that candidates written with wide characters were not tried.
+
+    Some password candidates (Chinese, Japanese or Korean characters, the euro
+    sign, emoji) can only be tested by a second password-recovery engine. When the
+    host that ran the assessment did not have one, those candidates were never
+    tried, and a password of that kind is unproven either way. Client-safe by
+    construction: it names no tool, only the boundary. ``standalone`` renders it as
+    the whole statement; otherwise it is appended after another gap.
+    """
+
+    if standalone:
+        return _(
+            "Password candidates written with Chinese, Japanese or Korean characters, the euro sign or emoji "
+            "were not tried, because the host running this assessment had no password-recovery engine able to "
+            "test them. A password of that kind is unproven either way."
+        )
+    return _(
+        "Separately, password candidates written with Chinese, Japanese or Korean characters, the euro sign or "
+        "emoji were not tried, because the host running this assessment had no password-recovery engine able to "
+        "test them. A password of that kind is unproven either way."
+    )
 
 
 def _statement_for(missing: tuple[str, ...]) -> str:
@@ -386,15 +735,16 @@ def _statement_for(missing: tuple[str, ...]) -> str:
     """
 
     if AUDIT_BASE_WORDLIST in missing:
-        return (
-            f"The {AUDIT_BASE_LABEL} was not available to this assessment, so "
+        return tr(
+            "The {wordlist} was not available to this assessment, so "
             "recovered password hashes were not tested against it. Password "
             "strength is therefore unproven either way: an account not named "
             "here was not shown to be resistant, only left untested at full "
             "strength. Re-running password recovery with the full corpus "
-            "available will settle it."
+            "available will settle it.",
+            wordlist=AUDIT_BASE_LABEL,
         )
-    return (
+    return _(
         "Part of the password corpus was not available to this assessment, so "
         "password recovery ran with reduced coverage. An account not named here "
         "was not shown to be resistant, only tested against a narrower "
@@ -413,6 +763,13 @@ def build_cracking_coverage(
     local_attack_hashes: Any = 0,
     local_attack_recovered: Any = 0,
     local_attack_status: Any = "",
+    locale_packs: Any = (),
+    wide_character_untried: Any = False,
+    language_profile: Any = None,
+    context_attribution: Any = None,
+    context_accounts_not_reached: Any = 0,
+    corpus_tiers: Any = None,
+    time_capped_accounts: Any = 0,
 ) -> dict[str, Any]:
     """Build the ``cracking_coverage`` block for one domain.
 
@@ -438,6 +795,27 @@ def build_cracking_coverage(
             :data:`LOCAL_ATTACK_TRUNCATED`, :data:`LOCAL_ATTACK_COMPLETED` or
             :data:`LOCAL_ATTACK_UNAVAILABLE`. Only ``COMPLETED`` is full
             strength; the other three are declared coverage boundaries.
+        locale_packs: The password locale packs the targeted candidates
+            covered (``["zh-tw"]``). Recorded with the sentence that names
+            them; empty when only English habits were used.
+        wide_character_untried: ``True`` when the password candidates written
+            with 3- or 4-byte UTF-8 characters (CJK, the euro sign, emoji) were
+            NOT tried because the host had no engine able to test them. A declared
+            coverage boundary: the block is then not complete.
+        language_profile: The environment language profile
+            (``EnvironmentLanguageProfile.to_dict()``), stored compacted: which
+            languages ran and why, and what was detected but not used.
+        context_attribution: ``{class: count}`` of the passwords a context tier
+            recovered, by the class of context they came from
+            (:data:`CONTEXT_CLASS_REPORT_LABELS`). Counts only.
+        corpus_tiers: ``{tier: {"ran": bool, "recovered": n}}`` for the extra
+            password-list tiers (:data:`CORPUS_TIER_NAMES`): whether the tier
+            ran, and how many recovered passwords it accounted for. Counts only.
+        time_capped_accounts: How many accounts had a recovery pass stop at its
+            time budget (a per-hash cap) without recovering the password. A
+            declared coverage boundary: the block is then not complete, and the
+            statement never claims full strength. Owned by the per-account
+            credential testing derivation (``credential_testing``).
 
     Returns:
         The block to hand to ``record_cracking_coverage``. Always carries
@@ -484,7 +862,14 @@ def build_cracking_coverage(
         LOCAL_ATTACK_TRUNCATED,
         LOCAL_ATTACK_UNAVAILABLE,
     }
-    complete = not missing and lookup_only == 0 and not local_gap
+    wide_untried = bool(wide_character_untried)
+    try:
+        time_capped = max(int(time_capped_accounts or 0), 0)
+    except (TypeError, ValueError):
+        time_capped = 0
+    complete = (
+        not missing and lookup_only == 0 and not local_gap and not wide_untried and not time_capped
+    )
     audit_available = AUDIT_BASE_WORDLIST not in missing
     local_clause_primary = _local_attack_clause(
         local_status, local_only, standalone=True, audit_available=audit_available
@@ -499,18 +884,42 @@ def build_cracking_coverage(
             _breach_lookup_clause(lookup_only, standalone=False),
         ):
             if clause:
-                statement = f"{statement} {clause}"
+                statement = join_sentences((statement, clause))
     elif local_gap:
         statement = local_clause_primary
         clause = _breach_lookup_clause(lookup_only, standalone=False)
         if clause:
-            statement = f"{statement} {clause}"
+            statement = join_sentences((statement, clause))
     elif lookup_only:
         statement = _breach_lookup_clause(lookup_only, standalone=True)
         if local_clause_appended:
-            statement = f"{statement} {local_clause_appended}"
+            statement = join_sentences((statement, local_clause_appended))
+    elif not wide_untried and not time_capped:
+        statement = _full_statement()
     else:
-        statement = _FULL_STATEMENT
+        statement = ""
+    # The per-account time-cap clause and the local-attack TRUNCATED clause both
+    # declare the SAME boundary — "a recovery pass stopped at its time budget, so
+    # those passwords are not shown to be strong" — so stating both reads the one
+    # gap twice (the local-attack-truncated run IS a per-account time cap). When
+    # the local attack already reported truncation, its clause carries the
+    # boundary (including "an account not named in this report was not shown to
+    # have a strong password", which covers the time-capped accounts), so the
+    # generic time-cap clause is dropped. A time cap WITHOUT a truncated local
+    # attack (e.g. a slow Kerberos-etype pass while the local attack completed)
+    # is still declared, as its own clause.
+    if time_capped and local_status != LOCAL_ATTACK_TRUNCATED:
+        statement = (
+            join_sentences((statement, time_capped_clause(time_capped, standalone=False)))
+            if statement
+            else time_capped_clause(time_capped, standalone=True)
+        )
+    if wide_untried:
+        statement = (
+            join_sentences((statement, wide_character_clause(standalone=False)))
+            if statement
+            else wide_character_clause(standalone=True)
+        )
     block: dict[str, Any] = {
         "complete": complete,
         "missing_wordlists": list(missing),
@@ -529,6 +938,34 @@ def build_cracking_coverage(
         "local_attack_status": local_status,
         "statement": statement,
     }
+    if wide_untried:
+        block["wide_character_untried"] = True
+    if time_capped:
+        block["time_capped_accounts"] = time_capped
+    packs = _clean_locale_packs(locale_packs)
+    profile = compact_profile(language_profile)
+    if packs:
+        block["locale_packs"] = list(packs)
+    if profile is not None:
+        block["language_profile"] = profile
+    statement_text = locale_statement(packs, profile)
+    if statement_text:
+        block["locale_statement"] = statement_text
+    attribution = _clean_context_attribution(context_attribution)
+    if attribution:
+        block["context_attribution"] = attribution
+        block["context_statement"] = context_statement(attribution)
+    try:
+        not_reached = max(0, int(context_accounts_not_reached or 0))
+    except (TypeError, ValueError):
+        not_reached = 0
+    if not_reached:
+        block["context_accounts_not_reached"] = not_reached
+        block["context_coverage_statement"] = context_coverage_statement(not_reached)
+    tiers = _clean_corpus_tiers(corpus_tiers)
+    if tiers:
+        block["corpus_tiers"] = tiers
+        block["corpus_tier_statement"] = corpus_tier_statement(tiers)
     cracker_class = cracker_class_label(engine)
     if cracker_class:
         block["engine"] = str(engine).strip().lower()
@@ -540,6 +977,15 @@ def build_cracking_coverage(
 
 
 def cracking_coverage_view(coverage: Any) -> dict[str, Any]:
+    """Return the render-ready view of a persisted ``cracking_coverage`` block.
+
+    See :func:`_coverage_view`; the block's English sentences are rendered in the
+    active report language.
+    """
+    return _coverage_view(coverage, localize_statement=True)
+
+
+def _coverage_view(coverage: Any, *, localize_statement: bool) -> dict[str, Any]:
     """Return the render-ready view of a persisted ``cracking_coverage`` block.
 
     The one shape the PDF report and the web platform both read, so a gap is
@@ -578,6 +1024,16 @@ def cracking_coverage_view(coverage: Any) -> dict[str, Any]:
             "cracker_class": "",
             "rule_effort": "",
             "effort_statement": "",
+            "locale_packs": [],
+            "locale_statement": "",
+            "wide_character_untried": False,
+            "language_profile": None,
+            "context_attribution": {},
+            "context_statement": "",
+            "context_accounts_not_reached": 0,
+            "context_coverage_statement": "",
+            "corpus_tiers": {},
+            "corpus_tier_statement": "",
         }
     missing = _clean_names(coverage.get("missing_wordlists"))
     try:
@@ -604,6 +1060,7 @@ def cracking_coverage_view(coverage: Any) -> dict[str, Any]:
     # A block written before this record carries no lookup counter, so it reads
     # exactly as it did: default to the block's OWN ``complete``, never infer a
     # method boundary nobody observed.
+    wide_untried = bool(coverage.get("wide_character_untried"))
     complete = bool(coverage.get("complete", not missing))
     statement = str(coverage.get("statement") or "").strip()
     audit_available = coverage.get("audit_base_available")
@@ -620,6 +1077,53 @@ def cracking_coverage_view(coverage: Any) -> dict[str, Any]:
         cracker_class = cracker_class_label(coverage.get("engine"))
         rule_effort = rule_effort_label(coverage.get("ruleset"))
         effort = effort_statement(coverage.get("engine"), coverage.get("ruleset"))
+    elif "engine" in coverage:
+        # The block stores the English (scan artifacts carry no language): a
+        # wording this module derives from the engine and rule set is rebuilt in
+        # the report's language.
+        engine, ruleset = coverage.get("engine"), coverage.get("ruleset")
+        cracker_class = localized_stored_text(cracker_class, lambda: cracker_class_label(engine))
+        rule_effort = localized_stored_text(rule_effort, lambda: rule_effort_label(ruleset))
+        effort = localized_stored_text(effort, lambda: effort_statement(engine, ruleset))
+    if localize_statement and statement and not complete:
+        statement = localized_stored_text(
+            statement,
+            lambda: build_cracking_coverage(
+                missing_wordlists=missing,
+                breach_lookup_only_hashes=lookup_only,
+                breach_lookup_recovered=lookup_recovered,
+                local_attack_hashes=local_hashes,
+                local_attack_recovered=local_recovered,
+                local_attack_status=local_status,
+                wide_character_untried=wide_untried,
+                time_capped_accounts=coverage.get("time_capped_accounts") or 0,
+            )["statement"],
+        )
+    packs = _clean_locale_packs(coverage.get("locale_packs"))
+    profile = coverage.get("language_profile")
+    profile = profile if isinstance(profile, Mapping) else None
+    language_line = str(coverage.get("locale_statement") or "").strip()
+    if packs or profile is not None:
+        language_line = localized_stored_text(
+            language_line or locale_statement(packs, profile),
+            lambda: locale_statement(packs, profile),
+        )
+    else:
+        language_line = ""
+    attribution = _clean_context_attribution(coverage.get("context_attribution"))
+    context_line = ""
+    if attribution:
+        context_line = localized_stored_text(
+            str(coverage.get("context_statement") or "").strip() or context_statement(attribution),
+            lambda: context_statement(attribution),
+        )
+    corpus_tiers = _clean_corpus_tiers(coverage.get("corpus_tiers"))
+    corpus_tier_line = ""
+    if corpus_tiers:
+        corpus_tier_line = localized_stored_text(
+            str(coverage.get("corpus_tier_statement") or "").strip() or corpus_tier_statement(corpus_tiers),
+            lambda: corpus_tier_statement(corpus_tiers),
+        )
     return {
         "has_gap": bool(not complete and statement),
         "statement": statement if not complete else "",
@@ -633,7 +1137,37 @@ def cracking_coverage_view(coverage: Any) -> dict[str, Any]:
         "cracker_class": cracker_class,
         "rule_effort": rule_effort,
         "effort_statement": effort,
+        "locale_packs": list(packs),
+        "locale_statement": language_line,
+        "wide_character_untried": wide_untried,
+        "language_profile": dict(profile) if profile is not None else None,
+        "context_attribution": attribution,
+        "context_statement": context_line,
+        "context_accounts_not_reached": _coerce_not_reached(
+            coverage.get("context_accounts_not_reached")
+        ),
+        "context_coverage_statement": _context_coverage_line(coverage),
+        "corpus_tiers": corpus_tiers,
+        "corpus_tier_statement": corpus_tier_line,
     }
+
+
+def _coerce_not_reached(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _context_coverage_line(coverage: Mapping[str, Any]) -> str:
+    count = _coerce_not_reached(coverage.get("context_accounts_not_reached"))
+    if not count:
+        return ""
+    return localized_stored_text(
+        str(coverage.get("context_coverage_statement") or "").strip()
+        or context_coverage_statement(count),
+        lambda: context_coverage_statement(count),
+    )
 
 
 def merge_cracking_coverage(domain_entries: Any) -> dict[str, Any]:
@@ -676,6 +1210,19 @@ def merge_cracking_coverage(domain_entries: Any) -> dict[str, Any]:
     # never the strongest — the opposite of the effort fold below, which credits
     # the hardest attempt because that one genuinely ran.
     local_by_status: dict[str, tuple[int, int]] = {}
+    locale_packs: list[str] = []
+    wide_untried = False
+    language_statements: list[str] = []
+    language_profile: Mapping[str, Any] | None = None
+    # Each domain credits its own accounts, so the assessment-wide count is the
+    # sum: no account is in two domains.
+    context_counts: dict[str, int] = {}
+    # Each domain runs its own per-account pass, so the assessment-wide "not
+    # reached" figure is the sum across domains.
+    context_not_reached = 0
+    # Each domain recovers its own accounts: the extra-list counts add up, and a
+    # tier that ran in any domain ran in the assessment.
+    corpus_tier_totals: dict[str, dict[str, Any]] = {}
     for entry in domain_entries or ():
         if not isinstance(entry, Mapping):
             continue
@@ -687,11 +1234,27 @@ def merge_cracking_coverage(domain_entries: Any) -> dict[str, Any]:
             if name not in missing:
                 missing.append(name)
         view = cracking_coverage_view(block)
+        # A boundary any domain had is a boundary for the whole assessment.
+        wide_untried = wide_untried or bool(view["wide_character_untried"])
+        for code in view["locale_packs"]:
+            if code not in locale_packs:
+                locale_packs.append(code)
+        if view["language_profile"] is not None:
+            if language_profile is None:
+                language_profile = view["language_profile"]
+            if view["locale_statement"] and view["locale_statement"] not in language_statements:
+                language_statements.append(view["locale_statement"])
         # Carry the breach-lookup-only class through the fold. The merge rebuilds
         # the block from scratch, so a field it does not re-pass is DROPPED and
         # the report-wide note silently reverts to claiming full strength. The
         # lookup runs once per assessment and is recorded onto every in-scope
         # domain, so the fold takes the MAX rather than a sum.
+        for cls, count in view["context_attribution"].items():
+            context_counts[cls] = context_counts.get(cls, 0) + int(count)
+        context_not_reached += int(view["context_accounts_not_reached"])
+        for tier_name, tier_entry in view["corpus_tiers"].items():
+            total = corpus_tier_totals.setdefault(tier_name, {"ran": True, "recovered": 0})
+            total["recovered"] += int(tier_entry["recovered"])
         lookup_only = max(lookup_only, int(view["breach_lookup_only_hashes"]))
         lookup_recovered = max(lookup_recovered, int(view["breach_lookup_recovered"]))
         local_status = str(view["local_attack_status"] or "")
@@ -723,7 +1286,19 @@ def merge_cracking_coverage(domain_entries: Any) -> dict[str, Any]:
         local_attack_hashes=merged_local_hashes,
         local_attack_recovered=merged_local_recovered,
         local_attack_status=merged_status,
+        locale_packs=locale_packs,
+        wide_character_untried=wide_untried,
+        language_profile=language_profile,
+        context_attribution=context_counts,
+        context_accounts_not_reached=context_not_reached,
+        corpus_tiers=corpus_tier_totals,
     )
+    # Each domain's language sentence is already in the report's language; a
+    # multi-domain assessment states each one.
+    if language_statements:
+        merged["locale_statement"] = join_sentences(language_statements)
+    # Every statement here came out of a view (or was just built), so it is in
+    # the report's language already and is not localized again.
     if len(statements) == 1:
         merged["statement"] = statements[0]
     if best_effort_block is not None:
@@ -738,7 +1313,7 @@ def merge_cracking_coverage(domain_entries: Any) -> dict[str, Any]:
         ):
             if key in best_effort_block:
                 merged[key] = best_effort_block[key]
-    return cracking_coverage_view(merged)
+    return _coverage_view(merged, localize_statement=False)
 
 
 __all__ = [
@@ -747,14 +1322,23 @@ __all__ = [
     "AUDIT_BASE_WORDLIST",
     "CRACKING_COVERAGE_KEY",
     "FAST_BASE_WORDLIST",
+    "LOCALE_PACK_REPORT_LABELS",
     "LOCAL_ATTACK_COMPLETED",
     "LOCAL_ATTACK_RUNNING",
     "LOCAL_ATTACK_TRUNCATED",
     "LOCAL_ATTACK_UNAVAILABLE",
+    "CONTEXT_CLASS_REPORT_LABELS",
+    "CORPUS_TIER_NAMES",
+    "KAONASHI_TIER",
     "build_cracking_coverage",
+    "corpus_tier_statement",
+    "context_coverage_statement",
+    "context_statement",
     "cracker_class_label",
     "cracking_coverage_view",
     "effort_statement",
+    "locale_statement",
     "merge_cracking_coverage",
     "rule_effort_label",
+    "wide_character_clause",
 ]

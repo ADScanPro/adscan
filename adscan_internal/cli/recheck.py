@@ -79,6 +79,7 @@ _LEDGER_LABELS = {
     Transition.REMEDIATED.value: "closed",
     Transition.NOT_REEVALUATED.value: "unchanged",
     Transition.TERMINAL_UNCHANGED.value: "client decision kept",
+    Transition.OBJECT_REMOVED.value: "object left the directory",
 }
 
 
@@ -91,10 +92,15 @@ def add_recheck_subparser(subparsers: Any) -> argparse.ArgumentParser:
             "Re-verify what a previous scan found, without a full scan. observe re-reads "
             "the condition (read-only, the default); exercise re-performs one attack step; "
             "--walk executes one attack path end to end. Results update the engagement "
-            "ledger. With no target, every open item is re-checked read-only."
+            "ledger. With no target, every open item is re-checked read-only. It never runs "
+            "a new scan and never clears the workspace; `adscan ci` on the same workspace "
+            "replaces its scan."
         ),
     )
-    parser.add_argument("--workspace", "-w", required=True, metavar="NAME", help="Workspace name.")
+    parser.add_argument(
+        "--workspace", "-w", required=True, metavar="NAME",
+        help="Workspace name. Nothing in it is cleared; only the ledger is updated.",
+    )
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--all", action="store_true", dest="all_items",
                         help="Every open finding and attack step (the default without a target).")
@@ -119,7 +125,8 @@ def add_recheck_subparser(subparsers: Any) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-p", "--password", dest="password", metavar="SECRET",
-        help="Password or NT hash of --username.",
+        help="Password or NT hash of --username. `-` reads it from standard input, "
+        "so it stays off the command line.",
     )
     parser.add_argument("--json", action="store_true",
                         help="Print only the result document, as JSON, on stdout.")
@@ -308,6 +315,30 @@ def _run_recheck_command(args: argparse.Namespace, deps: Any) -> int:
             ),
         )
 
+    # A recheck writes the engagement history: hold it for the whole run, so a
+    # platform scan of this workspace (which replaces the ledger when it ends)
+    # cannot start meanwhile, and refuse while one is running.
+    from adscan_core.engagement_history_lock import (  # noqa: PLC0415
+        HOLDER_RECHECK,
+        EngagementHistoryBusy,
+        claim_engagement_history,
+    )
+
+    try:
+        history_claim = claim_engagement_history(workspace, holder=HOLDER_RECHECK)
+    except EngagementHistoryBusy as exc:
+        print_error(
+            f"Nothing was re-checked: {exc}. It records its own result in the engagement "
+            "history when it ends and would drop this re-check's, so run the re-check again "
+            "once it has finished."
+        )
+        return 2
+    except OSError as exc:
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_error("Nothing was re-checked: the workspace's engagement history could not be locked.")
+        return 1
+
     run_id = current_run_id()
     emit_run_started(kind="recheck")
     exit_code = 1
@@ -333,6 +364,7 @@ def _run_recheck_command(args: argparse.Namespace, deps: Any) -> int:
         print_error("The re-check failed; nothing was recorded for the items it had not finished.")
         return 1
     finally:
+        history_claim.release()
         emit_run_completed(
             kind="recheck",
             status="completed" if exit_code == 0 else "failed",

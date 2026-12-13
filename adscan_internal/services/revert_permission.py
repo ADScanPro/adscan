@@ -12,11 +12,10 @@ from the run and applies the answer:
 * :func:`verify_cleanup_account` establishes, READ-ONLY, whether the account is
   an administrator of a given domain, from the collected membership snapshot
   (the membership SSOT). Nothing is written to test it.
-* :func:`cleanup_write_permitted` is the gate every write seam of such a change
-  calls before writing (the machine-account provisioning SSOT and the NTLM relay
-  entry). A policy that accepts manual cleanup passes straight through, exactly
-  as before; any other one writes only after the account is verified for that
-  domain, and otherwise declines, says why once, and records it for the report.
+* :func:`cleanup_write_permitted` / :func:`rights_permitted` answer a write
+  seam from the RESOLVED policy, whose reversibility-dependent defaults were
+  fixed before the attack phase (founder decision, 2026-11-23): nothing is
+  re-verified at run time, and an explicit choice always wins.
 
 Each verdict is persisted under ``domains_data[<domain>]["revert_permission"]``
 so the report, which renders in a later process, states what the run
@@ -25,7 +24,7 @@ established.
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from adscan_core import telemetry
 from adscan_core.reporting.attack_path_execution_events import (
@@ -38,7 +37,9 @@ from adscan_core.scan_policy.resolve import (
     re_resolve_with_revert_permission,
 )
 from adscan_core.scan_policy.revert_permission import (
+    REASON_LACKS_RIGHT,
     REASON_NO_CLEANUP_ACCOUNT,
+    STATE_NOT_PERMITTED,
     STATE_UNDETERMINABLE,
     RevertPermissionVerdict,
     decide_revert_permission,
@@ -57,29 +58,68 @@ _SHELL_REFUSALS_ATTR = "_revert_permission_refusals"
 NOT_EXECUTED_REASON = NOT_EXECUTED_REVERT_NOT_PERMITTED
 
 
-def revert_permission_context() -> RevertPermissionContext:
-    """What the run knows before it starts: is a cleanup account supplied?"""
+def revert_permission_context(shell: Any = None) -> RevertPermissionContext:
+    """What the run knows before its attack phase about undoing changes.
+
+    Whether a cleanup account is supplied and, with a ``shell`` whose
+    cleanup-account checklist already ran (``cleanup_capability``, once the
+    directory is collected), the directory revert rights it was verified to
+    hold in every in-scope domain. Policy defaults are computed from this, once;
+    no step re-verifies at run time.
+    """
     try:
         from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
             cleanup_account_supplied,
         )
 
-        return RevertPermissionContext(cleanup_account_supplied=cleanup_account_supplied())
+        supplied = bool(cleanup_account_supplied())
     except Exception as exc:  # noqa: BLE001 - an unreadable store is "no account"
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return RevertPermissionContext(cleanup_account_supplied=False)
+    verified: frozenset[str] = frozenset()
+    checked = False
+    unconfirmed: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    if supplied and shell is not None:
+        try:
+            from adscan_core.reporting.reversal_capability import (  # noqa: PLC0415
+                directory_rights_checked,
+                merge_reversal_capability,
+                unconfirmed_directory_targets,
+                verified_directory_rights,
+            )
+
+            block = merge_reversal_capability(getattr(shell, "domains_data", None))
+            verified = verified_directory_rights(block)
+            checked = directory_rights_checked(block)
+            unconfirmed = tuple(unconfirmed_directory_targets(block).items())
+        except Exception as exc:  # noqa: BLE001 - nothing verified is the safe answer
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            verified, checked, unconfirmed = frozenset(), False, ()
+    return RevertPermissionContext(
+        cleanup_account_supplied=supplied,
+        verified_rights=verified,
+        rights_checked=checked,
+        unconfirmed_rights=unconfirmed,
+    )
 
 
 def refresh_policy_revert_permission(shell: Any) -> None:
-    """Re-resolve the active policy against the current cleanup account. Never raises."""
+    """Re-resolve the active policy against what is now known. Never raises.
+
+    Called when the cleanup account changes (loaded for the run, set or cleared
+    by the operator) and once its checklist has run after collection, BEFORE
+    the attack phase: the reversibility-dependent defaults are recomputed there
+    and nowhere else.
+    """
     policy = getattr(shell, "scan_policy", None)
     try:
         from adscan_core.scan_policy.resolve import ResolvedScanPolicy  # noqa: PLC0415
 
         if not isinstance(policy, ResolvedScanPolicy):
             return
-        context = revert_permission_context()
+        context = revert_permission_context(shell)
         if policy.revert_permission == context:
             return
         shell.scan_policy = re_resolve_with_revert_permission(
@@ -214,6 +254,76 @@ def _ledger_changes(shell: Any) -> list[dict[str, Any]]:
         return []
 
 
+def _directory_revert_kinds() -> set[str]:
+    """Change kinds only a cleanup account can undo that live in the directory.
+
+    The ``CLEANUP_ACCOUNT_REVERT_RIGHTS`` kinds whose revert right is a directory
+    write (so the cleanup account's directory role is what undoes them). A
+    certificate revocation, for example, is a CA right, not a directory one, so
+    it is excluded from this set.
+    """
+    from adscan_internal.services.safeguard_profile import (  # noqa: PLC0415
+        CLEANUP_ACCOUNT_REVERT_RIGHTS,
+    )
+
+    return {
+        kind
+        for kind, token in CLEANUP_ACCOUNT_REVERT_RIGHTS.items()
+        if directory_rights([token])
+    }
+
+
+def reconcile_verdict_counts(
+    verdicts: Iterable[RevertPermissionVerdict],
+    changes: Iterable[Mapping[str, Any]] | None,
+) -> list[RevertPermissionVerdict]:
+    """Recompute each verdict's change counts from a change-ledger snapshot.
+
+    The SSOT for "how many changes of the kinds only a cleanup account can undo
+    did the run make in this domain, and how many are reverted-and-confirmed".
+    Both the scan-time disclosure (:func:`verdicts_for_report`) and the report
+    renderer consume this so the client sentence ("they ran there and made N
+    changes, of which M are confirmed reverted") always reads the FINAL ledger,
+    never a counter captured before the route-end / run-end / final revert pass
+    confirmed the reverts.
+
+    ``changes`` is the FINAL change ledger (every entry carries ``kind``,
+    ``domain`` and ``revert_status``). ``None`` leaves the counts untouched (the
+    caller could not read a ledger), so a verdict keeps whatever it carried.
+    """
+    import dataclasses  # noqa: PLC0415
+
+    if changes is None:
+        return list(verdicts)
+
+    from adscan_internal.services.environment_change_ledger import (  # noqa: PLC0415
+        STATUS_REVERTED_CONFIRMED,
+    )
+
+    change_list = [c for c in changes if isinstance(c, Mapping)]
+    directory_kinds = _directory_revert_kinds()
+    out: list[RevertPermissionVerdict] = []
+    for verdict in verdicts:
+        target = str(verdict.domain or "").strip().lower()
+        mine = [
+            c
+            for c in change_list
+            if str(c.get("kind") or "") in directory_kinds
+            and str(c.get("domain") or "").strip().lower() == target
+        ]
+        reverted = sum(
+            1
+            for c in mine
+            if str(c.get("revert_status") or "") == STATUS_REVERTED_CONFIRMED
+        )
+        out.append(
+            dataclasses.replace(
+                verdict, changes_made=len(mine), changes_reverted=reverted
+            )
+        )
+    return out
+
+
 def verdicts_for_report(shell: Any) -> list[RevertPermissionVerdict]:
     """The verdicts a report may state: in-scope domains, with what actually ran.
 
@@ -229,16 +339,8 @@ def verdicts_for_report(shell: Any) -> list[RevertPermissionVerdict]:
     Without a readable ledger the counts stay ``None`` and the sentence claims
     nothing beyond the permission.
     """
-    import dataclasses  # noqa: PLC0415
-
     from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
         domain_in_engagement_scope,
-    )
-    from adscan_internal.services.environment_change_ledger import (  # noqa: PLC0415
-        STATUS_REVERTED_CONFIRMED,
-    )
-    from adscan_internal.services.safeguard_profile import (  # noqa: PLC0415
-        CLEANUP_ACCOUNT_REVERT_RIGHTS,
     )
 
     verdicts = [
@@ -250,27 +352,121 @@ def verdicts_for_report(shell: Any) -> list[RevertPermissionVerdict]:
 
     ledger = active_ledger(shell)
     changes = _ledger_changes(shell) if ledger is not None else None
-    out: list[RevertPermissionVerdict] = []
-    for verdict in verdicts:
-        if changes is None:
-            out.append(verdict)
+    return reconcile_verdict_counts(verdicts, changes)
+
+
+def reconcile_report_coverage_verdicts(
+    entries: Iterable[Any],
+    changes: Iterable[Mapping[str, Any]] | None,
+) -> None:
+    """Re-derive each entry's persisted revert verdict counts from the FINAL ledger.
+
+    The scan-time disclosure stamps ``scan_policy_coverage.revert_permission.
+    verdicts`` with the change counts known WHEN it ran, which is during attack-
+    path execution, before the route-end / run-end / final revert pass confirms
+    the reverts. The persisted counter therefore undercounts reverts, and the
+    report would otherwise print "made N changes, of which 0 are confirmed
+    reverted" next to a section-14 ledger showing every change reverted.
+
+    Both report tiers call this at render time over the report's domain entries,
+    passing the FINAL change ledger (the same ``environment_changes`` block the
+    section-14 cleanup record reads), so the cleanup sentence and the ledger
+    agree. In place; best-effort (a malformed block is left untouched). A
+    ``None`` ledger (unreadable) leaves the persisted counts as they are.
+    """
+    if changes is None:
+        return
+    from adscan_core.scan_policy.coverage import (  # noqa: PLC0415
+        SCAN_POLICY_COVERAGE_KEY,
+    )
+
+    for entry in entries or ():
+        if not isinstance(entry, Mapping):
             continue
-        directory_kinds = {
-            kind
-            for kind, token in CLEANUP_ACCOUNT_REVERT_RIGHTS.items()
-            if directory_rights([token])
-        }
-        mine = [
-            c
-            for c in changes
-            if str(c.get("kind") or "") in directory_kinds
-            and str(c.get("domain") or "").strip().lower() == verdict.domain
+        block = entry.get(SCAN_POLICY_COVERAGE_KEY)
+        if not isinstance(block, dict):
+            continue
+        revert_permission = block.get("revert_permission")
+        if not isinstance(revert_permission, dict):
+            continue
+        raw_verdicts = revert_permission.get("verdicts")
+        if not isinstance(raw_verdicts, list):
+            continue
+        verdicts = [
+            RevertPermissionVerdict.from_mapping(v)
+            for v in raw_verdicts
+            if isinstance(v, Mapping)
         ]
-        reverted = sum(
-            1 for c in mine if str(c.get("revert_status") or "") == STATUS_REVERTED_CONFIRMED
+        revert_permission["verdicts"] = [
+            v.to_dict() for v in reconcile_verdict_counts(verdicts, changes)
+        ]
+
+
+def restamp_persisted_revert_verdicts(shell: Any) -> None:
+    """Re-derive the persisted revert verdict counts from the now-final ledger.
+
+    The scan-policy disclosure is stamped during attack-path execution, before
+    the route-end / run-end / final revert pass confirms the reverts, so the
+    persisted ``scan_policy_coverage.revert_permission.verdicts`` undercount the
+    reverts ("made N changes, of which 0 are confirmed reverted"). Call this at
+    scan end, AFTER the final revert pass, so ``technical_report.json`` carries
+    the true counts and every consumer that ingests it (the web platform's scan-
+    policy block) reads the section-14 ledger truth. The report renderers also
+    reconcile at render time, so an already-scanned workspace self-heals on a
+    re-render; this closes the loop for the persisted artifact. Verdict counts
+    only, so nothing else in the block can regress. Best-effort; never raises.
+    """
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            _load_technical_report,
+            _save_technical_report,
         )
-        out.append(dataclasses.replace(verdict, changes_made=len(mine), changes_reverted=reverted))
-    return out
+        from adscan_core.scan_policy.coverage import (  # noqa: PLC0415
+            SCAN_POLICY_COVERAGE_KEY,
+        )
+        from adscan_internal.services.ledger_guard import (  # noqa: PLC0415
+            active_ledger,
+        )
+
+        if not getattr(shell, "current_workspace_dir", None):
+            return
+        ledger = active_ledger(shell)
+        changes = _ledger_changes(shell) if ledger is not None else None
+        if changes is None:
+            return
+        report = _load_technical_report(shell)
+        domains = report.get("domains")
+        if not isinstance(domains, dict):
+            return
+        dirty = False
+        for entry in domains.values():
+            if not isinstance(entry, dict):
+                continue
+            block = entry.get(SCAN_POLICY_COVERAGE_KEY)
+            if not isinstance(block, dict):
+                continue
+            revert_permission = block.get("revert_permission")
+            if not isinstance(revert_permission, dict):
+                continue
+            raw_verdicts = revert_permission.get("verdicts")
+            if not isinstance(raw_verdicts, list) or not raw_verdicts:
+                continue
+            verdicts = [
+                RevertPermissionVerdict.from_mapping(v)
+                for v in raw_verdicts
+                if isinstance(v, Mapping)
+            ]
+            reconciled = [
+                v.to_dict() for v in reconcile_verdict_counts(verdicts, changes)
+            ]
+            if reconciled != raw_verdicts:
+                revert_permission["verdicts"] = reconciled
+                dirty = True
+        if dirty:
+            _save_technical_report(shell, report)
+    except Exception as exc:  # noqa: BLE001 - a disclosure refresh never breaks the run
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def in_scope_run_domains(shell: Any, domains: Iterable[str]) -> list[str]:
@@ -296,7 +492,7 @@ def record_domain_verdicts(shell: Any, domains: Iterable[str]) -> None:
     call and never cached, so a later gated write re-evaluates it. Never raises.
     """
     try:
-        if not revert_permission_context().cleanup_account_supplied:
+        if not revert_permission_context(shell).cleanup_account_supplied:
             return
         from adscan_internal.services.safeguard_profile import (  # noqa: PLC0415
             CLEANUP_ACCOUNT_REVERT_RIGHTS,
@@ -341,37 +537,76 @@ def cleanup_write_permitted(
     kinds: Iterable[str],
     surface: str,
     target: str = "",
+    check_id: str = "",
 ) -> bool:
-    """Gate a write whose undo needs an account the assessment does not hold.
+    """Whether a write whose undo needs an account the assessment may not hold proceeds.
 
-    Returns True to proceed. Without a policy, or under one that accepts manual
-    cleanup, it proceeds exactly as before (the change is then disclosed for
-    manual removal if no account can undo it). Otherwise it proceeds only when
-    the cleanup account is verified for ``domain``. Never raises: an error
-    declines, because an unresolvable revert counts as not undoable.
+    Keyed by change kinds (``safeguard_profile.CLEANUP_ACCOUNT_REVERT_RIGHTS``);
+    the answer is :func:`rights_permitted`'s, a definition-time one. Never raises.
     """
     try:
         from adscan_internal.services.safeguard_profile import (  # noqa: PLC0415
             CLEANUP_ACCOUNT_REVERT_RIGHTS,
         )
 
-        rights = directory_rights(
-            CLEANUP_ACCOUNT_REVERT_RIGHTS[k] for k in kinds if k in CLEANUP_ACCOUNT_REVERT_RIGHTS
-        )
+        wanted = [CLEANUP_ACCOUNT_REVERT_RIGHTS[k] for k in kinds if k in CLEANUP_ACCOUNT_REVERT_RIGHTS]
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        wanted = ["undeterminable"]
+    return rights_permitted(
+        shell, domain=domain, rights=wanted, surface=surface, target=target, check_id=check_id
+    )
+
+
+def rights_permitted(
+    shell: Any,
+    *,
+    domain: str,
+    rights: Iterable[str],
+    surface: str,
+    target: str = "",
+    check_id: str = "",
+) -> bool:
+    """Whether a write whose undo needs ``rights`` proceeds. Definition-time only.
+
+    Founder decision (2026-11-23): reversibility decides DEFAULTS when the
+    policy is resolved, never at run time. So this re-verifies nothing: it reads
+    the resolved policy (:meth:`ResolvedScanPolicy.revert_permitted`), whose
+    answer was fixed before the attack phase from the cleanup account's
+    verified rights. It proceeds without a policy, under one that lists
+    unrevertable changes for manual cleanup, when the user turned ``check_id``
+    on themselves (the change is then listed for manual cleanup if nobody can
+    undo it), or when every directory right was verified before the attack
+    phase. A CA right is answered at the issuance seam, not here. A refusal is
+    recorded for the disclosure. Never raises: an error declines.
+    """
+    try:
+        rights = directory_rights(rights)
         if not rights:
             return True
-        accepts = policy_accepts_manual_cleanup(shell)
-        if accepts is None or accepts:
+        from adscan_core.scan_policy import gate  # noqa: PLC0415
+
+        policy = gate.active_policy(shell)
+        decide = getattr(policy, "revert_permitted", None)
+        if policy is None or not callable(decide):
             return True
-        verdict = verify_cleanup_account(shell, domain=domain, rights=rights)
+        if decide(rights, check_id=check_id):
+            return True
+        context = getattr(policy, "revert_permission", None)
+        supplied = bool(getattr(context, "cleanup_account_supplied", False))
+        verdict = RevertPermissionVerdict(
+            domain=str(domain or "").lower(),
+            state=STATE_NOT_PERMITTED,
+            reason=REASON_LACKS_RIGHT if supplied else REASON_NO_CLEANUP_ACCOUNT,
+            rights=tuple(rights),
+        )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         verdict = RevertPermissionVerdict(
             domain=str(domain or "").lower(), state="undeterminable", reason="error"
         )
-    if verdict.permitted:
-        return True
     _record_refusal(shell, verdict, surface=surface, target=target)
     return False
 
@@ -403,8 +638,12 @@ __all__ = [
     "NOT_EXECUTED_REASON",
     "cleanup_write_permitted",
     "directory_rights",
+    "rights_permitted",
     "policy_accepts_manual_cleanup",
     "persisted_verdicts",
+    "reconcile_report_coverage_verdicts",
+    "reconcile_verdict_counts",
+    "restamp_persisted_revert_verdicts",
     "record_domain_verdicts",
     "in_scope_run_domains",
     "refresh_policy_revert_permission",

@@ -39,7 +39,7 @@ drain.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from adscan_core import telemetry
 from adscan_core.rich_output import print_exception, print_info_debug
@@ -81,6 +81,76 @@ def persist_password_hygiene_details(
         )
         return True
     except Exception as exc:  # noqa: BLE001 — evidence is never worth a failure
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def persist_completed_attempt_hygiene(
+    shell: Any, domain: str, details: Mapping[str, Any], *, attempt_proven: bool
+) -> bool:
+    """Write the block that was derived while the local attack was still running.
+
+    ``details`` is the block as it was derived at extraction time, kept in
+    memory because it carried no attempt yet. With ``attempt_proven`` (the
+    local attack has since run to the end) it is written as an attempted block
+    through the shared pure function. Without it, it is written as derived, for
+    the fold that follows to credit the recovery that proves the attempt; that
+    path is only taken when a recovery exists, so a block without an attempt
+    never outlives the call that made it.
+
+    Returns:
+        ``True`` when a block was written. Best-effort: never raises.
+    """
+    try:
+        if not domain or not isinstance(details, Mapping) or not details:
+            return False
+        block: Any = dict(details)
+        if attempt_proven:
+            from adscan_core.reporting.password_hygiene import raise_hygiene_attempt
+            from adscan_internal.services.context_crack_attribution import (
+                crack_pass_state,
+            )
+
+            _passes, executed = crack_pass_state(shell, domain)
+            raised = raise_hygiene_attempt(block, executed_passes=executed)
+            if raised is None:
+                return False
+            block = raised
+        return persist_password_hygiene_details(shell, domain, dict(block))
+    except Exception as exc:  # noqa: BLE001 - evidence is never worth a failure
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def refresh_hygiene_executed_passes(shell: Any, domain: str) -> bool:
+    """Bring the stored block's list of passes that RAN up to date.
+
+    The block's by-pass table says, per pass, how many accounts it recovered
+    and whether it ran at all. A background job can run a pass the stages in
+    the scan flow never reached and recover nothing with it, which no fold
+    records (a fold only runs for a recovery). Without this, that pass would
+    read "not run" in a report whose attack did run it. Only an existing,
+    attempted block is touched, and only its list of passes: no account moves.
+
+    Returns:
+        ``True`` when the stored block was updated. Best-effort: never raises.
+    """
+    try:
+        from adscan_core.reporting.password_hygiene import raise_hygiene_attempt
+        from adscan_core.reporting.technical_report import read_password_hygiene_details
+        from adscan_internal.services.context_crack_attribution import crack_pass_state
+
+        stored = read_password_hygiene_details(shell, domain)
+        if not isinstance(stored, dict) or not stored.get("cracking_attempted"):
+            return False
+        _passes, executed = crack_pass_state(shell, domain)
+        refreshed = raise_hygiene_attempt(stored, executed_passes=executed)
+        if refreshed is None:
+            return False
+        return persist_password_hygiene_details(shell, domain, refreshed)
+    except Exception as exc:  # noqa: BLE001 - evidence is never worth a failure
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return False
@@ -138,8 +208,205 @@ def _tier_resolver(shell: Any, domain: str, accounts: Sequence[str]):
     return _tier_for, _high_value_for
 
 
+#: Built-in account RIDs that are not part of the disabled-account report:
+#: Guest (501), krbtgt (502), DefaultAccount (503) and WDAGUtilityAccount (504).
+#: Disabled by design and never given a password of anyone's choosing, so a
+#: "recovered disabled account" sentence about them would be noise. They stay
+#: in the outside-population statement, which names them as built-in.
+_BUILTIN_DISABLED_RIDS = frozenset({501, 502, 503, 504})
+
+#: Windows FILETIME of the Unix epoch, and the never-set sentinel.
+_FILETIME_UNIX_EPOCH = 116444736000000000
+_FILETIME_NEVER = 0x7FFFFFFFFFFFFFFF
+
+
+def _rid_of(value: Any) -> int | None:
+    """The trailing RID of a SID string, or ``None``."""
+    text = str(value or "").strip()
+    if not text.upper().startswith("S-1-"):
+        return None
+    tail = text.rsplit("-", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def _last_logon_detail(filetime: Any, *, now: Any) -> dict[str, Any]:
+    """``{last_logon, last_logon_days}`` from a lastLogonTimestamp FILETIME.
+
+    The directory's own stamp, rendered as a calendar date. The age in days is
+    taken against the assessment host's clock when the material is extracted;
+    the host steps its clock to the domain controller's during the run, and a
+    residual offset of hours does not move a figure counted in whole days
+    against a one-year threshold. Absent or the never-set sentinel yields an
+    empty detail, which states nothing rather than "never signed in".
+    """
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    try:
+        value = int(filetime)
+    except (TypeError, ValueError):
+        return {}
+    if value <= _FILETIME_UNIX_EPOCH or value >= _FILETIME_NEVER:
+        return {}
+    moment = datetime.fromtimestamp((value - _FILETIME_UNIX_EPOCH) / 10_000_000, tz=timezone.utc)
+    return {
+        "last_logon": moment.date().isoformat(),
+        "last_logon_days": max((now - moment).days, 0),
+    }
+
+
+def resolve_disabled_extracted_accounts(
+    shell: Any,
+    domain: str,
+    usernames: Iterable[str],
+    *,
+    enabled_hint: Mapping[str, bool] | None = None,
+    rid_hint: Mapping[str, int] | None = None,
+) -> dict[str, dict[str, Any]] | None:
+    """The extracted accounts the directory reports disabled, with their last sign-in.
+
+    The input the password-hygiene derivation needs to report latent risk in
+    disabled accounts. An account is disabled when the replication said so
+    (``enabled_hint``, the userAccountControl the domain controller returned
+    with the hash) or, without a hint, when its graph node is a live, disabled
+    user. krbtgt and the built-in Guest, DefaultAccount and WDAGUtilityAccount
+    are left out (:data:`_BUILTIN_DISABLED_RIDS`), and so are the trust and
+    managed service accounts, which are not people's passwords.
+
+    Args:
+        shell: The active session.
+        domain: The domain the accounts were replicated from.
+        usernames: The extracted sAMAccountNames.
+        enabled_hint: ``{lower(sAMAccountName): enabled}`` from the replication.
+        rid_hint: ``{lower(sAMAccountName): RID}`` from the replication.
+
+    Returns:
+        ``{sAMAccountName: {last_logon?, last_logon_days?}}``, or ``None`` when
+        neither the replication nor the graph could say which accounts are
+        disabled, which leaves the disabled-account block out of the hygiene
+        record rather than reporting zero. Best-effort: never raises.
+    """
+    try:
+        from datetime import datetime, timezone  # noqa: PLC0415
+
+        from adscan_core.credential_origins import is_directory_key_account
+        from adscan_internal.services.attack_graph_service import load_attack_graph
+        from adscan_internal.services.graph_queries.filters import (
+            domain_matches,
+            is_enabled,
+            is_live,
+        )
+        from adscan_internal.services.graph_queries.inventories import (
+            _is_machine_or_trust_user,
+            is_managed_service_account,
+        )
+
+        wanted = {str(name or "").strip().lower(): str(name).strip() for name in usernames or ()}
+        wanted.pop("", None)
+        if not wanted:
+            return None
+        hint = {str(k).strip().lower(): bool(v) for k, v in (enabled_hint or {}).items()}
+        rids = {str(k).strip().lower(): v for k, v in (rid_hint or {}).items()}
+
+        nodes_by_name: dict[str, dict[str, Any]] = {}
+        graph = load_attack_graph(shell, domain)
+        nodes = graph.get("nodes") if isinstance(graph, dict) else None
+        if isinstance(nodes, dict):
+            for node in nodes.values():
+                if not isinstance(node, dict) or node.get("kind") != "User":
+                    continue
+                if not domain_matches(node, domain):
+                    continue
+                props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+                key = str(props.get("samaccountname") or "").strip().lower()
+                if key in wanted and key not in nodes_by_name:
+                    nodes_by_name[key] = node
+        if not hint and not nodes_by_name:
+            return None
+
+        now = datetime.now(timezone.utc)
+        out: dict[str, dict[str, Any]] = {}
+        for key, name in wanted.items():
+            if is_directory_key_account(name) or name.endswith("$"):
+                continue
+            node = nodes_by_name.get(key)
+            props = (node or {}).get("properties") if isinstance((node or {}).get("properties"), dict) else {}
+            rid = rids.get(key)
+            if rid is None:
+                rid = _rid_of(props.get("objectid") or (node or {}).get("objectId"))
+            if rid in _BUILTIN_DISABLED_RIDS:
+                continue
+            if key in hint:
+                disabled = not hint[key]
+            elif node is not None:
+                disabled = is_live(node) and not is_enabled(node)
+            else:
+                continue
+            if not disabled:
+                continue
+            if node is not None and (
+                _is_machine_or_trust_user(props) or is_managed_service_account(props)
+            ):
+                continue
+            out[name] = _last_logon_detail(props.get("lastlogon"), now=now)
+        return out
+    except Exception as exc:  # noqa: BLE001 — the block is optional to the figures
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
+def _disabled_detail_resolver(shell: Any, domain: str) -> Callable[[str], Mapping[str, Any]]:
+    """Resolve one later-recovered disabled account's last sign-in from the graph."""
+
+    def _detail(account: str) -> Mapping[str, Any]:
+        resolved = resolve_disabled_extracted_accounts(
+            shell, domain, (account,), enabled_hint={str(account).lower(): False}
+        )
+        return next(iter((resolved or {}).values()), {})
+
+    return _detail
+
+
+def _pass_and_secret_resolvers(
+    shell: Any, domain: str, secrets: Mapping[str, str] | None
+) -> tuple[Callable[[str], str], Callable[[str], str], tuple[str, ...]]:
+    """``(pass_for, secret_for, executed passes)`` for one domain's fold.
+
+    The pass comes from the per-account record every crack lane writes
+    (``context_crack_attribution.record_crack_passes``); the password from the
+    drained result when it carried one, else from the credential store. Both
+    are read in memory only, for the by-pass count and the shape analyzer.
+    """
+    from adscan_core.reporting.recovery_passes import pass_account_key
+    from adscan_internal.services.context_crack_attribution import (
+        crack_pass_state,
+        stored_account_password,
+    )
+
+    pass_by_account, executed = crack_pass_state(shell, domain)
+    held = {
+        pass_account_key(account): str(secret or "")
+        for account, secret in (secrets or {}).items()
+        if pass_account_key(account) and secret
+    }
+
+    def _pass_for(account: str) -> str:
+        return pass_by_account.get(pass_account_key(account), "")
+
+    def _secret_for(account: str) -> str:
+        return held.get(pass_account_key(account)) or stored_account_password(
+            shell, domain, account
+        )
+
+    return _pass_for, _secret_for, executed
+
+
 def reconcile_password_hygiene_after_recovery(
-    shell: Any, *, domain: str, recovered_accounts: Iterable[str]
+    shell: Any,
+    *,
+    domain: str,
+    recovered_accounts: Iterable[str],
+    secrets: Mapping[str, str] | None = None,
 ) -> bool:
     """Fold a later recovery into this domain's persisted hygiene figures.
 
@@ -154,8 +421,10 @@ def reconcile_password_hygiene_after_recovery(
         domain: The domain the recovered accounts belong to. Per-domain, because
             an attack is dispatched per target domain and one domain's
             recoveries say nothing about another's passwords.
-        recovered_accounts: ``sAMAccountName`` of each resolved account. Names
-            only: the fold needs no secret and is never handed one.
+        recovered_accounts: ``sAMAccountName`` of each resolved account.
+        secrets: ``{account: password}`` when the drained result carried them,
+            read IN MEMORY by the shape analyzer for the predictable-pattern
+            count and never persisted. Absent, the credential store is read.
 
     Returns:
         ``True`` when the stored figures were updated. Best-effort: never raises
@@ -164,6 +433,21 @@ def reconcile_password_hygiene_after_recovery(
     try:
         accounts = [str(name or "").strip() for name in recovered_accounts or ()]
         accounts = [name for name in accounts if name]
+        # The client-supplied credential is never "recovered" (the same
+        # predicate the extraction-time block and the recovered-password
+        # finding apply), even when a later crack resolves its hash.
+        from adscan_core.credential_origins import is_recovered_credential_origin
+
+        _meta = ((getattr(shell, "domains_data", None) or {}).get(domain) or {}).get("credentials_meta")
+        if isinstance(_meta, dict):
+            supplied = {
+                str(name or "").strip().casefold()
+                for name, meta in _meta.items()
+                if isinstance(meta, dict)
+                and meta.get("credential_origin")
+                and not is_recovered_credential_origin(meta.get("credential_origin"))
+            }
+            accounts = [name for name in accounts if name.casefold() not in supplied]
         if not domain or not accounts:
             return False
 
@@ -183,11 +467,16 @@ def reconcile_password_hygiene_after_recovery(
             return False
 
         tier_for, high_value_for = _tier_resolver(shell, domain, accounts)
+        pass_for, secret_for, executed = _pass_and_secret_resolvers(shell, domain, secrets)
         merged = merge_recovered_into_hygiene(
             stored,
             recovered_accounts=accounts,
             tier_for=tier_for,
             high_value_for=high_value_for,
+            pass_for=pass_for,
+            secret_for=secret_for,
+            executed_passes=executed,
+            disabled_detail_for=_disabled_detail_resolver(shell, domain),
         )
         if merged is None:
             return False
@@ -208,6 +497,9 @@ def reconcile_password_hygiene_after_recovery(
 __all__ = [
     "HYGIENE_CATEGORY",
     "HYGIENE_TITLE",
+    "persist_completed_attempt_hygiene",
     "persist_password_hygiene_details",
     "reconcile_password_hygiene_after_recovery",
+    "refresh_hygiene_executed_passes",
+    "resolve_disabled_extracted_accounts",
 ]

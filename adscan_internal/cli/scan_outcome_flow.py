@@ -273,10 +273,15 @@ def render_no_extracted_findings_preview(
     report_root_abs: str | None = None,
     scope_label: str | None = None,
     preview_limit: int = 5,
-) -> None:
-    """Render one reusable premium review summary when extraction found nothing."""
+) -> list[str]:
+    """Render one reusable premium review summary when extraction found nothing.
+
+    Returns:
+        The local paths of the candidates this summary recommends a manual look
+        at, so the share review keeps those copies (share_content_retention).
+    """
     if int(analyzed_count or 0) <= 0:
-        return
+        return []
     category_key = str(category or "credential").strip().lower()
     candidates = _collect_no_extracted_review_candidates(
         loot_dir=loot_dir,
@@ -288,7 +293,7 @@ def render_no_extracted_findings_preview(
         candidate_paths=candidate_paths,
     )
     if not candidates:
-        return
+        return []
     ordered_candidates = _sort_no_extracted_review_candidates(candidates)
     message_prefix = {
         "artifact": "Analyzed artifacts with no extracted secrets or actionable child artifacts",
@@ -381,6 +386,11 @@ def render_no_extracted_findings_preview(
         f"{location_fragment} "
         f"review_report={mark_sensitive(report_rel, 'path')}"
     )
+    return [
+        os.path.join(str(loot_dir or ""), item.relative_path)
+        for item in ordered_candidates
+        if item.manual_review_recommended
+    ]
 
 
 #: Detail keys whose VALUE is credential material. The processing report records

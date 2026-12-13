@@ -94,12 +94,24 @@ class AssetScopeRequest:
     decided_by: str
     decided_by_label: str = ""
     source_kind: str = SOURCE_CLI_FLAGS
+    #: The saved-scope reference this scope was SELECTED from (``workspace:<slug>``
+    #: or ``builtin:full``), ``""`` when it was given directly. It is recorded in
+    #: the opaque ``source`` block only, so which named scope a scan ran under is
+    #: on the record WITHOUT changing the scope's evaluation or the scan-config
+    #: contract.
+    profile_reference: str = ""
+    #: Whether the selected saved scope was adjusted for this run.
+    profile_adjusted: bool = False
 
     def source(self) -> dict[str, Any]:
         """The ``source`` block recorded with the revision."""
         out: dict[str, Any] = {"kind": self.source_kind}
         if self.scope_input.files:
             out["files"] = [dict(f) for f in self.scope_input.files]
+        if self.profile_reference:
+            out["profile"] = self.profile_reference
+            if self.profile_adjusted:
+                out["profile_adjusted"] = True
         return out
 
 
@@ -117,13 +129,21 @@ def scope_input_from_section(section: Any) -> ScopeInput:
     allow = _parse(getattr(section, "allow", ()) or ())
     deny = _parse(getattr(section, "deny", ()) or ())
     dc_access = getattr(section, "dc_access", None)
+    from adscan_core.engagement_scope_model import normalise_scope_domains  # noqa: PLC0415
+
+    raw_domains = getattr(section, "domains", None)
+    domains = normalise_scope_domains(raw_domains or ())
     return ScopeInput(
         allow=allow.entries,
         deny=deny.entries,
         dc_access=normalise_dc_access(dc_access) if dc_access else None,
-        # A present section is authoritative: an empty one clears the scope.
+        # A present section is authoritative for its host lists: an empty one
+        # clears them. The domain list is replaced only when the section names
+        # it (even empty); an absent key keeps the recorded list.
         lists_given=True,
         warnings=tuple(dict.fromkeys((*allow.warnings, *deny.warnings))),
+        domains=domains,
+        domains_given=raw_domains is not None,
     )
 
 
@@ -249,10 +269,26 @@ def _type_counts(entries: Sequence[ScopeEntry]) -> str:
     return ", ".join(f"{n} {t.replace('_', ' ')}" for t, n in sorted(counts.items()))
 
 
+def domain_list_line(domains: Sequence[str], *, marked: bool = True) -> str:
+    """One line stating the engagement domain list (or that none is recorded)."""
+    if not domains:
+        return (
+            "Domains: no domain list; the domain scope follows the scan's target, "
+            "the trust decision and the policy."
+        )
+    names = ", ".join(domains)
+    shown = mark_sensitive(_escape(names), "domain") if marked else names
+    return (
+        f"Domains: {shown}. A domain the list does not name is mapped but never acted on."
+    )
+
+
 def _preview_lines(scope: AssetScope, *, widening: Sequence[str]) -> list[str]:
-    lines: list[str] = []
+    lines: list[str] = [domain_list_line(scope.domains)]
     if scope.empty:
         lines.append("No allow-list and no deny-list: every in-scope host may be assessed.")
+        for change in widening:
+            lines.append(f"Widens the recorded scope: {change}.")
         return lines
     if scope.allow:
         lines.append(f"Allow: {_entries(len(scope.allow))} ({_type_counts(scope.allow)}).")
@@ -357,10 +393,11 @@ def apply_scope_request(
             print_scope_summary(shell)
             print_scope_check(shell)
         return True
-    if unreadable and (not request.scope_input.lists_given or request.scope_input.to_scope().empty):
-        # Only a new, non-empty scope replaces a record ADscan could not read;
-        # an empty one (or a domain-controller setting alone) would mean
-        # continuing without the scope the client asked for.
+    if unreadable and request.scope_input.to_scope().restricts_nothing:
+        # Only a new scope that names something (a domain, host or account)
+        # replaces a record ADscan could not read; one that names nothing (or a
+        # domain-controller setting alone) would mean continuing without the
+        # scope the client asked for.
         _print_unreadable(shell)
         return False
     scope = request.scope_input.to_scope(None if unreadable else engine.asset_scope(shell))
@@ -477,7 +514,10 @@ def summary_lines(shell: Any) -> list[str]:
     """The scope summary as plain lines (counts, resolution, who and when, DC rule)."""
     scope = _engine().asset_scope(shell)
     if scope is None:
-        return ["No allow-list or deny-list is recorded for this workspace."]
+        return [
+            domain_list_line(()),
+            "No allow-list or deny-list is recorded for this workspace.",
+        ]
     if scope_record_unreadable(shell):
         return unreadable_scope_lines(shell)
     block = _scope_payload(shell)
@@ -497,6 +537,7 @@ def summary_lines(shell: Any) -> list[str]:
     lines = [
         f"Revision {block.get('revision', '?')}: allow {_entries(len(scope.allow))}, "
         f"deny {_entries(len(scope.deny))}.",
+        domain_list_line(scope.domains),
     ]
     if counts:
         parts = [f"{n} {status}" for status, n in sorted(counts.items())]
@@ -571,6 +612,39 @@ def _entries_table(shell: Any, scope: AssetScope) -> None:
     print_table(table)
     if len(rows) > _ROWS_SHOWN:
         print_info(f"{len(rows) - _ROWS_SHOWN} more entries are recorded in the workspace scope.json.")
+
+
+_DOMAIN_COLUMNS: tuple[ResponsiveColumn, ...] = (
+    ResponsiveColumn("Domain", priority=0),
+    ResponsiveColumn("Scope", priority=0, stack_label="Scope"),
+    ResponsiveColumn("Why", priority=1, stack_label="Why", min_width=24),
+)
+
+
+def domain_rows_for_display(shell: Any) -> list[tuple[str, str, str]]:
+    """``(domain, In scope|Out of scope, why)`` for every known and listed domain.
+
+    The verdicts come from the engine's ladder (``domain_scope_rows``); this only
+    words them.
+    """
+    engine = _engine()
+    return [
+        (row.domain, "In scope" if row.in_scope else "Out of scope", engine.domain_basis_label(row.basis))
+        for row in engine.domain_scope_rows(shell)
+    ]
+
+
+def _domains_table(shell: Any) -> None:
+    rows = domain_rows_for_display(shell)
+    if not rows:
+        print_info("Engagement scope: no domain is known to this session yet.")
+        return
+    table = _scope_table(_DOMAIN_COLUMNS, primary=0, title="Engagement scope domains")
+    for domain, verdict, why in rows[:_ROWS_SHOWN]:
+        table.add_row(mark_sensitive(_escape(domain), "domain"), verdict, why)
+    print_table(table)
+    if len(rows) > _ROWS_SHOWN:
+        print_info(f"{len(rows) - _ROWS_SHOWN} more domains are known to this session.")
 
 
 # ── Target gate for REPL and execute verbs (gap G2) ─────────────────────────
@@ -744,8 +818,17 @@ SCOPE_USAGE = (
     "       scope remove <id|value>[,...]        remove entries (a1, d2 or the value)\n"
     "       scope clear [allow|deny|all]\n"
     "       scope dc-access directory|full\n"
+    "       scope domains [show]                 every known domain, in or out, and why\n"
+    "       scope domains add <domain>[,...]     add domains to the engagement domain list\n"
+    "       scope domains remove <domain>[,...]  remove domains from the list\n"
+    "       scope domains clear                  remove the domain list (asks: it widens)\n"
     "       scope check <host or account>        the verdict and the entry that decided it\n"
-    "       scope verify                         what every entry resolves to, before anything is contacted"
+    "       scope verify                         what every entry resolves to, before anything is contacted\n"
+    "       scope scopes [show]                  the saved, named scopes this workspace keeps\n"
+    "       scope scopes save <name> [desc]      save the current scope under a name\n"
+    "       scope scopes use <name>              select a saved scope as the active one\n"
+    "       scope scopes default [<name>]        show or set the scope a new scan inherits\n"
+    "       scope scopes delete <name>           delete a saved scope"
 )
 
 
@@ -753,14 +836,20 @@ def _current(shell: Any) -> AssetScope:
     return _engine().asset_scope(shell) or AssetScope()
 
 
-def _apply_repl_change(shell: Any, new: AssetScope, *, ask: Callable[[str, bool], bool]) -> None:
+def _apply_repl_change(
+    shell: Any,
+    new: AssetScope,
+    *,
+    ask: Callable[[str, bool], bool],
+    profile_reference: str = "",
+) -> None:
     if not getattr(shell, "current_workspace_dir", None):
         print_error("Engagement scope: open a workspace first (workspace select).")
         return
     if scope_record_unreadable(shell):
         # Replacing an unreadable record lets ADscan contact hosts again, so it
         # is treated as widening: shown, then asked with default No.
-        if new.empty:
+        if new.restricts_nothing:
             _print_unreadable(shell)
             return
         _print_unreadable(shell)
@@ -783,11 +872,200 @@ def _apply_repl_change(shell: Any, new: AssetScope, *, ask: Callable[[str, bool]
     record_scope(
         shell,
         new,
-        AssetScopeRequest(scope_input=ScopeInput(), decided_by=DECIDED_BY_OPERATOR, source_kind=SOURCE_REPL),
+        AssetScopeRequest(
+            scope_input=ScopeInput(),
+            decided_by=DECIDED_BY_OPERATOR,
+            source_kind=SOURCE_REPL,
+            profile_reference=profile_reference,
+        ),
     )
     print_info("The new scope applies from the next action.")
     for error in scope_configuration_errors(shell, domain=str(getattr(shell, "domain", "") or "")):
         print_error(_escape(error))
+
+
+def _domains_command(
+    shell: Any,
+    rest: str,
+    *,
+    current: AssetScope,
+    unreadable: bool,
+    ask: Callable[[str, bool], bool],
+) -> None:
+    """``scope domains [show|add|remove|clear]``: the engagement domain list.
+
+    Every change goes through :func:`_apply_repl_change`, which shows it and asks
+    (default No when it widens: a domain added to an existing list, or the list
+    removed). Starting a list narrows the scope, so it defaults to Yes.
+    """
+    sub, _, values = rest.partition(" ")
+    sub = sub.lower().strip()
+    values = values.strip()
+    if sub in ("", "show"):
+        print_info(f"Engagement scope: {domain_list_line(current.domains)}")
+        _domains_table(shell)
+        return
+    if unreadable and sub in ("remove", "clear"):
+        _print_unreadable(shell)
+        return
+    if sub in ("add", "remove"):
+        if not values:
+            print_error(f"Usage: scope domains {sub} <domain>[,<domain>...]")
+            return
+        from adscan_core.engagement_scope_model import normalise_scope_domains  # noqa: PLC0415
+
+        named = normalise_scope_domains([values])
+        if sub == "add":
+            domains = (*current.domains, *named)
+        else:
+            missing = [d for d in named if d not in current.domains]
+            for name in missing:
+                print_warning(
+                    f"Engagement scope: {mark_sensitive(_escape(name), 'domain')} is not in the domain list."
+                )
+            domains = tuple(d for d in current.domains if d not in named)
+        _apply_repl_change(shell, current.evolve(domains=domains), ask=ask)
+        return
+    if sub == "clear":
+        if not current.domains:
+            print_info("Engagement scope: no domain list is recorded.")
+            return
+        _apply_repl_change(shell, current.evolve(domains=()), ask=ask)
+        return
+    print_error(f"Unknown scope domains action: {_escape(sub)}")
+    print_info(_escape(SCOPE_USAGE))
+
+
+def _saved_scopes() -> Any:
+    from adscan_core import saved_scopes  # noqa: PLC0415
+
+    return saved_scopes
+
+
+def _scopes_command(
+    shell: Any,
+    rest: str,
+    *,
+    current: AssetScope,
+    unreadable: bool,
+    ask: Callable[[str, bool], bool],
+) -> None:
+    """``scope scopes [show|save|use|default|delete]``: the saved, named scopes.
+
+    A saved scope is a named, reusable engagement scope the workspace keeps, over
+    the same model the ``scope`` command already edits. ``save`` keeps the CURRENT
+    recorded scope under a name; ``use`` records a saved scope as the active one
+    (through the same widening confirmation as any change); ``default`` sets the
+    scope a new scan inherits. The engine's scope evaluation is unchanged: this is
+    a save / select / default layer over it.
+    """
+    saved = _saved_scopes()
+    workspace = getattr(shell, "current_workspace_dir", None)
+    if not workspace:
+        print_error("Engagement scope: open a workspace first (workspace select).")
+        return
+    sub, _, values = rest.partition(" ")
+    sub = sub.lower().strip()
+    values = values.strip()
+    try:
+        if sub in ("", "show", "list"):
+            _print_scopes_list(shell, saved, workspace)
+            return
+        if sub == "save":
+            name, _, description = values.partition(" ")
+            if not name.strip():
+                print_error("Usage: scope scopes save <name> [description]")
+                return
+            if unreadable:
+                _print_unreadable(shell)
+                return
+            stored = saved.save_scope(
+                name.strip(),
+                current,
+                workspace_dir=workspace,
+                description=description.strip(),
+                overwrite=True,
+            )
+            print_success(
+                f"Saved scope '{_escape(stored.name)}' (revision {stored.revision}): "
+                f"{len(stored.scope.allow)} allow, {len(stored.scope.deny)} deny, "
+                f"{len(stored.scope.domains)} domain(s)."
+            )
+            return
+        if sub == "use":
+            if not values:
+                print_error("Usage: scope scopes use <name>")
+                return
+            if unreadable:
+                # Replacing an unreadable record is handled by _apply_repl_change.
+                pass
+            found = saved.find_scope(values, workspace)
+            if found is None:
+                print_error(f"Engagement scope: no saved scope named '{_escape(values)}'.")
+                return
+            print_info(
+                f"Engagement scope: selecting saved scope '{_escape(found.name)}' "
+                f"({found.reference})."
+            )
+            _apply_repl_change(shell, found.scope, ask=ask, profile_reference=found.reference)
+            return
+        if sub == "default":
+            if not values:
+                current_default = saved.default_scope(workspace)
+                print_info(
+                    f"Engagement scope: a new scan inherits '{_escape(current_default.name)}' "
+                    f"({current_default.reference})."
+                )
+                return
+            chosen = saved.set_default_scope(values, workspace_dir=workspace)
+            print_success(
+                f"Engagement scope: new scans now inherit '{_escape(chosen.name)}' "
+                f"({chosen.reference})."
+            )
+            return
+        if sub == "delete":
+            if not values:
+                print_error("Usage: scope scopes delete <name>")
+                return
+            removed = saved.delete_scope(values, workspace_dir=workspace)
+            print_success(f"Engagement scope: deleted saved scope '{_escape(removed.name)}'.")
+            return
+        print_error(f"Unknown scope scopes action: {_escape(sub)}")
+        print_info(_escape(SCOPE_USAGE))
+    except saved.SavedScopeError as exc:
+        print_error(f"Engagement scope: {_escape(str(exc))}")
+
+
+def _print_scopes_list(shell: Any, saved: Any, workspace: Any) -> None:
+    default_ref = saved.default_scope(workspace).reference
+    scopes = saved.list_scopes(workspace)
+    table = _scope_table(_SCOPES_COLUMNS, primary=0, title="Saved engagement scopes")
+    for s in scopes[:_ROWS_SHOWN]:
+        marks = []
+        if s.builtin:
+            marks.append("built-in")
+        if s.reference == default_ref:
+            marks.append("default")
+        table.add_row(
+            mark_sensitive(_escape(s.name), "hostname"),
+            ", ".join(marks) or "-",
+            f"{len(s.scope.allow)} allow / {len(s.scope.deny)} deny / {len(s.scope.domains)} domain",
+            mark_sensitive(_escape(s.description), "path"),
+        )
+    print_table(table)
+    for path, reason in saved.unreadable_scope_files(workspace):
+        print_warning(
+            f"Engagement scope: a saved scope file could not be read "
+            f"({mark_sensitive(_escape(str(path)), 'path')}): {_escape(reason)}."
+        )
+
+
+_SCOPES_COLUMNS: tuple[ResponsiveColumn, ...] = (
+    ResponsiveColumn("Name", priority=0),
+    ResponsiveColumn("Role", priority=1, stack_label="Role"),
+    ResponsiveColumn("Entries", priority=1, stack_label="Entries"),
+    ResponsiveColumn("Description", priority=2, stack_label="Description", max_width=40),
+)
 
 
 def _remove(scope: AssetScope, tokens: Sequence[str]) -> tuple[AssetScope, list[str]]:
@@ -808,10 +1086,9 @@ def _remove(scope: AssetScope, tokens: Sequence[str]) -> tuple[AssetScope, list[
             keys.update(e.key for e in matched)
         else:
             unknown.append(token)
-    new = AssetScope.create(
+    new = scope.evolve(
         allow=[e for e in scope.allow if e.key not in keys],
         deny=[e for e in scope.deny if e.key not in keys],
-        dc_access=scope.dc_access,
     )
     return new, unknown
 
@@ -943,7 +1220,7 @@ def _verify(shell: Any, *, ask: Callable[[str, bool], bool]) -> None:
             f"Not confirmed: {counts.get('not_confirmed', 0)}",
         ]
         if counts.get("directory_only"):
-            lines.append(f"Domain controllers used for directory reads only: {counts['directory_only']}")
+            lines.append(f"Domain controllers used for directory operations only: {counts['directory_only']}")
     if result.get("names_not_looked_up"):
         lines.append(f"Names still waiting for the name service: {result['names_not_looked_up']}")
     print_panel("\n".join(lines), title="[bold]Engagement scope check[/bold]", border_style="cyan")
@@ -1009,9 +1286,7 @@ def _offer_pins(shell: Any, rows: Sequence[Mapping[str, Any]], *, ask: Callable[
 
     _apply_repl_change(
         shell,
-        AssetScope.create(
-            allow=_pinned(current.allow), deny=_pinned(current.deny), dc_access=current.dc_access
-        ),
+        current.evolve(allow=_pinned(current.allow), deny=_pinned(current.deny)),
         ask=ask,
     )
 
@@ -1062,6 +1337,8 @@ def handle_scope_command(
             scope = _engine().asset_scope(shell)
             if scope is not None and not scope_record_unreadable(shell):
                 _entries_table(shell, scope)
+            if not scope_record_unreadable(shell):
+                _domains_table(shell)
             return
         if action in ("help", "-h", "--help"):
             print_info(_escape(SCOPE_USAGE))
@@ -1083,9 +1360,7 @@ def handle_scope_command(
                 _print_input_hints(parsed.entries)
             allow = (*current.allow, *parsed.entries) if action == "allow" else current.allow
             deny = (*current.deny, *parsed.entries) if action == "deny" else current.deny
-            _apply_repl_change(
-                shell, AssetScope.create(allow=allow, deny=deny, dc_access=current.dc_access), ask=ask
-            )
+            _apply_repl_change(shell, current.evolve(allow=allow, deny=deny), ask=ask)
             _print_unresolved_hints(shell, parsed.entries)
             return
         if action in ("allow-file", "deny-file"):
@@ -1095,9 +1370,7 @@ def handle_scope_command(
             parsed = read_scope_file(os.path.expanduser(rest.strip("'\"")))
             allow = (*current.allow, *parsed.entries) if action == "allow-file" else current.allow
             deny = (*current.deny, *parsed.entries) if action == "deny-file" else current.deny
-            _apply_repl_change(
-                shell, AssetScope.create(allow=allow, deny=deny, dc_access=current.dc_access), ask=ask
-            )
+            _apply_repl_change(shell, current.evolve(allow=allow, deny=deny), ask=ask)
             return
         if action == "remove":
             new, unknown = _remove(current, rest.replace(",", " ").split())
@@ -1110,10 +1383,9 @@ def handle_scope_command(
             if which not in ("allow", "deny", "all"):
                 print_error("Usage: scope clear [allow|deny|all]")
                 return
-            new = AssetScope.create(
+            new = current.evolve(
                 allow=() if which in ("allow", "all") else current.allow,
                 deny=() if which in ("deny", "all") else current.deny,
-                dc_access=current.dc_access,
             )
             _apply_repl_change(shell, new, ask=ask)
             return
@@ -1121,14 +1393,18 @@ def handle_scope_command(
             if rest not in SCOPE_DC_ACCESS_CHOICES:
                 print_error("Usage: scope dc-access directory|full")
                 return
-            _apply_repl_change(
-                shell,
-                AssetScope.create(allow=current.allow, deny=current.deny, dc_access=rest),
-                ask=ask,
-            )
+            _apply_repl_change(shell, current.evolve(dc_access=rest), ask=ask)
             return
         if action == "verify":
             _verify(shell, ask=ask)
+            if not scope_record_unreadable(shell):
+                _domains_table(shell)
+            return
+        if action == "domains":
+            _domains_command(shell, rest, current=current, unreadable=unreadable, ask=ask)
+            return
+        if action in ("scopes", "scope", "saved"):
+            _scopes_command(shell, rest, current=current, unreadable=unreadable, ask=ask)
             return
         if action == "check":
             if not rest:
@@ -1143,6 +1419,8 @@ def handle_scope_command(
 
 
 __all__ = [
+    "domain_list_line",
+    "domain_rows_for_display",
     "DECIDED_BY_WEB_USER",
     "SCAN_CONFIG_DECIDED_BY",
     "SCOPE_USAGE",

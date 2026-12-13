@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from adscan_core.downloaded_file_retention import KEEP_MODES
 from adscan_core.report_options import REPORT_OPTIONS
 from adscan_core.scan_pacing.pacing_levels import ORDERED_LEVELS
 
@@ -131,11 +132,13 @@ def _scope_passthrough_args() -> tuple[PassthroughArg, ...]:
         SCOPE_DC_ACCESS_FLAG,
         SCOPE_DENY_FILE_FLAG,
         SCOPE_DENY_FLAG,
+        SCOPE_DOMAINS_FLAG,
         SCOPE_FLAG_HELP,
         SCOPE_RERUN_RULE,
     )
 
     return (
+        PassthroughArg((SCOPE_DOMAINS_FLAG,), SCOPE_FLAG_HELP[SCOPE_DOMAINS_FLAG], metavar="DOMAIN[,DOMAIN...]"),
         PassthroughArg((SCOPE_ALLOW_FLAG,), SCOPE_FLAG_HELP[SCOPE_ALLOW_FLAG], metavar="VALUE[,VALUE...]"),
         PassthroughArg((SCOPE_DENY_FLAG,), SCOPE_FLAG_HELP[SCOPE_DENY_FLAG], metavar="VALUE[,VALUE...]"),
         PassthroughArg((SCOPE_ALLOW_FILE_FLAG,), SCOPE_FLAG_HELP[SCOPE_ALLOW_FILE_FLAG], metavar="PATH"),
@@ -153,7 +156,11 @@ def _scope_passthrough_args() -> tuple[PassthroughArg, ...]:
 # Locked by tests/unit/launcher/test_passthrough_spec_contract.py.
 CI_PASSTHROUGH = PassthroughCommand(
     name="ci",
-    summary="Arguments forwarded to the ADscan runtime after `ci`:",
+    summary=(
+        "Arguments forwarded to the ADscan runtime after `ci`. Re-running ci on an "
+        "existing workspace replaces its scan and keeps the history; "
+        "`adscan recheck` verifies fixes and clears nothing:"
+    ),
     args=(
         PassthroughArg(
             ("mode",),
@@ -200,10 +207,16 @@ CI_PASSTHROUGH = PassthroughCommand(
             metavar="IP",
         ),
         PassthroughArg(("--username", "-u"), "Username for auth mode.", metavar="USER"),
-        PassthroughArg(("--password", "-p"), "Password or NT hash for auth mode.", metavar="SECRET"),
+        PassthroughArg(
+            ("--password", "-p"),
+            "Password or NT hash for auth mode. `-` reads it from standard input, so it stays off the command line.",
+            metavar="SECRET",
+        ),
         PassthroughArg(
             ("--workspace", "-w"),
-            "Workspace name (ci-<domain>-<date> if omitted). Kept after the run.",
+            "Workspace name (ci-<domain>-<date> if omitted). Kept after the run. An "
+            "existing workspace has its scan replaced and its history kept; use a new "
+            "name to start fresh, or `adscan recheck` to verify fixes without a new scan.",
             metavar="NAME",
         ),
         PassthroughArg(
@@ -216,6 +229,11 @@ CI_PASSTHROUGH = PassthroughCommand(
         PassthroughArg(
             ("--read-only", "--no-attack-paths"),
             "Map and report attack paths without executing them (read-only).",
+        ),
+        PassthroughArg(
+            ("--overwrite-interactive",),
+            "Clear a workspace holding hand-built work from `adscan start` and scan "
+            "it fresh (ci refuses such a workspace by default).",
         ),
         PassthroughArg(
             ("--pacing",),
@@ -247,6 +265,33 @@ CI_PASSTHROUGH = PassthroughCommand(
             "scan policy's auto_revert setting).",
             choices=("on", "off"),
         ),
+        PassthroughArg(
+            ("--downloaded-files",),
+            "What this run keeps of the files it copied from shares and hosts to read "
+            "them (default: the scan policy's downloaded_files setting). The findings "
+            "are the same whichever you choose.",
+            choices=KEEP_MODES,
+        ),
+        PassthroughArg(
+            ("--downloaded-files-expiry",),
+            "Days the kept copies stay in the workspace, 0 to keep them until the "
+            "workspace is deleted (default: the scan policy's downloaded_file_expiry "
+            "setting).",
+            metavar="DAYS",
+        ),
+        PassthroughArg(
+            ("--environment-languages",),
+            "Languages whose password habits this run uses besides English, "
+            "comma-separated (default: the scan policy's environment_languages "
+            "setting). A language never adds a sign-in attempt.",
+            metavar="CODES",
+        ),
+        PassthroughArg(
+            ("--environment-languages-mode",),
+            "add: together with the detected languages; only: just those and "
+            "English (default: the scan policy's environment_languages_mode).",
+            choices=("add", "only"),
+        ),
         # The deliverable options are not re-declared: they come from the shared
         # report-options model the container `ci` and `deliver` parsers register.
         *_report_option_passthrough_args(),
@@ -262,6 +307,8 @@ CI_PASSTHROUGH = PassthroughCommand(
         "--dc-ip 10.0.0.1 -u alice -p 'S3cr3t!'",
         "adscan ci auth --policy audit --interface eth0 --domain corp.local "
         "--dc-ip 10.0.0.1 --dns-server 10.0.0.53 -u alice -p 'S3cr3t!'",
+        "adscan ci auth --policy audit --interface eth0 --domain corp.local "
+        "--dc-ip 10.0.0.1 -u alice -p -",
         "adscan ci auth --policy 'Corp production' --domain corp.local --dc-ip 10.0.0.1 "
         "-u alice -p 'S3cr3t!'",
         "adscan ci auth --policy 'Corp production' --domain corp.local --dc-ip 10.0.0.1 "
@@ -301,7 +348,7 @@ EXECUTE_PASSTHROUGH = PassthroughCommand(
             metavar="IP",
         ),
         PassthroughArg(("--username", "-u"), "Auth username (for verbs that authenticate).", metavar="USER"),
-        PassthroughArg(("--password", "-p"), "Auth password or hash.", metavar="SECRET"),
+        PassthroughArg(("--password", "-p"), "Auth password or hash. `-` reads it from standard input, so it stays off the command line.", metavar="SECRET"),
         PassthroughArg(
             ("--workspace", "-w"),
             "Workspace name (exec-<domain>-<date> if omitted). Kept after the run.",
@@ -325,6 +372,7 @@ EXECUTE_PASSTHROUGH = PassthroughCommand(
         "--profile general --levels C=medio,I=medio,T=bajo,A=medio,D=bajo",
         "adscan execute attack_paths -d corp.local -w Lab-Demo -- "
         "alice --terminal-relations forcechangepassword",
+        "adscan execute recover_passwords -w Lab-Demo",
     ),
 )
 
@@ -356,7 +404,11 @@ DOCTOR_PASSTHROUGH = PassthroughCommand(
             metavar="DOMAINS",
         ),
         PassthroughArg(("--username", "-u"), "Auth username (enables the auth check).", metavar="USER"),
-        PassthroughArg(("--password", "-p"), "Auth password or hash.", metavar="SECRET"),
+        PassthroughArg(("--password", "-p"), "Auth password or hash. `-` reads it from standard input, so it stays off the command line.", metavar="SECRET"),
+        PassthroughArg(
+            ("--cleanup-account-only",),
+            "Check only the cleanup account (ADSCAN_CLEANUP_USERNAME / ADSCAN_CLEANUP_SECRET): one sign-in.",
+        ),
         PassthroughArg(
             ("--workspace", "-w"),
             "Named workspace to check from (kept). Omitted: a throwaway one, deleted after.",
@@ -439,7 +491,10 @@ POLICY_PASSTHROUGH = PassthroughCommand(
             ("--set",),
             "A behaviour setting KEY=VALUE (create). Repeatable: objective, "
             "scope_expansion, default_reach, operator_prompts, cracking_wordlist, "
-            "cracking_effort, online_hash_lookup, poisoning, writeshare_bait.",
+            "cracking_effort, password_language, online_hash_lookup, poisoning, "
+            "writeshare_bait, retest_unchanged_passwords, background_crack_wait "
+            "(minutes, or minutes:continue to keep recovering passwords after a "
+            "platform-run scan).",
             metavar="KEY=VALUE",
         ),
         PassthroughArg(
@@ -593,7 +648,12 @@ ENGAGEMENT_PASSTHROUGH = PassthroughCommand(
             choices=("status", "history", "export"),
             positional=True,
         ),
-        PassthroughArg(("--workspace", "-w"), "Workspace name.", required=True, metavar="NAME"),
+        PassthroughArg(
+            ("--workspace", "-w"),
+            "Workspace name. Nothing in it is cleared; only the ledger is updated.",
+            required=True,
+            metavar="NAME",
+        ),
         PassthroughArg(("--finding",), "history: a finding key or finding id.", metavar="KEY|ID"),
         PassthroughArg(("--item",), "history: a ledger item id.", metavar="ID"),
         PassthroughArg(("--domain",), "Only this domain.", metavar="DOMAIN"),
@@ -650,7 +710,11 @@ RECHECK_PASSTHROUGH = PassthroughCommand(
             "This run only; never stored.",
             metavar="USER",
         ),
-        PassthroughArg(("--password", "-p"), "Password or NT hash of --username.", metavar="SECRET"),
+        PassthroughArg(
+            ("--password", "-p"),
+            "Password or NT hash of --username. `-` reads it from standard input, so it stays off the command line.",
+            metavar="SECRET",
+        ),
         PassthroughArg(("--json",), "Print only the result document, as JSON, on stdout."),
     ),
     examples=(
@@ -664,6 +728,63 @@ RECHECK_PASSTHROUGH = PassthroughCommand(
 )
 
 
+# ── remediation ─────────────────────────────────────────────────────────────
+# Mirrors adscan_internal/pro/cli/remediation_simulate.py::add_remediation_subparser.
+# Projects a set of fixes (PRO). Reads and writes only inside the workspace, so
+# no file mount: --plan names a file relative to the workspace.
+REMEDIATION_PASSTHROUGH = PassthroughCommand(
+    name="remediation",
+    summary="Remediation planner; arguments forwarded to the ADscan runtime:",
+    args=(
+        PassthroughArg(
+            ("action",),
+            "simulate (project a selected set) or plan (the complete verified curve).",
+            choices=("simulate", "plan"),
+            positional=True,
+        ),
+        PassthroughArg(("--workspace", "-w"), "Workspace name.", required=True, metavar="NAME"),
+        PassthroughArg(("--domain",), "The domain to simulate or plan (with --action).", metavar="DOMAIN"),
+        PassthroughArg(
+            ("--action",),
+            "A remediation action id from the report's remediation plan. Repeatable.",
+            metavar="ID",
+        ),
+        PassthroughArg(
+            ("--cannot-change",),
+            "An action the client cannot make; it is never proposed. Repeatable.",
+            metavar="ID",
+        ),
+        PassthroughArg(
+            ("--bar",),
+            "domain (routes to the domain itself, default) or tier0 (routes to any Tier 0 target).",
+            choices=("domain", "tier0"),
+        ),
+        PassthroughArg(
+            ("--next-best",),
+            "Also measure, for each other action, what adding it to the selection closes.",
+        ),
+        PassthroughArg(
+            ("--plan",),
+            "A request document, relative to the workspace (instead of --domain and --action). "
+            "For simulate, repeatable: the requests run in one process.",
+            metavar="PATH",
+        ),
+        PassthroughArg(
+            ("--constraints",),
+            "For plan: a remediation_profile/1 document, relative to the workspace, naming what "
+            "the client cannot change. Its residual routes are the explicitly accepted risk.",
+            metavar="PATH",
+        ),
+        PassthroughArg(("--json",), "Print only the result document, as JSON, on stdout."),
+    ),
+    examples=(
+        "adscan remediation simulate -w Corp-Assessment --domain corp.example --action <id> --action <id>",
+        "adscan remediation plan -w Corp-Assessment --domain corp.example --bar domain",
+        "adscan remediation plan -w Corp-Assessment --domain corp.example --constraints profile.json --json",
+    ),
+)
+
+
 CONTAINER_PASSTHROUGH_SPECS: dict[str, PassthroughCommand] = {
     CI_PASSTHROUGH.name: CI_PASSTHROUGH,
     EXECUTE_PASSTHROUGH.name: EXECUTE_PASSTHROUGH,
@@ -673,6 +794,7 @@ CONTAINER_PASSTHROUGH_SPECS: dict[str, PassthroughCommand] = {
     RUN_PASSTHROUGH.name: RUN_PASSTHROUGH,
     ENGAGEMENT_PASSTHROUGH.name: ENGAGEMENT_PASSTHROUGH,
     RECHECK_PASSTHROUGH.name: RECHECK_PASSTHROUGH,
+    REMEDIATION_PASSTHROUGH.name: REMEDIATION_PASSTHROUGH,
 }
 
 

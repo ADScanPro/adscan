@@ -39,7 +39,7 @@ from adscan_core.rich_output import print_exception
 # original source). Cosmetic — it only labels the "cracking…" row's Source cell.
 _NETNTLM_MODES: frozenset[str] = frozenset({"5500", "5600"})
 _KERBEROAST_MODES: frozenset[str] = frozenset({"13100", "19600", "19700"})
-_ASREP_MODES: frozenset[str] = frozenset({"18200", "19800", "19900"})
+_ASREP_MODES: frozenset[str] = frozenset({"18200", "32100", "32200"})
 _NT_MODE = "1000"
 
 # NetNTLM version, so the "cracking…" row can still label NTLMv1/v2 (the roast
@@ -71,16 +71,29 @@ def parse_cracking_job_scope(scope: str) -> tuple[str, str]:
     return user, mode
 
 
-def harvest_source_for_mode(mode: str) -> str:
-    """Resolve the harvest source for a crack from its hashcat mode.
+_TIMEROAST_MODE = "31300"
 
-    The SSOT both the in-progress row and the drained-result persist read, so a
-    cracked roast or NT hash can no longer be filed under broadcast poisoning
-    just because that was the first surface this subsystem served. Returns a
+
+def harvest_source_for_mode(mode: str, capture_origin: str = "") -> str:
+    """Resolve the harvest source for a crack: where its hash came from.
+
+    The SSOT both the in-progress row and the drained-result persist read. The
+    capture origin the job declared wins (a NetNTLM response may come from
+    broadcast poisoning, a share bait or a coerced authentication, which the
+    mode cannot tell apart). Without one, the mode decides for the kinds it
+    names on its own. Returns a
     :data:`~adscan_internal.services.credential_harvest_record.HARVEST_SOURCES`
-    member; an unrecognised mode falls back to ``"poisoning"``, which is where
-    an unlabelled background crack historically came from.
+    member. A NetNTLM crack with no declared origin was launched before jobs
+    declared one, when broadcast poisoning was the only background NetNTLM
+    source, so it stays ``"poisoning"``.
     """
+    from adscan_internal.services.credential_harvest_record import (  # noqa: PLC0415
+        HARVEST_SOURCES,
+    )
+
+    declared = str(capture_origin or "").strip().lower()
+    if declared in HARVEST_SOURCES:
+        return declared
     m = str(mode or "").strip()
     if m in _KERBEROAST_MODES:
         return "kerberoasting"
@@ -88,9 +101,40 @@ def harvest_source_for_mode(mode: str) -> str:
         return "asreproasting"
     if m == _NT_MODE:
         return "offline_crack"
-    if m in _NETNTLM_MODES:
-        return "poisoning"
+    if m == _TIMEROAST_MODE:
+        return "timeroasting"
     return "poisoning"
+
+
+def activation_credential_origin(source: str, ntlm_version: str = "") -> str:
+    """The credential origin an activation records for a harvested principal.
+
+    Broadcast poisoning keeps the ``poisoning`` origin it always recorded. A
+    NetNTLM response captured another way (a share bait, a coerced
+    authentication) is recorded as a captured authentication cracked offline,
+    by protocol version, never as poisoning. A timeroast hash records the
+    timeroasting origin. Every other source already is its credential origin.
+    """
+    from adscan_internal.services.credential_harvest_record import (  # noqa: PLC0415
+        CAPTURE_COERCION,
+        CAPTURE_NETWORK,
+        CAPTURE_SHARE,
+        CAPTURE_TIMEROAST,
+    )
+    from adscan_internal.services.credentials.credential_origin import (  # noqa: PLC0415
+        ORIGIN_NTLMV1_CAPTURE_CRACK,
+        ORIGIN_NTLMV2_CAPTURE_CRACK,
+        ORIGIN_TIMEROAST,
+    )
+
+    text = str(source or "").strip().lower()
+    if text in {CAPTURE_SHARE, CAPTURE_COERCION, CAPTURE_NETWORK}:
+        if str(ntlm_version or "").strip().lower() in {"v1", "ntlmv1", "netntlmv1"}:
+            return ORIGIN_NTLMV1_CAPTURE_CRACK
+        return ORIGIN_NTLMV2_CAPTURE_CRACK
+    if text == CAPTURE_TIMEROAST:
+        return ORIGIN_TIMEROAST
+    return text
 
 
 #: Backwards-compatible private alias for the SSOT above.
@@ -266,6 +310,11 @@ def _live_crack_status(registry: Any, job: Any) -> tuple[str, str, str, str]:
     # keeps the "cracking" default so no legacy runtime is mislabeled queued.
     if str(snap.get("phase") or "") == "queued":
         return "queued", "", "", ""
+    # A crack that handed the device to a crack the scan flow is waiting on
+    # reads "paused", never "cracking": it is not working, and it resumes on
+    # its own once the scan is done with the device.
+    if str(snap.get("phase") or "") == "yielded":
+        return "paused", "", "", ""
     method = str(snap.get("method") or "")
     eta = format_eta_seconds(snap.get("eta_seconds"))
     progress = format_progress_pct(snap.get("progress_pct"))

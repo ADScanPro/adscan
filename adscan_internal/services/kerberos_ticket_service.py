@@ -382,6 +382,10 @@ def _is_definitive_credential_rejection(exc: BaseException | str | None) -> bool
 
 def _write_ccache_bytes(ccache_bytes: bytes, ccache_path: Path) -> str:
     """Write raw ccache bytes to a file and return the path string."""
+    from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
+
+    # In memory on the appliance (workspace sealing); the same path elsewhere.
+    ccache_path = Path(ticket_file_path(ccache_path))
     ccache_path.parent.mkdir(parents=True, exist_ok=True)
     ccache_path.write_bytes(ccache_bytes)
     return str(ccache_path)
@@ -1696,7 +1700,10 @@ class KerberosTicketService(BaseService):
         ccache_filename = (
             f"{target_user}@{service}_{pdc_hostname}.{domain}@{domain.upper()}.ccache"
         )
-        ccache_path = Path.cwd() / ccache_filename
+        from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
+
+        # In memory on the appliance (workspace sealing); the same path elsewhere.
+        ccache_path = Path(ticket_file_path(Path.cwd() / ccache_filename))
 
         _render_s4u_preflight(
             domain=domain,

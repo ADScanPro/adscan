@@ -76,6 +76,10 @@ _DECISION_NOTICES: dict[ControlAction, str] = {
         "Stopping the scan: finishing the work already in flight, then returning "
         "to the prompt. Results found so far are kept."
     ),
+    ControlAction.FINISH_SCAN: (
+        "Finishing the scan: the work in flight ends, the phases left are not run, "
+        "pending changes are undone and the report is written with what was found."
+    ),
     ControlAction.CONTINUE: "Continuing.",
 }
 
@@ -194,7 +198,7 @@ def handle_sigint(
         if since_first is not None and since_first < COMMAND_CANCEL_DEBOUNCE_SECONDS:
             _debug("scan-control: repeated unattended Ctrl+C absorbed; clean stop already in progress")
             return
-        fallback(signum, frame)
+        _run_fallback(fallback, signum, frame)
         return
     if _no_scope_interactive():
         # Debounce the panicked mash: the first Ctrl+C cancels the command; one
@@ -208,7 +212,18 @@ def handle_sigint(
             return
         _LAST_COMMAND_CANCEL = now
         raise KeyboardInterrupt
-    fallback(signum, frame)
+    _run_fallback(fallback, signum, frame)
+
+
+def _run_fallback(fallback: Callable[[int, Any], None], signum: int, frame: Any) -> None:
+    """Run the shell's graceful shutdown with its own render state.
+
+    It runs inside the signal handler, so its notices ("Ctrl+C detected", the
+    shutdown progress) would otherwise inherit whatever render the main thread
+    was in the middle of (see :func:`_handler_output`).
+    """
+    with _handler_output():
+        fallback(signum, frame)
 
 
 def resolve_menu_choice(
@@ -518,13 +533,36 @@ def _resume_live(sessions: list[Any]) -> None:
         pass
 
 
+def _handler_output() -> Any:
+    """The render state for output this module produces.
+
+    :func:`handle_sigint` runs on the main thread at the next bytecode of
+    whatever that thread was doing, with its context variables: a notice
+    printed there would go where the interrupted render was going (a
+    debug-only transcript shadow, a ``console.capture()`` string, or nowhere).
+    The 15.1.0 gate lost "Stopping the scan cleanly" when Ctrl+C landed while
+    the LDAP bind logged its vendor debug lines. The output layer's isolated
+    render state gives the notice the terminal, the transcript and the
+    recording, then restores the interrupted render untouched.
+    """
+    try:
+        from adscan_core.output._state import isolated_render_state  # noqa: PLC0415
+
+        return isolated_render_state()
+    except Exception:  # noqa: BLE001 - without the output layer, render as is
+        from contextlib import nullcontext  # noqa: PLC0415
+
+        return nullcontext()
+
+
 def _info(message: str) -> None:
     if not message:
         return
     try:
         from adscan_core.rich_output import print_info  # noqa: PLC0415
 
-        print_info(message)
+        with _handler_output():
+            print_info(message)
     except Exception:  # noqa: BLE001
         pass
 
@@ -533,7 +571,8 @@ def _warn(message: str) -> None:
     try:
         from adscan_core.rich_output import print_warning  # noqa: PLC0415
 
-        print_warning(message)
+        with _handler_output():
+            print_warning(message)
     except Exception:  # noqa: BLE001
         pass
 

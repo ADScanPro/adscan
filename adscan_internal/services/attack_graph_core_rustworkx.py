@@ -18,6 +18,8 @@ Falls back gracefully when not installed: ``is_available()`` returns False.
 
 from __future__ import annotations
 
+from adscan_internal.services.post_exploitation.access_followups import gate_relation_key
+
 from typing import Any
 
 from adscan_internal.services.attack_graph_core import (  # noqa: PLC2701
@@ -33,7 +35,7 @@ from adscan_internal.services.attack_graph_core import (  # noqa: PLC2701
     _is_same_local_reuse_cluster_chain,
     _LOCAL_REUSE_RELATION_KEY,
     _MAX_STRUCTURAL_HOPS,
-    _node_is_enabled_user,
+    node_is_domain_route_start_account,
     _node_is_effectively_high_value,
     _node_is_tier0,
     _node_is_impact_high_value,
@@ -240,7 +242,9 @@ def compute_maximal_attack_paths_rustworkx(
             continue
         if outgoing.get(node_id, 0) <= 0:
             continue
-        if not _node_is_enabled_user(node):
+        # The shared domain-scope start rule (enabled population account), so
+        # this engine starts routes from exactly the accounts the local one does.
+        if not node_is_domain_route_start_account(node):
             continue
         if _node_is_effectively_high_value(node):
             continue
@@ -310,7 +314,7 @@ def compute_maximal_attack_paths_rustworkx(
             return
 
         extended = False
-        _path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+        _path_rels = [gate_relation_key(s.relation, s.notes) for s in acc_steps]
         for _, tgt_idx, edge_data in out_edges:
             if not isinstance(edge_data, dict):
                 continue
@@ -482,7 +486,7 @@ def compute_maximal_attack_paths_from_start_rustworkx(
             return
 
         extended = False
-        _path_rels = [str(s.relation or "").strip().lower() for s in acc_steps]
+        _path_rels = [gate_relation_key(s.relation, s.notes) for s in acc_steps]
         for _, tgt_idx, edge_data in out_edges:
             if not isinstance(edge_data, dict):
                 continue

@@ -57,13 +57,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n import _, format_list, gettext, gettext_noop, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: The ``control_evidence`` key this module produces.
 CONTROL_KEY = "ca_role_separation_enforced"
 
 #: Title when every CA enforces the separation, and the neutral one otherwise
 #: (a contradicted card titled "Enforced" would contradict its own statement).
-TITLE_ENFORCED = "AD CS Role Separation Enforced"
-TITLE_NEUTRAL = "AD CS Role Separation"
+#: Kept in English (exported); a record's title is translated when it is built.
+TITLE_ENFORCED = gettext_noop("AD CS Role Separation Enforced")
+TITLE_NEUTRAL = gettext_noop("AD CS Role Separation")
 CATEGORY = "Certificate Services"
 
 #: The CA node property the collector stamps (``adcs_collector``).
@@ -97,7 +101,7 @@ STATUS_NOT_ASSESSED = "not_assessed"
 #: The compliance engine states that case with its own not-assessed reason.
 HOLDS_IN_PRACTICE_DETAIL = "holds_in_practice"
 
-_UNRESOLVED_NAME = "an account whose name could not be resolved"
+_UNRESOLVED_NAME = gettext_noop("an account whose name could not be resolved")
 
 
 @dataclass(frozen=True)
@@ -112,7 +116,7 @@ class Holder:
 
     @property
     def display(self) -> str:
-        return self.name or _UNRESOLVED_NAME
+        return self.name or gettext(_UNRESOLVED_NAME)
 
 
 @dataclass(frozen=True)
@@ -213,53 +217,46 @@ def _ca_label(reading: CaReading) -> str:
     host = str(reading.ca_host or "").strip().lower()
     if name and host:
         return f"{name} ({host})"
-    return name or host or "a certification authority"
-
-
-def _join(items: list[str]) -> str:
-    items = [i for i in items if i]
-    if len(items) <= 1:
-        return "".join(items)
-    return ", ".join(items[:-1]) + " and " + items[-1]
+    return name or host or _("a certification authority")
 
 
 def _ca_list(states: Iterable[CaRoleState]) -> str:
-    return _join([_ca_label(s.reading) for s in states])
+    return format_list([_ca_label(s.reading) for s in states])
 
 
-def _plural(states: list[CaRoleState], one: str, many: str) -> str:
-    return one if len(states) == 1 else many
-
-
-_BUILTIN_NOTE = (
+_BUILTIN_NOTE = gettext_noop(
     "The built-in domain administration groups are not counted, because they "
     "administer the CA host and can lift the separation themselves."
 )
 
 
 def _enforced_sentence(states: list[CaRoleState]) -> str:
-    return f"Role separation is enforced on {_ca_list(states)}."
+    return tr("Role separation is enforced on {cas}.", cas=_ca_list(states))
 
 
 def _separated_sentence(states: list[CaRoleState]) -> str:
-    text = (
-        f"Role separation is not enforced on {_ca_list(states)}, but no account "
+    text = tr(
+        "Role separation is not enforced on {cas}, but no account "
         "or group outside the built-in domain administration groups holds both "
         "the CA Administrator and the Certificate Manager role, so the two duties "
-        "are separated by assignment rather than by the CA."
+        "are separated by assignment rather than by the CA.",
+        cas=_ca_list(states),
     )
     if any(s.builtin_only_overlap for s in states):
-        text += " " + _BUILTIN_NOTE
+        text += " " + gettext(_BUILTIN_NOTE)
     return text
 
 
 def _combined_sentence(state: CaRoleState) -> str:
     names = [h.display for h in state.combined]
-    verb = "holds" if len(names) == 1 else "hold"
-    return (
-        f"Role separation is not enforced on {_ca_label(state.reading)}, and "
-        f"{_join(names)} {verb} both the CA Administrator and the Certificate "
-        "Manager role there."
+    return trn(
+        "Role separation is not enforced on {ca}, and {holders} holds both the CA Administrator and the "
+        "Certificate Manager role there.",
+        "Role separation is not enforced on {ca}, and {holders} hold both the CA Administrator and the "
+        "Certificate Manager role there.",
+        len(names),
+        ca=_ca_label(state.reading),
+        holders=format_list(names),
     )
 
 
@@ -270,18 +267,25 @@ def _not_read_sentence(states: list[CaRoleState]) -> str:
     sentences: list[str] = []
     if flag_unread:
         sentences.append(
-            f"The role-separation setting of {_ca_list(flag_unread)} could not be "
-            f"read, so {_plural(flag_unread, 'that CA carries', 'those CAs carry')} "
-            "no verdict."
+            trn(
+                "The role-separation setting of {cas} could not be read, so that CA carries no verdict.",
+                "The role-separation setting of {cas} could not be read, so those CAs carry no verdict.",
+                len(flag_unread),
+                cas=_ca_list(flag_unread),
+            )
         )
     if holders_unread:
         sentences.append(
-            f"Role separation is not enforced on {_ca_list(holders_unread)}, and who "
-            "holds the CA Administrator and Certificate Manager roles there could "
-            f"not be read, so {_plural(holders_unread, 'that CA carries', 'those CAs carry')} "
-            "no verdict."
+            trn(
+                "Role separation is not enforced on {cas}, and who holds the CA Administrator and Certificate "
+                "Manager roles there could not be read, so that CA carries no verdict.",
+                "Role separation is not enforced on {cas}, and who holds the CA Administrator and Certificate "
+                "Manager roles there could not be read, so those CAs carry no verdict.",
+                len(holders_unread),
+                cas=_ca_list(holders_unread),
+            )
         )
-    return " ".join(sentences)
+    return join_sentences(sentences)
 
 
 def build_segregation_evidence(
@@ -306,6 +310,11 @@ def build_segregation_evidence(
     states = [ca_role_state(r) for r in readings if isinstance(r, CaReading)]
     if not states:
         return None
+    return _evidence_from_states(states)
+
+
+def _evidence_from_states(states: list[CaRoleState]) -> SegregationEvidence:
+    """The record for CA outcomes already decided (see :func:`build_segregation_evidence`)."""
     by_state: dict[str, list[CaRoleState]] = {}
     for state in states:
         by_state.setdefault(state.state, []).append(state)
@@ -317,9 +326,11 @@ def build_segregation_evidence(
     if combined:
         sentences = [_combined_sentence(s) for s in combined]
         sentences.append(
-            "An account holding both roles can change the CA's configuration and "
-            "approve the certificates it issues, so the CA does not separate those "
-            "duties."
+            _(
+                "An account holding both roles can change the CA's configuration and "
+                "approve the certificates it issues, so the CA does not separate those "
+                "duties."
+            )
         )
         if enforced:
             sentences.append(_enforced_sentence(enforced))
@@ -338,8 +349,8 @@ def build_segregation_evidence(
                 hosts.append(host)
         return SegregationEvidence(
             status=STATUS_CONTRADICTED,
-            title=TITLE_NEUTRAL,
-            statement=" ".join(sentences),
+            title=gettext(TITLE_NEUTRAL),
+            statement=join_sentences(sentences),
             holds_in_practice=False,
             contrary_hosts=tuple(hosts),
             cas=tuple(states),
@@ -348,7 +359,7 @@ def build_segregation_evidence(
     if not_read and len(not_read) == len(states):
         return SegregationEvidence(
             status=STATUS_NOT_ASSESSED,
-            title=TITLE_NEUTRAL,
+            title=gettext(TITLE_NEUTRAL),
             statement=_not_read_sentence(not_read),
             holds_in_practice=False,
             contrary_hosts=(),
@@ -363,33 +374,37 @@ def build_segregation_evidence(
             sentences.append(_separated_sentence(separated))
         sentences.append(_not_read_sentence(not_read))
         sentences.append(
-            "A control is credited only when every CA it covers was read, so this "
-            "one carries no verdict from this evidence."
+            _(
+                "Not every CA the control covers could be read, so this evidence "
+                "gives it no verdict."
+            )
         )
         return SegregationEvidence(
             status=STATUS_INCOMPLETE,
-            title=TITLE_NEUTRAL,
-            statement=" ".join(sentences),
+            title=gettext(TITLE_NEUTRAL),
+            statement=join_sentences(sentences),
             holds_in_practice=False,
             contrary_hosts=(),
             cas=tuple(states),
         )
 
     if not separated:
-        scope = _plural(
-            enforced,
-            "the only certification authority of this domain",
-            f"every one of the {len(enforced)} certification authorities of this domain",
-        )
         return SegregationEvidence(
             status=STATUS_OBSERVED,
-            title=TITLE_ENFORCED,
-            statement=(
-                f"Role separation is enforced on {_ca_list(enforced)}, {scope}. "
+            title=gettext(TITLE_ENFORCED),
+            statement=trn(
+                "Role separation is enforced on {cas}, the only certification authority of this domain. "
                 "The CA refuses every task from an account that holds both the CA "
                 "Administrator and the Certificate Manager role, so no single "
                 "account can configure the CA and approve the certificates it "
-                "issues."
+                "issues.",
+                "Role separation is enforced on {cas}, every one of the {n} certification authorities of "
+                "this domain. The CA refuses every task from an account that holds both the CA "
+                "Administrator and the Certificate Manager role, so no single "
+                "account can configure the CA and approve the certificates it "
+                "issues.",
+                len(enforced),
+                cas=_ca_list(enforced),
             ),
             holds_in_practice=False,
             contrary_hosts=(),
@@ -401,17 +416,69 @@ def build_segregation_evidence(
         sentences.append(_enforced_sentence(enforced))
     sentences.append(_separated_sentence(separated))
     sentences.append(
-        "This is recorded as an observation and carries no verdict, because "
-        "nothing on the CA stops a later grant from combining the roles."
+        _(
+            "This is recorded as an observation and carries no verdict, because "
+            "nothing on the CA stops a later grant from combining the roles."
+        )
     )
     return SegregationEvidence(
         status=STATUS_INCOMPLETE,
-        title=TITLE_NEUTRAL,
-        statement=" ".join(sentences),
+        title=gettext(TITLE_NEUTRAL),
+        statement=join_sentences(sentences),
         holds_in_practice=True,
         contrary_hosts=(),
         cas=tuple(states),
     )
+
+
+def reword_recorded_statement(details: Mapping[str, Any]) -> str:
+    """Re-word a recorded segregation statement in the active report language.
+
+    The scan writes the statement in English (``details["evidence"]``) next to
+    each CA's outcome (``details["certification_authorities"]``). A report in
+    another language rebuilds the same sentences from those outcomes, so the
+    statement never reaches a Spanish or Chinese document in English. Returns
+    the recorded text unchanged when the outcomes are missing or unreadable.
+    """
+    recorded = str(details.get("evidence") or "").strip() if isinstance(details, Mapping) else ""
+    if not isinstance(details, Mapping) or details.get("source") != "adcs_ca_role_separation":
+        return recorded
+    entries = details.get("certification_authorities")
+    if not isinstance(entries, list) or not entries:
+        return recorded
+    builtin_note = _BUILTIN_NOTE in recorded
+    unresolved = str(_UNRESOLVED_NAME)
+    known = {STATE_ENFORCED, STATE_ROLES_COMBINED, STATE_SEPARATED_IN_PRACTICE, STATE_NOT_READ}
+    states: list[CaRoleState] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            return recorded
+        state = str(entry.get("state") or "")
+        if state not in known:
+            return recorded
+        flag = entry.get("role_separation")
+        reading = CaReading(
+            ca_name=str(entry.get("name") or "").strip(),
+            ca_host=str(entry.get("host") or "").strip(),
+            role_separation=flag if flag in (0, 1) and not isinstance(flag, bool) else None,
+            security_read=bool(entry.get("security_read")),
+        )
+        holders = tuple(
+            Holder(sid="", name="" if str(name) == unresolved else str(name))
+            for name in (entry.get("principals_holding_both_roles") or ())
+        )
+        states.append(
+            CaRoleState(
+                reading=reading,
+                state=state,
+                combined=holders,
+                builtin_only_overlap=builtin_note and state == STATE_SEPARATED_IN_PRACTICE,
+            )
+        )
+    try:
+        return _evidence_from_states(states).statement or recorded
+    except Exception:  # noqa: BLE001 - a recorded statement is always a valid fallback
+        return recorded
 
 
 def reading_from_properties(
@@ -498,6 +565,7 @@ __all__ = [
     "TITLE_ENFORCED",
     "TITLE_NEUTRAL",
     "build_segregation_evidence",
+    "reword_recorded_statement",
     "ca_role_state",
     "reading_from_properties",
 ]

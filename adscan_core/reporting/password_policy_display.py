@@ -21,9 +21,17 @@ read it, and they have to say the same thing.
 Deliberately dependency-free and in ``adscan_core`` so the container-side report
 and the ``adscan_web`` backend (which ships only ``adscan_core`` plus stubs on
 the appliance) share one definition instead of mirroring it.
+
+The wording is translated at call time and the duration goes through
+:func:`~adscan_core.reporting.i18n.format_int`, so a Spanish report reads
+``37.201`` where an English one reads ``37,201``. The web backend never opens a
+report-language scope, so what it serves is unchanged.
 """
 
 from __future__ import annotations
+
+from adscan_core.reporting.i18n import format_int, gettext, tr, trn
+from adscan_core.reporting.password_policy_settings import MEETS, POLICY_SETTINGS
 
 __all__ = [
     "AD_NEVER_EXPIRES_FILETIME",
@@ -32,6 +40,8 @@ __all__ = [
     "format_observed_knob_value",
     "max_pwd_age_never_expires",
     "observed_knob_passes",
+    "observed_knob_verdict",
+    "observed_knob_verdict_label",
 ]
 
 #: ``maxPwdAge`` written by ``net accounts /maxpwage:unlimited``: the int64
@@ -97,15 +107,17 @@ def format_max_pwd_age_days(days: object) -> str:
         as a never-expiring policy would be a claim the scan cannot support.
     """
     if days is None:
-        return "Never expires (no maximum age set)"
+        return gettext("Never expires (no maximum age set)")
     value = _as_int(days)
     if value is None:
         return str(days)
     if value <= 0:
-        return "Never expires (no maximum age set)"
+        return gettext("Never expires (no maximum age set)")
     if value > NEVER_EXPIRES_THRESHOLD_DAYS:
-        return f"Never expires (set to {value:,} days)"
-    return f"{value} day" if value == 1 else f"{value} days"
+        return tr("Never expires (set to {days} days)", days=format_int(value))
+    # A real lifetime is at most NEVER_EXPIRES_THRESHOLD_DAYS, where neither
+    # language groups the digits, so the count is printed as the attribute reads.
+    return trn("{n} day", "{n} days", value)
 
 
 #: Knobs whose measured value needs interpreting before a client reads it.
@@ -133,7 +145,7 @@ def format_observed_knob_value(knob: str, value: object) -> str:
     if formatter is not None:
         return formatter(value)
     if value is None:
-        return "Not collected"
+        return gettext("Not collected")
     return str(value)
 
 
@@ -160,3 +172,74 @@ def observed_knob_passes(knob: str, value: object, target: object) -> bool | Non
     if isinstance(target, bool) or not isinstance(target, (int, float)):
         return None
     return False if max_pwd_age_never_expires(value) else None
+
+
+def _compare(observed: object, target: object, operator: str) -> bool | None:
+    if observed is None or target is None:
+        return None
+    if isinstance(target, bool) or isinstance(observed, bool):
+        return bool(observed) == bool(target)
+    try:
+        obs = float(observed)  # type: ignore[arg-type]
+        tgt = float(target)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return observed == target
+    comparisons = {
+        ">=": obs >= tgt,
+        "<=": obs <= tgt,
+        ">": obs > tgt,
+        "<": obs < tgt,
+        "==": obs == tgt,
+        "=": obs == tgt,
+        "!=": obs != tgt,
+    }
+    return comparisons.get(operator)
+
+
+def observed_knob_verdict(
+    knob: str, observed: object, target: object, operator: str = "=="
+) -> bool | None:
+    """Whether one observed setting meets its baseline, ``None`` when undecidable.
+
+    The ONE verdict the observed-vs-recommended table carries, on the paid
+    report and on the web platform alike, so a row cannot pass on one and fail
+    on the other. The knob-specific override (:func:`observed_knob_passes`)
+    wins; a default-domain password-policy setting is graded by
+    :mod:`adscan_core.reporting.password_policy_settings`, the rule the CIS
+    mapping uses; any other knob compares booleans by equality and numbers by
+    the baseline's operator. A value the scan did not obtain is ``None``, never a pass.
+
+    Args:
+        knob: The setting's key, as it appears in ``details.observed``.
+        observed: The measured value.
+        target: The baseline value.
+        operator: The baseline's comparison (``>=``, ``<=``, ``==`` ...).
+
+    Returns:
+        ``True`` (meets the baseline), ``False`` (does not) or ``None``.
+    """
+    override = observed_knob_passes(knob, observed, target)
+    if override is not None:
+        return override
+    setting = _POLICY_SETTING_BY_FIELD.get(str(knob or "").strip())
+    if setting is not None:
+        # A default-domain password-policy setting is graded by the ONE rule the
+        # compliance mapping uses (``password_policy_settings``), so this row and
+        # the CIS control citing the same setting cannot disagree (a lockout
+        # threshold of 0 disables lockout: it is not "5 or fewer").
+        value = setting.read({setting.fields[0]: observed})
+        return None if value is None else setting.grade(value) == MEETS
+    return _compare(observed, target, str(operator or "==").strip())
+
+
+#: Each stored field name of a default-domain policy setting, to its setting.
+_POLICY_SETTING_BY_FIELD = {field: setting for setting in POLICY_SETTINGS for field in setting.fields}
+
+
+def observed_knob_verdict_label(verdict: bool | None) -> str:
+    """The client wording of a verdict, translated at call time."""
+    if verdict is True:
+        return gettext("Meets the baseline")
+    if verdict is False:
+        return gettext("Below the baseline")
+    return gettext("Not determined")

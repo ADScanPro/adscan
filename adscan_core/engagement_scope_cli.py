@@ -39,6 +39,7 @@ from adscan_core.engagement_scope_model import (
     ScopeEntry,
     ScopeSyntaxError,
     normalise_dc_access,
+    normalise_scope_domains,
     parse_scope_values,
     read_scope_file,
 )
@@ -48,9 +49,11 @@ SCOPE_DENY_FLAG = "--scope-deny"
 SCOPE_ALLOW_FILE_FLAG = "--scope-allow-file"
 SCOPE_DENY_FILE_FLAG = "--scope-deny-file"
 SCOPE_DC_ACCESS_FLAG = "--scope-dc-access"
+SCOPE_DOMAINS_FLAG = "--scope-domains"
 
 #: Every scope flag, in the order the help lists them.
 SCOPE_FLAGS: tuple[str, ...] = (
+    SCOPE_DOMAINS_FLAG,
     SCOPE_ALLOW_FLAG,
     SCOPE_DENY_FLAG,
     SCOPE_ALLOW_FILE_FLAG,
@@ -75,6 +78,12 @@ SCOPE_RERUN_RULE = (
 #: One-line help per flag (English, client-safe: the launcher and the engine
 #: both print it).
 SCOPE_FLAG_HELP: dict[str, str] = {
+    SCOPE_DOMAINS_FLAG: (
+        "Engagement scope: the domains the scan may act against. An allow-list of "
+        "domains (for example north.sevenkingdoms.local); comma-separated, repeatable. "
+        "A domain it does not name is mapped but never acted on. Left unset, the domain "
+        "scope follows the scan's target, the trust decision and the policy."
+    ),
     SCOPE_ALLOW_FLAG: (
         "Engagement scope: only these hosts or accounts may be touched. IP, CIDR, "
         "range, FQDN, *.suffix, short host name, SID, DN, DOMAIN\\name or UPN; "
@@ -90,10 +99,12 @@ SCOPE_FLAG_HELP: dict[str, str] = {
     ),
     SCOPE_DENY_FILE_FLAG: "Read deny entries from a file (same format). Repeatable.",
     SCOPE_DC_ACCESS_FLAG: (
-        "Domain controllers not named in an allow-list: 'directory' (default) uses "
-        "them for directory reads only (LDAP, Kerberos, DNS, time, SYSVOL); 'full' "
-        "assesses every domain controller of an in-scope domain as a host, named or "
-        "not. A denied domain controller is never contacted either way."
+        "Domain controllers not named in an allow-list: 'directory' (default) uses them for "
+        "directory operations only (directory reads over LDAP, Kerberos, DNS, time and SYSVOL, "
+        "directory replication via DCSync, and the directory changes an attack step makes, each "
+        "recorded and undone); they are never assessed or run on as a host. 'full' assesses every "
+        "domain controller of an in-scope domain as a host, named or not. A denied domain "
+        "controller is never contacted either way."
     ),
 }
 
@@ -104,8 +115,10 @@ SCOPE_FLAG_HELP: dict[str, str] = {
 #: does not name IS assessed as a host; under ``directory_only`` it is not.
 DC_ACCESS_SENTENCES: dict[str, str] = {
     DC_ACCESS_DIRECTORY_ONLY: (
-        "Domain controllers the allow-list does not name are used for directory reads "
-        "only (LDAP, Kerberos, DNS, time, SYSVOL); they are not assessed as hosts."
+        "Domain controllers the allow-list does not name are used for directory operations only: "
+        "directory reads (LDAP, Kerberos, DNS, time, SYSVOL), directory replication (DCSync), and "
+        "the directory changes an attack step makes, each recorded and undone. They are never "
+        "assessed or run on as hosts."
     ),
     DC_ACCESS_FULL: (
         "Every domain controller of an in-scope domain is assessed as a host, whether "
@@ -120,6 +133,7 @@ def dc_access_sentence(dc_access: object) -> str:
     return DC_ACCESS_SENTENCES[key]
 
 _DESTS: dict[str, str] = {
+    SCOPE_DOMAINS_FLAG: "scope_domains",
     SCOPE_ALLOW_FLAG: "scope_allow",
     SCOPE_DENY_FLAG: "scope_deny",
     SCOPE_ALLOW_FILE_FLAG: "scope_allow_file",
@@ -127,6 +141,7 @@ _DESTS: dict[str, str] = {
     SCOPE_DC_ACCESS_FLAG: "scope_dc_access",
 }
 _METAVARS: dict[str, str] = {
+    SCOPE_DOMAINS_FLAG: "DOMAIN[,DOMAIN...]",
     SCOPE_ALLOW_FLAG: "VALUE[,VALUE...]",
     SCOPE_DENY_FLAG: "VALUE[,VALUE...]",
     SCOPE_ALLOW_FILE_FLAG: "PATH",
@@ -141,9 +156,15 @@ def add_scope_arguments(parser: argparse.ArgumentParser) -> argparse._ArgumentGr
     ``start`` parser, so the three declare exactly the same surface.
     """
     group = parser.add_argument_group(
-        "engagement scope (hosts and accounts)", SCOPE_RERUN_RULE
+        "engagement scope (domains, hosts and accounts)", SCOPE_RERUN_RULE
     )
-    for flag in (SCOPE_ALLOW_FLAG, SCOPE_DENY_FLAG, SCOPE_ALLOW_FILE_FLAG, SCOPE_DENY_FILE_FLAG):
+    for flag in (
+        SCOPE_DOMAINS_FLAG,
+        SCOPE_ALLOW_FLAG,
+        SCOPE_DENY_FLAG,
+        SCOPE_ALLOW_FILE_FLAG,
+        SCOPE_DENY_FILE_FLAG,
+    ):
         group.add_argument(
             flag,
             dest=_DESTS[flag],
@@ -171,6 +192,7 @@ class ScopeFlagValues:
     allow_files: tuple[str, ...] = ()
     deny_files: tuple[str, ...] = ()
     dc_access: str | None = None
+    domains: tuple[str, ...] = ()
 
     @property
     def lists_given(self) -> bool:
@@ -178,9 +200,14 @@ class ScopeFlagValues:
         return bool(self.allow or self.deny or self.allow_files or self.deny_files)
 
     @property
+    def domains_given(self) -> bool:
+        """True when an engagement domain list was given."""
+        return bool(self.domains)
+
+    @property
     def any_given(self) -> bool:
         """True when any scope flag was given."""
-        return self.lists_given or bool(self.dc_access)
+        return self.lists_given or self.domains_given or bool(self.dc_access)
 
 
 def scope_flag_values(ns: Any) -> ScopeFlagValues:
@@ -199,6 +226,7 @@ def scope_flag_values(ns: Any) -> ScopeFlagValues:
         allow_files=_list("scope_allow_file"),
         deny_files=_list("scope_deny_file"),
         dc_access=str(dc) if dc else None,
+        domains=_list("scope_domains"),
     )
 
 
@@ -251,6 +279,7 @@ def split_scope_tokens(tokens: Sequence[str]) -> tuple[ScopeFlagValues, list[str
             allow_files=tuple(found[SCOPE_ALLOW_FILE_FLAG]),
             deny_files=tuple(found[SCOPE_DENY_FILE_FLAG]),
             dc_access=dc_access,
+            domains=tuple(found[SCOPE_DOMAINS_FLAG]),
         ),
         rest,
     )
@@ -260,6 +289,7 @@ def scope_flag_tokens(values: ScopeFlagValues) -> list[str]:
     """Render scope flag values back into argv tokens (``--flag VALUE`` pairs)."""
     tokens: list[str] = []
     for flag, items in (
+        (SCOPE_DOMAINS_FLAG, values.domains),
         (SCOPE_ALLOW_FLAG, values.allow),
         (SCOPE_DENY_FLAG, values.deny),
         (SCOPE_ALLOW_FILE_FLAG, values.allow_files),
@@ -286,19 +316,32 @@ class ScopeInput:
     lists_given: bool = False
     warnings: tuple[str, ...] = ()
     files: tuple[dict[str, str], ...] = ()
+    domains: tuple[str, ...] = ()
+    domains_given: bool = False
 
     def to_scope(self, base: AssetScope | None = None) -> AssetScope:
-        """The scope to record. Replace semantics, except a dc-access-only change."""
+        """The scope to record. Replace semantics, per axis.
+
+        The allow/deny lists, the domain list and ``dc_access`` are three axes.
+        An axis given on the command line replaces that part; an axis left unset
+        keeps what ``base`` holds, so ``--scope-domains`` alone changes only the
+        domains and ``--scope-dc-access`` alone changes only how domain
+        controllers are treated.
+        """
+        base_domains = base.domains if base is not None else ()
+        domains = self.domains if self.domains_given else base_domains
         if not self.lists_given and base is not None:
             return AssetScope.create(
                 allow=base.allow,
                 deny=base.deny,
                 dc_access=self.dc_access or base.dc_access,
+                domains=domains,
             )
         return AssetScope.create(
             allow=self.allow,
             deny=self.deny,
             dc_access=self.dc_access or DC_ACCESS_DIRECTORY_ONLY,
+            domains=domains,
         )
 
 
@@ -348,6 +391,7 @@ def parse_scope_flags(
     dc_access = None
     if values.dc_access:
         dc_access = normalise_dc_access(values.dc_access)
+    domains = normalise_scope_domains(values.domains)
     return ScopeInput(
         allow=tuple(allow),
         deny=tuple(deny),
@@ -355,6 +399,8 @@ def parse_scope_flags(
         lists_given=values.lists_given,
         warnings=tuple(dict.fromkeys(warnings)),
         files=tuple(files),
+        domains=domains,
+        domains_given=values.domains_given,
     )
 
 
@@ -444,6 +490,7 @@ def mount_scope_files(values: ScopeFlagValues, *, container_root: str) -> ScopeM
         allow_files=allow_files,
         deny_files=deny_files,
         dc_access=values.dc_access,
+        domains=values.domains,
     )
     return ScopeMount(tokens=scope_flag_tokens(rewritten), mounts=mounts)
 
@@ -457,6 +504,7 @@ __all__ = [
     "SCOPE_DC_ACCESS_FLAG",
     "SCOPE_DENY_FILE_FLAG",
     "SCOPE_DENY_FLAG",
+    "SCOPE_DOMAINS_FLAG",
     "SCOPE_EMPTIED_DISCOVERY_HEADLINE",
     "SCOPE_FLAGS",
     "SCOPE_FLAG_HELP",

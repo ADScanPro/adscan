@@ -57,6 +57,7 @@ def record_account_enabled(
     change: Any,
     exec_username: str,
     exec_password: str,
+    intent: Any = None,
 ) -> Optional[str]:
     """Record an account ADscan enabled; returns the ledger ``change_id``.
 
@@ -71,14 +72,16 @@ def record_account_enabled(
             which records the change but never re-disables automatically.
         exec_username: The principal that performed the write.
         exec_password: Its secret, kept in-memory for the cleanup credential.
+        intent: The write-ahead intent of this enable (``services/write_intent``),
+            settled here instead of registering a second record.
 
     Returns:
         The ledger change id, or ``None`` when nothing was recorded.
     """
-    if not bool(change):
-        return None
-    changed = getattr(change, "changed", True)
-    if changed is False:
+    open_intent = intent if intent is not None and not intent.settled else None
+    if not bool(change) or getattr(change, "changed", True) is False:
+        if open_intent is not None:
+            open_intent.not_applied()
         return None
     prior_uac = getattr(change, "prior_uac", None)
     # Automatic re-disable is safe only when the read before the write proved the
@@ -86,7 +89,23 @@ def record_account_enabled(
     revertible = isinstance(prior_uac, int) and bool(prior_uac & _UF_ACCOUNTDISABLE)
     ledger = ledger_or_warn(shell)
     change_id: Optional[str] = None
-    if ledger is not None:
+    if ledger is not None and open_intent is not None and open_intent.change_id:
+        change_id = open_intent.change_id
+        try:
+            ledger.confirm_write(
+                change_id,
+                detail={
+                    "object_kind": object_kind,
+                    "prior_uac": prior_uac,
+                    "new_uac": getattr(change, "new_uac", None),
+                    "revertible": revertible,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        open_intent.state = "applied"
+    elif ledger is not None:
         try:
             change_id = ledger.register_change(
                 kind=KIND_ACCOUNT_ENABLED,
@@ -134,6 +153,7 @@ def record_object_restored(
     restored_dn: str,
     sam_account_name: Optional[str],
     exec_username: str,
+    intent: Any = None,
 ) -> Optional[str]:
     """Record a deleted object ADscan restored; settled ``manual_required`` now.
 
@@ -152,19 +172,24 @@ def record_object_restored(
         return None
     target = str(sam_account_name or restored_dn or "").strip()
     try:
-        change_id = ledger.register_change(
-            kind=KIND_OBJECT_RESTORED,
-            domain=domain,
-            target=target,
-            detail={
-                "target_domain": domain,
-                "target_object": target,
-                "restored_dn": restored_dn,
-                "exec_username": exec_username,
-                "executor_username": exec_username,
-            },
-            method="Restore deleted object from the AD Recycle Bin before the attack step",
-        )
+        if intent is not None and not intent.settled and intent.change_id:
+            change_id = intent.change_id
+            ledger.confirm_write(change_id, detail={"restored_dn": restored_dn})
+            intent.state = "applied"
+        else:
+            change_id = ledger.register_change(
+                kind=KIND_OBJECT_RESTORED,
+                domain=domain,
+                target=target,
+                detail={
+                    "target_domain": domain,
+                    "target_object": target,
+                    "restored_dn": restored_dn,
+                    "exec_username": exec_username,
+                    "executor_username": exec_username,
+                },
+                method="Restore deleted object from the AD Recycle Bin before the attack step",
+            )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

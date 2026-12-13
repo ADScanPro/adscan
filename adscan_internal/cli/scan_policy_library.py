@@ -77,11 +77,13 @@ from adscan_core.scan_policy.policy import (
     BUILTIN_LABELS,
     ENVIRONMENT_LABELS,
     ENVIRONMENTS,
+    EXECUTION_ATTENDED,
     NEW_CHECKS_DISABLED,
     ScanPolicyDefinition,
     ScanPolicyError,
     UNKNOWN_THRESHOLD_VALUES,
     effective_environment,
+    effective_execution_mode,
     effective_pacing,
     effective_password_attempts,
     parse_environment,
@@ -91,10 +93,20 @@ from adscan_core.scan_policy.policy import (
 )
 from adscan_core.scan_policy.new_checks import acknowledge_new_checks, new_checks_since_saved
 from adscan_core.scan_policy.settings import (
+    DCSYNC_SCOPE,
+    DCSYNC_SCOPE_FULL,
+    POST_COMPROMISE_PHASE,
+    POST_COMPROMISE_PHASE_NEEDS_FULL_DCSYNC,
+    POST_COMPROMISE_PHASE_OFF,
+    POST_COMPROMISE_PHASE_ON,
     SETTING_KEYS,
     PolicySettingError,
+    effective_settings,
     parse_settings,
+    settings_coupling_error,
+    settings_disclosure,
     settings_lines,
+    settings_migration_notice,
 )
 from adscan_core.scan_policy.registry import CheckRegistry, load_registry
 from adscan_core.scan_policy.resolve import ResolvedScanPolicy
@@ -117,12 +129,9 @@ from adscan_internal.services.saved_scan_policies import (
     SavedPolicyError,
 )
 
-#: Stated wherever a policy is shown in an interactive surface.
-INTERACTIVE_SCOPE_NOTE = (
-    "Interactive scans only use a policy's exclusions; unattended execution of attack "
-    "steps is part of adscan ci (PRO). Attack steps are confirmed one by one in an "
-    "interactive scan; a policy only removes them here."
-)
+#: Stated wherever a policy is shown in an interactive surface (worded in
+#: ``adscan_core.scan_policy.execution``).
+from adscan_core.scan_policy.execution import INTERACTIVE_SCOPE_NOTE  # noqa: E402
 
 #: Subcommands the container ``adscan policy`` accepts.
 CONTAINER_ACTIONS: tuple[str, ...] = (
@@ -316,10 +325,26 @@ def render_policy(
     head.append(f"{environment_label(definition)}, which sets the workspace type\n")
     head.append("Password attempts: ", style="dim")
     head.append(f"{password_attempts_label(definition)}\n")
-    for line in settings_lines(definition):
-        label, _, value = line.partition(": ")
-        head.append(f"{label}: ", style="dim")
-        head.append(f"{value}\n")
+    entries = settings_disclosure(definition, resolved=resolved)
+    # Scan-wide settings first, then the step/family ones grouped under their
+    # owner and shown only when that check (or a check of the family) runs.
+    for entry in entries:
+        if entry.placement == "global":
+            head.append(f"{entry.label}: ", style="dim")
+            head.append(f"{entry.display}\n")
+    owned_by_owner: dict[str, list] = {}
+    for entry in entries:
+        if entry.placement != "global" and entry.owner_enabled:
+            owned_by_owner.setdefault(entry.owner_label, []).append(entry)
+    for owner_label, owned in owned_by_owner.items():
+        head.append(f"When {owner_label} runs:\n", style="dim")
+        for entry in owned:
+            head.append(f"  {entry.label}: ", style="dim")
+            head.append(f"{entry.display}\n")
+    migration = settings_migration_notice(definition)
+    if migration and not policy.read_only:
+        head.append("Settings updated: ", style="dim")
+        head.append(f"{migration}\n", style="yellow")
     head.append("Pace: ", style="dim")
     head.append(f"{pace_label(definition)}, also the fastest a scan under it may run\n")
     for label, text in pace_detail_lines(definition):
@@ -521,6 +546,51 @@ def with_password_attempts(
     return replace(definition, password_attempts=block)
 
 
+def resolve_phase_dcsync_coupling(
+    definition: ScanPolicyDefinition,
+    assignments: list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    """Resolve the phase / DCSync coupling for a ``--set`` edit, interactively.
+
+    When the edit turns the post-compromise route phase on while the policy's
+    DCSync scope resolves to targeted, offer to switch DCSync to full as well.
+    Yes enables both; No leaves the phase off and says why. Uses the
+    non-interactive-safe prompt, so an unattended run answers No (the default)
+    and changes nothing — ``with_settings`` then refuses with the coupling
+    message rather than silently altering the other setting.
+    """
+    items = [str(a) for a in (assignments or ())]
+    if not items:
+        return items
+    changes: dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if sep and key.strip():
+            changes[key.strip().lower()] = value.strip().lower()
+    if changes.get(POST_COMPROMISE_PHASE) != POST_COMPROMISE_PHASE_ON:
+        return items  # not turning the phase on: the coupling is reported as-is
+    environment = effective_environment(definition)
+    try:
+        block = parse_settings(
+            {**dict(definition.settings or {}), **changes},
+            environment=environment,
+            where="settings",
+        )
+    except PolicySettingError:
+        return items  # with_settings reports the real validation error
+    values = effective_settings(block, environment=environment, base=definition.base)
+    if settings_coupling_error(values) is None:
+        return items
+    if confirm_ask(
+        "Post-compromise validation needs full DCSync. Enable full DCSync too?",
+        default=False,
+    ):
+        return items + [f"{DCSYNC_SCOPE}={DCSYNC_SCOPE_FULL}"]
+    print_warning(POST_COMPROMISE_PHASE_NEEDS_FULL_DCSYNC)
+    kept = [i for i in items if not i.strip().lower().startswith(f"{POST_COMPROMISE_PHASE}=")]
+    return kept + [f"{POST_COMPROMISE_PHASE}={POST_COMPROMISE_PHASE_OFF}"]
+
+
 def with_settings(
     definition: ScanPolicyDefinition, assignments: list[str] | tuple[str, ...] | None
 ) -> ScanPolicyDefinition:
@@ -540,10 +610,21 @@ def with_settings(
             )
         changes[key.strip().lower()] = value.strip().lower()
     merged = {**dict(definition.settings or {}), **changes}
+    environment = effective_environment(definition)
     try:
-        block = parse_settings(merged, environment=effective_environment(definition), where="settings")
+        block = parse_settings(merged, environment=environment, where="settings")
     except PolicySettingError as exc:
         raise SavedPolicyError(str(exc)) from exc
+    # Cross-setting coupling (the SSOT message): the post-compromise route phase
+    # may be on only with full DCSync. Enforced here too because a ``--set`` edit
+    # does not round-trip through ``parse_policy_definition``. An interactive
+    # editor offers to switch DCSync to full before reaching this; unattended it
+    # refuses with the message (never silently changes the other setting).
+    coupling = settings_coupling_error(
+        effective_settings(block, environment=environment, base=definition.base)
+    )
+    if coupling:
+        raise SavedPolicyError(coupling)
     return replace(definition, settings=block)
 
 
@@ -863,7 +944,10 @@ def edit_definition_interactive(shell: Any, source: SavedPolicy) -> ScanPolicyDe
                     current.discard(check.check_id)
 
     pacing = _choose_pace(shell, source.definition)
+    settings_block = _choose_settings(shell, source.definition)
     result = definition_for_selection(source.definition, current, pacing=pacing, registry=reg)
+    if settings_block != (dict(source.definition.settings or {}) or None):
+        result = replace(result, settings=settings_block)
     _print_family_changes(source.definition, result, ticked, families, reg)
     print_panel(
         Text("\n".join(definition_summary_lines(result))),
@@ -871,6 +955,113 @@ def edit_definition_interactive(shell: Any, source: SavedPolicy) -> ScanPolicyDe
         expand=False,
     )
     return result
+
+
+def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, str] | None:
+    """The behaviour-settings step of the editor: how the scan behaves.
+
+    Offered behind one question, like the single-check step, so the walkthrough
+    stays short for an operator who only wants the defaults. Reads the settings
+    SSOT, so a setting added later is offered here with no change: a choice is a
+    pick from its list, a quantity is typed. Returns the block to save (only the
+    keys that differ from what the policy would inherit), or the policy's own
+    block when the operator changes nothing.
+    """
+    from adscan_core.scan_policy.settings import (  # noqa: PLC0415
+        SETTINGS,
+        effective_settings,
+    )
+
+    environment = effective_environment(definition)
+    current = effective_settings(
+        definition.settings, environment=environment, base=definition.base
+    )
+    if not confirm_ask("Change how the scan behaves (objective, reach, what it keeps)?", False):
+        return dict(definition.settings or {}) or None
+    chosen: dict[str, str] = dict(definition.settings or {})
+    attended = effective_execution_mode(definition) == EXECUTION_ATTENDED
+    for setting in SETTINGS:
+        # A setting that means nothing under the values chosen so far (the
+        # post-compromise route limit outside a full assessment) is not asked.
+        if not setting.applies(
+            effective_settings(chosen, environment=environment, base=definition.base)
+        ):
+            continue
+        if attended and setting.attended_note:
+            # Governs unattended execution only; this policy decides each step live.
+            print_info(f"{setting.label}: {setting.attended_note}")
+            continue
+        if setting.number is not None:
+            number_range = setting.number
+            current_number = number_range.parse(current[setting.key])
+            answer = prompt_ask(
+                f"{setting.label} ({setting.description}) "
+                f"[{number_range.minimum}-{number_range.maximum} {number_range.unit}]",
+                default=str(current_number if current_number is not None else current[setting.key]),
+            )
+            typed = str(answer or "").strip()
+            mode = number_range.parse_mode(current[setting.key])
+            if number_range.modes and ":" not in typed:
+                # The number and the mode are two questions, so typing a new
+                # number never drops the mode the policy had.
+                mode_values = [m for m, _label, _desc in number_range.modes]
+                index = questionary_select_index(
+                    title=f"{setting.label}: after the wait",
+                    options=[label for _m, label, _desc in number_range.modes],
+                    default_idx=mode_values.index(mode) if mode in mode_values else 0,
+                    shell=shell,
+                )
+                if index is not None:
+                    mode = mode_values[index]
+                typed = f"{typed}:{mode}"
+            value = setting.normalize(typed)
+            if not setting.accepts(value):
+                print_warning(
+                    f"{setting.label}: '{answer}' is not a whole number in range; "
+                    f"keeping {setting.value_label(current[setting.key])}."
+                )
+                continue
+        elif setting.multi:
+            from adscan_core.output._prompts import (  # noqa: PLC0415
+                questionary_checkbox_values,
+            )
+
+            labels = {v: setting.value_label(v) for v in setting.allowed_for(environment)}
+            picked = questionary_checkbox_values(
+                title=f"{setting.label}: {setting.description} (none: {setting.empty_label.lower()})",
+                options=list(labels.values()),
+                default_values=[labels[v] for v in setting.selected(current[setting.key]) if v in labels],
+                shell=shell,
+            )
+            if picked is None:
+                continue
+            by_label = {label: value for value, label in labels.items()}
+            value = setting.normalize([by_label[label] for label in picked if label in by_label])
+        else:
+            allowed = [v for v in setting.values if v in setting.allowed_for(environment)]
+            if len(allowed) < 2:
+                continue
+            labels = [setting.value_label(v) for v in allowed]
+            index = questionary_select_index(
+                title=f"{setting.label}: {setting.description}",
+                options=labels,
+                default_idx=allowed.index(current[setting.key])
+                if current[setting.key] in allowed
+                else 0,
+                shell=shell,
+            )
+            if index is None:
+                continue
+            value = allowed[index]
+        if value == setting.default_for(environment, definition.base):
+            chosen.pop(setting.key, None)
+        else:
+            chosen[setting.key] = value
+    try:
+        return parse_settings(chosen, environment=environment, where="settings")
+    except PolicySettingError as exc:
+        print_warning(f"Those settings were not applied: {exc}")
+        return dict(definition.settings or {}) or None
 
 
 def _choose_pace(shell: Any, definition: ScanPolicyDefinition) -> dict[str, Any] | None:
@@ -1253,7 +1444,9 @@ def _cmd_create(ctx: LibraryContext, args: argparse.Namespace) -> None:
             unknown_threshold=args.unknown_threshold,
             ignore_threshold=args.ignore_threshold,
         )
-        definition = with_settings(definition, args.settings)
+        definition = with_settings(
+            definition, resolve_phase_dcsync_coupling(definition, args.settings)
+        )
     saved = store.save_policy(
         args.target, definition, scope=scope, workspace_dir=ctx.workspace_dir,
         description=args.description or "", overwrite=bool(args.force),

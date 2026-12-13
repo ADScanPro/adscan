@@ -472,24 +472,37 @@ class CollectionOrchestrator:
         # Machine-account password rotation policy (audit scope): read the GPO
         # SYSVOL security templates over SMB to flag disabled/relaxed rotation — a
         # domain-wide static-machine-password (Timeroast) surface. Best-effort.
-        if collection_scope == COLLECTION_SCOPE_FULL_ASSESSMENT and self._dc_share_read_in_scope(
-            shell,
-            result,
-            target_domain=target_domain,
-            dc_address=dc_address,
-            dc_fqdn=kerberos_target_hostname,
-        ):
-            self._inspect_machine_password_policy(
+        # The read records its own coverage (``source_gap_observations``): a
+        # template it could not read, or a SYSVOL the scope keeps out, is a
+        # declared gap, so the finding never closes on a read that did not happen.
+        if collection_scope == COLLECTION_SCOPE_FULL_ASSESSMENT:
+            if self._dc_share_read_in_scope(
+                shell,
                 result,
                 target_domain=target_domain,
                 dc_address=dc_address,
                 dc_fqdn=kerberos_target_hostname,
-                auth_domain=auth_domain,
-                auth_kdc=auth_kdc,
-                credential=credential,
-                posture_sink=posture_sink,
-                posture_snapshot=posture_snapshot,
-            )
+            ):
+                self._inspect_machine_password_policy(
+                    result,
+                    shell=shell,
+                    target_domain=target_domain,
+                    dc_address=dc_address,
+                    dc_fqdn=kerberos_target_hostname,
+                    auth_domain=auth_domain,
+                    auth_kdc=auth_kdc,
+                    credential=credential,
+                    posture_sink=posture_sink,
+                    posture_snapshot=posture_snapshot,
+                )
+            else:
+                from adscan_internal.services.engagement.source_gap_observations import (  # noqa: PLC0415
+                    observe_machine_password_rotation,
+                )
+
+                observe_machine_password_rotation(
+                    shell, target_domain, None, finding=False, out_of_scope=True
+                )
 
         # Inventory-first persistence: the directory stages are committed to the
         # store NOW, before the host sweep, so the graph exists (and is exported
@@ -506,6 +519,11 @@ class CollectionOrchestrator:
             # SID, a DN, a short host name) resolve and no host is judged
             # against a half-resolved scope.
             self._directory_committed(shell, target_domain)
+            # Licence count point (paid PRO and partner/OEM): the directory of
+            # this domain is read AND committed, BEFORE the long host sweep, so
+            # a run killed during the sweep is counted and one that failed
+            # before this line is not.
+            self._licence_count_point(shell, target_domain, result)
 
         if not (collect_smb and collect_shares):
             # A deselected SMB sub-collection is a declared coverage gap, never
@@ -916,6 +934,23 @@ class CollectionOrchestrator:
             stage.guard.stop_now()
 
     @staticmethod
+    def _licence_count_point(shell: Any, domain: str, result: Any) -> None:
+        """Count the assessment under a paid or partner licence: the directory is read and committed.
+
+        Best-effort and idempotent per run (the gate records the first call only).
+        """
+        from adscan_internal.services.collector.collection_integrity import (  # noqa: PLC0415
+            directory_read_succeeded,
+        )
+
+        if not directory_read_succeeded(result):
+            return
+        from adscan_internal.cli.pro_license_gate import record_pro_domain_collected  # noqa: PLC0415
+        from adscan_internal.services.licence_billing_count import count_from_collection  # noqa: PLC0415
+
+        record_pro_domain_collected(shell, domain, identities=count_from_collection(result, domain))
+
+    @staticmethod
     def _directory_committed(shell: Any, domain: str) -> None:
         """Tell the engagement scope that ``domain``'s directory objects are committed.
 
@@ -1116,6 +1151,7 @@ class CollectionOrchestrator:
         self,
         result: CollectionResult,
         *,
+        shell: Any = None,
         target_domain: str,
         dc_address: str,
         dc_fqdn: str | None,
@@ -1129,8 +1165,14 @@ class CollectionOrchestrator:
 
         Reuses the GPO nodes already collected by the LDAP collector and the
         existing SMB transport (no new collector). Best-effort: any failure leaves
-        ``result.machine_password_policy`` unset and emits no finding.
+        ``result.machine_password_policy`` unset and emits no finding, and is
+        recorded as a gap on the rotation family (``source_gap_observations``) so
+        a finding of an earlier run never reads as fixed on a read that failed.
         """
+        from adscan_internal.services.engagement.source_gap_observations import (
+            observe_machine_password_rotation,
+        )
+
         from adscan_internal.services.collector.audit_analyzer import (
             analyze_machine_rotation_finding,
         )
@@ -1146,6 +1188,11 @@ class CollectionOrchestrator:
                 if node.kind == "GPO"
             ]
             if not gpo_specs:
+                # The domain always carries the Default Domain Policy, so no GPO
+                # object means the directory read did not return them.
+                observe_machine_password_rotation(
+                    shell, target_domain, None, finding=False
+                )
                 return
             use_kerberos = bool(getattr(credential, "use_kerberos", False))
             dc_unc_host = (dc_fqdn or dc_address) if use_kerberos else dc_address
@@ -1171,9 +1218,16 @@ class CollectionOrchestrator:
                 gpo_specs=gpo_specs,
             )
             if policy is None:
+                observe_machine_password_rotation(
+                    shell, target_domain, None, finding=False
+                )
                 return
             result.machine_password_policy = policy
-            result.audit_findings.extend(analyze_machine_rotation_finding(result))
+            rotation_findings = analyze_machine_rotation_finding(result)
+            result.audit_findings.extend(rotation_findings)
+            observe_machine_password_rotation(
+                shell, target_domain, policy, finding=bool(rotation_findings)
+            )
             print_info_verbose(
                 "Machine-account password policy: inspected "
                 f"{policy.inspected_gpos} GPO(s), rotation "
@@ -1184,6 +1238,9 @@ class CollectionOrchestrator:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
             print_info_debug(f"machine-pwd-policy: inspection failed: {exc}")
+            observe_machine_password_rotation(
+                shell, target_domain, None, finding=False
+            )
 
     def _wire_collection_resume(
         self,
@@ -1563,6 +1620,11 @@ class CollectionOrchestrator:
                 counters[scope.domain] = self._persist(
                     shell, domain=scope.domain, result=result
                 )
+            # Licence count point, second call (idempotent): a collection that
+            # did not commit the directory early (the early commit is in
+            # ``collect_domain``) still counts once its domain is persisted.
+            if shell is not None:
+                self._licence_count_point(shell, scope.domain, result)
             # AD CS registry probe, second pass: the graph just persisted now
             # resolves roles the LDAP pass could not see (a local administrator
             # of the CA host found by the SMB sweep). Every deferred CA is

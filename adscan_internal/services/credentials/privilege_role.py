@@ -455,6 +455,7 @@ def append_credential_origin(
     secret: str | None = None,
     secret_kind: str | None = None,
     evidence: str | None = None,
+    verified: bool | None = None,
 ) -> None:
     """Record one provenance acquisition for ``username``'s credential.
 
@@ -497,6 +498,12 @@ def append_credential_origin(
             ``credentials_meta`` already holds.
         evidence: Optional attack-graph relation that evidences this
             acquisition.
+        verified: ``True`` when the secret was proven by signing in with it,
+            ``False`` when that was tried or skipped and not proven, ``None``
+            when the caller does not say (an entry written before this field
+            existed). Only a verified entry makes a value found in the
+            environment (a description, a share, a policy file) a recovered
+            password.
 
     JSON-safe and best-effort — never raises.
     """
@@ -539,6 +546,8 @@ def append_credential_origin(
         }
         if evidence:
             entry["evidence"] = str(evidence)
+        if verified is not None:
+            entry["verified"] = bool(verified)
 
         origins = current.get("origins")
         if not isinstance(origins, list):
@@ -555,10 +564,23 @@ def append_credential_origin(
                 str(recorded.get("secret_fingerprint") or ""),
             )
             if recorded_key == dedup_key:
+                # The same acquisition seen again, now proven by a sign-in:
+                # the proof is never lost to the earlier unproven record.
+                if verified and not recorded.get("verified"):
+                    recorded["verified"] = True
                 break
         else:
             if len(origins) < _MAX_ORIGIN_ENTRIES:
                 origins.append(entry)
+            # The monotonic instant of this acquisition, for the per-starting-
+            # position time to compromise (scan_summary 1.4).
+            from adscan_internal.services.scan_route_timing import (  # noqa: PLC0415
+                record_credential_origin_time,
+            )
+
+            record_credential_origin_time(
+                shell, domain=domain, username=key, origin=normalized_origin
+            )
         current["origins"] = origins
         meta_map[key] = current
     except Exception as exc:  # noqa: BLE001
@@ -1047,6 +1069,7 @@ def pick_credential_for_local_admin(
     target_host: str | None = None,
     require_cleartext: bool = False,
     directory_roles: Mapping[str, CredentialPrivilegeRole] | None = None,
+    for_revert: bool = False,
 ) -> tuple[str, str, CredentialKind] | None:
     """Return the best ``(username, secret, secret_kind)`` for local admin.
 
@@ -1080,6 +1103,11 @@ def pick_credential_for_local_admin(
     window in which the graph does not exist yet (the collector itself). It is
     one more source for the same resolver, never a bypass of the filters above.
 
+    The client's cleanup account is never returned for assessment work, even
+    when the run recovered its secret (``reserved_principals``). Only the revert
+    cascade passes ``for_revert=True``: undoing a change is what that account is
+    for.
+
     Returns:
         ``(username, secret, kind)`` triple or ``None``.
     """
@@ -1093,6 +1121,10 @@ def pick_credential_for_local_admin(
     if not isinstance(meta_map, dict):
         meta_map = {}
 
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
     # Cache the per-domain graph once so we don't re-read JSON per credential.
     graph_cache = _safe_load_attack_graph(shell, domain)
 
@@ -1103,6 +1135,8 @@ def pick_credential_for_local_admin(
             continue
         secret = raw_secret
         if not secret:
+            continue
+        if not for_revert and is_reserved_cleanup_principal(shell, domain, raw_user):
             continue
         meta = meta_map.get(_normalize_user(raw_user))
         meta = meta if isinstance(meta, dict) else {}

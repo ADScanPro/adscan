@@ -39,7 +39,10 @@ from adscan_core.outbound_links import (
     cta_markup,
 )
 from adscan_core.paths import get_workspaces_dir
+from adscan_core.workspace_retention import DELIVERABLES_DIRNAME
+from adscan_core.rendered_reports import DEMO_REPORT_FILENAME as RENDERED_DEMO_REPORT_FILENAME
 from adscan_core.posture_score import PostureInputs, PostureScore, compute_posture_score
+from adscan_core.reporting.adscan_severity import reported_finding_severity
 from adscan_core.rich_output import (
     print_error,
     print_info,
@@ -73,7 +76,7 @@ DEMO_CAST_PATH = Path(
 
 DEMO_DOMAIN = "essos.local"
 DEMO_WORKSPACE_NAME = "demo-goad"
-DEMO_REPORT_FILENAME = "Sample_Report.pdf"
+DEMO_REPORT_FILENAME = RENDERED_DEMO_REPORT_FILENAME
 DEMO_KIT_FILENAME = "Sample_Kit.zip"
 DEMO_DOCS_URL = cta_display_url("demo_next_steps")
 
@@ -346,7 +349,9 @@ def _compute_demo_posture(technical_report_path: Path) -> PostureScore:
         if not isinstance(domain_data, dict):
             continue
         for finding in domain_data.get("findings", []) or []:
-            sev = str(finding.get("severity") or "").lower()
+            # The band the report counts the finding under, never the
+            # catalog baseline recorded as ``severity``.
+            sev = reported_finding_severity(finding) if isinstance(finding, dict) else ""
             if sev in counts:
                 counts[sev] += 1
         for path in domain_data.get("attack_paths", []) or []:
@@ -613,7 +618,7 @@ def _stage_demo_kit(workspace_dir: Path) -> Path:
         )
 
     workspace_dir.mkdir(parents=True, exist_ok=True)
-    deliverables_dir = workspace_dir / "deliverables"
+    deliverables_dir = workspace_dir / DELIVERABLES_DIRNAME
     deliverables_dir.mkdir(parents=True, exist_ok=True)
 
     # Full technical report at workspace root.

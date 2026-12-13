@@ -1652,7 +1652,9 @@ class MSLDAPClient:
 				],
 				'unicodePwd': '"{}"'.format(password)
 			}
-			dn = 'CN=%s,CN=Computers,%s' % (computername[:-1], self._ldapinfo.distinguishedName)
+			# ADSCAN PATCH: the default computers container from wellKnownObjects
+			# (localized / redirected), CN=Computers only when it is absent.
+			dn = 'CN=%s,%s' % (computername[:-1], self._ldapinfo.default_computers_dn())
 			_, err = await self.add(dn, attributes)
 			if err is not None:
 				raise err

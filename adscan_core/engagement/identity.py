@@ -10,10 +10,14 @@ directory gives a durable identifier:
   explicit ``unresolved:<name>`` bucket when the node carries no identifier;
 * finding: ``finding_id(key, domain)``; instance: ``instance_id(finding, object)``;
 * step: ``step_id(relation, source object, target object, discriminator)``;
-* path: the ORDERED hop sequence (:func:`path_key`). This is the one path rule:
-  the web keys ``attack_path_records`` with the same function
+* path: the ORDERED hop sequence (:func:`path_key`), each hop named by the graph
+  nodes it connects, so executing a step never changes its route's id. This is
+  the one path rule: the web keys ``attack_path_records`` with the same function
   (``app/services/attack_path_identity.py`` re-exports it), so the engine ledger
-  and the web projection can never key a route differently.
+  and the web projection can never key a route differently. The ids the 15.0.0
+  reader gave some routes are recoverable per record
+  (:func:`attack_path_id_aliases`), which ``recheck --path`` and the attack-path
+  snapshot use so a printed id keeps resolving.
 
 Stdlib only: the web backend, its migrations and LITE on Windows import it.
 """
@@ -23,8 +27,16 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Iterable, Mapping
+from functools import partial
+from typing import Any, Callable, Iterable, Mapping
 
+#: Version token hashed into every path id. It names the payload (the domain and
+#: the ordered hops), not the reader that extracts the hops, and changes only
+#: when the payload of an unchanged graph route would change. The 15.0.1 reader
+#: fix (hops always name graph endpoints, see :func:`_graph_endpoint`) kept it:
+#: every route whose steps carry no conflicting note keeps the id it always had,
+#: and the routes the old reader keyed wrongly are reachable through
+#: :func:`attack_path_id_aliases`.
 IDENTITY_VERSION = "v2"
 
 Hop = tuple[str, str, str]
@@ -57,19 +69,61 @@ def _node_lookup(nodes: Iterable[Any]) -> dict[str, str]:
     return lookup
 
 
-def _step_endpoint(step: dict[str, Any], keys: tuple[str, ...]) -> str:
+def _step_details(step: Mapping[str, Any]) -> Mapping[str, Any]:
     details = step.get("details")
+    return details if isinstance(details, Mapping) else {}
+
+
+def _graph_endpoint(step: Mapping[str, Any], key: str, step_fallback: str) -> str:
+    """One graph endpoint of a step: ``key`` on the step, then in its details.
+
+    ``from`` / ``to`` hold the graph node labels the display-record builder
+    stamps, the same before and after a step is executed. A step shaped without
+    them (a hand-built or older summary) may name its endpoints with
+    ``source`` / ``target`` at the TOP level of the step, which is the only
+    other place read. ``details.source`` / ``details.target`` are never read:
+    the edge notes merged into ``details`` use those names for something else
+    (the collector that found the edge, ``mssql_collector``, and the host an
+    executed step ran against), so reading them changed a route's id when it
+    was executed and keyed different routes through one collector token.
+    """
+    value = step.get(key) or _step_details(step).get(key) or step.get(step_fallback)
+    return str(value).strip() if value else ""
+
+
+def _legacy_step_endpoint(
+    step: Mapping[str, Any], keys: tuple[str, ...], *, read_detail_target: bool
+) -> str:
+    """The endpoint as the 15.0.0 reader took it (``target`` before ``to``).
+
+    Kept only to derive the ids a route was published under before the
+    graph-endpoint rule (:func:`attack_path_id_aliases`). With
+    ``read_detail_target`` false it skips ``details.target``, which the notes
+    of an executed step add, so it reproduces the id the route carried before
+    it was executed.
+    """
+    details = _step_details(step)
     for key in keys:
         value = step.get(key)
-        if not value and isinstance(details, dict):
+        if not value and (read_detail_target or key != "target"):
             value = details.get(key)
         if value:
             return str(value).strip()
     return ""
 
 
-def path_hops(steps: Any, nodes: Any) -> list[Hop]:
-    """Return the ordered ``(source, relation, target)`` hops, normalized."""
+def _legacy_endpoints(step: Mapping[str, Any], *, read_detail_target: bool) -> tuple[str, str]:
+    return (
+        _legacy_step_endpoint(step, ("source", "from"), read_detail_target=read_detail_target),
+        _legacy_step_endpoint(step, ("target", "to"), read_detail_target=read_detail_target),
+    )
+
+
+def _hops(
+    steps: Any,
+    nodes: Any,
+    endpoints: Callable[[Mapping[str, Any]], tuple[str, str]],
+) -> list[Hop]:
     step_list = (
         [s for s in steps if isinstance(s, dict)] if isinstance(steps, list) else []
     )
@@ -88,8 +142,7 @@ def path_hops(steps: Any, nodes: Any) -> list[Hop]:
             or step.get("relation")
             or ""
         )
-        source = _step_endpoint(step, ("source", "from"))
-        target = _step_endpoint(step, ("target", "to"))
+        source, target = endpoints(step)
         source = lookup.get(source, source)
         target = lookup.get(target, target)
         if positional:
@@ -105,17 +158,20 @@ def path_hops(steps: Any, nodes: Any) -> list[Hop]:
     return hops
 
 
-def compute_attack_path_fingerprint(
-    *,
-    steps: Any,
-    nodes: Any = None,
-    domain: str = "",
-    source: Any = "",
-    target: Any = "",
-    title: Any = "",
-) -> str:
-    """SHA256 identity of one route within a domain (order-sensitive)."""
-    hops = path_hops(steps, nodes)
+def _graph_endpoints(step: Mapping[str, Any]) -> tuple[str, str]:
+    return _graph_endpoint(step, "from", "source"), _graph_endpoint(step, "to", "target")
+
+
+def path_hops(steps: Any, nodes: Any) -> list[Hop]:
+    """Return the ordered ``(source, relation, target)`` hops, normalized.
+
+    Each hop names the graph nodes the step connects (:func:`_graph_endpoint`),
+    so a route keeps its hops, and its id, when one of its steps is executed.
+    """
+    return _hops(steps, nodes, _graph_endpoints)
+
+
+def _fingerprint(hops: list[Hop], domain: str, source: Any, target: Any, title: Any) -> str:
     if hops:
         payload: list[Any] = [IDENTITY_VERSION, normalize_identity_token(domain), hops]
     else:
@@ -131,6 +187,19 @@ def compute_attack_path_fingerprint(
         ]
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def compute_attack_path_fingerprint(
+    *,
+    steps: Any,
+    nodes: Any = None,
+    domain: str = "",
+    source: Any = "",
+    target: Any = "",
+    title: Any = "",
+) -> str:
+    """SHA256 identity of one route within a domain (order-sensitive)."""
+    return _fingerprint(path_hops(steps, nodes), domain, source, target, title)
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +326,21 @@ PATH_ID_KEY = "path_id"
 #: unambiguous prefix of 8 or more, so the printed form is always accepted.
 PATH_ID_DISPLAY_LENGTH = 12
 
+#: Key under which a published path carries its earlier ids
+#: (:func:`attack_path_id_aliases`), written only when there is one.
+PATH_ID_ALIASES_KEY = "path_id_aliases"
+
+
+def _record_route_args(record: Mapping[str, Any]) -> dict[str, Any]:
+    details = record.get("details") if isinstance(record.get("details"), Mapping) else {}
+    return {
+        "steps": record.get("steps"),
+        "nodes": details.get("nodes") or record.get("nodes") or [],
+        "source": record.get("source") or details.get("source"),
+        "target": details.get("target") or record.get("target"),
+        "title": record.get("title"),
+    }
+
 
 def derive_attack_path_id(record: Mapping[str, Any], domain: str) -> str:
     """Derive the path id of one attack-path record from its route.
@@ -266,15 +350,41 @@ def derive_attack_path_id(record: Mapping[str, Any], domain: str) -> str:
     facts (source, target, title) only when the record has no hops. The web
     ingestion keys ``attack_path_records`` with exactly this.
     """
-    details = record.get("details") if isinstance(record.get("details"), Mapping) else {}
-    return compute_attack_path_fingerprint(
-        steps=record.get("steps"),
-        nodes=details.get("nodes") or record.get("nodes") or [],
-        domain=domain,
-        source=record.get("source") or details.get("source"),
-        target=details.get("target") or record.get("target"),
-        title=record.get("title"),
-    )
+    return compute_attack_path_fingerprint(domain=domain, **_record_route_args(record))
+
+
+def attack_path_id_aliases(record: Mapping[str, Any], domain: str) -> tuple[str, ...]:
+    """Earlier ids of this route, from before hops named graph endpoints (15.0.1).
+
+    Up to 15.0.0 a hop's endpoint was read as ``target`` before ``to`` and
+    ``source`` before ``from``, inside the step details too, where edge notes
+    put the host an executed step ran against and the collector that found an
+    edge. So an executed route got a second id, and a route through such an
+    edge an id built from a collector token. Those ids were printed in reports,
+    stored by the platform and passed to ``recheck --path``. This returns them
+    for one record, newest reading first: the id of the record as it stands
+    (executed steps included) and the id it carried before any step ran. The
+    current id (:func:`derive_attack_path_id`) is never repeated here, so a
+    route the old reader keyed correctly has no alias.
+    """
+    args = _record_route_args(record)
+    current = derive_attack_path_id(record, domain)
+    aliases: list[str] = []
+    for read_detail_target in (True, False):
+        alias = _fingerprint(
+            _hops(
+                args["steps"],
+                args["nodes"],
+                partial(_legacy_endpoints, read_detail_target=read_detail_target),
+            ),
+            domain,
+            args["source"],
+            args["target"],
+            args["title"],
+        )
+        if alias != current and alias not in aliases:
+            aliases.append(alias)
+    return tuple(aliases)
 
 
 def attack_path_id_for_record(record: Mapping[str, Any], domain: str) -> str:

@@ -1,7 +1,8 @@
 """The size of each domain a run assessed, as counts only (the licence usage register).
 
-A partner licence reports these counts so ADscan and the partner can compare
-usage figures from both sides, and so a charging unit (enabled identities,
+A trial or partner licence reports these counts
+(:data:`adscan_core.pro_license.model.RUN_SIZE_EDITIONS`) so ADscan and the
+holder can compare usage figures from both sides, and so a charging unit (enabled identities,
 domain controllers and certificate authorities, or computers in scope) can be
 chosen later from real data instead of a band that cannot be re-cut.
 

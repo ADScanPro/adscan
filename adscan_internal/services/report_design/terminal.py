@@ -59,6 +59,7 @@ from urllib.parse import quote
 
 from markupsafe import Markup, escape
 
+from adscan_core.reporting.i18n import gettext, gettext_noop, pgettext, tr
 from adscan_core.theme import ADSCAN_PRIMARY
 from adscan_core.reporting.verification_model import (
     is_secret_token,
@@ -176,10 +177,14 @@ def _prompt_data_uri(name: str) -> str:
 # ── Labels ───────────────────────────────────────────────────────────────────
 _TITLE: dict[str, str] = {
     "windows": "Windows PowerShell",
-    "sql": "SQL Server query",
+    "sql": gettext_noop("SQL Server query"),
     "linux": "user@linux: ~",
     "adscan": "ADscan workbench",
 }
+#: Title-bar texts that are prose, translated when the block renders. The rest
+#: imitate what the console itself shows (a product name, a shell prompt) and
+#: stay as they are in every report language.
+_TRANSLATED_TITLE_KINDS: frozenset[str] = frozenset({"sql"})
 _PLATFORM_NAME: dict[str, str] = {
     "windows": "Windows",
     "sql": "SQL Server",
@@ -316,7 +321,7 @@ def _token_list(tokens: list[str]) -> str:
     out: list[str] = []
     for i, token in enumerate(tokens):
         if i:
-            out.append(" and " if i == len(tokens) - 1 else ", ")
+            out.append(f" {pgettext('list conjunction', 'and')} " if i == len(tokens) - 1 else ", ")
         out.append(f'<code class="cterm-token">{escape(token)}</code>')
     return "".join(out)
 
@@ -378,16 +383,19 @@ def render_terminal_block(
     if intro:
         parts.append(f'<p class="cterm-intro">{escape(intro)}</p>')
     purpose_attr = f' data-cterm-purpose="{escape(purpose)}"' if purpose else ""
+    label = tr("{platform} command", platform=_PLATFORM_NAME[kind])
     parts.append(
-        f'<div class="cterm cterm-{tone} cterm-is-{kind}"{purpose_attr} role="group" '
-        f'aria-label="{escape(_PLATFORM_NAME[kind])} command">'
+        f'<div class="cterm cterm-{tone} cterm-is-{kind}"{purpose_attr} role="group" aria-label="{escape(label)}">'
     )
     if chrome:
         badge = f'<span class="cterm-aud">{escape(audience)}</span>' if audience else ""
-        parts.append(
-            f'<div class="cterm-bar"><span class="cterm-title">{escape(title or _TITLE[kind])}</span>{badge}</div>'
-        )
-    parts.append(f'<pre class="cterm-body"><code>{_body_html(kind, command, unfilled)}</code></pre></div>')
+        bar_title = title or (gettext(_TITLE[kind]) if kind in _TRANSLATED_TITLE_KINDS else _TITLE[kind])
+        parts.append(f'<div class="cterm-bar"><span class="cterm-title">{escape(bar_title)}</span>{badge}</div>')
+    # The command is never translated: translate="no" keeps it out of the
+    # report-language leak check and tells any translating reader to leave it.
+    parts.append(
+        f'<pre class="cterm-body" translate="no"><code>{_body_html(kind, command, unfilled)}</code></pre></div>'
+    )
 
     for note_field in ("scope_note", "caption"):
         note = _text(step, note_field)
@@ -397,11 +405,11 @@ def render_terminal_block(
         tokens = highlight_tokens(command, unfilled)
         if tokens:
             secrets = [t for t in tokens if _token_is_secret(t)]
-            line = f"Fill in {_token_list(tokens)} before running it."
+            line = tr("Fill in {tokens} before running it.", tokens=_token_list(tokens))
             if secrets:
-                line += (
-                    " ADscan keeps secrets out of these commands on purpose, so type "
-                    f"{_token_list(secrets)} yourself."
+                line += " " + tr(
+                    "ADscan keeps secrets out of these commands on purpose, so type {secrets} yourself.",
+                    secrets=_token_list(secrets),
                 )
             parts.append(f'<p class="cterm-note">{line}</p>')
     outro = _text(step, "outro")
@@ -427,6 +435,12 @@ def _font_faces_css() -> str:
     )
 
 
+#: The comment that opens the stylesheet. A developer note inside the CSS, never
+#: shown to a reader, so it is exempt from the report-language guards.
+_CSS_BANNER = """/* ADscan client command block (report_design/terminal.py). Mirrors the web's
+   TerminalBlock: the same palette, prompts and line model. */"""
+
+
 @lru_cache(maxsize=1)
 def terminal_css_text() -> str:
     """The block's stylesheet: faces, palette, layout and the prompt images."""
@@ -442,8 +456,7 @@ def terminal_css_text() -> str:
             f".cterm-ps1-{name}{{width:{width:g}em;background-image:url(\"{_prompt_data_uri(name)}\")}}"
         )
     return f"""
-/* ADscan client command block (report_design/terminal.py). Mirrors the web's
-   TerminalBlock: the same palette, prompts and line model. */
+{_CSS_BANNER}
 {_font_faces_css()}
 .cterm{{{variables};--cterm-size:var(--cterm-font-size,6.8pt);--cterm-lh:{line_height}}}
 .cterm-item{{margin:1.5mm 0 0;break-inside:avoid;page-break-inside:avoid;min-width:0}}

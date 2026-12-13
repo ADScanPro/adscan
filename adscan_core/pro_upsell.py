@@ -52,6 +52,38 @@ _AUTONOMOUS_CAPABILITY: dict[str, str] = {
     ),
 }
 
+#: PRO commands that open the web console (`adscan web`): their own panel body
+#: and their own link (placement ``pro_console_upsell``).
+_CONSOLE_FEATURES: frozenset[str] = frozenset({"web"})
+
+#: PRO commands that work on a FINISHED assessment and are neither a deliverable
+#: nor a way of running a scan: each gets a panel that names what the operator
+#: asked for. Without an entry here a PRO command falls back to the Client
+#: Deliverable Kit panel, which says nothing about the command typed
+#: (`adscan remediation` showed the kit). ``(eyebrow, header, what it does)``.
+_WORKSPACE_CAPABILITIES: dict[str, tuple[str, str, str]] = {
+    "remediation": (
+        "REMEDIATION PLANNING",
+        "Remediation planning",
+        "'adscan remediation' works out which configuration changes close the attack "
+        "paths a finished assessment mapped. It replays the paths as if each change "
+        "were made and shows what closes, what stays open and the order to work in.",
+    ),
+    "recheck": (
+        "RE-CHECK",
+        "Re-checking earlier findings",
+        "'adscan recheck' looks again at the findings and attack steps of an earlier "
+        "assessment once you have fixed them, without a new scan. Each one comes back "
+        "as fixed, still present or not re-checked.",
+    ),
+    "engagement": (
+        "ENGAGEMENT HISTORY",
+        "Engagement history",
+        "'adscan engagement' shows what happened to every finding and attack step of "
+        "a workspace across its assessments: when it appeared, changed and was closed.",
+    ),
+}
+
 _FEATURE_DISPLAY_NAMES: dict[str, str] = {
     "playbook": "AD Hardening Playbook",
     # ``coverage_matrix`` is the kept slug; the deliverable it renders is the
@@ -187,6 +219,63 @@ def _render_autonomous_mode_panel_body(feature: str = "ci") -> list[Text]:
         lite_line,
         Text(""),
         _primary_cta("pro_upsell_panel"),
+    ]
+
+
+def _render_workspace_capability_panel_body(feature: str) -> list[Text]:
+    """Body for a PRO command that works on a finished assessment.
+
+    Names the capability the operator asked for in plain words (see
+    :data:`_WORKSPACE_CAPABILITIES`), then what the free tier already gives them
+    on the same workspace, so the panel never reads as an unrelated offer.
+    """
+    eyebrow_text, header_text, sentence = _WORKSPACE_CAPABILITIES[feature]
+    eyebrow = Text(f"{eyebrow_text} · PRO FEATURE", style=f"bold {_BRAND_CYAN}")
+    header = Text(header_text, style="bold")
+    capability = Text(f"{sentence}\nThis is a PRO capability.")
+    lite_line = Text(
+        "The free LITE tier maps the same attack paths and findings in 'adscan start', "
+        "and 'generate_report' there writes your exposure report."
+    )
+    return [
+        eyebrow,
+        Text(""),
+        header,
+        Text(""),
+        capability,
+        Text(""),
+        lite_line,
+        Text(""),
+        _primary_cta("pro_upsell_panel"),
+    ]
+
+
+def _render_console_panel_body() -> list[Text]:
+    """Body for the `adscan web` upsell: what the PRO console is, in two lines."""
+    from adscan_core.operator_role import CtaLane
+    from adscan_core.outbound_links import cta_placement_for_lane
+
+    eyebrow = Text("WEB CONSOLE · PRO FEATURE", style=f"bold {_BRAND_CYAN}")
+    header = Text("ADscan PRO console", style="bold")
+    capability = Text(
+        "'adscan web' runs the ADscan console on your own machine: launch assessments, "
+        "follow them live and download the deliverable kit, all from your browser.\n"
+        "This is a PRO capability."
+    )
+    lite_line = Text(
+        "The free LITE tier includes the full interactive 'adscan start' workflow: "
+        "the same engine, driven from your terminal."
+    )
+    return [
+        eyebrow,
+        Text(""),
+        header,
+        Text(""),
+        capability,
+        Text(""),
+        lite_line,
+        Text(""),
+        _primary_cta(cta_placement_for_lane(CtaLane.PRO, surface="pro_console_upsell")),
     ]
 
 
@@ -326,7 +415,9 @@ def render_pro_upsell_panel(
     ``ci`` (and any future non-deliverable PRO command registered in
     :data:`_AUTONOMOUS_MODE_FEATURES`) renders a distinct, accurate body
     instead: autonomous/non-interactive scanning has nothing to do with the
-    Client Deliverable Kit, so it must not reuse that panel's copy.
+    Client Deliverable Kit, so it must not reuse that panel's copy. The commands
+    in :data:`_WORKSPACE_CAPABILITIES` (``remediation``, ``recheck``,
+    ``engagement``) each render a body that names what the operator asked for.
 
     ``lane`` overrides both of the above: when it resolves to
     :attr:`~adscan_core.operator_role.CtaLane.ENTERPRISE`, the panel renders
@@ -369,8 +460,12 @@ def render_pro_upsell_panel(
         parts = _render_partner_panel_body()
     elif lane is CtaLane.LEARN:
         parts = _render_learning_panel_body(feature)
+    elif feature in _CONSOLE_FEATURES:
+        parts = _render_console_panel_body()
     elif feature in _AUTONOMOUS_MODE_FEATURES:
         parts = _render_autonomous_mode_panel_body(feature)
+    elif feature in _WORKSPACE_CAPABILITIES:
+        parts = _render_workspace_capability_panel_body(feature)
     else:
         parts = _render_kit_panel_body(report_path=report_path)
 

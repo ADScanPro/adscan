@@ -34,6 +34,12 @@ SOURCE_MODULE = "module"
 
 LOCKED_ALWAYS_RUNS = "always_runs"
 LOCKED_NEVER_EXECUTED = "never_executed"
+#: An ACL right (GenericAll, GenericWrite, ...). It is not a switch: whether a
+#: step over it runs is decided by the techniques it is executed through on the
+#: step's target kind (``technique_candidates``). Kept in the registry for the
+#: relation lookup, coverage and the policies saved before techniques were the
+#: switches (an explicit ``disabled`` on one is honoured as a legacy rule).
+LOCKED_DERIVED = "derived_from_techniques"
 
 # ── Groups (spec 2026-11-04-scan-policy-two-groups-three-states § 2) ─────────
 GROUP_ATTACK_STEPS = "attack_steps"
@@ -96,6 +102,7 @@ AVAILABILITY_LABELS: dict[str, str] = {
 LOCKED_STATE_LABELS: dict[str, str] = {
     LOCKED_ALWAYS_RUNS: "Always runs",
     LOCKED_NEVER_EXECUTED: "Never executed by ADscan",
+    LOCKED_DERIVED: "Decided by the techniques it is executed through",
 }
 
 # ── Environment change (derived from the declared change kinds) ─────────────
@@ -162,6 +169,14 @@ WRITING_ENVIRONMENT_CHANGES: frozenset[str] = frozenset(
 #: ``revert_requires`` value of a check whose revert needs the client's cleanup
 #: account (or another account the assessment does not normally hold).
 REVERT_REQUIRES_CLEANUP_ACCOUNT = "cleanup_account"
+#: ``revert_requires`` value of a check whose own success provides the means to
+#: undo it (founder decision, 2026-11-23): the administrator a Group Policy
+#: scheduled task creates removes the plant and is then deleted, by a privileged
+#: credential ADscan holds or as its own last operation, confirmed by a re-read
+#: (a delete that is not confirmed is listed for manual cleanup); a failed step
+#: creates no account and its plant is undone with the author's write right.
+#: Known before the scan, so no cleanup account is needed for it to be on.
+REVERT_REQUIRES_SELF_PROVIDED = "self_provided"
 #: The directory right each such revert needs, one token per change kind.
 REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT = "delete_computer_account"
 REVERT_RIGHT_WRITE_RBCD_DELEGATION = "write_rbcd_delegation"
@@ -170,6 +185,12 @@ REVERT_RIGHT_WRITE_KEY_CREDENTIAL_LINK = "write_key_credential_link"
 #: an attribute). Its author normally undoes it; this token states whether the
 #: cleanup account can too.
 REVERT_RIGHT_UNDO_DIRECTORY_CHANGE = "undo_directory_change"
+#: Set an object's owner back to its original owner. Taking ownership with
+#: WriteOwner lets an account make ITSELF the owner, never another principal:
+#: assigning an arbitrary owner needs SeRestorePrivilege on the domain
+#: controllers (by default Administrators of the domain, which Domain Admins and
+#: Enterprise Admins are), so the account that took ownership cannot undo it.
+REVERT_RIGHT_RESTORE_OBJECT_OWNER = "restore_object_owner"
 #: A change written in the forest-wide configuration partition (a certificate
 #: template, the templates a CA publishes). Only an Enterprise Admin of the
 #: forest root holds it by default; a Domain Admin of a child domain does not.
@@ -192,6 +213,7 @@ REVERT_RIGHT_LABELS: dict[str, str] = {
         "restore msDS-KeyCredentialLink on the target computer"
     ),
     REVERT_RIGHT_UNDO_DIRECTORY_CHANGE: "undo a change to a directory object",
+    REVERT_RIGHT_RESTORE_OBJECT_OWNER: "set a directory object's owner back to its original owner",
     REVERT_RIGHT_WRITE_FOREST_CONFIGURATION: (
         "restore a certificate template or the templates a CA publishes"
     ),
@@ -503,6 +525,10 @@ class CheckDefinition:
     #: checks are resolved against it per run.
     revert_requires: str = ""
     revert_rights: tuple[str, ...] = ()
+    #: On an ACL right only (``locked_state == LOCKED_DERIVED``): per target kind,
+    #: the technique checks the right is executed through, in the dispatcher's
+    #: preference order. Stored as ``((kind, (check_id, ...)), ...)``.
+    technique_candidates: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     _TUPLE_FIELDS = (
         "change_scope", "event_ids", "relations", "finding_keys", "subphases",
@@ -516,6 +542,12 @@ class CheckDefinition:
         values = dict(data)
         for name in cls._TUPLE_FIELDS:
             values[name] = tuple(values.get(name) or ())
+        candidates = values.get("technique_candidates") or {}
+        if isinstance(candidates, Mapping):
+            candidates = candidates.items()
+        values["technique_candidates"] = tuple(
+            (str(kind), tuple(str(c) for c in ids)) for kind, ids in candidates
+        )
         return cls(**values)
 
     def to_mapping(self) -> dict[str, Any]:
@@ -523,8 +555,36 @@ class CheckDefinition:
         out: dict[str, Any] = {}
         for name in (f.name for f in fields(self)):
             value = getattr(self, name)
+            if name == "technique_candidates":
+                if value:
+                    out[name] = {kind: list(ids) for kind, ids in value}
+                continue
             out[name] = list(value) if isinstance(value, tuple) else value
         return out
+
+    @property
+    def is_derived_right(self) -> bool:
+        """An ACL right: decided by its techniques, never a switch of its own."""
+        return self.locked_state == LOCKED_DERIVED
+
+    def techniques_for(self, target_kind: str | None) -> tuple[str, ...]:
+        """The techniques this right runs through on ``target_kind``.
+
+        An unknown kind (``None`` or empty) gives every technique of every kind,
+        in first-seen order: the gate then refuses only when all are off.
+        """
+        kind = str(target_kind or "").strip().lower()
+        if kind:
+            for name, ids in self.technique_candidates:
+                if name == kind:
+                    return ids
+            return ()
+        out: list[str] = []
+        for _name, ids in self.technique_candidates:
+            for cid in ids:
+                if cid not in out:
+                    out.append(cid)
+        return tuple(out)
 
     @property
     def is_technique(self) -> bool:
@@ -581,6 +641,7 @@ __all__ = (
     "GROUP_DESCRIPTIONS",
     "GROUP_LABELS",
     "GROUP_VULNERABILITIES",
+    "LOCKED_DERIVED",
     "LOCKED_STATE_LABELS",
     "CheckDefinition",
     "CheckRegistryData",
@@ -600,9 +661,11 @@ __all__ = (
     "LOCKOUT_VALUES",
     "INTERFERENCE_VALUES",
     "REVERT_REQUIRES_CLEANUP_ACCOUNT",
+    "REVERT_REQUIRES_SELF_PROVIDED",
     "REVERT_RIGHT_DELETE_COMPUTER_ACCOUNT",
     "REVERT_RIGHT_LABELS",
     "REVERT_RIGHT_MANAGE_CA",
+    "REVERT_RIGHT_RESTORE_OBJECT_OWNER",
     "REVERT_RIGHT_REVOKE_CERTIFICATE",
     "REVERT_RIGHT_UNDO_DIRECTORY_CHANGE",
     "REVERT_RIGHT_WRITE_FOREST_CONFIGURATION",

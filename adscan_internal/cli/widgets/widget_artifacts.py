@@ -23,7 +23,7 @@ from typing import Any
 from adscan_core import telemetry
 
 from adscan_internal.cli.widgets.widget_contract import Widget
-from adscan_internal.workspaces import domain_subpath, write_json_file
+from adscan_internal.workspaces import domain_subpath, read_json_file, write_json_file
 from adscan_core.rich_output import print_exception
 
 
@@ -100,4 +100,65 @@ def publish_widget(shell: object | None, *, domain: str | None, widget: Widget) 
         persist_widget(shell, domain=domain, widget=widget)
 
 
-__all__ = ["persist_widget", "publish_widget"]
+def restamp_persisted_widget_ratings(shell: object, domain: str) -> int:
+    """Bring every persisted ``finding-table`` row that names a finding to its stamped rating.
+
+    A hygiene row is built during collection, and the finding it reports can be
+    rated higher later in the scan (a finding another finding depends on is
+    elevated once that one is found). The scan end calls this after the findings
+    are reconciled, so the artifact the platform ingests and the deliverables
+    carry one rating per finding. A changed widget is re-emitted live as well.
+    Best-effort; returns how many widgets changed.
+    """
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            _load_technical_report,
+        )
+        from adscan_internal.cli.widgets.widget_builders import (  # noqa: PLC0415
+            restamp_finding_table_ratings,
+            stamped_finding_ratings,
+        )
+
+        widgets_dir = _widgets_dir(shell, domain)
+        if not widgets_dir or not os.path.isdir(widgets_dir):
+            return 0
+        ratings = stamped_finding_ratings(_load_technical_report(shell), domain)  # type: ignore[arg-type]
+        if not ratings:
+            return 0
+        changed = 0
+        for name in sorted(os.listdir(widgets_dir)):
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(widgets_dir, name)
+            envelope = read_json_file(path)
+            payload = envelope.get("payload") if isinstance(envelope, dict) else None
+            if not isinstance(payload, dict) or payload.get("widget_type") != "finding-table":
+                continue
+            data = payload.get("data")
+            if not restamp_finding_table_ratings(data, ratings):
+                continue
+            envelope["generated_at"] = datetime.now(timezone.utc).isoformat()
+            write_json_file(path, envelope)
+            changed += 1
+            try:
+                from adscan_internal.cli.ci_events import emit_widget  # noqa: PLC0415
+
+                emit_widget(
+                    str(payload.get("widget_type")),
+                    key=str(payload.get("key") or ""),
+                    title=str(payload.get("title") or ""),
+                    data=data,
+                    domain=str(payload.get("domain") or domain),
+                    schema_version=payload.get("schema_version"),
+                )
+            except Exception as exc:  # noqa: BLE001 — emission never breaks the scan
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        return changed
+    except Exception as exc:  # noqa: BLE001 — a scan-end refresh never breaks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0
+
+
+__all__ = ["persist_widget", "publish_widget", "restamp_persisted_widget_ratings"]

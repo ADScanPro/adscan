@@ -24,7 +24,8 @@
       "required": ["id", "index", "source", "target", "length", "status", "nodes", "relations", "steps"],
       "properties": {
         "id": {"type": "string", "minLength": 1, "$comment": "Listing-local token, not stable across runs. Use path_id to refer to a route."},
-        "path_id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "$comment": "Since 1.1. The path id: the ordered-route fingerprint, stable across runs. The web platform keys its attack-path records on it, the report prints its first 12 characters, and adscan recheck --path takes any unambiguous prefix of 8 or more."},
+        "path_id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "$comment": "Since 1.1. The path id: the ordered-route fingerprint, stable across runs. The web platform keys its attack-path records on it, the report prints its first 12 characters, and adscan recheck --path takes any unambiguous prefix of 8 or more. Since 1.3 each hop is named by the graph nodes it connects, so executing a step no longer changes the id."},
+        "path_id_aliases": {"type": "array", "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "$comment": "Since 1.3. Ids an engine before 15.0.1 gave this same route (a second id once a step was executed, or an id read from an edge note). Present only when there is one. adscan recheck --path still accepts them."},
         "index": {"type": "integer", "minimum": 1},
         "source": {"type": "string"},
         "target": {"type": "string"},

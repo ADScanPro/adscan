@@ -28,14 +28,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from adscan_core.reporting.i18n import gettext_noop
 from adscan_core.cvss.models import (
     CONDITION_DC_TARGETS,
+    CONDITION_ENABLES_PRESENT_FINDING,
     CONDITION_EXPLOITATION,
     CONDITION_RELAY_CONFIRMED,
     CONDITION_TIER_ZERO,
+    CONDITION_TIER_ZERO_EXPLOITATION,
     CvssElevationRule,
     FindingType,
 )
+from adscan_core.cvss.roasting import ROASTING_ACCOUNT_SCORES
 
 
 @dataclass
@@ -54,13 +58,29 @@ class VulnCvssDefinition:
             be ``None`` for ``CHAIN_PREREQUISITE`` and ``POSTURE`` types —
             the calculator validates this at startup.
         elevation_rules:
-            ADscan contextual severity overlays evaluated in declaration order.
-            First match wins. These are NOT part of CVSS Base.
+            ADscan contextual severity overlays. The highest matching score
+            wins. These are NOT part of CVSS Base.
+        intrinsic_score:
+            An ADscan score the finding carries in EVERY instance, above the
+            band floor and inside the authored band, with ``intrinsic_reason``
+            as its stated reason. Used where a technique outranks its band
+            sibling by construction: AS-REP roasting needs no credential, so it
+            scores above Kerberoasting even with nothing in context. ``None``
+            for every other finding (the overlay starts from the baseline).
+        intrinsic_reason:
+            Client-facing reason for ``intrinsic_score``.
     """
 
     finding_type: FindingType
     cvss_vector: str | None
     elevation_rules: list[CvssElevationRule] = field(default_factory=list)
+    intrinsic_score: float | None = None
+    intrinsic_reason: str | None = None
+
+
+def _roasting_cell(finding_key: str, *, tier0: bool, cracked: bool) -> float:
+    """One cell of the per-account roasting table (``adscan_core.cvss.roasting``)."""
+    return ROASTING_ACCOUNT_SCORES[finding_key][(tier0, cracked)]
 
 
 CVSS_RULES: dict[str, VulnCvssDefinition] = {
@@ -69,62 +89,117 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
     # ------------------------------------------------------------------
     "kerberoast": VulnCvssDefinition(
         # Authenticated attacker can request a TGS and obtain offline-crackable
-        # credential material. Direct impact is limited disclosure, not
-        # guaranteed plaintext compromise.
+        # credential material. Graded PER ROASTABLE ACCOUNT (founder decision,
+        # 2026-11-17): a Tier 0 account is High until its own ticket is cracked
+        # and Critical once it is; any other account Medium, then High. The
+        # finding takes its highest account. Every score comes from the one
+        # table in ``adscan_core.cvss.roasting``, which the attack-step grade
+        # reads too. The extractor derives the three conditions below from
+        # per-account evidence, so a cracked standard account never makes an
+        # uncracked Tier 0 account Critical. No domain-controller rule: the
+        # roasted object is an account, graded by its own tier.
         finding_type=FindingType.VULNERABILITY,
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
         elevation_rules=[
             CvssElevationRule(
-                condition=CONDITION_TIER_ZERO,
-                elevated_score=8.8,
+                condition=CONDITION_TIER_ZERO_EXPLOITATION,
+                elevated_score=_roasting_cell("kerberoast", tier0=True, cracked=True),
                 reason=(
-                    "Kerberoastable Tier-0/high-value accounts detected. "
-                    "Successful cracking would expose privileged credentials"
+                    gettext_noop("The password of a roastable Tier 0 account was recovered "
+                    "in this assessment")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
-                elevated_score=8.0,
-                reason="Hash cracking confirmed: plaintext credential recovered",
+                elevated_score=_roasting_cell("kerberoast", tier0=False, cracked=True),
+                reason=gettext_noop("A ticket was cracked in this assessment and its password recovered"),
             ),
             CvssElevationRule(
-                condition=CONDITION_DC_TARGETS,
-                elevated_score=7.5,
+                condition=CONDITION_TIER_ZERO,
+                elevated_score=_roasting_cell("kerberoast", tier0=True, cracked=False),
                 reason=(
-                    "Kerberoastable DC-related service accounts detected. "
-                    "Credential compromise materially improves DC attack paths"
+                    gettext_noop("A Tier 0 account is roastable, and no recovery of its "
+                    "password is recorded in this assessment. The finding "
+                    "becomes Critical once the password is recovered")
                 ),
             ),
         ],
     ),
     "asreproast": VulnCvssDefinition(
-        # Same reasoning as Kerberoast, but PR:N because pre-auth is disabled.
-        # The direct outcome is still offline-crackable credential material,
-        # not guaranteed plaintext compromise.
+        # Same per-account grading as Kerberoasting, scored strictly above it in
+        # every cell inside the same band: requesting an AS-REP needs no
+        # credential, only an account name (PR:N in the vector). The intrinsic
+        # score carries that even when nothing else is in context.
         finding_type=FindingType.VULNERABILITY,
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        intrinsic_score=_roasting_cell("asreproast", tier0=False, cracked=False),
+        intrinsic_reason=(
+            gettext_noop("AS-REP roasting needs no credential, only an account name, so it "
+            "is rated above Kerberoasting")
+        ),
         elevation_rules=[
             CvssElevationRule(
-                condition=CONDITION_TIER_ZERO,
-                elevated_score=9.1,
+                condition=CONDITION_TIER_ZERO_EXPLOITATION,
+                elevated_score=_roasting_cell("asreproast", tier0=True, cracked=True),
                 reason=(
-                    "AS-REP roastable Tier-0/high-value accounts detected. "
-                    "Unauthenticated credential material retrieval affects "
-                    "privileged identities"
+                    gettext_noop("The password of a Tier 0 account was recovered in this "
+                    "assessment from an AS-REP response, which needs no "
+                    "credential to request")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
-                elevated_score=8.8,
-                reason="Hash cracking confirmed: plaintext credential recovered",
+                elevated_score=_roasting_cell("asreproast", tier0=False, cracked=True),
+                reason=(
+                    gettext_noop("An AS-REP response was cracked in this assessment and its "
+                    "password recovered. Requesting it needs no credential")
+                ),
             ),
             CvssElevationRule(
-                condition=CONDITION_DC_TARGETS,
-                elevated_score=8.0,
+                condition=CONDITION_TIER_ZERO,
+                elevated_score=_roasting_cell("asreproast", tier0=True, cracked=False),
                 reason=(
-                    "DC-related accounts are AS-REP roastable. "
-                    "Unauthenticated credential material retrieval impacts "
-                    "critical identities"
+                    gettext_noop("A Tier 0 account is AS-REP roastable, which needs no "
+                    "credential to request, and no recovery of its password is "
+                    "recorded in this assessment. The finding becomes Critical "
+                    "once the password is recovered")
+                ),
+            ),
+        ],
+    ),
+
+    "llmnr_nbtns_poisoning": VulnCvssDefinition(
+        # Broadcast name-resolution poisoning: an adjacent attacker with no
+        # credential answers LLMNR / NBT-NS / mDNS and receives a NetNTLM
+        # response that cracks offline. Graded per CAPTURED account from the
+        # same per-account table as roasting (founder decision, 2026-11-20).
+        finding_type=FindingType.VULNERABILITY,
+        cvss_vector="CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        elevation_rules=[
+            CvssElevationRule(
+                condition=CONDITION_TIER_ZERO_EXPLOITATION,
+                elevated_score=_roasting_cell("llmnr_nbtns_poisoning", tier0=True, cracked=True),
+                reason=gettext_noop(
+                    "The authentication of a Tier 0 account was captured on the network "
+                    "segment and its password recovered in this assessment"
+                ),
+            ),
+            CvssElevationRule(
+                condition=CONDITION_EXPLOITATION,
+                elevated_score=_roasting_cell("llmnr_nbtns_poisoning", tier0=False, cracked=True),
+                reason=gettext_noop(
+                    "An authentication captured on the network segment was cracked in "
+                    "this assessment and its password recovered"
+                ),
+            ),
+            CvssElevationRule(
+                condition=CONDITION_TIER_ZERO,
+                elevated_score=_roasting_cell("llmnr_nbtns_poisoning", tier0=True, cracked=False),
+                reason=gettext_noop(
+                    "The authentication of a Tier 0 account was captured on the network "
+                    "segment, and no recovery of its password is recorded in this "
+                    "assessment. The finding becomes Critical once the password is "
+                    "recovered"
                 ),
             ),
         ],
@@ -143,14 +218,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
                 reason=(
-                    "Unconstrained delegation reachable by Tier-0 principals. "
-                    "The TGT capture path can yield immediate privileged compromise"
+                    gettext_noop("Unconstrained delegation reachable by Tier-0 principals. "
+                    "The TGT capture path can yield immediate privileged compromise")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.8,
-                reason="TGT capture confirmed: pass-the-ticket is viable",
+                reason=gettext_noop("TGT capture confirmed: pass-the-ticket is viable"),
             ),
         ],
     ),
@@ -165,16 +240,16 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.5,
                 reason=(
-                    "Constrained delegation reaches Tier-0 services. "
-                    "An effective privileged impersonation path exists"
+                    gettext_noop("Constrained delegation reaches Tier-0 services. "
+                    "An effective privileged impersonation path exists")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "Constrained delegation reaches DC services. "
-                    "An effective DC lateral movement path exists"
+                    gettext_noop("Constrained delegation reaches DC services. "
+                    "An effective DC lateral movement path exists")
                 ),
             ),
         ],
@@ -197,26 +272,26 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "A domain controller does not require SMB signing. Relayed "
+                    gettext_noop("A domain controller does not require SMB signing. Relayed "
                     "authentication accepted by a domain controller can reach "
-                    "privileged access, so the exposure is rated High"
+                    "privileged access, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.0,
                 reason=(
-                    "A Tier 0 host does not require SMB signing. Relayed "
+                    gettext_noop("A Tier 0 host does not require SMB signing. Relayed "
                     "authentication accepted by a Tier 0 host can reach "
-                    "privileged access, so the exposure is rated High"
+                    "privileged access, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "A relay against an unsigned SMB host was carried out in "
-                    "this assessment and produced an authenticated session"
+                    gettext_noop("A relay against an unsigned SMB host was carried out in "
+                    "this assessment and produced an authenticated session")
                 ),
             ),
         ],
@@ -229,8 +304,8 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "Null session accepted on DCs. "
-                    "Unauthenticated domain enumeration expands the attack surface"
+                    gettext_noop("Null session accepted on DCs. "
+                    "Unauthenticated domain enumeration expands the attack surface")
                 ),
             ),
         ],
@@ -245,14 +320,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=9.0,
                 reason=(
-                    "Guest-accessible shares on DCs materially raise the chance "
-                    "of policy/secrets exposure"
+                    gettext_noop("Guest-accessible shares on DCs materially raise the chance "
+                    "of policy/secrets exposure")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
-                reason="Credential material recovered from guest-accessible shares",
+                reason=gettext_noop("Credential material recovered from guest-accessible shares"),
             ),
         ],
     ),
@@ -272,22 +347,22 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "SMBv1 is enabled on a domain controller. A domain controller "
+                    gettext_noop("SMBv1 is enabled on a domain controller. A domain controller "
                     "that still accepts SMBv1 is exposed to the SMBv1 exploit "
                     "family if it is missing patches. Whether a host is actually "
                     "vulnerable to MS17-010 is tested separately and reported as "
-                    "its own finding"
+                    "its own finding")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "SMBv1 is enabled on a Tier 0 host. A host in the identity "
+                    gettext_noop("SMBv1 is enabled on a Tier 0 host. A host in the identity "
                     "control plane that still accepts SMBv1 is exposed to the "
                     "SMBv1 exploit family if it is missing patches. Whether a "
                     "host is actually vulnerable to MS17-010 is tested "
-                    "separately and reported as its own finding"
+                    "separately and reported as its own finding")
                 ),
             ),
         ],
@@ -301,19 +376,19 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
                 reason=(
-                    "Credentials found in shares belong to or enable Tier-0 "
-                    "access. A direct privileged path exists"
+                    gettext_noop("Credentials found in shares belong to or enable Tier-0 "
+                    "access. A direct privileged path exists")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
-                reason="Exposed credentials verified: valid account access confirmed",
+                reason=gettext_noop("Exposed credentials verified: valid account access confirmed"),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.8,
-                reason="Credential material found in DC-relevant share exposure",
+                reason=gettext_noop("Credential material found in DC-relevant share exposure"),
             ),
         ],
     ),
@@ -329,8 +404,8 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "Anonymous LDAP bind accepted on DCs. "
-                    "Directory enumeration is available without authentication"
+                    gettext_noop("Anonymous LDAP bind accepted on DCs. "
+                    "Directory enumeration is available without authentication")
                 ),
             ),
         ],
@@ -349,26 +424,26 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "A domain controller does not enforce LDAP signing or channel "
+                    gettext_noop("A domain controller does not enforce LDAP signing or channel "
                     "binding. Relayed authentication accepted by the directory can "
-                    "change privileged objects, so the exposure is rated High"
+                    "change privileged objects, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.0,
                 reason=(
-                    "A Tier 0 host does not enforce LDAP signing or channel "
+                    gettext_noop("A Tier 0 host does not enforce LDAP signing or channel "
                     "binding. Relayed authentication accepted by the directory can "
-                    "change privileged objects, so the exposure is rated High"
+                    "change privileged objects, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "A relay to LDAP was carried out in this assessment and "
-                    "changed the directory"
+                    gettext_noop("A relay to LDAP was carried out in this assessment and "
+                    "changed the directory")
                 ),
             ),
         ],
@@ -392,14 +467,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
                 reason=(
-                    "GPP credentials grant Tier-0 access. "
-                    "Trivial decryption yields privileged credential material"
+                    gettext_noop("GPP credentials grant Tier-0 access. "
+                    "Trivial decryption yields privileged credential material")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=8.5,
-                reason="GPP credentials decrypted and verified",
+                reason=gettext_noop("GPP credentials decrypted and verified"),
             ),
         ],
     ),
@@ -411,14 +486,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
                 reason=(
-                    "Autologin credentials enable Tier-0 access. "
-                    "Credential disclosure directly affects privileged identities"
+                    gettext_noop("Autologin credentials enable Tier-0 access. "
+                    "Credential disclosure directly affects privileged identities")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
-                reason="Autologin credentials decrypted and verified",
+                reason=gettext_noop("Autologin credentials decrypted and verified"),
             ),
         ],
     ),
@@ -440,17 +515,17 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.0,
                 reason=(
-                    "LAPS not deployed on Domain Controllers. Static local "
+                    gettext_noop("LAPS not deployed on Domain Controllers. Static local "
                     "admin credentials on DCs widen the blast radius of any "
-                    "credential leak; no exposure confirmed yet"
+                    "credential leak; no exposure confirmed yet")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.0,
                 reason=(
-                    "LAPS not deployed on Tier-0 assets. Privileged hosts "
-                    "rely on a static local admin secret"
+                    gettext_noop("LAPS not deployed on Tier-0 assets. Privileged hosts "
+                    "rely on a static local admin secret")
                 ),
             ),
         ],
@@ -463,16 +538,16 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=9.0,
                 reason=(
-                    "LAPS attributes readable for DCs. "
-                    "Non-admin principals can retrieve DC local admin secrets"
+                    gettext_noop("LAPS attributes readable for DCs. "
+                    "Non-admin principals can retrieve DC local admin secrets")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.8,
                 reason=(
-                    "LAPS attributes readable for Tier-0 assets: "
-                    "privileged local admin credential exposure"
+                    gettext_noop("LAPS attributes readable for Tier-0 assets: "
+                    "privileged local admin credential exposure")
                 ),
             ),
         ],
@@ -490,14 +565,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.5,
                 reason=(
-                    "Tier-0 accounts do not require a password. "
-                    "Privileged account takeover risk is extreme"
+                    gettext_noop("Tier-0 accounts do not require a password. "
+                    "Privileged account takeover risk is extreme")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=8.5,
-                reason="Empty-password account access confirmed",
+                reason=gettext_noop("Empty-password account access confirmed"),
             ),
         ],
     ),
@@ -510,8 +585,8 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=6.5,
                 reason=(
-                    "Tier-0 accounts have non-expiring passwords. "
-                    "Stale privileged credentials persist indefinitely"
+                    gettext_noop("Tier-0 accounts have non-expiring passwords. "
+                    "Stale privileged credentials persist indefinitely")
                 ),
             ),
         ],
@@ -524,7 +599,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=6.0,
                 reason=(
-                    "Dormant enabled accounts include Tier-0/high-value identities"
+                    gettext_noop("Dormant enabled accounts include Tier-0/high-value identities")
                 ),
             ),
         ],
@@ -540,25 +615,37 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=6.0,
                 reason=(
-                    "Privileged accounts carry credentials that predate the last "
+                    gettext_noop("Privileged accounts carry credentials that predate the last "
                     "policy hardening. Stale high-value credentials persist under "
-                    "weaker historical requirements"
+                    "weaker historical requirements")
                 ),
             ),
         ],
     ),
     "machine_account_quota_risk": VulnCvssDefinition(
         # MAQ > 0 is the AD provisioning default — an enabler for RBCD/ADCS-ESC8
-        # attacks, not confirmed exploitation on its own.
+        # attacks, not confirmed exploitation on its own. When another finding of
+        # the SAME assessment depends on it (noPac needs a computer account; an
+        # ESC14 enrollment obtains its certificate through a new machine
+        # account), the quota is that finding's way in and is graded as such:
+        # Medium, below the technique it enables, never above it.
         finding_type=FindingType.POSTURE,
         cvss_vector=None,
         elevation_rules=[
             CvssElevationRule(
+                condition=CONDITION_ENABLES_PRESENT_FINDING,
+                elevated_score=6.5,
+                reason=(
+                    gettext_noop("Another finding of this assessment depends on it, because any "
+                    "domain user can create the computer account that finding needs")
+                ),
+            ),
+            CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=8.8,
                 reason=(
-                    "MAQ abuse confirmed: an attacker added a machine account and "
-                    "used it for RBCD or ADCS-ESC8 privilege escalation"
+                    gettext_noop("MAQ abuse confirmed: an attacker added a machine account and "
+                    "used it for RBCD or ADCS-ESC8 privilege escalation")
                 ),
             ),
         ],
@@ -587,22 +674,22 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "SMBv1 is enabled on a domain controller. A domain controller "
+                    gettext_noop("SMBv1 is enabled on a domain controller. A domain controller "
                     "that still accepts SMBv1 is exposed to the SMBv1 exploit "
                     "family if it is missing patches. Whether a host is actually "
                     "vulnerable to MS17-010 is tested separately and reported as "
-                    "its own finding"
+                    "its own finding")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "SMBv1 is enabled on a Tier 0 host. A host in the identity "
+                    gettext_noop("SMBv1 is enabled on a Tier 0 host. A host in the identity "
                     "control plane that still accepts SMBv1 is exposed to the "
                     "SMBv1 exploit family if it is missing patches. Whether a "
                     "host is actually vulnerable to MS17-010 is tested "
-                    "separately and reported as its own finding"
+                    "separately and reported as its own finding")
                 ),
             ),
         ],
@@ -620,26 +707,26 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "A domain controller does not require SMB signing. Relayed "
+                    gettext_noop("A domain controller does not require SMB signing. Relayed "
                     "authentication accepted by a domain controller can reach "
-                    "privileged access, so the exposure is rated High"
+                    "privileged access, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.0,
                 reason=(
-                    "A Tier 0 host does not require SMB signing. Relayed "
+                    gettext_noop("A Tier 0 host does not require SMB signing. Relayed "
                     "authentication accepted by a Tier 0 host can reach "
-                    "privileged access, so the exposure is rated High"
+                    "privileged access, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "A relay against an unsigned SMB host was carried out in "
-                    "this assessment and produced an authenticated session"
+                    gettext_noop("A relay against an unsigned SMB host was carried out in "
+                    "this assessment and produced an authenticated session")
                 ),
             ),
         ],
@@ -655,16 +742,16 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=6.0,
                 reason=(
-                    "Privileged account with PASSWD_NOTREQD set. A blank or absent "
-                    "credential on a Tier-0 identity is a direct domain threat"
+                    gettext_noop("Privileged account with PASSWD_NOTREQD set. A blank or absent "
+                    "credential on a Tier-0 identity is a direct domain threat")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "Blank password confirmed via spray: the account has no credential "
-                    "and authentication succeeds with an empty string"
+                    gettext_noop("Blank password confirmed via spray: the account has no credential "
+                    "and authentication succeeds with an empty string")
                 ),
             ),
         ],
@@ -681,8 +768,8 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.8,
                 reason=(
-                    "krbtgt hash recovered or Golden Ticket usage confirmed. "
-                    "Indefinite domain persistence is available until rotation"
+                    gettext_noop("krbtgt hash recovered or Golden Ticket usage confirmed. "
+                    "Indefinite domain persistence is available until rotation")
                 ),
             ),
         ],
@@ -695,7 +782,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=8.5,
                 reason=(
-                    "Confirmed attack path was enabled by privileged identity sprawl"
+                    gettext_noop("Confirmed attack path was enabled by privileged identity sprawl")
                 ),
             ),
         ],
@@ -713,13 +800,13 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="DA session actively harvested: privileged credential confirmed",
+                reason=gettext_noop("DA session actively harvested: privileged credential confirmed"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
                 reason=(
-                    "DA sessions present on hosts with privileged attack paths"
+                    gettext_noop("DA sessions present on hosts with privileged attack paths")
                 ),
             ),
         ],
@@ -735,14 +822,14 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.8,
                 reason=(
-                    "KRBTGT secret material was recovered or validated. "
-                    "Golden Ticket persistence is available"
+                    gettext_noop("KRBTGT secret material was recovered or validated. "
+                    "Golden Ticket persistence is available")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="KRBTGT/Tier-0 credential exposure affects the Kerberos trust root",
+                reason=gettext_noop("KRBTGT/Tier-0 credential exposure affects the Kerberos trust root"),
             ),
         ],
     ),
@@ -795,27 +882,27 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.2,
                 reason=(
-                    "PetitPotam coercion was chained into a confirmed "
-                    "relay/certificate/LDAP abuse outcome"
+                    gettext_noop("PetitPotam coercion was chained into a confirmed "
+                    "relay/certificate/LDAP abuse outcome")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_RELAY_CONFIRMED,
                 elevated_score=8.5,
                 reason=(
-                    "PetitPotam coercion + a vulnerable relay target was "
+                    gettext_noop("PetitPotam coercion + a vulnerable relay target was "
                     "identified in this workspace (e.g. ADCS Web Enrollment "
                     "without EPA, or LDAP without signing/CB). The full chain "
-                    "is materially viable"
+                    "is materially viable")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=6.5,
                 reason=(
-                    "PetitPotam coercion primitive against a Domain Controller. "
+                    gettext_noop("PetitPotam coercion primitive against a Domain Controller. "
                     "No vulnerable relay target was confirmed in this workspace; "
-                    "chain to ADCS ESC8 or LDAP-no-signing required for impact"
+                    "chain to ADCS ESC8 or LDAP-no-signing required for impact")
                 ),
             ),
         ],
@@ -828,26 +915,26 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.2,
                 reason=(
-                    "DFSCoerce was chained into a confirmed "
-                    "relay/certificate/LDAP abuse outcome"
+                    gettext_noop("DFSCoerce was chained into a confirmed "
+                    "relay/certificate/LDAP abuse outcome")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_RELAY_CONFIRMED,
                 elevated_score=8.5,
                 reason=(
-                    "DFSCoerce + a vulnerable relay target was identified "
+                    gettext_noop("DFSCoerce + a vulnerable relay target was identified "
                     "in this workspace. A chain to ADCS or LDAP-no-signing "
-                    "is materially viable"
+                    "is materially viable")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=6.5,
                 reason=(
-                    "DFSCoerce primitive against a Domain Controller. No "
+                    gettext_noop("DFSCoerce primitive against a Domain Controller. No "
                     "vulnerable relay target was confirmed in this workspace; "
-                    "chain to ADCS ESC8 or LDAP-no-signing required for impact"
+                    "chain to ADCS ESC8 or LDAP-no-signing required for impact")
                 ),
             ),
         ],
@@ -860,26 +947,26 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.2,
                 reason=(
-                    "MS-EFSRPC coercion was chained into a confirmed "
-                    "relay/certificate/LDAP abuse outcome"
+                    gettext_noop("MS-EFSRPC coercion was chained into a confirmed "
+                    "relay/certificate/LDAP abuse outcome")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_RELAY_CONFIRMED,
                 elevated_score=8.5,
                 reason=(
-                    "MS-EFSRPC coercion + a vulnerable relay target was "
+                    gettext_noop("MS-EFSRPC coercion + a vulnerable relay target was "
                     "identified in this workspace. A chain to ADCS or "
-                    "LDAP-no-signing is materially viable"
+                    "LDAP-no-signing is materially viable")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=6.5,
                 reason=(
-                    "MS-EFSRPC coercion primitive against a Domain Controller. "
+                    gettext_noop("MS-EFSRPC coercion primitive against a Domain Controller. "
                     "No vulnerable relay target was confirmed in this workspace; "
-                    "chain to ADCS ESC8 or LDAP-no-signing required for impact"
+                    "chain to ADCS ESC8 or LDAP-no-signing required for impact")
                 ),
             ),
         ],
@@ -892,25 +979,25 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "PrinterBug coercion was chained into a confirmed relay abuse outcome"
+                    gettext_noop("PrinterBug coercion was chained into a confirmed relay abuse outcome")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_RELAY_CONFIRMED,
                 elevated_score=8.5,
                 reason=(
-                    "PrinterBug + a vulnerable relay target was identified "
+                    gettext_noop("PrinterBug + a vulnerable relay target was identified "
                     "in this workspace. A chain to ADCS or LDAP-no-signing "
-                    "is materially viable"
+                    "is materially viable")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=6.5,
                 reason=(
-                    "PrinterBug coercion primitive against a Domain Controller. "
+                    gettext_noop("PrinterBug coercion primitive against a Domain Controller. "
                     "No vulnerable relay target was confirmed in this workspace; "
-                    "chain to ADCS ESC8 or LDAP-no-signing required for impact"
+                    "chain to ADCS ESC8 or LDAP-no-signing required for impact")
                 ),
             ),
         ],
@@ -925,7 +1012,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "WebDAV on DC-related assets increases relay/coercion path viability"
+                    gettext_noop("WebDAV on DC-related assets increases relay/coercion path viability")
                 ),
             ),
         ],
@@ -944,12 +1031,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="AD CS relay/certificate abuse was confirmed",
+                reason=gettext_noop("AD CS relay/certificate abuse was confirmed"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC8 provides a Tier-0 certificate abuse path",
+                reason=gettext_noop("ESC8 provides a Tier-0 certificate abuse path"),
             ),
         ],
     ),
@@ -960,12 +1047,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="AD CS RPC relay/certificate abuse was confirmed",
+                reason=gettext_noop("AD CS RPC relay/certificate abuse was confirmed"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC11 provides a Tier-0 certificate abuse path",
+                reason=gettext_noop("ESC11 provides a Tier-0 certificate abuse path"),
             ),
         ],
     ),
@@ -990,12 +1077,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC1 abuse confirmed: certificate enrollment with attacker-supplied SAN succeeded",
+                reason=gettext_noop("ESC1 abuse confirmed: certificate enrollment with attacker-supplied SAN succeeded"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC1 template enables Tier-0 impersonation via SAN-supplied certificate",
+                reason=gettext_noop("ESC1 template enables Tier-0 impersonation via SAN-supplied certificate"),
             ),
         ],
     ),
@@ -1006,12 +1093,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC2 abuse confirmed: 'Any Purpose' EKU certificate issued",
+                reason=gettext_noop("ESC2 abuse confirmed: 'Any Purpose' EKU certificate issued"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC2 'Any Purpose' template usable for Tier-0 client authentication",
+                reason=gettext_noop("ESC2 'Any Purpose' template usable for Tier-0 client authentication"),
             ),
         ],
     ),
@@ -1022,12 +1109,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC3 abuse confirmed: enrollment-agent certificate used to enroll on behalf of privileged user",
+                reason=gettext_noop("ESC3 abuse confirmed: enrollment-agent certificate used to enroll on behalf of privileged user"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC3 enrollment-agent template enables Tier-0 enrollment-on-behalf-of",
+                reason=gettext_noop("ESC3 enrollment-agent template enables Tier-0 enrollment-on-behalf-of"),
             ),
         ],
     ),
@@ -1038,12 +1125,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC4 abuse confirmed: vulnerable template ACL was modified to enable certificate abuse",
+                reason=gettext_noop("ESC4 abuse confirmed: vulnerable template ACL was modified to enable certificate abuse"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC4 template ACL grants modification rights affecting Tier-0 enrollment",
+                reason=gettext_noop("ESC4 template ACL grants modification rights affecting Tier-0 enrollment"),
             ),
         ],
     ),
@@ -1054,12 +1141,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC5 abuse confirmed: PKI object ACL modification enabled certificate abuse",
+                reason=gettext_noop("ESC5 abuse confirmed: PKI object ACL modification enabled certificate abuse"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC5 PKI ACL exposure affects Tier-0 trust",
+                reason=gettext_noop("ESC5 PKI ACL exposure affects Tier-0 trust"),
             ),
         ],
     ),
@@ -1070,12 +1157,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC6 abuse confirmed: EDITF_ATTRIBUTESUBJECTALTNAME2 used to inject attacker-supplied SAN",
+                reason=gettext_noop("ESC6 abuse confirmed: EDITF_ATTRIBUTESUBJECTALTNAME2 used to inject attacker-supplied SAN"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC6 CA flag enables Tier-0 impersonation via SAN injection on any template",
+                reason=gettext_noop("ESC6 CA flag enables Tier-0 impersonation via SAN injection on any template"),
             ),
         ],
     ),
@@ -1086,12 +1173,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC7 abuse confirmed: CA management rights used to issue privileged certificate",
+                reason=gettext_noop("ESC7 abuse confirmed: CA management rights used to issue privileged certificate"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC7 CA management rights enable Tier-0 certificate issuance",
+                reason=gettext_noop("ESC7 CA management rights enable Tier-0 certificate issuance"),
             ),
         ],
     ),
@@ -1102,12 +1189,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC9 abuse confirmed: no security extension allowed certificate-based authentication bypass",
+                reason=gettext_noop("ESC9 abuse confirmed: no security extension allowed certificate-based authentication bypass"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC9 template lacks security extension on Tier-0-relevant authentication path",
+                reason=gettext_noop("ESC9 template lacks security extension on Tier-0-relevant authentication path"),
             ),
         ],
     ),
@@ -1118,12 +1205,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="ESC10 abuse confirmed: weak certificate mapping enabled authentication bypass",
+                reason=gettext_noop("ESC10 abuse confirmed: weak certificate mapping enabled authentication bypass"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.8,
-                reason="ESC10 weak certificate mapping affects Tier-0 authentication",
+                reason=gettext_noop("ESC10 weak certificate mapping affects Tier-0 authentication"),
             ),
         ],
     ),
@@ -1134,12 +1221,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="ESC13 abuse confirmed: OID group link granted unintended group membership via certificate",
+                reason=gettext_noop("ESC13 abuse confirmed: OID group link granted unintended group membership via certificate"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC13 OID group link reaches a Tier-0 group",
+                reason=gettext_noop("ESC13 OID group link reaches a Tier-0 group"),
             ),
         ],
     ),
@@ -1150,12 +1237,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="ESC14 abuse confirmed: weak explicit certificate mapping enabled authentication bypass",
+                reason=gettext_noop("ESC14 abuse confirmed: weak explicit certificate mapping enabled authentication bypass"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC14 explicit mapping weakness affects Tier-0 authentication",
+                reason=gettext_noop("ESC14 explicit mapping weakness affects Tier-0 authentication"),
             ),
         ],
     ),
@@ -1166,12 +1253,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="ESC15 abuse confirmed: schema v1 template injection enabled certificate abuse",
+                reason=gettext_noop("ESC15 abuse confirmed: schema v1 template injection enabled certificate abuse"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.8,
-                reason="ESC15 schema v1 template usable for Tier-0 abuse",
+                reason=gettext_noop("ESC15 schema v1 template usable for Tier-0 abuse"),
             ),
         ],
     ),
@@ -1185,7 +1272,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC12 CA signing key usable to forge Tier-0 logon certificates",
+                reason=gettext_noop("ESC12 CA signing key usable to forge Tier-0 logon certificates"),
             ),
         ],
     ),
@@ -1196,12 +1283,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="ESC16 abuse confirmed: CA-wide security extension disabled enabled certificate abuse",
+                reason=gettext_noop("ESC16 abuse confirmed: CA-wide security extension disabled enabled certificate abuse"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="ESC16 CA-wide extension disabled affects Tier-0 authentication",
+                reason=gettext_noop("ESC16 CA-wide extension disabled affects Tier-0 authentication"),
             ),
         ],
     ),
@@ -1212,12 +1299,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="ESC17 abuse confirmed: certificate misuse path validated end-to-end",
+                reason=gettext_noop("ESC17 abuse confirmed: certificate misuse path validated end-to-end"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.8,
-                reason="ESC17 misconfiguration reaches a Tier-0 certificate authentication path",
+                reason=gettext_noop("ESC17 misconfiguration reaches a Tier-0 certificate authentication path"),
             ),
         ],
     ),
@@ -1235,17 +1322,17 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
-                reason="gMSA password retrieved by an unprivileged principal",
+                reason=gettext_noop("gMSA password retrieved by an unprivileged principal"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="gMSA exposes credentials of a Tier-0 service account",
+                reason=gettext_noop("gMSA exposes credentials of a Tier-0 service account"),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.8,
-                reason="gMSA password readable on a Domain Controller: direct privileged access",
+                reason=gettext_noop("gMSA password readable on a Domain Controller: direct privileged access"),
             ),
         ],
     ),
@@ -1261,12 +1348,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.9,
-                reason="DCSync was executed and credential material was replicated from the DC",
+                reason=gettext_noop("DCSync was executed and credential material was replicated from the DC"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
-                reason="DCSync rights assigned to a non-Tier-0 principal: full domain replication possible",
+                reason=gettext_noop("DCSync rights assigned to a non-Tier-0 principal: full domain replication possible"),
             ),
         ],
     ),
@@ -1282,17 +1369,17 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
-                reason="RBCD abuse confirmed: S4U2Self/Proxy chain produced a privileged ticket",
+                reason=gettext_noop("RBCD abuse confirmed: S4U2Self/Proxy chain produced a privileged ticket"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="Inbound RBCD configured on a Tier-0 computer: direct path to privileged impersonation",
+                reason=gettext_noop("Inbound RBCD configured on a Tier-0 computer: direct path to privileged impersonation"),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=9.0,
-                reason="Inbound RBCD configured on a Domain Controller object: full DC takeover possible",
+                reason=gettext_noop("Inbound RBCD configured on a Domain Controller object: full DC takeover possible"),
             ),
         ],
     ),
@@ -1308,7 +1395,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.1,
-                reason="An administrative account's password was recovered: an attacker can authenticate as that role with no exploit",
+                reason=gettext_noop("An administrative account's password was recovered: an attacker can authenticate as that role with no exploit"),
             ),
         ],
     ),
@@ -1324,12 +1411,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.8,
-                reason="Key credential present on a Tier-0 principal: an unauthorised entry here is standing domain compromise",
+                reason=gettext_noop("Key credential present on a Tier-0 principal: an unauthorised entry here is standing domain compromise"),
             ),
             CvssElevationRule(
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=9.0,
-                reason="Key credential present on a Domain Controller object: an unauthorised entry here is standing domain compromise",
+                reason=gettext_noop("Key credential present on a Domain Controller object: an unauthorised entry here is standing domain compromise"),
             ),
         ],
     ),
@@ -1340,12 +1427,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=8.8,
-                reason="Cross-tier control right exercised: the higher-tier object was taken over by its lower-tier holder",
+                reason=gettext_noop("Cross-tier control right exercised: the higher-tier object was taken over by its lower-tier holder"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.0,
-                reason="A lower-tier principal holds a control right over a Tier-0 object: a direct privilege-escalation path",
+                reason=gettext_noop("A lower-tier principal holds a control right over a Tier-0 object: a direct privilege-escalation path"),
             ),
         ],
     ),
@@ -1362,25 +1449,25 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=8.0,
                 reason=(
-                    "A domain controller answers with NTLMv1. Its response can be "
+                    gettext_noop("A domain controller answers with NTLMv1. Its response can be "
                     "cracked offline or relayed, and on a domain controller that "
-                    "reaches the whole domain, so the exposure is rated High"
+                    "reaches the whole domain, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=8.0,
                 reason=(
-                    "A Tier 0 host answers with NTLMv1. Its response can be "
+                    gettext_noop("A Tier 0 host answers with NTLMv1. Its response can be "
                     "cracked offline or relayed, and on a Tier 0 host that reaches "
-                    "the whole domain, so the exposure is rated High"
+                    "the whole domain, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
                 reason=(
-                    "An NTLMv1 response was cracked or relayed in this assessment"
+                    gettext_noop("An NTLMv1 response was cracked or relayed in this assessment")
                 ),
             ),
         ],
@@ -1395,12 +1482,12 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             CvssElevationRule(
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.0,
-                reason="Credential recovered from an LDAP attribute and used to authenticate",
+                reason=gettext_noop("Credential recovered from an LDAP attribute and used to authenticate"),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=9.5,
-                reason="Credential exposed in an LDAP attribute belongs to a Tier-0 principal",
+                reason=gettext_noop("Credential exposed in an LDAP attribute belongs to a Tier-0 principal"),
             ),
         ],
     ),
@@ -1423,18 +1510,18 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "LSA Protection is off on a domain controller. A local "
+                    gettext_noop("LSA Protection is off on a domain controller. A local "
                     "administrator there can read the credentials of the most "
-                    "privileged accounts from memory, so the exposure is rated High"
+                    "privileged accounts from memory, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "LSA Protection is off on a Tier 0 host. A local administrator "
+                    gettext_noop("LSA Protection is off on a Tier 0 host. A local administrator "
                     "there can read the credentials of privileged accounts from "
-                    "memory, so the exposure is rated High"
+                    "memory, so the exposure is rated High")
                 ),
             ),
         ],
@@ -1448,18 +1535,18 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "WDigest cleartext caching is on on a domain controller. The "
+                    gettext_noop("WDigest cleartext caching is on on a domain controller. The "
                     "plaintext passwords of privileged accounts that sign in there "
-                    "are kept in memory, so the exposure is rated High"
+                    "are kept in memory, so the exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "WDigest cleartext caching is on on a Tier 0 host. The "
+                    gettext_noop("WDigest cleartext caching is on on a Tier 0 host. The "
                     "plaintext passwords of privileged accounts that sign in there "
-                    "are kept in memory, so the exposure is rated High"
+                    "are kept in memory, so the exposure is rated High")
                 ),
             ),
         ],
@@ -1473,18 +1560,18 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "A domain controller stores LM password hashes. They include "
+                    gettext_noop("A domain controller stores LM password hashes. They include "
                     "those of privileged accounts and crack quickly, so the "
-                    "exposure is rated High"
+                    "exposure is rated High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "A Tier 0 host stores LM password hashes. They include those of "
+                    gettext_noop("A Tier 0 host stores LM password hashes. They include those of "
                     "privileged accounts and crack quickly, so the exposure is "
-                    "rated High"
+                    "rated High")
                 ),
             ),
         ],
@@ -1499,19 +1586,19 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_DC_TARGETS,
                 elevated_score=7.5,
                 reason=(
-                    "A domain controller runs an unsupported Windows version. It no "
+                    gettext_noop("A domain controller runs an unsupported Windows version. It no "
                     "longer receives security fixes, and a flaw on a domain "
                     "controller reaches the whole domain, so the exposure is rated "
-                    "High"
+                    "High")
                 ),
             ),
             CvssElevationRule(
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "A Tier 0 host runs an unsupported Windows version. It no "
+                    gettext_noop("A Tier 0 host runs an unsupported Windows version. It no "
                     "longer receives security fixes, and a flaw on a Tier 0 host "
-                    "reaches the whole domain, so the exposure is rated High"
+                    "reaches the whole domain, so the exposure is rated High")
                 ),
             ),
         ],
@@ -1530,10 +1617,10 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_TIER_ZERO,
                 elevated_score=7.5,
                 reason=(
-                    "Reversible encryption is set on the Default Domain Password "
+                    gettext_noop("Reversible encryption is set on the Default Domain Password "
                     "Policy, which covers privileged accounts unless a "
                     "fine-grained policy overrides it, so the exposure is rated "
-                    "High"
+                    "High")
                 ),
             ),
         ],
@@ -1558,7 +1645,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
                 reason=(
-                    "The NTLMv1 relay to resource-based constrained delegation was carried out in this assessment"
+                    gettext_noop("The NTLMv1 relay to resource-based constrained delegation was carried out in this assessment")
                 ),
             ),
         ],
@@ -1572,7 +1659,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
                 reason=(
-                    "The NTLMv1 relay to shadow credentials was carried out in this assessment"
+                    gettext_noop("The NTLMv1 relay to shadow credentials was carried out in this assessment")
                 ),
             ),
         ],
@@ -1586,7 +1673,7 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
                 condition=CONDITION_EXPLOITATION,
                 elevated_score=9.5,
                 reason=(
-                    "A captured NTLMv1 response was cracked to the machine account hash in this assessment"
+                    gettext_noop("A captured NTLMv1 response was cracked to the machine account hash in this assessment")
                 ),
             ),
         ],

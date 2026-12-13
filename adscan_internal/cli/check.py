@@ -53,8 +53,18 @@ from adscan_internal.services.wordlist_service import (
     MISSING_OPTIONAL as WORDLIST_MISSING_OPTIONAL,
 )
 from adscan_core.rich_output import print_exception
+from adscan_internal.services.cracking.hashcat_wide_char import (
+    RECOMMENDED_HASHCAT_VERSION,
+    hashcat_version_has_wide_char_defect,
+    parse_hashcat_version,
+)
 
 
+# The oldest hashcat ADscan accepts. 7.1.x still runs every mode ADscan cracks;
+# its UTF-8 decoder drops most 3-byte characters, which ADscan covers with John
+# where it can and declares where it cannot (``hashcat_wide_char``). The images
+# and the Windows bundle ship RECOMMENDED_HASHCAT_VERSION (8.0.0), which needs no
+# cover, and ``adscan check`` recommends it when an older release is in use.
 _MINIMUM_HASHCAT_VERSION = (7, 1, 2)
 _JOHN_AVX2_REQUIRED_RE = re.compile(r"avx2 is required for this build", re.IGNORECASE)
 
@@ -1673,7 +1683,8 @@ def check_system_packages(
                 )
         else:
             deps.print_instruction(
-                "Install a working hashcat binary via PATH (>= 7.1.2), for example from the official release."
+                "Install a working hashcat binary via PATH (8.0.0 or later recommended, 7.1.2 at "
+                "least), for example from the official release."
             )
         deps.print_info(
             "Offline password cracking may be degraded; collection, enumeration, "
@@ -1948,6 +1959,16 @@ def _normalize_missing_system_packages_for_runtime(
                     deps.print_success(
                         f"Hashcat is available via PATH ({hashcat_executable}, v{version_text})"
                     )
+                    if hashcat_version_has_wide_char_defect(parsed_version):
+                        recommended = ".".join(
+                            str(part) for part in RECOMMENDED_HASHCAT_VERSION
+                        )
+                        deps.print_warning(
+                            f"hashcat {version_text} misses passwords written with Chinese, "
+                            "Japanese or Korean characters or the euro sign. ADscan covers them "
+                            "with John the Ripper where it can; upgrade to hashcat "
+                            f"{recommended} or later to crack them on the GPU."
+                        )
                     normalized_missing.remove("hashcat")
                 else:
                     minimum = ".".join(str(part) for part in _MINIMUM_HASHCAT_VERSION)
@@ -2018,10 +2039,7 @@ def _normalize_missing_system_packages_for_runtime(
 def _parse_hashcat_version(output: str) -> tuple[int, int, int] | None:
     """Extract a semantic version tuple from ``hashcat --version`` output."""
 
-    match = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", output)
-    if not match:
-        return None
-    return tuple(int(part) for part in match.groups())
+    return parse_hashcat_version(output)
 
 
 def _process_has_cap_net_admin() -> bool:
@@ -2052,6 +2070,43 @@ def _binary_has_cap_net_bind_service(binary_path: str) -> bool:
     """Return whether one binary carries `cap_net_bind_service` file capabilities."""
 
     return binary_has_capability(binary_path, "cap_net_bind_service")
+
+
+def _ligolo_capability_unavailable(deps: Any, *, error: str, fix: str) -> bool:
+    """Resolve a missing ligolo-ng TUN-pivoting capability to pass or fail.
+
+    Ligolo TUN pivoting is an OPTIONAL capability: it is only needed to route
+    into a network segment the scanner cannot reach directly, and it requires a
+    ``/dev/net/tun`` device plus NET_ADMIN that a container may legitimately not
+    have (the PRO console worker is the canonical case). So a missing capability
+    must never abort a scan on its own.
+
+    In a NON-INTERACTIVE session (``adscan ci`` / ``execute`` / the web console
+    worker) the sensible default for a missing optional capability is to
+    CONTINUE (the same rule every non-interactive prompt follows): warn, declare
+    the coverage consequence, and return ``True`` so readiness is not failed and
+    the scan proceeds without pivoting. Hosts reachable only by pivoting into a
+    segmented network are then reported as "not reached" (never "no access") by
+    the scan's own reachability reporting, and the pivot seam records the gap
+    through the coverage SSOT when a pivot is actually needed.
+
+    In an INTERACTIVE session the behaviour is unchanged: the operator sees the
+    error and the fix, and readiness fails (``False``) so they decide.
+    """
+    from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+
+    if is_non_interactive():
+        warn = getattr(deps, "print_warning", None) or deps.print_info
+        warn(
+            f"{error} ligolo-ng TUN pivoting will be unavailable; the scan "
+            "proceeds WITHOUT pivoting. Hosts reachable only by pivoting into a "
+            "segmented network are reported as not reached, never as no access."
+        )
+        deps.print_instruction(fix)
+        return True
+    deps.print_error(error)
+    deps.print_instruction(fix)
+    return False
 
 
 def check_ligolo_ng_runtime_tooling(
@@ -2102,13 +2157,11 @@ def check_ligolo_ng_runtime_tooling(
 
     if full_container_runtime:
         if not os.path.exists("/dev/net/tun"):
-            deps.print_error(
-                "ligolo-ng runtime support is incomplete: /dev/net/tun is not available in the container."
+            return _ligolo_capability_unavailable(
+                deps,
+                error="ligolo-ng runtime support is incomplete: /dev/net/tun is not available in the container.",
+                fix="Update the launcher/runtime so docker runs include --device /dev/net/tun.",
             )
-            deps.print_instruction(
-                "Update the launcher/runtime so docker runs include --device /dev/net/tun."
-            )
-            return False
         process_has_cap_net_admin = _process_has_cap_net_admin()
         process_has_cap_net_bind_service = _process_has_cap_net_bind_service()
         binary_capabilities = _get_binary_capabilities(str(proxy_path))
@@ -2125,22 +2178,30 @@ def check_ligolo_ng_runtime_tooling(
                 f"proxy_binary_capabilities={binary_capabilities or 'none'}"
             )
         if not process_has_cap_net_admin and not binary_has_cap_net_admin:
-            deps.print_error(
-                "ligolo-ng runtime support is incomplete: neither the ADscan process nor the ligolo-ng proxy binary has CAP_NET_ADMIN."
+            return _ligolo_capability_unavailable(
+                deps,
+                error=(
+                    "ligolo-ng runtime support is incomplete: neither the ADscan process nor the "
+                    "ligolo-ng proxy binary has CAP_NET_ADMIN."
+                ),
+                fix=(
+                    "Update the launcher/runtime so docker runs include --cap-add NET_ADMIN or rebuild "
+                    "the runtime image with setcap cap_net_admin+ep on the ligolo proxy binary."
+                ),
             )
-            deps.print_instruction(
-                "Update the launcher/runtime so docker runs include --cap-add NET_ADMIN or rebuild the runtime image with setcap cap_net_admin+ep on the ligolo proxy binary."
-            )
-            return False
         if not process_has_cap_net_bind_service and not binary_has_cap_net_bind_service:
-            deps.print_error(
-                "ligolo-ng runtime support is incomplete: neither the ADscan process nor the ligolo-ng proxy binary has CAP_NET_BIND_SERVICE."
+            return _ligolo_capability_unavailable(
+                deps,
+                error=(
+                    "ligolo-ng runtime support is incomplete: neither the ADscan process nor the "
+                    "ligolo-ng proxy binary has CAP_NET_BIND_SERVICE."
+                ),
+                fix=(
+                    "Update the launcher/runtime so docker runs include --cap-add NET_BIND_SERVICE or "
+                    "rebuild the runtime image with setcap cap_net_admin,cap_net_bind_service+ep on the "
+                    "ligolo proxy binary."
+                ),
             )
-            deps.print_instruction(
-                "Update the launcher/runtime so docker runs include --cap-add NET_BIND_SERVICE or rebuild the runtime image with "
-                "setcap cap_net_admin,cap_net_bind_service+ep on the ligolo proxy binary."
-            )
-            return False
         if binary_has_cap_net_admin:
             deps.print_success(
                 f"ligolo-ng proxy binary carries CAP_NET_ADMIN file capabilities ({binary_capabilities})."

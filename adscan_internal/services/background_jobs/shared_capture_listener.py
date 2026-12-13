@@ -27,6 +27,16 @@ only when the last consumer it serves releases, so stopping one consumer
 with no username filter) and dispatches each capture to EVERY registered sink.
 Each sink applies its own relevance filter and de-duplication.
 
+**Coerced sources are claimed.** A consumer that coerces specific hosts (the NTLM
+auth-type sweep, a single coercion probe) declares them as ``expected_sources``
+when it joins. While it is joined, every capture whose source address is one of
+them is tagged with that consumer's id (``NtlmCaptureObservation.coerced_by``)
+before the fan-out. This is the listener broker's first routing rule (a targeted
+claim whose expected sources contain the caller wins) applied to the shared
+capture, where every consumer still sees every capture: attribution reads the
+tag, so a coerced authentication is credited to the coercion and never to
+broadcast poisoning, even when the poisoner answered the same host earlier.
+
 The broker NEVER prints user-facing output and NEVER raises into its callers: a
 sink that throws is captured to telemetry and the other sinks still run. It lives
 on the shell (one per session) via :func:`get_or_create_capture_broker`,
@@ -34,10 +44,12 @@ mirroring ``get_or_create_registry``.
 """
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import queue as _queue
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -92,6 +104,8 @@ class SharedCaptureListenerBroker:
         self._consumer_bind: dict[str, str] = {}  # consumer -> bound address
         self._sinks: dict[str, CaptureSink] = {}
         self._refusals: dict[str, tuple[str, str]] = {}
+        # consumer -> the source addresses it coerced (see the module docstring).
+        self._expected_sources: dict[str, frozenset[str]] = {}
 
     @property
     def port(self) -> int:
@@ -100,7 +114,14 @@ class SharedCaptureListenerBroker:
 
     # ── public API ──────────────────────────────────────────────────────────
 
-    def acquire(self, consumer_id: str, *, bind_ip: str, on_capture: CaptureSink) -> bool:
+    def acquire(
+        self,
+        consumer_id: str,
+        *,
+        bind_ip: str,
+        on_capture: CaptureSink,
+        expected_sources: Iterable[str] = (),
+    ) -> bool:
         """Register ``consumer_id`` against a live listener that serves ``bind_ip``.
 
         Args:
@@ -110,6 +131,11 @@ class SharedCaptureListenerBroker:
                 connects, never the socket's bind address: the broker binds the
                 wildcard whenever it can (see the module docstring).
             on_capture: The consumer's capture sink.
+            expected_sources: The hosts this consumer coerces (IP literals or
+                names, resolved to every address). While the consumer is joined,
+                a capture from one of them is tagged with its id. Empty for a
+                consumer that waits for no particular caller (poisoning, a share
+                bait). Resolution may block on DNS: call off the event loop.
 
         Returns:
             ``True`` when the consumer is registered against a live listener.
@@ -128,10 +154,15 @@ class SharedCaptureListenerBroker:
                     f"no valid local callback address was given ({bind_ip!r})",
                 )
             return False
+        sources = _resolve_expected_sources(expected_sources)
         with self._lock:
             to_stop = self._acquire_locked(cid, requested, on_capture)
             if to_stop is False:
                 return False
+            if sources:
+                self._expected_sources[cid] = sources
+            else:
+                self._expected_sources.pop(cid, None)
         if isinstance(to_stop, tuple):
             self._shutdown(*to_stop)
         return True
@@ -176,6 +207,7 @@ class SharedCaptureListenerBroker:
             if cid not in self._sinks:
                 return
             self._sinks.pop(cid, None)
+            self._expected_sources.pop(cid, None)
             to_stop = self._detach_locked(cid)
             print_info_debug(
                 f"capture-broker: consumer {cid} released (refcount={len(self._sinks)})"
@@ -367,9 +399,12 @@ class SharedCaptureListenerBroker:
                 continue
             if obs is None:
                 continue
-            # Snapshot sinks under the lock so acquire/release during dispatch is safe.
+            # Snapshot sinks and claims under the lock so acquire/release during
+            # dispatch is safe.
             with self._lock:
                 sinks = list(self._sinks.values())
+                claims = dict(self._expected_sources)
+            obs = _tag_coerced_source(obs, claims)
             for sink in sinks:
                 try:
                     sink(obs)
@@ -391,6 +426,72 @@ class SharedCaptureListenerBroker:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=8.0)
         print_info_debug(f"capture-broker: shared :{self._port} listener on {address} stopped")
+
+
+def _resolve_expected_sources(hosts: Iterable[str]) -> frozenset[str]:
+    """The canonical addresses of the hosts a consumer coerces (never raises)."""
+    if not hosts:
+        return frozenset()
+    try:
+        from adscan_internal.services.listener_broker import resolve_sources  # noqa: PLC0415
+
+        return resolve_sources(hosts)
+    except Exception as exc:  # noqa: BLE001 - a claim that cannot resolve claims nothing
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc, visible=False)
+        return frozenset()
+
+
+def _is_machine_account(obs: Any) -> bool:
+    """True when the captured principal is a computer account (``HOST$``).
+
+    A sAMAccountName ending in ``$`` is the AD convention for computer (and
+    trust) accounts; a user cannot be created with it. The address was already
+    matched to the coerced host by the claim, so the machine account seen from
+    it is that host's. Only the captured name is read, never a guess about a
+    group or user kind.
+    """
+    name = str(getattr(obs, "clean_user", "") or "").strip()
+    if not name:
+        raw = str(getattr(obs, "raw_user", "") or "")
+        name = raw.rsplit("\\", 1)[-1].strip()
+    return name.endswith("$") and len(name) > 1
+
+
+def _tag_coerced_source(obs: Any, claims: dict[str, frozenset[str]]) -> Any:
+    """Return ``obs`` tagged with the consumers that claimed its source address.
+
+    Coercion (PrinterBug, PetitPotam, DFSCoerce, ...) makes the coerced host
+    authenticate as its own computer account, so only a machine-account
+    principal (``HOST$``) is a coerced capture. A user account seen from the
+    same address (logged on there, answering a poisoned name) is not the
+    coercion's and is returned untagged, so it falls through to the normal
+    attribution (poisoning when ADscan answered that address).
+
+    The observation is returned unchanged when no claim matches, when it carries
+    no source, when the principal is not a machine account, or when it is not
+    the listener's dataclass (a test double).
+    """
+    if not claims:
+        return obs
+    if not _is_machine_account(obs):
+        return obs
+    try:
+        from adscan_internal.services.listener_broker import normalize_peer  # noqa: PLC0415
+
+        source = normalize_peer(getattr(obs, "source_ip", ""))
+        if not source:
+            return obs
+        claimants = tuple(sorted(cid for cid, sources in claims.items() if source in sources))
+        if not claimants or not dataclasses.is_dataclass(obs):
+            return obs
+        if "coerced_by" not in {item.name for item in dataclasses.fields(obs)}:
+            return obs
+        return dataclasses.replace(obs, coerced_by=claimants)
+    except Exception as exc:  # noqa: BLE001 - tagging never stops the fan-out
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc, visible=False)
+        return obs
 
 
 def get_or_create_capture_broker(shell: Any) -> SharedCaptureListenerBroker:

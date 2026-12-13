@@ -16,6 +16,18 @@ scanner node, an OEM consumer) exchanges with the engine:
 * ``recheck_result`` (``adscan.recheck_result/1``): what one ``adscan recheck``
   run decided per item, what it read and where a walk went (also what
   ``adscan recheck --json`` prints).
+* ``remediation_simulation`` (``adscan.remediation_simulation/1``): the
+  projection of a selected set of remediation changes onto one domain's attack
+  graph (also what ``adscan remediation simulate --json`` prints).
+* ``remediation_profile`` (``adscan.remediation_profile/1``): the reusable,
+  scan-independent set of changes a client cannot make (the CLI ``--constraints``
+  file and the platform export); honoured as ``cannot_change`` by every plan.
+* ``remediation_plan_result`` (``adscan.remediation_plan_result/1``): the complete
+  verified remediation curve the on-demand plan job generates for one scan under a
+  profile (reuses the ``remediation_simulation/1`` route/impact/refused ``$defs``).
+* ``kit_integrity`` (``adscan.kit_integrity/1``): the SHA-256 of every file of a
+  deliverable kit and of the assessment data it was built from
+  (``kit-integrity.json`` inside the kit ZIP).
 
 The same loader and validator serve the **output contract**: the files a scan
 writes to its workspace (``technical_report.json``, ``attack_graph.json``,
@@ -69,6 +81,10 @@ SCHEMA_NAMES: tuple[str, ...] = (
     "ledger",
     "coverage",
     "recheck_result",
+    "remediation_simulation",
+    "remediation_profile",
+    "remediation_plan_result",
+    "kit_integrity",
 )
 
 #: Major version of every v1 document. Additive fields only within a major.

@@ -334,7 +334,7 @@ def clear_poisoning_state(shell: PoisoningShell) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _obs_to_poisoning_dict(obs: Any) -> dict[str, str]:
+def _obs_to_poisoning_dict(obs: Any) -> dict[str, Any]:
     """Adapt a broker ``NtlmCaptureObservation`` to the poisoning capture dict.
 
     The shared broker's listener packs the captured principal as ``raw_user`` =
@@ -347,11 +347,23 @@ def _obs_to_poisoning_dict(obs: Any) -> dict[str, str]:
     raw = str(getattr(obs, "raw_user", "") or "")
     netbios = raw.split("\\", 1)[0] if "\\" in raw else ""
     version = "v1" if getattr(obs, "ntlm_version", "") == "NTLMv1" else "v2"
+    from adscan_internal.services.poisoning.answer_log import (  # noqa: PLC0415
+        capture_context,
+    )
+
     return {
         "username": str(getattr(obs, "clean_user", "") or ""),
         "domain_netbios": netbios,
         "fullhash": str(getattr(obs, "fullhash", "") or ""),
         "version": version,
+        # Where the authentication came from, and the poisoned answer that drew
+        # it (interface, protocol, looked-up name) when ADscan sent one.
+        # A capture a coercion consumer claimed is that coercion's, not a
+        # poisoning capture (see ``capture_context``).
+        "capture": capture_context(
+            str(getattr(obs, "source_ip", "") or ""),
+            coerced_by=tuple(getattr(obs, "coerced_by", ()) or ()),
+        ),
     }
 
 
@@ -388,7 +400,19 @@ async def _run_suite(
         interface_name=interface_name,
         our_ipv4=advertised_ipv4,
     )
-    suite = PoisoningSuite(poisoner_config)
+    from adscan_internal.services.poisoning.answer_log import ANSWER_LOG  # noqa: PLC0415
+
+    async def _log_answer(observation: Any) -> None:
+        # Every poisoned answer, so a later capture is matched to the segment,
+        # the protocol and the name that drew it.
+        ANSWER_LOG.record(
+            interface_name,
+            getattr(observation, "protocol", ""),
+            getattr(observation, "victim_ip", ""),
+            getattr(observation, "queried_name", ""),
+        )
+
+    suite = PoisoningSuite(poisoner_config, _log_answer)
     consumer_id = f"poisoning@{interface_name}"
     acquired = False
 
@@ -423,7 +447,7 @@ async def _run_suite(
 
     ready_event.set()
     print_info_debug(
-        f"[poisoning] broadcast suite + shared :445 capture ready on iface {interface_name}"
+        f"poisoning: broadcast suite + shared :445 capture ready on iface {interface_name}"
     )
 
     try:
@@ -462,33 +486,144 @@ def _capture_consumer(
 
 
 _POISON_CAPTURED_NTLMV2_USERS_KEY = "poison_captured_ntlmv2_users"
+_POISON_CAPTURED_NTLMV1_USERS_KEY = "poison_captured_ntlmv1_users"
+_POISON_CAPTURE_INTERFACES_KEY = "poison_capture_interfaces"
+#: ``domains_data`` keys of the broadcast-poisoning capture provenance, by
+#: NetNTLM version. Read by ``services.poisoning_crack_routes``.
+POISON_CAPTURED_USERS_KEYS: dict[str, str] = {
+    "v2": _POISON_CAPTURED_NTLMV2_USERS_KEY,
+    "v1": _POISON_CAPTURED_NTLMV1_USERS_KEY,
+}
+POISON_CAPTURE_INTERFACES_KEY = _POISON_CAPTURE_INTERFACES_KEY
+#: ``domains_data`` key of the per-capture records: where each broadcast-poisoning
+#: capture came from (the host's address, the interface and protocol of the
+#: poisoned answer that drew it). Read by
+#: ``adscan_core.reporting.poisoning_coverage`` through its engine builder.
+POISON_CAPTURE_EVENTS_KEY = "poison_capture_events"
+#: Records kept per domain. One per (account, source address, interface), so
+#: this bounds a segment where thousands of hosts fall to the poisoner; the
+#: overflow is counted under :data:`POISON_CAPTURE_EVENTS_DROPPED_KEY` and the
+#: coverage block declares it.
+MAX_POISON_CAPTURE_EVENTS = 2000
+POISON_CAPTURE_EVENTS_DROPPED_KEY = "poison_capture_events_dropped"
+
+
+def _record_capture_event(
+    domain_state: dict, user: str, version: str, interface: str, capture: Any
+) -> None:
+    """Append one per-capture record (deduplicated, bounded)."""
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    context = capture if isinstance(capture, dict) else {}
+    answered = bool(context.get("answered"))
+    event = {
+        "account": user,
+        "version": str(version or "").strip().lower(),
+        "source_ip": str(context.get("source_ip") or ""),
+        "answered": answered,
+        # A coercion ADscan ran against that host drew this authentication.
+        "coerced": bool(context.get("coerced")),
+        # The interface and protocol come from the poisoned answer ADscan sent
+        # to that host. Without one, no segment or protocol is claimed.
+        "interface": str(context.get("interface") or "") if answered else "",
+        "protocol": str(context.get("protocol") or "") if answered else "",
+        "queried_name": str(context.get("queried_name") or "") if answered else "",
+        "listener_interface": interface,
+        "first_seen": datetime.now(UTC).replace(microsecond=0).isoformat(),
+    }
+    events = domain_state.setdefault(POISON_CAPTURE_EVENTS_KEY, [])
+    if not isinstance(events, list):
+        events = []
+        domain_state[POISON_CAPTURE_EVENTS_KEY] = events
+    key = (user.casefold(), event["source_ip"], event["interface"])
+    for existing in events:
+        if not isinstance(existing, dict):
+            continue
+        if (
+            str(existing.get("account") or "").casefold(),
+            str(existing.get("source_ip") or ""),
+            str(existing.get("interface") or ""),
+        ) == key:
+            return
+    if len(events) >= MAX_POISON_CAPTURE_EVENTS:
+        domain_state[POISON_CAPTURE_EVENTS_DROPPED_KEY] = (
+            int(domain_state.get(POISON_CAPTURE_EVENTS_DROPPED_KEY) or 0) + 1
+        )
+        return
+    events.append(event)
+
+
+def _append_unique(domain_state: dict, key: str, value: str) -> None:
+    """Append ``value`` to the JSON-safe list ``domain_state[key]`` once."""
+    values = domain_state.setdefault(key, [])
+    if not isinstance(values, list):
+        values = []
+        domain_state[key] = values
+    if value not in values:
+        values.append(value)
+
+
+def capture_was_answered(capture: Any) -> bool:
+    """Whether ADscan's poisoner answered the host this capture came from."""
+    return isinstance(capture, dict) and bool(capture.get("answered"))
+
+
+def record_poison_capture_provenance(
+    shell: PoisoningShell,
+    domain: str,
+    user: str,
+    version: str,
+    *,
+    interface: str | None = None,
+    capture: Any = None,
+) -> None:
+    """Mark ``user`` as a NetNTLM principal captured via broadcast poisoning.
+
+    ``capture`` is the capture's context (``answer_log.capture_context``): the
+    address it came from and the poisoned answer that drew it. It is recorded
+    per capture under :data:`POISON_CAPTURE_EVENTS_KEY`, so the report can name
+    the host that broadcast and the segment it was on.
+
+    The provenance (the principal lists the poisoning routes and finding read)
+    is written ONLY for a capture ADscan's poisoner answered. The SMB capture
+    listener is shared: a share-bait or coerced authentication reaches every
+    consumer, the poisoning job included, and must never become a poisoning
+    route. Such a capture is still recorded as an event, with ``answered``
+    False. ``capture=None`` (a caller that has no capture context, the
+    back-compatible helper below) keeps the earlier unconditional write.
+
+    Persists JSON-safe per-domain lists (never sets) in ``domains_data``: the
+    principals captured by version, and the interfaces the capture was made on
+    (the network segment the route starts from). A later crack success reads it
+    to record the network-position entry route only for a poisoning capture, never
+    for a NetNTLM response captured another way (coercion, a share bait).
+    Best-effort: provenance tracking must never break the capture flow.
+    """
+    user_clean = str(user or "").strip()
+    key = POISON_CAPTURED_USERS_KEYS.get(str(version or "").strip().lower())
+    if not user_clean or key is None:
+        return
+    try:
+        domain_state = shell.domains_data.setdefault(domain, {})
+        iface = str(interface or "").strip()
+        if capture is not None:
+            _record_capture_event(domain_state, user_clean, str(version or ""), iface, capture)
+            if not capture_was_answered(capture):
+                return
+            iface = str((capture or {}).get("interface") or "") or iface
+        _append_unique(domain_state, key, user_clean)
+        if iface:
+            _append_unique(domain_state, _POISON_CAPTURE_INTERFACES_KEY, iface)
+    except Exception as exc:  # noqa: BLE001 — provenance is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _record_poison_captured_ntlmv2_user(
     shell: PoisoningShell, domain: str, user: str
 ) -> None:
-    """Mark ``user`` as a NetNTLMv2 principal captured via broadcast poisoning.
-
-    Persists a JSON-safe per-domain list (never a set) in ``domains_data`` so a
-    later crack-success in the cracking pipeline can distinguish a
-    poisoner-captured NetNTLMv2 hash from any other NetNTLMv2 capture and
-    materialize the ``PoisonCaptureNtlmv2Crack`` edge. Best-effort: provenance
-    tracking must never break the capture flow.
-    """
-    user_clean = str(user or "").strip()
-    if not user_clean:
-        return
-    try:
-        domain_state = shell.domains_data.setdefault(domain, {})
-        captured = domain_state.setdefault(_POISON_CAPTURED_NTLMV2_USERS_KEY, [])
-        if not isinstance(captured, list):
-            captured = []
-            domain_state[_POISON_CAPTURED_NTLMV2_USERS_KEY] = captured
-        if user_clean not in captured:
-            captured.append(user_clean)
-    except Exception as exc:  # noqa: BLE001 — provenance is best-effort
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
+    """Backwards-compatible NetNTLMv2-only form of :func:`record_poison_capture_provenance`."""
+    record_poison_capture_provenance(shell, domain, user, "v2")
 
 
 def _handle_capture(
@@ -548,8 +683,15 @@ def _handle_capture(
     # Only when the capture IS attributed: the reserved bucket is not a domain,
     # so a graph-edge precursor recorded against it keys the follow-up step to
     # nothing. The reconcile re-files the material and the next scan records it.
-    if version == "v2" and attributed:
-        _record_poison_captured_ntlmv2_user(shell, domain, user)
+    if attributed:
+        record_poison_capture_provenance(
+            shell,
+            domain,
+            user,
+            version,
+            interface=getattr(shell, "interface", None),
+            capture=item.get("capture"),
+        )
 
     print_success(f"New NTLM{version} hash captured:")
     print_info(f"User: {user}", spacing="none")

@@ -1,9 +1,25 @@
-"""Shared username-pattern helpers for inference and wordlist generation."""
+"""Shared username-pattern helpers for inference and wordlist generation.
+
+A name written in another script (``王小明``) has no Latin tokens, so the
+plain patterns produce nothing for it. Such a name is romanized first, by the
+password locale pack whose script it is written in
+(:mod:`adscan_core.password_locales`; for Traditional Chinese: Wade-Giles as
+passports print it, Hanyu Pinyin and Tongyong Pinyin), and every pattern runs
+on each romanization, given name first and surname last as the plain patterns
+expect. The shapes built from the given-name initials (``wang.xm``,
+``xmwang``, ``wangxm``, common in Taiwan) are three more pattern keys,
+meaningful only for a romanized name.
+
+A name that has Latin tokens is handled exactly as before: romanization only
+applies where the plain patterns found nothing.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 import re
+
+from adscan_core.password_locales import RomanizedName, romanize_name, romanize_pair
 
 
 USERNAME_PATTERN_LABELS: dict[str, str] = {
@@ -18,7 +34,14 @@ USERNAME_PATTERN_LABELS: dict[str, str] = {
     "lastfi": "lastnamef",
     "first3last3": "firlas",
     "first3.last3": "fir.las",
+    "last.gi": "lastname.given-name initials",
+    "gilast": "given-name initials lastname",
+    "lastgi": "lastname given-name initials",
 }
+
+#: Pattern keys built from the syllable initials of a romanized given name
+#: (``wang.xm``). They produce nothing for a Latin-script name.
+GIVEN_INITIALS_PATTERN_KEYS: tuple[str, ...] = ("last.gi", "gilast", "lastgi")
 
 DEFAULT_INFERENCE_PATTERN_KEYS: tuple[str, ...] = (
     "single",
@@ -30,6 +53,7 @@ DEFAULT_INFERENCE_PATTERN_KEYS: tuple[str, ...] = (
     "lastfirst",
     "last.first",
     "lastfi",
+    *GIVEN_INITIALS_PATTERN_KEYS,
 )
 
 DEFAULT_WORDLIST_PATTERN_KEYS: tuple[str, ...] = (
@@ -44,6 +68,7 @@ DEFAULT_WORDLIST_PATTERN_KEYS: tuple[str, ...] = (
     "last.first",
     "lastfi",
     "single",
+    *GIVEN_INITIALS_PATTERN_KEYS,
 )
 
 
@@ -65,17 +90,15 @@ def split_name_tokens(value: str) -> list[str]:
     return [token for token in tokens if token]
 
 
-def build_username_pattern_candidates(
+def _latin_pattern_candidates(
     value: str,
-    *,
-    pattern_keys: Sequence[str] | None = None,
+    requested: Sequence[str],
 ) -> dict[str, str]:
-    """Generate username candidates for a name/CN using known pattern keys."""
+    """The plain patterns for a Latin-script name (one candidate per pattern)."""
     tokens = split_name_tokens(value)
     if not tokens:
         return {}
 
-    requested = tuple(pattern_keys or DEFAULT_INFERENCE_PATTERN_KEYS)
     if len(tokens) == 1:
         token = tokens[0]
         return {"single": token} if "single" in requested else {}
@@ -106,6 +129,70 @@ def build_username_pattern_candidates(
     }
 
 
+def _romanized_pattern_candidates(
+    names: Sequence[RomanizedName],
+    requested: Sequence[str],
+) -> dict[str, tuple[str, ...]]:
+    """Every pattern over every romanization of a name, primary first."""
+    collected: dict[str, list[str]] = {}
+
+    def _add(key: str, candidate: str) -> None:
+        if key not in requested or not candidate:
+            return
+        bucket = collected.setdefault(key, [])
+        if candidate not in bucket:
+            bucket.append(candidate)
+
+    for name in names:
+        full_name = f"{name.given_joined} {name.surname}"
+        for key, candidate in _latin_pattern_candidates(full_name, requested).items():
+            _add(key, candidate)
+        initials = name.given_initials
+        _add("last.gi", normalize_username_candidate(f"{name.surname}.{initials}"))
+        _add("gilast", normalize_username_candidate(f"{initials}{name.surname}"))
+        _add("lastgi", normalize_username_candidate(f"{name.surname}{initials}"))
+    return {key: tuple(values) for key, values in collected.items()}
+
+
+def build_username_pattern_candidate_sets(
+    value: str,
+    *,
+    pattern_keys: Sequence[str] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Every candidate for each pattern key.
+
+    A Latin-script name has one candidate per pattern (the same one
+    :func:`build_username_pattern_candidates` returns). A name written in a
+    locale pack's script has one per romanization, the most common spelling
+    first.
+    """
+    requested = tuple(pattern_keys or DEFAULT_INFERENCE_PATTERN_KEYS)
+    latin = _latin_pattern_candidates(value, requested)
+    if latin:
+        return {key: (candidate,) for key, candidate in latin.items()}
+    return _romanized_pattern_candidates(romanize_name(value), requested)
+
+
+def build_username_pattern_candidates(
+    value: str,
+    *,
+    pattern_keys: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Generate username candidates for a name/CN using known pattern keys.
+
+    One candidate per pattern: for a name in another script, the spelling in
+    its most common romanization. Use
+    :func:`build_username_pattern_candidate_sets` to get every romanization.
+    """
+    return {
+        key: candidates[0]
+        for key, candidates in build_username_pattern_candidate_sets(
+            value, pattern_keys=pattern_keys
+        ).items()
+        if candidates
+    }
+
+
 def rank_username_patterns_from_observed_pairs(
     observed_pairs: Sequence[tuple[str, str]],
     *,
@@ -120,10 +207,10 @@ def rank_username_patterns_from_observed_pairs(
         sam = normalize_username_candidate(samaccountname)
         if not name or not sam:
             continue
-        for pattern_key, candidate in build_username_pattern_candidates(
+        for pattern_key, candidates in build_username_pattern_candidate_sets(
             name, pattern_keys=keys
         ).items():
-            if candidate == sam:
+            if sam in candidates:
                 scores[pattern_key] = scores.get(pattern_key, 0) + 1
 
     ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
@@ -143,14 +230,19 @@ def generate_username_candidates_for_name_pairs(
     *,
     pattern_keys: Sequence[str] | None = None,
 ) -> set[str]:
-    """Generate a de-duplicated username candidate set for first/last name pairs."""
+    """Generate a de-duplicated username candidate set for first/last name pairs.
+
+    A pair written in a locale pack's script is romanized in that locale's
+    name order (surname first for Chinese).
+    """
     keys = tuple(pattern_keys or DEFAULT_WORDLIST_PATTERN_KEYS)
     candidates: set[str] = set()
     for first, last in names:
         full_name = f"{str(first or '').strip()} {str(last or '').strip()}".strip()
-        for candidate in build_username_pattern_candidates(
-            full_name, pattern_keys=keys
-        ).values():
-            if candidate:
-                candidates.add(candidate)
+        if split_name_tokens(full_name):
+            sets = build_username_pattern_candidate_sets(full_name, pattern_keys=keys)
+        else:
+            sets = _romanized_pattern_candidates(romanize_pair(first, last), keys)
+        for values in sets.values():
+            candidates.update(candidate for candidate in values if candidate)
     return candidates

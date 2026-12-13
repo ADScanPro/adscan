@@ -46,6 +46,7 @@ from adscan_core.rich_output_collection import (
     PhaseChapter,
     SessionHeader,
     SessionLootCard,
+    print_ci_attended_callout,
     print_ci_autonomous_callout,
     print_phase_chapter,
     print_session_header,
@@ -76,7 +77,7 @@ except ImportError:  # pragma: no cover - public LITE repo excludes report gener
 _CI_PHASES: tuple[tuple[str, str], ...] = (
     ("Preflight", "DNS validation, connectivity, and credential sanity checks."),
     ("Reconnaissance", "Domain mapping, trust enumeration, and authentication."),
-    ("Scan", "Users, groups, kerberoast, ACLs, BloodHound, and exploitation."),
+    ("Scan", "Users, groups, kerberoast, ACLs, graph collection, and exploitation."),
     ("Reporting", "Compile findings, render report, and stage artefacts."),
     ("Loot", "Owned accounts, attack-path materialisation, and summary."),
 )
@@ -86,6 +87,12 @@ _CI_PHASES: tuple[tuple[str, str], ...] = (
 #: The strip ticks a phase only when it is in here, so a run that stops in
 #: preflight never closes with "Reconnaissance, Scan, Reporting" ticked.
 _CI_PHASES_DONE: set[int] = set()
+
+#: The banner phases this run ENTERED (1-indexed), done or not. A stop the
+#: operator asked for inside the scan (Ctrl+C, the platform's stop) unwinds out
+#: of ``start_auth`` / ``start_unauth`` before they return, so phase 2 is never
+#: marked done; it was entered all the same, and what it found is kept.
+_CI_PHASES_ENTERED: set[int] = set()
 
 #: What ``ci`` prints instead of the loot card when the scan itself never
 #: started: there are no results to summarise, and the reason is already above.
@@ -112,9 +119,24 @@ def _mark_ci_phases_done(*numbers: int) -> None:
     _CI_PHASES_DONE.update(numbers)
 
 
-def ci_scan_started() -> bool:
-    """Whether this run got past preflight into the scan (phase 2 or 3 ran)."""
-    return bool(_CI_PHASES_DONE & {2, 3})
+def _enter_ci_chapter(number: int) -> None:
+    """Record that this run entered banner phase ``number`` and print its chapter."""
+    _CI_PHASES_ENTERED.add(number)
+    print_phase_chapter(_chapter(number))
+
+
+def ci_scan_started(*, operator_stopped: bool = False) -> bool:
+    """Whether this run got past preflight into the scan.
+
+    True when phase 2 or 3 completed, and also when the operator stopped the
+    scan after it entered phase 2: the scan ran, the stop cut it short, and
+    what it found is summarised. A run that failed in phase 2 on its own (a
+    refused credential, for instance) without completing it still reads as
+    not started, with its reason above.
+    """
+    if _CI_PHASES_DONE & {2, 3}:
+        return True
+    return operator_stopped and bool(_CI_PHASES_ENTERED & {2, 3})
 
 
 @dataclass(frozen=True)
@@ -321,6 +343,30 @@ def _record_scan_compliance_frameworks(shell: object, args: object) -> list[str]
     return list(selected)
 
 
+def _print_ci_mode_callout(shell: Any) -> None:
+    """The ``ci`` callout matching the run's execution decision.
+
+    A run whose policy decides during the scan asks the console about attack
+    steps and scope, so the unattended "no prompts" callout would be false
+    there. Every other decision (unattended, map only) keeps the autonomous one.
+    """
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        DECISION_ATTENDED,
+        execution_decision,
+    )
+
+    try:
+        attended = execution_decision(shell) == DECISION_ATTENDED
+    except Exception as exc:  # noqa: BLE001 - a callout never blocks a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        attended = False
+    if attended:
+        print_ci_attended_callout()
+    else:
+        print_ci_autonomous_callout()
+
+
 def _ci_workspace_dir(args: object) -> Optional[str]:
     """The ``--workspace`` directory when it already exists (saved-policy lookup)."""
     name = str(getattr(args, "workspace", "") or "").strip()
@@ -501,6 +547,72 @@ def _apply_auto_revert_flag(shell: Any, flag: Optional[str]) -> None:
     )
 
 
+def _apply_downloaded_file_flags(shell: Any, args: object) -> None:
+    """Fold ``--downloaded-files`` / ``--downloaded-files-expiry`` onto the session.
+
+    The per-run choice over the scan policy's ``downloaded_files`` and
+    ``downloaded_file_expiry`` settings, read back by
+    ``share_content_retention.retention_plan_for_shell``. Same shape as
+    ``--auto-revert``: the flag wins over the policy for this run only.
+    """
+    from adscan_internal.services.share_content_retention import (  # noqa: PLC0415
+        SHELL_EXPIRY_ATTR,
+        SHELL_KEEP_ATTR,
+    )
+
+    keep = str(getattr(args, "downloaded_files", None) or "").strip().lower()
+    if keep:
+        setattr(shell, SHELL_KEEP_ATTR, keep)
+    days = getattr(args, "downloaded_files_expiry", None)
+    if days is not None:
+        setattr(shell, SHELL_EXPIRY_ATTR, int(days))
+    if keep or days is not None:
+        from adscan_internal.services.share_content_retention import (  # noqa: PLC0415
+            retention_plan_for_shell,
+        )
+
+        plan = retention_plan_for_shell(shell)
+        print_info(
+            f"Downloaded file copies: {plan.mode}, "
+            + (f"kept {plan.days} day(s)" if plan.expires else "kept until the workspace is deleted")
+            + ". The findings are the same whichever is chosen."
+        )
+
+
+def _apply_environment_language_flags(shell: Any, args: object) -> None:
+    """Fold ``--environment-languages`` / ``--environment-languages-mode`` onto the session.
+
+    This run's choice over the scan policy's ``environment_languages`` and
+    ``environment_languages_mode``, read by the environment language profile.
+    An unknown code is refused with the valid ones, before anything runs.
+    """
+    from adscan_core.scan_policy import settings as policy_settings  # noqa: PLC0415
+    from adscan_internal.services.environment_language_profile import (  # noqa: PLC0415
+        SHELL_LANGUAGES_ATTR,
+        SHELL_MODE_ATTR,
+    )
+
+    raw = getattr(args, "environment_languages", None)
+    mode = getattr(args, "environment_languages_mode", None)
+    if raw is not None:
+        setting = policy_settings.SETTINGS_BY_KEY[policy_settings.ENVIRONMENT_LANGUAGES]
+        if not setting.accepts(raw):
+            print_warning(
+                "--environment-languages takes codes of "
+                f"{', '.join(setting.values)}; '{raw}' ignored, the scan policy decides."
+            )
+        else:
+            setattr(shell, SHELL_LANGUAGES_ATTR, setting.normalize(raw))
+    if mode is not None:
+        setattr(shell, SHELL_MODE_ATTR, str(mode).strip().lower())
+    if raw is not None or mode is not None:
+        print_info(
+            "Environment languages for this run: "
+            + (getattr(shell, SHELL_LANGUAGES_ATTR, None) or "detected")
+            + f" ({getattr(shell, SHELL_MODE_ATTR, None) or 'add'})."
+        )
+
+
 def resolve_ci_scan_config(args: object):
     """Return the run's validated ``ScanConfig``.
 
@@ -659,13 +771,14 @@ def prepare_ci_workspace_for_auth_scan(shell: Any, *, domain: str, username: str
     resume, reason = ci_resume_decision(shell, domain=domain, username=username)
     shown_domain = mark_sensitive(str(domain), "domain")
     if resume:
-        stopped_in = _ci_stopped_phase_title(shell, domain)
-        where = f" It stopped during {stopped_in}." if stopped_in else ""
-        print_info(
-            f"Resuming the interrupted scan of {shown_domain} in this workspace.{where} "
-            "What it collected is kept, and the hosts and phases it finished are not "
-            "run again. To start over instead, run ci with a new --workspace."
-        )
+        if not getattr(shell, "_ci_workspace_notice_shown", False):
+            stopped_in = _ci_stopped_phase_title(shell, domain)
+            where = f" It stopped during {stopped_in}." if stopped_in else ""
+            print_info(
+                f"Resuming the interrupted scan of {shown_domain} in this workspace.{where} "
+                "What it collected is kept, and the hosts and phases it finished are not "
+                "run again. To start over instead, run ci with a new --workspace."
+            )
         print_info_debug(f"[ci] workspace kept for resume: reason={reason}")
         return True
     if reason == CI_FRESH_REQUESTED:
@@ -684,10 +797,219 @@ def prepare_ci_workspace_for_auth_scan(shell: Any, *, domain: str, username: str
             "interrupted scan in this workspace, so its results are cleared. The "
             "scope record and its history are kept."
         )
-    elif getattr(shell, "domains_data", None):
+    elif getattr(shell, "domains_data", None) and not getattr(
+        shell, "_ci_workspace_notice_shown", False
+    ):
         print_info("Starting a fresh scan: this workspace's earlier results are cleared.")
     shell.do_clear_all(None)
     return False
+
+
+#: The only writer whose workspace snapshot ``ci`` may clear without an explicit
+#: flag. Every ``ci`` run clears its workspace so each scan starts from the
+#: starting credential alone, which keeps scans comparable; a snapshot written by
+#: a previous ``ci`` run is exactly that, so replacing it is the contract. A
+#: snapshot an operator built by hand with ``adscan start`` (or ``execute`` /
+#: ``recheck`` on that workspace) is NOT, and wiping it without a word is the
+#: data loss this guard prevents.
+_CI_CLEARABLE_WRITERS = frozenset({"ci"})
+
+
+def ci_clear_would_discard_interactive_work(shell: Any) -> tuple[bool, str]:
+    """Whether a ``ci`` clear of this workspace would wipe interactive operator work.
+
+    Reads the command that last wrote the workspace snapshot (captured from the
+    persisted ``variables.json`` at load, before any autosave of this session
+    re-stamps it) and whether a substantive snapshot exists. A workspace that is
+    blank, or whose last writer was a previous ``ci`` run, is free to clear.
+
+    Returns:
+        ``(discard, summary)`` — ``discard`` is True when the clear would remove
+        a snapshot built outside ``ci``; ``summary`` is a short, operator-facing
+        description of what the workspace holds (empty when ``discard`` is False).
+    """
+    prior = str(getattr(shell, "workspace_prior_session_command", "") or "").strip().lower()
+    if not prior or prior in _CI_CLEARABLE_WRITERS:
+        return False, ""
+    domains_data = getattr(shell, "domains_data", None)
+    domains = [d for d in (getattr(shell, "domains", None) or []) if d]
+    has_snapshot = bool(domains) or bool(domains_data)
+    if not has_snapshot:
+        return False, ""
+    count = len(domains) or (len(domains_data) if isinstance(domains_data, dict) else 0)
+    noun = "domain" if count == 1 else "domains"
+    return True, f"{count} {noun} from an interactive `adscan {prior}` session"
+
+
+def _ci_run_will_clear(shell: Any, args: Any) -> bool:
+    """Whether this ``ci`` run clears the workspace before scanning.
+
+    Unauth always clears. Auth clears unless it resumes an interrupted scan of
+    the same domain, account and scope (``ci_resume_decision``), which keeps the
+    workspace. A resumed run never wipes, so it is never gated.
+    """
+    if str(getattr(args, "mode", "") or "").strip().lower() != "auth":
+        return True
+    resume, _ = ci_resume_decision(
+        shell,
+        domain=str(getattr(args, "domain", "") or ""),
+        username=str(getattr(args, "username", "") or ""),
+    )
+    return not resume
+
+
+def _ci_prior_scan_date(shell: Any) -> str:
+    """``YYYY-MM-DD`` of the scan this workspace holds, ``""`` when unknown."""
+    from adscan_internal.services.scan_progress import read_scan_progress  # noqa: PLC0415
+
+    stamps: list[str] = []
+    domains_data = getattr(shell, "domains_data", None)
+    if isinstance(domains_data, dict):
+        for domain in domains_data:
+            updated = str(read_scan_progress(shell, str(domain)).get("updated_at") or "")
+            if updated:
+                stamps.append(updated)
+    if stamps:
+        return max(stamps)[:10]
+    return ""
+
+
+def _ci_earlier_run_count(workspace_dir: Any) -> int:
+    """How many runs the workspace's engagement ledger records (0 when none)."""
+    if not workspace_dir:
+        return 0
+    try:
+        from adscan_core.engagement.store import (  # noqa: PLC0415
+            EngagementStoreError,
+            open_store,
+            store_path,
+        )
+
+        path = store_path(workspace_dir)
+        if not path.is_file():
+            return 0
+        store = open_store(path)
+        try:
+            return len(store.runs())
+        finally:
+            store.close()
+    except (EngagementStoreError, OSError):
+        return 0
+    except Exception:  # noqa: BLE001 - a notice detail never blocks the run
+        return 0
+
+
+def _claim_ci_engagement_history(shell: Any) -> bool:
+    """Hold the workspace's engagement history for this run; ``False`` refuses it.
+
+    Kept on the shell until the ledger is written (:func:`_release_ci_engagement_history`);
+    an early return keeps it to the end of the process, which releases it.
+    """
+    from adscan_core.engagement_history_lock import (  # noqa: PLC0415
+        HOLDER_SCAN,
+        EngagementHistoryBusy,
+        claim_engagement_history,
+    )
+
+    workspace_dir = getattr(shell, "current_workspace_dir", None)
+    if not workspace_dir:
+        return True
+    try:
+        shell._engagement_history_claim = claim_engagement_history(  # noqa: SLF001
+            workspace_dir, holder=HOLDER_SCAN
+        )
+    except EngagementHistoryBusy as exc:
+        print_error(
+            f"The scan did not start: {exc}. Both write this workspace's engagement history "
+            "and the one that ends last would drop the other's, so start the scan again once "
+            "it has finished, or scan into another workspace."
+        )
+        return False
+    except OSError as exc:
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_error("The scan did not start: the workspace's engagement history could not be locked.")
+        return False
+    return True
+
+
+def _release_ci_engagement_history(shell: Any) -> None:
+    claim = getattr(shell, "_engagement_history_claim", None)
+    if claim is not None:
+        claim.release()
+        shell._engagement_history_claim = None  # noqa: SLF001
+
+
+def announce_ci_workspace_replacement(shell: Any, args: Any) -> None:
+    """Say, before anything is cleared, what this ``ci`` run does to the workspace.
+
+    ``ci`` replaces the scan snapshot in an existing workspace and keeps the
+    engagement history; users mistake that for ``adscan recheck``, which clears
+    nothing. A blank workspace (a new name, the web worker's execution
+    workspace) has nothing to replace and prints nothing. A run that resumes a
+    stopped scan says so instead.
+    """
+    domains_data = getattr(shell, "domains_data", None)
+    if not domains_data:
+        return
+    when = _ci_prior_scan_date(shell)
+    of_date = f" of {when}" if when else ""
+    mode = str(getattr(args, "mode", "") or "").strip().lower()
+    if mode == "auth":
+        domain = str(getattr(args, "domain", "") or "")
+        resume, _ = ci_resume_decision(
+            shell, domain=domain, username=str(getattr(args, "username", "") or "")
+        )
+        if resume:
+            stopped_in = _ci_stopped_phase_title(shell, domain)
+            where = f", stopped at {stopped_in}" if stopped_in else ""
+            print_info(
+                f"Resuming the scan{of_date}{where}. What it collected is kept. "
+                "To start over, use another --workspace name."
+            )
+            shell._ci_workspace_notice_shown = True
+            return
+    runs = _ci_earlier_run_count(getattr(shell, "current_workspace_dir", None))
+    history = (
+        f"keeps the history ({runs} earlier {'run' if runs == 1 else 'runs'})"
+        if runs
+        else "keeps the history"
+    )
+    print_info(
+        f"This workspace already holds a scan{of_date}. ci replaces it and {history}. "
+        "To start fresh, use another --workspace name. To check what was fixed "
+        "without a new scan, run `adscan recheck`."
+    )
+    shell._ci_workspace_notice_shown = True
+
+
+def guard_ci_clear_against_interactive_work(shell: Any, args: Any) -> Optional[int]:
+    """Refuse, or announce, a ``ci`` clear that would discard interactive work.
+
+    Returns an exit code to abort the run when the clear would wipe an operator's
+    hand-built ``adscan start`` work and ``--overwrite-interactive`` was not
+    passed; ``None`` to continue. With the flag set it names what will be
+    replaced and continues. Never prompts: ``ci`` is unattended, and the web
+    worker runs on a blank execution workspace that holds no interactive work, so
+    this is a no-op there.
+    """
+    if not _ci_run_will_clear(shell, args):
+        return None
+    discard, summary = ci_clear_would_discard_interactive_work(shell)
+    if not discard:
+        return None
+    if getattr(args, "overwrite_interactive", False):
+        print_warning(
+            f"Replacing this workspace's interactive work ({summary}), as "
+            "--overwrite-interactive asks."
+        )
+        return None
+    print_error(
+        f"This workspace holds {summary}. `adscan ci` would clear it so each scan "
+        "starts from its starting credential. Re-run with --overwrite-interactive "
+        "to replace it, or scan into a different --workspace."
+    )
+    return 2
 
 
 def _enter_ci_phase(phase_id: str, domain: str) -> None:
@@ -752,7 +1074,7 @@ def _ci_run_auth_scan(shell: Any, args: Any) -> bool:
     # the entire authenticated scan pipeline runs inside do_start_auth
     # without external phase boundaries we can hook from this file.
     _mark_ci_phases_done(1)
-    print_phase_chapter(_chapter(2))
+    _enter_ci_chapter(2)
     shell.do_start_auth(
         f"{args.domain} {args.dc_ip} {args.username} {args.password}"
     )
@@ -795,7 +1117,7 @@ def _ci_run_unauth_scan(shell: Any, args: Any) -> bool:
     emit_scan_plan(COMMAND_CI_UNAUTH, getattr(shell, "scan_config", None))
     # Chapter 2: Reconnaissance — the unauth path is pure recon.
     _mark_ci_phases_done(1)
-    print_phase_chapter(_chapter(2))
+    _enter_ci_chapter(2)
     if getattr(args, "dc_ip", None):
         shell.do_start_unauth(str(args.dc_ip))
     else:
@@ -845,6 +1167,17 @@ def run_ci_scan(shell: Any, args: Any) -> tuple[bool, bool]:
     return bool(success), bool(control.last_scan_aborted)
 
 
+def ci_scan_finished_by_operator() -> bool:
+    """Whether the scan that just ended was finished early by the operator.
+
+    "Finish now" (``finish_scan``): the phases left were skipped, the closing
+    ones ran. Read after :func:`run_ci_scan` returned.
+    """
+    from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+    return bool(scan_control().last_scan_finished)
+
+
 def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     """Run a non-interactive scan suitable for CI pipelines.
 
@@ -853,6 +1186,7 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     args = config.args
     _ci_started_at = time.monotonic()
     _CI_PHASES_DONE.clear()
+    _CI_PHASES_ENTERED.clear()
 
     deps.enable_auto_mode()
 
@@ -931,20 +1265,33 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     shell.session_command_type = "ci"
     _record_scan_compliance_frameworks(shell, args)
 
-    # Persist a client logo passed via --client-logo (the launcher already staged
-    # the file into the mounted volume and forwards a container-visible path), so
-    # the post-scan report co-brands its cover with the client's mark and later
-    # runs reuse it. Best-effort; a cosmetic logo never blocks a scan.
+    # Store a client logo passed via --client-logo in THIS workspace (the launcher
+    # already staged the file into the mounted volume and forwards a
+    # container-visible path), so the post-scan report co-brands its cover with
+    # the client's mark. Best-effort; a cosmetic logo never blocks a scan.
     _client_logo_arg = (getattr(args, "client_logo", None) or "").strip()
     if _client_logo_arg:
         try:
             from adscan_internal.services.client_logo import (
                 is_supported_logo_suffix,
-                save_client_logo_setting,
+                store_workspace_client_logo,
             )
 
             if is_supported_logo_suffix(_client_logo_arg):
-                save_client_logo_setting(_client_logo_arg)
+                # Stored in THIS workspace only (never install-wide), so a later
+                # run for another client cannot pick it up. The flag now names the
+                # stored copy, which the report step forwards to ``deliver``.
+                _stored_logo = store_workspace_client_logo(
+                    getattr(shell, "current_workspace_dir", "") or "",
+                    _client_logo_arg,
+                )
+                if _stored_logo:
+                    args.client_logo = _stored_logo
+                else:
+                    print_warning(
+                        "Client logo file was not found; the report keeps the "
+                        "ADscan mark only."
+                    )
             else:
                 print_warning(
                     "Unsupported --client-logo file type; the report keeps the "
@@ -1027,6 +1374,12 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     # same scan-config knob (durable_changes.auto_revert) so every consumer reads
     # one value; the flag wins over the file, like --read-only.
     _apply_auto_revert_flag(shell, getattr(args, "auto_revert", None))
+    # --downloaded-files / --downloaded-files-expiry: this run's choice over the
+    # policy's, for what the file reviews keep of the copies they made.
+    _apply_downloaded_file_flags(shell, args)
+    # --environment-languages / --environment-languages-mode: this run's
+    # languages over the policy's (the profile still detects and reports).
+    _apply_environment_language_flags(shell, args)
 
     shell.preflight_check_passed = bool(preflight_result.passed)
     shell.preflight_check_fix_attempted = bool(preflight_result.fix_attempted)
@@ -1065,6 +1418,14 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         )
         shell.load_workspace_data(shell.current_workspace_dir)
         created_workspace = True
+
+    # This run clears the workspace's snapshot and records itself in the
+    # engagement history: hold the history until that is written, so a platform
+    # scan of the same workspace (which replaces the ledger when it ends) cannot
+    # run beside it. Inside the platform this is the run's own execution
+    # workspace, which nothing else claims.
+    if not _claim_ci_engagement_history(shell):
+        return 2
 
     # The client's cleanup-only account: passed by reference (scan config section
     # or ADSCAN_CLEANUP_* environment, held for this run only), else the one saved
@@ -1105,11 +1466,6 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
             scan_mode="ci",
         )
     )
-    # Premium one-shot callout that frames the autonomous flow + sets
-    # operator expectations (no prompts, defaults applied, fallback paths).
-    # Always shown — the cost of redundancy here is much lower than the
-    # cost of an operator being surprised by an unattended decision.
-    print_ci_autonomous_callout()
 
     # Scan policy (``checks``) and scan pace (``pacing``, ``--pacing``,
     # ``--pacing-set``): resolved once, after the workspace is open so its
@@ -1157,6 +1513,12 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     # The run entry decides whether the policy's attack steps run on their own
     # (execution spec § 4). Stamped before the policy so every gate sees it.
     stamp_unattended_entry(shell, "ci")
+    # A scheduled run on the platform carries its own execution mode: it runs
+    # the policy's enabled attack steps on its own (founder decision
+    # 2026-11-23). The policy's step set is unchanged.
+    from adscan_core.scan_policy.execution import stamp_run_execution  # noqa: PLC0415
+
+    stamp_run_execution(shell, getattr(shell.scan_config, "run_execution", None))
     try:
         print_ci_scan_controls(
             apply_ci_scan_controls(
@@ -1175,7 +1537,21 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         print_error(f"Invalid scan policy or scan pace: {exc}")
         deps.exit(2)
         return 2
+    # One-shot callout framing how this run decides, printed once the policy
+    # and its execution mode are known: "no prompts, defaults applied" for an
+    # unattended run, the two questions the console answers for a run whose
+    # policy decides during the scan. Always shown: the cost of redundancy is
+    # much lower than an operator surprised by a decision taken (or asked).
+    _print_ci_mode_callout(shell)
     print_execution_decision(shell)
+    # The steps the policy leaves out for want of a cleanup account, all named,
+    # and the ways out with today's flags. Printed, never asked: an unattended
+    # run keeps the policy's defaults.
+    from adscan_internal.cli.cleanup_dependent_notice import (  # noqa: PLC0415
+        print_ci_notice,
+    )
+
+    print_ci_notice(shell)
     # Lab / CTF on the Enterprise appliance: refused unless the client's
     # administrator turned it on (adscan_core.scan_policy.lab_policy). Exit 78
     # with the reason beside the run, like a license refusal, so the worker
@@ -1188,6 +1564,16 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     if not ensure_lab_policy_allowed(shell):
         deps.exit(_LAB_REFUSED_EXIT)
         return _LAB_REFUSED_EXIT
+
+    # Refuse to silently wipe an operator's interactive ``adscan start`` work.
+    # Checked BEFORE the pace autosave below, which would re-stamp the workspace
+    # as a ``ci`` snapshot on disk and defeat the guard on a retry.
+    _interactive_guard_rc = guard_ci_clear_against_interactive_work(shell, args)
+    if _interactive_guard_rc is not None:
+        deps.exit(_interactive_guard_rc)
+        return _interactive_guard_rc
+    announce_ci_workspace_replacement(shell, args)
+
     try:
         shell.save_workspace_data()
     except Exception as exc:  # noqa: BLE001 - persisting the pace is best-effort
@@ -1250,7 +1636,26 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
 
     import_before_run(shell.current_workspace_dir, at=_dt.now(_tz.utc).isoformat())
     success, operator_stopped = run_ci_scan(shell, args)
-    if operator_stopped:
+    # "Finish now": the operator ended the scan early and asked for the report
+    # with what was found. Not a success (the phases left were not run, and the
+    # exit status says "incomplete"), but the deliverable is rendered: its
+    # operator-stop block declares every phase that did not run.
+    operator_finished = (not operator_stopped) and ci_scan_finished_by_operator()
+    if operator_finished:
+        # The record the platform reads to land this exit 3 as a finished
+        # assessment, in this run's own summary (never seeded into a later run).
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+        from adscan_internal.services.scan_outcome_telemetry import (  # noqa: PLC0415
+            stamp_operator_finish,
+        )
+
+        _finish = scan_control().last_finish_request
+        stamp_operator_finish(
+            shell,
+            requested_by=str(getattr(_finish, "requested_by", "") or ""),
+            source=str(getattr(_finish, "source", "") or ""),
+        )
+    if operator_stopped or operator_finished:
         success = False
     # The license refused every environment this run tried to assess (its
     # environment entitlement is used up): no report, and exit 78 below so the
@@ -1361,15 +1766,53 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         telemetry.capture_exception(exc)
         print_exception(show_locals=False, exception=exc)
 
+    # The scan-policy disclosure was stamped during execution, before the revert
+    # pass above confirmed the reverts, so its persisted cleanup-account verdict
+    # counts undercount what was reverted. Re-derive them from the now-final
+    # ledger so the persisted technical_report (and the web platform that ingests
+    # it) reads the same section-14 truth the report renderers reconcile to.
+    try:
+        from adscan_internal.services.revert_permission import (  # noqa: PLC0415
+            restamp_persisted_revert_verdicts,
+        )
+
+        restamp_persisted_revert_verdicts(shell)
+    except Exception as exc:  # noqa: BLE001 — never block the report on a refresh
+        telemetry.capture_exception(exc)
+        print_exception(show_locals=False, exception=exc)
+
     report_file_path = None
-    deliverable_requested = bool(
-        success and flags_valid and getattr(args, "generate_report", False)
+    # A finished-early run renders the report too, never after a licence
+    # refusal or a scope error (nothing there may be reported as an assessment).
+    from adscan_internal.services.engagement_scope_principals import (  # noqa: PLC0415
+        run_scope_error as _run_scope_error,
+    )
+
+    deliverable_requested = ci_delivers_report(
+        success=bool(success),
+        operator_finished=operator_finished,
+        environment_refused=bool(environment_refused),
+        scope_error=bool(_run_scope_error(shell)),
+        flags_valid=flags_valid,
+        report_requested=bool(getattr(args, "generate_report", False)),
     )
     if deliverable_requested:
         # Chapter 4: Reporting
         print_phase_chapter(_chapter(4))
         emit_phase("report_generation")
         print_info("Generating report as requested...")
+        # The deliverables state the assessment duration: bring it up to the
+        # moment they are rendered (the scan body wrote it minutes ago, before
+        # the technical report and the final cleanup pass).
+        try:
+            from adscan_internal.services.scan_outcome_telemetry import (  # noqa: PLC0415
+                restamp_scan_summary_duration,
+            )
+
+            restamp_scan_summary_duration(shell)
+        except Exception as exc:  # noqa: BLE001 - never block the report on timing
+            telemetry.capture_exception(exc)
+            print_exception(show_locals=False, exception=exc)
         if shell.current_workspace_dir:
             report_json_path = os.path.join(
                 shell.current_workspace_dir, "technical_report.json"
@@ -1414,7 +1857,7 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         license_blocked_exit_code=LICENSE_BLOCKED_EXIT_CODE,
         assessment_gap=assessment_gap,
         deliverable_failed=deliverable_requested and not report_file_path,
-        operator_stopped=operator_stopped,
+        operator_stopped=operator_stopped or operator_finished,
     )
     # A run the engagement scope ended (the directory showed the scan credential
     # to be an excluded account) is a configuration error, like one caught
@@ -1453,6 +1896,13 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         print_error(
             "CI scan stopped: the license does not allow assessing this target "
             "(see the license message above)."
+        )
+    elif operator_finished and exit_code == CI_EXIT_ASSESSMENT_INCOMPLETE:
+        print_warning(
+            "CI scan finished early by the operator: the phases left were not run, "
+            "pending changes were undone, and the report covers what was found "
+            "and states what was not run."
+            + ("" if report_file_path else " The report did not render.")
         )
     elif operator_stopped and exit_code == CI_EXIT_ASSESSMENT_INCOMPLETE:
         print_error(
@@ -1531,6 +1981,8 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
         )
 
         record_ci_run_in_ledger(shell.current_workspace_dir, clock_released=False)
+    # The history is written; let it go before the workspace may be removed.
+    _release_ci_engagement_history(shell)
 
     if report_at_risk:
         print_warning(
@@ -1551,7 +2003,7 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
 
     # --- End-of-run loot card ---
     try:
-        if ci_scan_started():
+        if ci_scan_started(operator_stopped=operator_stopped or operator_finished):
             # Chapter 5: Loot — final act, the loot card is its centrepiece.
             if deliverable_requested and report_file_path:
                 _mark_ci_phases_done(4)
@@ -1575,6 +2027,30 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
 
     shell.do_exit(exit=False)
     return exit_code
+
+
+def ci_delivers_report(
+    *,
+    success: bool,
+    operator_finished: bool,
+    environment_refused: bool,
+    scope_error: bool,
+    flags_valid: bool,
+    report_requested: bool,
+) -> bool:
+    """Whether ``adscan ci`` renders the deliverable for how the run ended.
+
+    A successful run does when it was asked to. A run the operator finished
+    early ("Finish now") does too: the report covers what was found and states
+    every phase that did not run. Nothing else that is not a success does: a
+    crash, a stop, a licence refusal or a scope error never yields a report that
+    could be read as an assessment.
+    """
+    if not report_requested or not flags_valid:
+        return False
+    if success:
+        return True
+    return bool(operator_finished and not environment_refused and not scope_error)
 
 
 def resolve_ci_exit_code(
@@ -1705,6 +2181,7 @@ def run_generate_report(
     template: str = "",
     theme: str = "",
     display_name: str = "",
+    language: Optional[str] = None,
 ) -> Optional[str]:
     """Generate a report from technical report JSON.
 
@@ -1724,6 +2201,10 @@ def run_generate_report(
         renderer: Attack-path renderer ("graphviz" | "cytoscape"). Empty = env/default.
         template: Report template ("legacy" | "premium"). Empty = env/default.
         theme: Report theme ("corporate_light" | "editorial" | ""). Empty = env/default.
+        language: Requested report language (``--lang``). ``None`` follows the
+            workspace's ``report_language`` variable, then English. A document
+            the registry does not yet list in the language renders whole in
+            English with one notice line.
 
     Returns:
         Path to generated report file, or None on failure
@@ -1750,7 +2231,7 @@ def run_generate_report(
             return already_rendered
 
         return generate_report_with_telemetry(
-            shell, trigger=TRIGGER_CI, report_file=report_file
+            shell, trigger=TRIGGER_CI, report_file=report_file, language=language
         )
 
     if not os.path.exists(report_file):
@@ -1832,7 +2313,22 @@ def run_generate_report(
         ledger=getattr(shell, "environment_change_ledger", None),
     )
 
-    result_path = report_service.generate_report(config)
+    from adscan_core.reporting.i18n import report_language_scope
+    from adscan_internal.services.report_language import (
+        document_language,
+        resolve_run_language,
+    )
+
+    try:
+        report_language = document_language(
+            "executive",
+            resolve_run_language(language, shell=shell, workspace_dir=workspace_dir),
+        )
+    except ValueError as exc:
+        print_error(str(exc))
+        return None
+    with report_language_scope(report_language):
+        result_path = report_service.generate_report(config)
 
     # Offer to open the freshly generated report. Auto-skipped in non-interactive
     # contexts (TTY check + ADSCAN_NONINTERACTIVE), so this is safe to call from

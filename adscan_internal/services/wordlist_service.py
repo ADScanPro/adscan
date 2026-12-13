@@ -86,7 +86,37 @@ def _runtime_image_is_published(image: Optional[str] = None) -> bool:
     return any(normalized.endswith(candidate) for candidate in _PUBLISHED_IMAGE_REPOS)
 
 
-def missing_optional_guidance(wordlist_name: str) -> list[str]:
+def _windows_missing_guidance(
+    wordlist_name: str, wordlists_dir: Optional[str]
+) -> list[str]:
+    """The Windows-executable advice for an absent optional wordlist.
+
+    There is no image on Windows. The audit corpus is a separate, verified
+    download (``adscan wordlists install``); rockyou ships inside the executable.
+    """
+
+    if wordlist_name == _COMBINED_AUDIT_BASE_FILENAME:
+        from adscan_internal.services.audit_wordlist_fetch import (  # noqa: PLC0415
+            windows_guidance_lines,
+        )
+
+        return [
+            f"{wordlist_name} is not on this machine. Password cracking runs "
+            "with rockyou.txt and reduced coverage; every other phase is "
+            "unaffected.",
+            *windows_guidance_lines(wordlists_dir),
+        ]
+    return [
+        f"{wordlist_name} is not on this machine. Password cracking will run "
+        "with reduced coverage; every other phase is unaffected.",
+        f"{wordlist_name} ships inside the ADscan executable and is unpacked on "
+        "first use. If it is still missing, download ADscan again.",
+    ]
+
+
+def missing_optional_guidance(
+    wordlist_name: str, *, wordlists_dir: Optional[str] = None
+) -> list[str]:
     """Return the operator-facing lines for an absent optional wordlist.
 
     The corpus is baked into the runtime image at build time; it is not a host
@@ -95,7 +125,15 @@ def missing_optional_guidance(wordlist_name: str) -> list[str]:
     re-pull a published one, or rebuild a local one. Offering ``adscan update``
     for a locally-built image would pull a different image than the one running
     and leave the corpus exactly as absent as before.
+
+    On the Windows executable there is no image: the advice names the command
+    that fetches the audit corpus and the real wordlists folder
+    (``wordlists_dir``, defaulting to the platform one). POSIX output does not
+    depend on ``wordlists_dir``.
     """
+
+    if is_windows():
+        return _windows_missing_guidance(wordlist_name, wordlists_dir)
 
     lines = [
         f"{wordlist_name} is not present in this image. Password cracking will "
@@ -146,6 +184,7 @@ class WordlistService(BaseService):
         # and that `adscan check` reports on:
         #   - rockyou.txt              (the CTF/fast base, downloaded at build)
         #   - combined_audit_base.txt  (the ~94M audit base, a build-time merge)
+        #   - kaonashi14m_delta.txt    (Kaonashi14M minus the base; its own file)
         #
         # The audit base is a build-time merge (hashmob-large + kerberoast_pws,
         # order-preserving rling dedup) produced by
@@ -175,6 +214,15 @@ class WordlistService(BaseService):
                 # Build-time artifact — no runtime download source.
                 "url": "",
                 "dest": "combined_audit_base.txt",
+                "required": False,
+            },
+            "kaonashi14m_delta.txt": {
+                # Build-time artifact (the Kaonashi14M lines the base lacks, GPL
+                # v3, its own file): baked into the image, embedded (xz) in the
+                # Windows bundle. No runtime download source. Optional: the
+                # Kaonashi tier is skipped when it is absent and the report says so.
+                "url": "",
+                "dest": "kaonashi14m_delta.txt",
                 "required": False,
             },
         }
@@ -321,12 +369,23 @@ class WordlistService(BaseService):
             print_error(f"Unknown wordlist: {name}")
             return False
 
+        if is_windows() and self._is_windows_audit_base(definition):
+            return self._ensure_windows_audit_base(fix=fix)
+
         final_wl_path = self._final_path_for(definition)
         if os.path.exists(final_wl_path):
             return True
 
         # Special-case rockyou: prefer system copy when available.
         if name == "rockyou.txt":
+            # A frozen bundle carries it (rockyou.txt.xz): materialise it
+            # through the same SSOT the cracking paths use. No-op elsewhere.
+            from adscan_internal.services.cracking_wordlist_policy import (
+                rockyou_path,
+            )
+
+            if os.path.isfile(rockyou_path(self.wordlists_dir)):
+                return True
             system_txt = "/usr/share/wordlists/rockyou.txt"
             system_gz = "/usr/share/wordlists/rockyou.txt.gz"
             try:
@@ -403,6 +462,51 @@ class WordlistService(BaseService):
             print_exception(exception=exc)
             return False
 
+    def _is_windows_audit_base(self, definition: WordlistDefinition) -> bool:
+        return (
+            os.path.basename(self._final_path_for(definition))
+            == _COMBINED_AUDIT_BASE_FILENAME
+        )
+
+    def _ensure_windows_audit_base(self, *, fix: bool) -> bool:
+        """Windows: the audit corpus counts only once verified; ``fix`` fetches it.
+
+        On the executable the corpus is a separate download pinned by checksum
+        (``adscan_core.audit_wordlist_asset``), so a copy on disk is verified
+        before it is reported, and the repair is the verified download or import
+        (``adscan wordlists install``), never a copy of an unchecked file.
+        """
+
+        from adscan_internal.services import audit_wordlist_store  # noqa: PLC0415
+
+        if audit_wordlist_store.prepare_local(self.wordlists_dir).ready:
+            return True
+        if not fix:
+            return False
+        from adscan_internal.services import audit_wordlist_fetch  # noqa: PLC0415
+
+        return bool(audit_wordlist_fetch.install_audit_wordlist(self.wordlists_dir))
+
+    def _windows_audit_base_status(self, *, fix: bool) -> Tuple[str, bool]:
+        """``(status, guidance_already_shown)`` for the audit corpus on Windows."""
+
+        from adscan_internal.services import audit_wordlist_store  # noqa: PLC0415
+        from adscan_internal.services.cracking_wordlist_policy import (  # noqa: PLC0415
+            audit_base_is_available,
+        )
+
+        local = audit_wordlist_store.prepare_local(self.wordlists_dir)
+        if local.ready:
+            return f"found at {local.path} (verified)", False
+        if audit_base_is_available(self.wordlists_dir):
+            return "found in the ADscan executable", False
+        if fix:
+            if self._ensure_windows_audit_base(fix=True):
+                return "installed via --fix", False
+            # install_audit_wordlist already printed why and how to add it.
+            return MISSING_OPTIONAL, True
+        return MISSING_OPTIONAL, False
+
     def install_all(self) -> Tuple[bool, Dict[str, str]]:
         """Install or ensure all wordlists are available.
 
@@ -435,7 +539,9 @@ class WordlistService(BaseService):
                 continue
 
             details[wl_name] = MISSING_OPTIONAL
-            for line in missing_optional_guidance(wl_name):
+            for line in missing_optional_guidance(
+                wl_name, wordlists_dir=self.wordlists_dir
+            ):
                 print_warning(line)
 
         return all_ok, details
@@ -461,6 +567,22 @@ class WordlistService(BaseService):
             )
 
             if audit_base_is_available(self.wordlists_dir):
+                return True
+        if os.path.basename(final_wl_path) == "kaonashi14m_delta.txt":
+            from adscan_internal.services.cracking_wordlist_policy import (
+                kaonashi_delta_is_available,
+            )
+
+            if kaonashi_delta_is_available(self.wordlists_dir):
+                return True
+        if os.path.basename(final_wl_path) == "rockyou.txt":
+            # The Windows bundle carries rockyou as rockyou.txt.xz; the same
+            # SSOT every cracking path resolves it through.
+            from adscan_internal.services.cracking_wordlist_policy import (
+                rockyou_is_available,
+            )
+
+            if rockyou_is_available(self.wordlists_dir):
                 return True
         system_wl_path = os.path.join(
             "/usr/share/wordlists", os.path.basename(final_wl_path)
@@ -498,6 +620,16 @@ class WordlistService(BaseService):
         all_ok = True
 
         for wl_name, definition in self._definitions.items():
+            if is_windows() and self._is_windows_audit_base(definition):
+                status, shown = self._windows_audit_base_status(fix=fix)
+                details[wl_name] = status
+                if status == MISSING_OPTIONAL and not shown:
+                    for line in missing_optional_guidance(
+                        wl_name, wordlists_dir=self.wordlists_dir
+                    ):
+                        print_warning(line)
+                continue
+
             final_wl_path = self._final_path_for(definition)
             if os.path.exists(final_wl_path):
                 details[wl_name] = f"found at {final_wl_path}"
@@ -525,7 +657,9 @@ class WordlistService(BaseService):
                 continue
 
             details[wl_name] = MISSING_OPTIONAL
-            for line in missing_optional_guidance(wl_name):
+            for line in missing_optional_guidance(
+                wl_name, wordlists_dir=self.wordlists_dir
+            ):
                 print_warning(line)
 
         return all_ok, details
@@ -627,6 +761,13 @@ _CARRIED_COVERAGE_KEYS: tuple[str, ...] = (
     "local_attack_hashes",
     "local_attack_recovered",
     "local_attack_status",
+    "locale_packs",
+    "wide_character_untried",
+    "language_profile",
+    "context_attribution",
+    "context_accounts_not_reached",
+    "corpus_tiers",
+    "time_capped_accounts",
 )
 
 

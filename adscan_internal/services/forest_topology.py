@@ -136,6 +136,12 @@ def resolve_forest_root(shell: Any, domain: str, *, allow_network: bool = True) 
         dc_ip = resolve_dc_ip(entry) if entry else None
         if not dc_ip:
             return None
+        from adscan_internal.services.dns_discovery_service import (  # noqa: PLC0415
+            dc_addresses_in_scope,
+        )
+
+        if dc_ip not in dc_addresses_in_scope(shell, [dc_ip], domain=_norm(domain)):
+            return None
         identity = run_async_sync(resolve_forest_identity(_norm(domain), dc_ip))
         if identity is None or identity.source == SOURCE_NAME_ONLY:
             return None

@@ -28,6 +28,7 @@ import struct
 from typing import Any
 
 from adscan_internal.rich_output import print_info_debug
+from adscan_internal.services.poisoning.interface_scope import InterfaceScope, ScopeDiscards
 from adscan_internal.services.mitm6.core import (
     victim_address_in_asset_scope,
     DNSObservation,
@@ -129,26 +130,79 @@ def build_dns_response(
 # ---------------------------------------------------------------------------
 
 class _DNSDatagramProtocol(asyncio.DatagramProtocol):
-    """Bridge from asyncio.DatagramProtocol into the hijacker."""
+    """Plain asyncio endpoint, used where the arrival interface is not reported."""
 
-    def __init__(self, hijacker: "DNSHijacker") -> None:
+    def __init__(self, hijacker: "DNSHijacker", listener: "_Listener") -> None:
         self._hijacker = hijacker
-        self._transport: asyncio.DatagramTransport | None = None
-
-    def connection_made(self, transport):
-        self._transport = transport  # type: ignore[assignment]
+        self._listener = listener
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:  # type: ignore[override]
-        if self._transport is None:
-            return
-        reply = self._hijacker._build_reply_for(data, addr)
-        if reply is not None:
-            with contextlib.suppress(OSError):
-                self._transport.sendto(reply, addr)
+        self._hijacker._on_datagram(self._listener, data, addr, None)
+
+
+class _Listener:
+    """One UDP/53 socket of the hijacker and the interface scope it answers in."""
+
+    def __init__(self, sock: Any, scope: InterfaceScope, socket_scope: dict[str, bool]) -> None:
+        self.sock = sock
+        self.scope = scope
+        self.socket_scope = socket_scope
+        self.transport: Any = None
+
+
+class _DatagramSink:
+    """Feeds the arrival-interface endpoint's datagrams to the hijacker."""
+
+    def __init__(self, hijacker: "DNSHijacker", listener: _Listener) -> None:
+        self._hijacker = hijacker
+        self._listener = listener
+
+    def put_nowait(self, item: tuple) -> None:
+        if len(item) != 4:
+            return  # (None, exc): the socket was closed under the reader
+        _sock, data, addr, arrival_ifindex = item
+        self._hijacker._on_datagram(self._listener, data, addr, arrival_ifindex)
+
+
+def _interface_index(interface_name: str) -> int | None:
+    from adscan_core.pal import net as pal_net  # noqa: PLC0415
+
+    try:
+        return pal_net.interface_index(interface_name)
+    except Exception:  # noqa: BLE001 - no index, the source check stands alone
+        return None
+
+
+def _interface_networks(interface_name: str, *, ipv6: bool) -> list[str]:
+    from adscan_core.pal import net as pal_net  # noqa: PLC0415
+
+    try:
+        if ipv6:
+            return list(pal_net.interface_ipv6_networks_for(interface_name) or [])
+        return list(pal_net.interface_ipv4_networks_for(interface_name) or [])
+    except Exception:  # noqa: BLE001 - unreadable networks answer nothing
+        return []
+
+
+def _scope_socket(sock: Any, interface_name: str, ips: list[str]) -> dict[str, bool]:
+    """Tie ``sock`` to the interface; returns which restrictions held."""
+
+    from asysocks.unicomm.server import scope_udp_socket_to_interface  # noqa: PLC0415
+
+    try:
+        return dict(scope_udp_socket_to_interface(sock, interface_name, ips))
+    except Exception:  # noqa: BLE001 - an unscoped socket still passes the per-datagram check
+        return {}
 
 
 class DNSHijacker:
-    """Listen on UDP/53 (IPv4 + IPv6) and spoof A/AAAA replies."""
+    """Listen on UDP/53 (IPv4 + IPv6) of one interface and spoof A/AAAA replies.
+
+    Each socket is bound to the interface's own address and tied to the
+    interface, and every datagram passes the interface scope (arrival
+    interface, then a source on the interface's own networks) before it is
+    read as a query. What fails it is discarded unanswered and only counted.
+    """
 
     def __init__(
         self,
@@ -157,8 +211,9 @@ class DNSHijacker:
     ) -> None:
         self._config = config
         self._observation_callback = observation_callback
-        self._transports: list[asyncio.DatagramTransport] = []
+        self._listeners: list[_Listener] = []
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._discards = ScopeDiscards("mitm6 dns")
 
     async def start(self) -> None:
         """Bind UDP/53 IPv4 and IPv6 (link-local-scoped)."""
@@ -170,12 +225,49 @@ class DNSHijacker:
     async def stop(self) -> None:
         """Close every transport (best-effort)."""
 
-        for transport in self._transports:
+        for listener in self._listeners:
             with contextlib.suppress(Exception):
-                transport.close()
-        self._transports.clear()
+                if listener.transport is not None:
+                    listener.transport.close()
+        self._listeners.clear()
+        self._discards.summarize(final=True)
 
     # -- bind helpers -----------------------------------------------------
+
+    def _build_scope(self, socket_scope: dict[str, bool], *, ipv6: bool) -> InterfaceScope:
+        """The interface scope of one socket.
+
+        The arrival interface is compared when the kernel reports it per
+        datagram; an IPv6 socket also knows it for a link-local source, whose
+        address carries the interface it arrived on.
+        """
+
+        name = self._config.interface_name
+        knows_arrival = bool(socket_scope.get("arrival_interface")) or ipv6
+        return InterfaceScope.build(
+            name,
+            ifindex=_interface_index(name) if knows_arrival else None,
+            networks=_interface_networks(name, ipv6=ipv6),
+            ipv6_link_local=ipv6,
+        )
+
+    async def _listen(self, sock: Any, socket_scope: dict[str, bool], *, ipv6: bool) -> _Listener:
+        from asysocks.unicomm.server import interface_udp_endpoint  # noqa: PLC0415
+
+        listener = _Listener(sock, InterfaceScope.build("", ifindex=None, networks=()), socket_scope)
+        endpoint = interface_udp_endpoint(
+            sock, _DatagramSink(self, listener), socket_scope, self._loop
+        )
+        if endpoint is not None:
+            listener.transport = endpoint
+        else:
+            transport, _ = await self._loop.create_datagram_endpoint(  # type: ignore[union-attr]
+                lambda: _DNSDatagramProtocol(self, listener), sock=sock
+            )
+            listener.transport = transport
+        listener.scope = self._build_scope(socket_scope, ipv6=ipv6)
+        self._listeners.append(listener)
+        return listener
 
     async def _bind_v4(self) -> None:
         if self._config.our_ipv4 is None:
@@ -183,13 +275,12 @@ class DNSHijacker:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setblocking(False)
+        socket_scope = _scope_socket(sock, self._config.interface_name, [self._config.our_ipv4])
         sock.bind((self._config.our_ipv4, 53))
-        transport, _ = await self._loop.create_datagram_endpoint(  # type: ignore[union-attr]
-            lambda: _DNSDatagramProtocol(self), sock=sock
-        )
-        self._transports.append(transport)
+        listener = await self._listen(sock, socket_scope, ipv6=False)
         print_info_debug(
-            f"[mitm6-dns] listening on {self._config.our_ipv4}:53 (v4)"
+            f"mitm6 dns: listening on {self._config.our_ipv4}:53 (v4); "
+            f"{listener.scope.describe()}"
         )
 
     async def _bind_v6(self) -> None:
@@ -198,19 +289,43 @@ class DNSHijacker:
         sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setblocking(False)
+        socket_scope = _scope_socket(sock, self._config.interface_name, [])
         # IPv6 link-local needs %iface scope to bind correctly.
         scoped_addr = f"{self._config.our_ipv6_linklocal}%{self._config.interface_name}"
         addrinfo = socket.getaddrinfo(
             scoped_addr, 53, socket.AF_INET6, socket.SOCK_DGRAM
         )
         sock.bind(addrinfo[0][4])
-        transport, _ = await self._loop.create_datagram_endpoint(  # type: ignore[union-attr]
-            lambda: _DNSDatagramProtocol(self), sock=sock
-        )
-        self._transports.append(transport)
+        listener = await self._listen(sock, socket_scope, ipv6=True)
         print_info_debug(
-            f"[mitm6-dns] listening on [{self._config.our_ipv6_linklocal}]:53 (v6)"
+            f"mitm6 dns: listening on {self._config.our_ipv6_linklocal} port 53 (v6); "
+            f"{listener.scope.describe()}"
         )
+
+    # -- datagram handling -------------------------------------------------
+
+    def _on_datagram(
+        self,
+        listener: _Listener,
+        data: bytes,
+        addr: tuple,
+        arrival_ifindex: int | None,
+    ) -> None:
+        """Check the interface scope, then answer on the socket it arrived on."""
+
+        source = str(addr[0])
+        if arrival_ifindex is None and len(addr) >= 4 and addr[3]:
+            # An IPv6 link-local source carries the interface it arrived on.
+            arrival_ifindex = int(addr[3])
+        refusal = listener.scope.refusal(source, arrival_ifindex=arrival_ifindex)
+        if refusal is not None:
+            self._discards.record(source_ip=source, reason=refusal)
+            return
+        reply = self._build_reply_for(data, addr)
+        if reply is None:
+            return
+        with contextlib.suppress(OSError):
+            listener.sock.sendto(reply, addr)
 
     # -- reply construction ----------------------------------------------
 

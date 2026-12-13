@@ -49,6 +49,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n.runtime import pgettext, pgettext_noop
+
 #: The contextual band: ``critical`` / ``high`` / ``medium`` / ``low`` / ``info``.
 ADSCAN_SEVERITY_FIELD = "adscan_severity"
 #: The contextual numeric the band was derived from.
@@ -74,6 +76,17 @@ ADSCAN_SEVERITY_BANDS = frozenset({"critical", "high", "medium", "low", "info"})
 #: Worst-first order, so a band can be ranked without re-deriving the vocabulary.
 _BAND_ORDER = ("critical", "high", "medium", "low", "info")
 _BAND_RANK: dict[str, int] = {band: rank for rank, band in enumerate(_BAND_ORDER)}
+
+#: The client label of each band, in English (the web reads it as is). Marked
+#: with the ``severity`` context because the Spanish agrees with "severidad"
+#: (``Alta``), unlike the same English word as an effort (``Alto``).
+SEVERITY_BAND_LABELS: dict[str, str] = {
+    "critical": pgettext_noop("severity", "Critical"),
+    "high": pgettext_noop("severity", "High"),
+    "medium": pgettext_noop("severity", "Medium"),
+    "low": pgettext_noop("severity", "Low"),
+    "info": pgettext_noop("severity", "Informational"),
+}
 
 
 @dataclass(frozen=True)
@@ -197,6 +210,54 @@ def reported_finding_severity(finding: Mapping[str, Any], *, fallback: str = "")
     return recorded_baseline_severity(finding, fallback=fallback)
 
 
+#: Key under which a report's per-domain VULNERABILITY MAP (the ``{key:
+#: details}`` projection the deliverable renders from) carries the finding's
+#: authored contextual band. The map flattens the finding into its details, so
+#: the record-level fields above travel under these underscore keys instead.
+VULN_MAP_RATING_KEY = "_adscan_severity"
+#: Key under which the vulnerability map carries the recorded BASELINE band.
+VULN_MAP_BASELINE_KEY = "_severity"
+
+
+def reported_vuln_map_severity(entry: Any, *, fallback: str = "") -> str:
+    """Return the band a client surface rates a VULNERABILITY-MAP entry under.
+
+    The twin of :func:`reported_finding_severity` for the flattened map shape:
+    the authored contextual band first, then the recorded baseline for a map
+    built from an artifact that carries no rating, then *fallback*. A surface
+    holding a map entry reads its rating here, never ``entry["_severity"]``,
+    which is the baseline the overlay built on.
+
+    Args:
+        entry: One ``{vuln_key: entry}`` value (a dict, or ``True`` for a
+            detail-less finding).
+        fallback: Returned when the entry carries neither band.
+
+    Returns:
+        A published band, or *fallback*.
+    """
+    if not isinstance(entry, Mapping):
+        return fallback
+    return (
+        _normalized_band(entry.get(VULN_MAP_RATING_KEY))
+        or _normalized_band(entry.get(VULN_MAP_BASELINE_KEY))
+        or fallback
+    )
+
+
+def severity_band_label(band: Any) -> str:
+    """Return the client label of a published band, in the active report language.
+
+    ``informational`` reads as ``info``. Anything that is not a band returns
+    ``""`` rather than an invented rating.
+    """
+    token = str(band or "").strip().lower()
+    if token == "informational":
+        token = "info"
+    label = SEVERITY_BAND_LABELS.get(token)
+    return pgettext("severity", label) if label else ""
+
+
 def severity_band_rank(band: str) -> int:
     """Return a worst-first sort rank for *band* (an unknown band sorts last)."""
     return _BAND_RANK.get(str(band or "").strip().lower(), len(_BAND_RANK))
@@ -210,9 +271,14 @@ __all__ = [
     "ADSCAN_SEVERITY_FIELD",
     "ADSCAN_SEVERITY_FIELDS",
     "AuthoredAdscanRating",
+    "SEVERITY_BAND_LABELS",
+    "VULN_MAP_BASELINE_KEY",
+    "VULN_MAP_RATING_KEY",
     "authored_adscan_rating",
     "context_raised_rating",
     "recorded_baseline_severity",
     "reported_finding_severity",
+    "reported_vuln_map_severity",
+    "severity_band_label",
     "severity_band_rank",
 ]

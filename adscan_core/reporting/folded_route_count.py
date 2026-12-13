@@ -18,6 +18,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.runtime import trn
+
 
 @dataclass(frozen=True)
 class FoldedRouteCount:
@@ -44,9 +47,14 @@ class FoldedRouteCount:
         always did.
         """
         if not self.folded:
-            return f"{self.rows:,}"
-        noun = "route" if self.rows == 1 else "routes"
-        return f"{self.rows:,} {noun} ({self.routes:,} counting each entry point)"
+            return format_int(self.rows)
+        return trn(
+            "{n} route ({routes} counting each entry point)",
+            "{n} routes ({routes} counting each entry point)",
+            self.rows,
+            n=format_int(self.rows),
+            routes=format_int(self.routes),
+        )
 
 
 def _origin_route_count(record: Mapping[str, Any]) -> int:

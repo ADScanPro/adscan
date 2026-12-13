@@ -37,13 +37,15 @@ from __future__ import annotations
 
 import argparse
 import os
-import time
 from pathlib import Path
 from typing import Any, Callable
 
 from jinja2 import BaseLoader, Environment, select_autoescape
 
 from adscan_core import telemetry
+from adscan_core.license_clock import display_now
+from adscan_core.outbound_links import cta_destination_display
+from adscan_core.reporting.i18n import gettext
 from adscan_core.cvss import (
     ADSCAN_PRIORITY_LABEL,
     ADSCAN_PRIORITY_SHORT_LABEL,
@@ -51,6 +53,7 @@ from adscan_core.cvss import (
 )
 from adscan_core.pal.paths import static_dir
 from adscan_core.paths import get_adscan_home_dir
+from adscan_core.reporting.i18n.formatting import format_date
 from adscan_core.rich_output import (
     print_error,
     print_info,
@@ -281,9 +284,17 @@ def _wordmark_variant_for_theme(theme: str | None) -> str:
 
 def _render_html(template_source: str, context: dict[str, Any], theme_css: str) -> str:
     """Render a bonus template with theme CSS injected into ``<head>``."""
+    from adscan_core.reporting.i18n.jinja import install_report_i18n  # noqa: PLC0415
     from adscan_internal.services.report_design.terminal import install_terminal  # noqa: PLC0415
 
-    env = install_terminal(Environment(loader=BaseLoader(), autoescape=select_autoescape(["html"])))
+    from adscan_internal.services.report_design.scope_block import install_scope_block  # noqa: PLC0415
+
+    env = install_scope_block(
+        install_report_i18n(
+            install_terminal(Environment(loader=BaseLoader(), autoescape=select_autoescape(["html"])))
+        )
+    )
+    env.globals["samples_address"] = cta_destination_display("playbook_preview_samples")
     rendered = env.from_string(template_source).render(**context)
     if theme_css:
         inject = f"<style data-adscan-theme>\n{theme_css}\n</style>"
@@ -526,10 +537,14 @@ def _ctx_playbook(
     first. With no signal at all, the static chapter order is preserved and
     the generic narrative renders unchanged.
     """
-    from adscan_internal.pro.reporting.playbook_content import PLAYBOOK
+    from adscan_internal.pro.reporting.playbook_content import playbook_document
 
+    # The curated content in the active report language. ``PLAYBOOK`` itself stays
+    # the English source table (it is built at import time, so translating there
+    # would freeze whichever language imported it first).
+    playbook = playbook_document()
     observed = observed or set()
-    tactics = [dict(chapter) for chapter in PLAYBOOK["tactics"]]
+    tactics = [dict(chapter) for chapter in playbook["tactics"]]
 
     # Annotate every chapter with the count of attacker actions whose
     # cited technique IDs appear in the observed set. The template uses
@@ -576,12 +591,15 @@ def _ctx_playbook(
     )
 
     return {
-        "title": PLAYBOOK["title"],
-        "subtitle": PLAYBOOK["subtitle"],
-        "narrative_paragraphs": PLAYBOOK["narrative_paragraphs"],
+        "title": playbook["title"],
+        "subtitle": playbook["subtitle"],
+        "narrative_paragraphs": playbook["narrative_paragraphs"],
         "tactics": tactics,
-        "calendar": PLAYBOOK["calendar"],
-        "report_date": time.strftime("%B %d, %Y"),
+        "calendar": playbook["calendar"],
+        # The cover date reads in the report's language, so it never prints an
+        # English month name on a Spanish document (``format_date``, not
+        # ``strftime``, which has no language).
+        "report_date": format_date(display_now()),
         "has_workspace_signal": has_workspace_signal,
         "observed_count_total": sum(c["observed_count"] for c in tactics),
         # Tier-3 sections — present only when the workspace yielded findings.
@@ -707,10 +725,12 @@ def _with_score_labels(
     """
     ctx.setdefault(
         "adscan_priority_label",
-        "Risk Priority" if branding == "whitelabel" else ADSCAN_PRIORITY_LABEL,
+        gettext("Risk Priority")
+        if branding == "whitelabel"
+        else gettext(ADSCAN_PRIORITY_LABEL),
     )
-    ctx.setdefault("adscan_priority_short_label", ADSCAN_PRIORITY_SHORT_LABEL)
-    ctx.setdefault("cvss_base_label", CVSS_BASE_LABEL)
+    ctx.setdefault("adscan_priority_short_label", gettext(ADSCAN_PRIORITY_SHORT_LABEL))
+    ctx.setdefault("cvss_base_label", gettext(CVSS_BASE_LABEL))
     return ctx
 
 
@@ -883,8 +903,62 @@ def render_bonus(
     cover_title: str = "",
     cover_subtitle: str = "",
     gap_sink: dict[str, Any] | None = None,
+    language: str | None = None,
 ) -> int:
-    """Render a single bonus PDF to ``output_path``. Returns bytes written.
+    """Render a single bonus PDF to ``output_path`` in ``language``. Returns bytes written.
+
+    ``language`` (a code, name or alias; ``None`` is the default language) is
+    the language the document renders in. A document the registry does not yet
+    list in that language renders whole in the source language, so the caller
+    that wants to tell the operator asks ``render_language_for`` itself (the
+    kit does, once per document). Every other argument is documented on
+    :func:`_render_bonus_in_scope`.
+    """
+    from adscan_core.reporting.i18n import report_language_scope
+    from adscan_core.reporting.report_documents import render_language_for
+
+    if bonus_key not in BONUSES:
+        raise KeyError(f"Unknown bonus '{bonus_key}'")
+    effective_language, _notice = render_language_for(bonus_key, language)
+    with report_language_scope(effective_language):
+        return _render_bonus_in_scope(
+            bonus_key,
+            output_path,
+            is_sample=is_sample,
+            truncate=truncate,
+            workspace_dir=workspace_dir,
+            theme=theme,
+            frameworks=frameworks,
+            branding=branding,
+            client_cover_html=client_cover_html,
+            client_back_html=client_back_html,
+            client_logo_data_uri=client_logo_data_uri,
+            composition_seams_enabled=composition_seams_enabled,
+            cover_title=cover_title,
+            cover_subtitle=cover_subtitle,
+            gap_sink=gap_sink,
+        )
+
+
+def _render_bonus_in_scope(
+    bonus_key: str,
+    output_path: Path,
+    *,
+    is_sample: bool = False,
+    truncate: bool = False,
+    workspace_dir: Path | None = None,
+    theme: str | None = None,
+    frameworks: list[str] | None = None,
+    branding: str = "cobrand",
+    client_cover_html: str = "",
+    client_back_html: str = "",
+    client_logo_data_uri: str = "",
+    composition_seams_enabled: bool = False,
+    cover_title: str = "",
+    cover_subtitle: str = "",
+    gap_sink: dict[str, Any] | None = None,
+) -> int:
+    """Render a single bonus PDF to ``output_path`` inside the active language scope.
 
     Args:
         bonus_key: One of ``BONUSES`` keys.
@@ -955,7 +1029,10 @@ def render_bonus(
     ``generate_deliverable_kit``) MUST NOT pass ``is_sample=True``.
     """
     from adscan_core.report_options import REPORT_THEME_ALIASES, RETIRED_REPORT_THEMES
+    from adscan_internal.pro.licence_integrity import ensure_paid_output_allowed
 
+    # The paid documents repeat the licence integrity check in private code.
+    ensure_paid_output_allowed(f"bonus:{bonus_key}")
     if bonus_key not in BONUSES:
         raise KeyError(f"Unknown bonus '{bonus_key}'")
 
@@ -1132,7 +1209,9 @@ def _run_one(args: argparse.Namespace, bonus_key: str) -> int:
         size = baked_size
     else:
         try:
-            size = render_bonus(bonus_key, output_path)
+            size = render_bonus(
+                bonus_key, output_path, language=getattr(args, "language", None)
+            )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)

@@ -979,6 +979,15 @@ def _run_mssql_filesystem_mapping(
             write_loot_cache_metadata,
         )
 
+        from adscan_internal.services.share_content_retention import budget_phase_entries
+        from adscan_internal.workspaces import domain_subpath
+
+        # Reused loot was fetched under an earlier run's budget: do not re-fetch and
+        # do not touch that run's recorded gap (content_state_dir stays None), but
+        # still prune the reused copies to evidence.
+        content_state_dir = None
+        deferred_file_count = 0
+        disk_budget_bytes = 0
         if decide_loot_cache_reuse(
             shell,
             loot_dir=loot_dir,
@@ -988,16 +997,23 @@ def _run_mssql_filesystem_mapping(
         ):
             phase_fetcher = make_cached_loot_fetcher(loot_dir)
         else:
+            content_state_dir = domain_subpath(
+                shell._get_workspace_cwd(), shell.domains_dir, domain
+            )
             _loot_meta_path = loot_meta_path
+            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                loot_dir, selected_entries
+            )
 
             def phase_fetcher(  # type: ignore[misc]
                 _lmpath=_loot_meta_path,
+                _entries=budgeted_entries,
             ):
                 result = _fetch_mssql_phase_files(
                     shell,
                     remote_executor=remote_executor,
                     auth=auth_for_fetch,
-                    selected_entries=selected_entries,
+                    selected_entries=_entries,
                     loot_dir=loot_dir,
                 )
                 write_loot_cache_metadata(
@@ -1027,6 +1043,9 @@ def _run_mssql_filesystem_mapping(
                 source_share="mssql",
                 source_artifact="mssql deterministic file scan",
                 transport_label="MSSQL",
+                content_state_dir=content_state_dir,
+                deferred_file_count=deferred_file_count,
+                disk_budget_bytes=disk_budget_bytes,
             )
             .to_dict()
         )
@@ -1373,6 +1392,18 @@ def _run_mssql_low_privilege_file_review(
                 f"({mark_sensitive(phase_label, 'text')}) on {marked_host}."
             )
 
+            from adscan_internal.services.share_content_retention import (
+                budget_phase_entries,
+            )
+            from adscan_internal.workspaces import domain_subpath
+
+            content_state_dir = domain_subpath(
+                shell._get_workspace_cwd(), shell.domains_dir, domain
+            )
+            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                loot_dir, selected_entries
+            )
+
             def phase_fetcher() -> WindowsArtifactAcquisitionResult:
                 file_targets = [
                     (
@@ -1381,7 +1412,7 @@ def _run_mssql_low_privilege_file_review(
                             entry.full_name
                         ),
                     )
-                    for entry in selected_entries
+                    for entry in budgeted_entries
                     if entry.full_name
                 ]
                 return WindowsArtifactAcquisitionService().acquire_files(
@@ -1408,6 +1439,9 @@ def _run_mssql_low_privilege_file_review(
                     source_share="mssql",
                     source_artifact="mssql low-privilege directory listing",
                     transport_label="MSSQL (low-privilege)",
+                    content_state_dir=content_state_dir,
+                    deferred_file_count=deferred_file_count,
+                    disk_budget_bytes=disk_budget_bytes,
                 )
                 .to_dict()
             )
@@ -2346,7 +2380,10 @@ def _try_mssql_s4u2self_as_da(
         print_exception(exception=posture_exc)
 
     workspace_dir = _get_workspace_dir(shell)
-    tickets_dir = os.path.join(workspace_dir, shell.domains_dir, domain, "tickets")
+    from adscan_core.workspace_runtime_files import ticket_dir_path  # noqa: PLC0415
+
+    # In memory on the appliance (workspace sealing); the same directory elsewhere.
+    tickets_dir = ticket_dir_path(os.path.join(workspace_dir, shell.domains_dir, domain, "tickets"))
     os.makedirs(tickets_dir, exist_ok=True)
     ccache_out = os.path.join(
         tickets_dir, f"s4u2self_{da_user}_{host}.ccache".replace("/", "_")
@@ -3503,7 +3540,7 @@ def _resolve_linked_escalation_target(
     itself. This resolves that graph-node label into a connectable host string and
     reuses the Domain-Controller detection from :func:`run_mssql_takeover`: when
     the escalation target IS a DC, the minted account is a DOMAIN account added to
-    "Domain Admins" (``is_dc=True``), otherwise a local Administrator.
+    the domain's BUILTIN\\Administrators (``is_dc=True``), otherwise a local Administrator.
 
     ``is_dc`` is checked against the escalation TARGET's own domain's DC
     topology, not the auth domain's — resolved via ``target_domain`` (see
@@ -3514,7 +3551,7 @@ def _resolve_linked_escalation_target(
     the auth domain's DC records never match the foreign DC's FQDN/IP, so an
     auth-domain-scoped check always resolves ``is_dc=False`` — silently routing a
     genuine Domain Controller through the local-Administrators branch instead of
-    Domain Admins (RID 512). Uses :func:`resolve_domain_controllers`, the
+    the domain's Administrators (S-1-5-32-544). Uses :func:`resolve_domain_controllers`, the
     alias-aware DC-topology SSOT (IP<->FQDN<->short-name), rather than a private
     string comparison. ``net user``/``net group`` still run through the
     LINKED-SERVER chain authenticated with the auth-domain credential (unchanged
@@ -3968,6 +4005,16 @@ def run_openrowset_bulk_read_on_instance(
             f"({mark_sensitive(phase_label, 'text')}) on {marked_host}{_link_label}."
         )
 
+        from adscan_internal.services.share_content_retention import budget_phase_entries
+        from adscan_internal.workspaces import domain_subpath
+
+        content_state_dir = domain_subpath(
+            shell._get_workspace_cwd(), shell.domains_dir, domain
+        )
+        budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+            loot_dir, selected_entries
+        )
+
         def phase_fetcher() -> WindowsArtifactAcquisitionResult:
             file_targets = [
                 (
@@ -3976,7 +4023,7 @@ def run_openrowset_bulk_read_on_instance(
                         entry.full_name
                     ),
                 )
-                for entry in selected_entries
+                for entry in budgeted_entries
                 if entry.full_name
             ]
             return WindowsArtifactAcquisitionService().acquire_files(
@@ -4003,6 +4050,9 @@ def run_openrowset_bulk_read_on_instance(
                 source_share="mssql",
                 source_artifact="mssql OPENROWSET(BULK) content read",
                 transport_label="MSSQL (OPENROWSET BULK)",
+                content_state_dir=content_state_dir,
+                deferred_file_count=deferred_file_count,
+                disk_budget_bytes=disk_budget_bytes,
             )
             .to_dict()
         )
@@ -4122,9 +4172,9 @@ def _attempt_dc_credential_extraction(
     OWN machine account (recovered by
     :func:`extract_dc_credentials_via_system_session`'s registry-hive
     fallback), independent of whether the freshly-minted ``admin_user``
-    account was confirmed to land in Domain Admins. ``admin_user``/``admin_pw``
+    account was confirmed to land in the domain's Administrators. ``admin_user``/``admin_pw``
     are still passed as the FIRST DCSync attempt's credential -- when they
-    genuinely are Domain Admins, that is the cheap, complete path; when they
+    genuinely are in the domain's Administrators, that is the cheap, complete path; when they
     are not (an unconfirmed or genuinely-failed group add), the underlying
     extraction is conservative: a rights-denied response on that direct
     attempt does NOT match the DRSUAPI-unreachable signal, so the
@@ -4215,6 +4265,141 @@ def _attempt_dc_credential_extraction(
         print_exception(exception=extract_exc)
 
 
+#: The relation the path engine draws for the SYSTEM step before anything ran
+#: (``attack_graph_core._DEFAULT_SYSTEM_ESCALATION_RELATION``): a run records
+#: onto this relation unless the technique it executed was token theft.
+_SYSTEM_ESCALATION_DEFAULT_RELATION = "MssqlSeImpersonateEscalation"
+_SYSTEM_ESCALATION_TOKEN_THEFT_RELATION = "MssqlTokenTheftEscalation"
+
+
+def _system_escalation_relation(techniques: tuple[str, ...] | list[str]) -> str:
+    """The relation an escalation outcome is recorded on.
+
+    Token theft is the technique for a service account whose SeImpersonate was
+    stripped, so a run that executed ONLY it records that relation (which then
+    replaces the drawn step, see ``_build_implicit_mssql_system_escalation_overlay``);
+    anything else, including a run that never got to a technique, records the
+    drawn relation.
+    """
+    tried = [str(t or "").strip().lower() for t in techniques or () if t]
+    if tried and all(t == "token_theft_chain" for t in tried):
+        return _SYSTEM_ESCALATION_TOKEN_THEFT_RELATION
+    return _SYSTEM_ESCALATION_DEFAULT_RELATION
+
+
+@dataclass
+class _SystemEscalationStepRecorder:
+    """Writes every outcome of the SYSTEM-escalation step onto the drawn step.
+
+    The path engine draws the step before it runs: a self-loop on a member server,
+    the domain's BUILTIN\\Administrators on a writable DC (the minted account's
+    landing). An outcome recorded on that same ``(host, relation, target)`` with
+    the arrival's OS identity folds onto the drawn twin, so the route shows what
+    happened (``success``, ``attempted`` with its cause, or not run with its
+    reason) instead of a step that reads as never tried. One write per run.
+    """
+
+    shell: Any
+    domain: str
+    host_label: str
+    base_notes: dict[str, Any]
+    to_label: str = ""
+    landing_notes: dict[str, Any] | None = None
+    recorded: bool = False
+    tried: bool = False
+
+    def land(self, *, is_dc: bool, target_domain: str, target_fqdn: str) -> None:
+        """Resolve where the step lands, mirroring the engine's drawing.
+
+        On a DC the step is drawn onto the domain's Administrators (the group
+        the minted account joins) and every outcome, a failed or declined one
+        included, is recorded there, so it folds onto the step the route shows.
+        Only when that group cannot be named does it fall back to the DC itself,
+        which is also where the engine draws it in that case.
+        """
+        self.to_label = self.host_label
+        self.landing_notes = {}
+        if is_dc:
+            admins = _dc_administrators_label(self.shell, target_domain)
+            if admins:
+                self.to_label = admins
+                self.landing_notes = {
+                    "target_host": self.host_label,
+                    "target_host_dnshostname": target_fqdn or "",
+                    "target_is_domain_controller": True,
+                }
+
+    def record(
+        self,
+        status: str,
+        notes: dict[str, Any] | None = None,
+        *,
+        relation: str = _SYSTEM_ESCALATION_DEFAULT_RELATION,
+    ) -> None:
+        """Write one outcome. Never raises; later calls are ignored."""
+        if self.recorded:
+            return
+        self.recorded = True
+        try:
+            from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+                update_edge_status_by_labels,
+            )
+
+            update_edge_status_by_labels(
+                self.shell,
+                self.domain,
+                from_label=self.host_label,
+                relation=relation,
+                to_label=self.to_label or self.host_label,
+                status=status,
+                notes={**self.base_notes, **(self.landing_notes or {}), **(notes or {})},
+            )
+        except Exception as edge_exc:  # noqa: BLE001 - the record never breaks the run
+            telemetry.capture_exception(edge_exc)
+            print_exception(exception=edge_exc)
+
+    def not_run(self, reason_notes: dict[str, Any]) -> None:
+        """The step was deliberately not run (operator, policy, scope)."""
+        self.record("theoretical", reason_notes)
+
+    def attempted(self, reason_code: str, notes: dict[str, Any] | None = None, **kw: Any) -> None:
+        """The step was tried and did not complete, with its cause."""
+        self.record("attempted", {"reason_code": reason_code, **(notes or {})}, **kw)
+
+
+def _operator_decline_notes(shell: Any, *, opted_out: bool) -> dict[str, Any]:
+    """The not-run note for an operator's "no" to an MSSQL step.
+
+    ``opted_out`` is the operator's standing choice (``ADSCAN_NO_MSSQL_ESCALATION``),
+    recorded as a decline made before the scan; a prompt answered "no" goes
+    through :func:`resolve_negative_decision`, which records who and when (or
+    "awaiting approval" when nobody was there to answer).
+    """
+    from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+        OperatorDecision,
+        resolve_negative_decision,
+    )
+
+    if opted_out:
+        from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+            REASON_OPERATOR_DECLINED,
+        )
+
+        decision = OperatorDecision(reason=REASON_OPERATOR_DECLINED)
+    else:
+        try:
+            decision = resolve_negative_decision(shell)
+        except Exception as exc:  # noqa: BLE001 - a decline is recorded either way
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+                REASON_OPERATOR_DECLINED,
+            )
+
+            decision = OperatorDecision(reason=REASON_OPERATOR_DECLINED)
+    return decision.notes()
+
+
 def run_xpcmdshell_system_escalation_followup(
     shell: MssqlShell,
     *,
@@ -4227,6 +4412,7 @@ def run_xpcmdshell_system_escalation_followup(
     to_label: str,
     xp_result: XpCmdshellExecResult,
     summary: dict[str, Any] | None = None,
+    os_identity: str = "",
 ) -> None:
     """Chain a SYSTEM-escalation follow-up after a successful XpCmdshell RCE.
 
@@ -4258,33 +4444,49 @@ def run_xpcmdshell_system_escalation_followup(
         to_label: The edge's target node label (the escalation target).
         xp_result: The :class:`XpCmdshellExecResult` from the deferred RCE call.
         summary: The attack-path summary (accepted for parity / future eventing).
+        os_identity: The OS identity lane the route's arrival yields
+            (``service_account`` for a sysadmin, ``proxy`` otherwise). Recorded on
+            the escalation edge, because which technique applies is a fact of that
+            identity on that host, never of the SQL login. Empty when unknown.
     """
     del from_label, summary  # accepted for call-site parity; not needed here.
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        ReasonCode,
+    )
+
+    target_label = to_label or source_host
+    step = _SystemEscalationStepRecorder(
+        shell=shell,
+        domain=domain,
+        host_label=target_label,
+        base_notes={
+            "escalated_via_linked_server": linked_server or "",
+            "execution_identity": xp_result.execution_identity,
+            "xp_cmdshell_os_identity": os_identity,
+            "username": username,
+            "target": target_label,
+        },
+    )
     try:
-        target_label = to_label or source_host
-
-        # 1) Consent gate (env opt-out / non-interactive money-path / prompt).
-        if not _consent_mssql_system_escalation(shell, target=target_label):
-            print_info(
-                "Skipping the MSSQL SYSTEM escalation follow-up; reverting the "
-                "temporarily-enabled xp_cmdshell."
-            )
-            revert_deferred_xp_cmdshell(
-                shell,
-                domain=domain,
-                host=source_host,
-                username=username,
-                password=password,
-                xp_result=xp_result,
-            )
-            return
-
-        # 2) Resolve the escalation target (DC02 in the linked-server chain).
+        # 1) Resolve the escalation target (DC02 in the linked-server chain)
+        # FIRST: every outcome below, a decline included, is recorded on the
+        # step the route draws, and on a DC that step lands on Administrators.
         target_host, target_ip, target_fqdn, is_dc, target_domain = (
             _resolve_linked_escalation_target(
                 shell, domain=domain, to_label=to_label, linked_server=linked_server
             )
         )
+        step.land(is_dc=is_dc, target_domain=target_domain, target_fqdn=target_fqdn)
+
+        # 2) Consent gate (env opt-out / non-interactive money-path / prompt).
+        opted_out = os.environ.get("ADSCAN_NO_MSSQL_ESCALATION") == "1"
+        if not _consent_mssql_system_escalation(shell, target=target_label):
+            print_info(
+                "Skipping the MSSQL SYSTEM escalation follow-up; reverting the "
+                "temporarily-enabled xp_cmdshell."
+            )
+            step.not_run(_operator_decline_notes(shell, opted_out=opted_out))
+            return
         # target_ip is not needed for edge recording — the derived escalation
         # edge self-loops on target_label (see step 6 below), matching the
         # XpCmdshell self-loop's from/to labels exactly. target_fqdn IS still
@@ -4335,12 +4537,20 @@ def run_xpcmdshell_system_escalation_followup(
             secret=password,
             action="SYSTEM escalation through a linked server",
         ):
+            from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+                NOT_EXECUTED_REASON_KEY,
+            )
+            from adscan_core.reporting.engagement_scope import (  # noqa: PLC0415
+                NOT_EXECUTED_OUTSIDE_SCOPE,
+            )
+
+            step.not_run({NOT_EXECUTED_REASON_KEY: NOT_EXECUTED_OUTSIDE_SCOPE})
             return
 
         # 4) Minted admin identity — create-new-vs-reuse-an-owned, routed through
         # the shared SSOT (adscan_internal/services/privileged_account_provisioning.py)
         # so this follow-up offers the same operator choice the RBCD/HasSession
-        # flows do, and the elevation SCOPE (Domain Admins on a DC vs local
+        # flows do, and the elevation SCOPE (the domain's Administrators on a DC vs local
         # Administrators otherwise) is decided identically everywhere — reusing
         # the SAME is_dc semantics _resolve_linked_escalation_target already
         # computed (scoped to target_domain's own DC topology, cross-forest safe).
@@ -4363,10 +4573,15 @@ def run_xpcmdshell_system_escalation_followup(
         # Never offer the executing connection's own principal as a "reuse"
         # candidate — it is already what is authenticating this SQL session,
         # not a distinct principal worth promoting to admin.
+        from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+            is_reserved_cleanup_principal,
+        )
+
         reuse_pool = {
             str(user): str(secret or "")
             for user, secret in owned_credentials.items()
             if str(user).strip().lower() != str(username).strip().lower()
+            and not is_reserved_cleanup_principal(shell, target_domain, user)
         }
         plan = plan_privileged_account(
             shell,
@@ -4383,18 +4598,54 @@ def run_xpcmdshell_system_escalation_followup(
                 "MSSQL SYSTEM escalation follow-up cancelled by operator; "
                 "reverting the temporarily-enabled xp_cmdshell."
             )
-            revert_deferred_xp_cmdshell(
-                shell,
-                domain=domain,
-                host=source_host,
-                username=username,
-                password=password,
-                xp_result=xp_result,
-            )
+            step.not_run(_operator_decline_notes(shell, opted_out=False))
             return
         admin_user = plan.account_name
         admin_pw = plan.account_secret or default_admin_pw
         create_new_account = plan.action is ProvisioningAction.CREATE_NEW
+
+        # Which "Accounts and privileges" switch this escalation is, from what it
+        # would write (decided by the resolved policy before the attack phase):
+        # a NEW account on a domain controller is a temporary Tier 0 account, on
+        # a member a local administrator (both deleted afterwards through the
+        # SYSTEM channel or a privileged credential); an EXISTING account added to
+        # the domain's Administrators keeps SDProp's mark once removed. Off: nothing runs and
+        # the xp_cmdshell setting this follow-up enabled is reverted.
+        from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+            EFFECT_CREATE_LOCAL_ADMIN,
+            EFFECT_CREATE_TIER0_ACCOUNT,
+            EFFECT_GRANT_TIER0_TO_EXISTING,
+        )
+        from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+            account_effect_permitted,
+        )
+
+        if create_new_account:
+            mssql_effect = EFFECT_CREATE_TIER0_ACCOUNT if is_dc else EFFECT_CREATE_LOCAL_ADMIN
+        else:
+            mssql_effect = EFFECT_GRANT_TIER0_TO_EXISTING if is_dc else ""
+        if mssql_effect and not account_effect_permitted(
+            shell,
+            mssql_effect,
+            domain=target_domain,
+            target=target_label,
+            surface="mssql_system_escalation",
+            mark_step=False,
+        ):
+            from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+                NOT_EXECUTED_REASON_KEY,
+            )
+            from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+                ACCOUNT_EFFECTS_BY_KEY,
+            )
+
+            step.not_run(
+                {
+                    NOT_EXECUTED_REASON_KEY: ACCOUNT_EFFECTS_BY_KEY[mssql_effect].reason,
+                    "account_effect": mssql_effect,
+                }
+            )
+            return
         # is_dc keeps driving the connection/verification wiring below
         # (verification_domain, DCSync follow-up); the plan's elevation scope
         # is derived identically from the SAME target_host/target_domain, so
@@ -4416,13 +4667,18 @@ def run_xpcmdshell_system_escalation_followup(
             target_host=target_host,
             is_dc=is_dc,
             shell=shell,
-            # The DC-branch Domain Admins (RID-512) verification must query the
+            # The DC-branch Administrators (S-1-5-32-544) verification must query the
             # ESCALATION TARGET's own domain, not the auth domain — see
             # _resolve_linked_escalation_target's docstring for the cross-forest
             # rationale (target_domain is already correctly resolved there).
             verification_domain=target_domain,
         )
         if not svc.can_exploit():
+            step.tried = True
+            step.attempted(
+                ReasonCode.PRECONDITION_MISSING.value,
+                {"precondition": "seimpersonate_or_clr_unavailable"},
+            )
             print_warning(
                 "MSSQL SYSTEM escalation was skipped on "
                 f"{mark_sensitive(target_label, 'hostname')}: the preconditions "
@@ -4433,7 +4689,12 @@ def run_xpcmdshell_system_escalation_followup(
 
         session = svc.session()
         try:
+            step.tried = True
             if not session.setup():
+                step.attempted(
+                    ReasonCode.PRECONDITION_MISSING.value,
+                    {"precondition": "clr_session_setup_failed"},
+                )
                 print_warning(
                     "MSSQL SYSTEM escalation did not run on "
                     f"{mark_sensitive(target_label, 'hostname')}: the CLR session "
@@ -4444,6 +4705,26 @@ def run_xpcmdshell_system_escalation_followup(
                 admin_user, admin_pw, create_user=create_new_account
             )
             if not result.success:
+                _tried = tuple(getattr(result, "techniques_tried", ()) or ())
+                _fail_notes = {
+                    "techniques_tried": list(_tried),
+                    "fail_reason": str(result.error_message or ""),
+                }
+                if str(result.technique or "none") == "none":
+                    step.attempted(
+                        ReasonCode.ESCALATION_NOT_REACHED.value,
+                        _fail_notes,
+                        relation=_system_escalation_relation(_tried),
+                    )
+                else:
+                    # SYSTEM was reached but the run stopped before the account
+                    # change (its record could not be written first): the cause
+                    # text is classified by the shared failure resolver.
+                    step.record(
+                        "attempted",
+                        _fail_notes,
+                        relation=_system_escalation_relation(_tried),
+                    )
                 marked_target = mark_sensitive(target_label, "hostname")
                 print_warning(
                     "MSSQL SYSTEM escalation follow-up did not reach SYSTEM on "
@@ -4452,46 +4733,34 @@ def run_xpcmdshell_system_escalation_followup(
                 )
                 return
 
-            # 6) PROVEN SYSTEM → record the derived escalation edge.
+            # 6) PROVEN SYSTEM → record the escalation step the route draws.
+            # The minted account's landing decides the outcome: the step IS
+            # "SYSTEM, then the account joins the administrators". A group add
+            # whose command succeeded counts (a verify that came back
+            # inconclusive over a pivot still hands the credential on, so the
+            # next step proves it); an add that failed did not complete the step.
             relation = (
-                "MssqlTokenTheftEscalation"
+                _SYSTEM_ESCALATION_TOKEN_THEFT_RELATION
                 if result.technique == "token_theft_chain"
-                else "MssqlSeImpersonateEscalation"
+                else _SYSTEM_ESCALATION_DEFAULT_RELATION
             )
-            try:
-                # Self-loop on the COMPUTER that already has the RCE (the same
-                # host XpCmdshell just ran on), NOT the raw executing user
-                # three hops upstream. Mirrors exactly how the XpCmdshell
-                # self-loop edge itself gets recorded (attack_path_execution.py
-                # -> update_edge_status_by_labels, same from/to label) so this
-                # follow-up chains onto that edge instead of appearing as a
-                # standalone JOHN.W -> MssqlTokenTheftEscalation -> dc02 path
-                # disconnected from the SQLAccess/MssqlLinkedServerLateral/
-                # XpCmdshell chain that unlocked it.
-                from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
-                    update_edge_status_by_labels,
-                )
-
-                update_edge_status_by_labels(
-                    shell,
-                    domain,
-                    from_label=target_label,
+            _outcome_notes = {
+                "created_account": admin_user if create_new_account else "",
+                "technique": "mssql_" + result.technique,
+                "techniques_tried": list(
+                    getattr(result, "techniques_tried", ()) or (result.technique,)
+                ),
+                "final_identity": "NT AUTHORITY\\SYSTEM",
+                "membership_confirmed": result.membership_confirmed,
+            }
+            if result.membership_confirmed or result.add_succeeded:
+                step.record("success", _outcome_notes, relation=relation)
+            else:
+                step.attempted(
+                    ReasonCode.ADMIN_GROUP_ADD_FAILED.value,
+                    {**_outcome_notes, "fail_reason": str(result.error_message or "")},
                     relation=relation,
-                    to_label=target_label,
-                    status="success",
-                    notes={
-                        "technique": "mssql_" + result.technique,
-                        "escalated_via_linked_server": linked_server or "",
-                        "execution_identity": xp_result.execution_identity,
-                        "final_identity": "NT AUTHORITY\\SYSTEM",
-                        "membership_confirmed": result.membership_confirmed,
-                        "username": username,
-                        "target": target_label,
-                    },
                 )
-            except Exception as edge_exc:  # noqa: BLE001
-                telemetry.capture_exception(edge_exc)
-                print_exception(exception=edge_exc)
 
             print_success(
                 "MSSQL SYSTEM escalation follow-up reached NT AUTHORITY\\SYSTEM on "
@@ -4523,8 +4792,8 @@ def run_xpcmdshell_system_escalation_followup(
             # account (create_new_account is False): the operator already owned
             # that principal, so it was either already a member (no change to
             # record) or its membership predates this follow-up and is not
-            # ADscan's to attribute/revert. DC target -> domain-wide Domain
-            # Admins in target_domain (the realm the account was minted in, not
+            # ADscan's to attribute/revert. DC target -> the domain's built-in
+            # Administrators in target_domain (the realm the account was minted in, not
             # the auth domain); member-server target -> a per-host AdminTo edge
             # (local Administrators is host-scoped, not domain-wide).
             if result.membership_confirmed and create_new_account:
@@ -4534,14 +4803,17 @@ def run_xpcmdshell_system_escalation_followup(
                             add_runtime_user_group_membership,
                         )
 
+
                         add_runtime_user_group_membership(
                             shell,
                             target_domain,
                             username=admin_user,
-                            group_name="Domain Admins",
+                            # The directory's own (possibly localized) name, so
+                            # the runtime membership lands on the real node.
+                            group_name=_dc_escalation_group(shell, target_domain).name,
                             source="mssql_seimpersonate_escalation",
                             evidence={
-                                "action": "add_to_domain_admins",
+                                "action": "add_to_builtin_administrators",
                                 "technique": "mssql_" + result.technique,
                                 "target": target_label,
                             },
@@ -4601,14 +4873,16 @@ def run_xpcmdshell_system_escalation_followup(
                             "linked-server SQL channel)."
                         )
 
-                    shell.add_credential(
-                        target_domain,
-                        admin_user,
-                        admin_pw,
-                        host=None if is_dc else target_host,
+                    _store_escalated_admin_credential(
+                        shell,
+                        domain=target_domain,
+                        username=admin_user,
+                        password=admin_pw,
+                        is_dc=is_dc,
+                        created=create_new_account,
+                        host=target_host,
+                        host_fqdn=target_fqdn,
                         pdc_ip=target_pdc_ip or None,
-                        prompt_for_user_privs_after=True,
-                        credential_origin="mssql_seimpersonate",
                         trusted_manual_validation=skip_live_verification,
                     )
 
@@ -4616,7 +4890,7 @@ def run_xpcmdshell_system_escalation_followup(
                     # domain controller of target_domain, so this session
                     # already has everything a Domain Admin has on it —
                     # attempt DCSync directly with the credential we just
-                    # minted (now genuinely Domain Admins, per the is_dc fix
+                    # minted (now genuinely in the domain's Administrators, per the is_dc fix
                     # above) instead of relying only on add_credential's
                     # generic DA-detection prompt chain, which has no
                     # registry-hive fallback when dynamic RPC (DRSUAPI) is
@@ -4686,14 +4960,16 @@ def run_xpcmdshell_system_escalation_followup(
                             "(handle_privs decides whether to search attack paths "
                             "from it)."
                         )
-                        shell.add_credential(
-                            target_domain,
-                            admin_user,
-                            admin_pw,
-                            host=None if is_dc else target_host,
+                        _store_escalated_admin_credential(
+                            shell,
+                            domain=target_domain,
+                            username=admin_user,
+                            password=admin_pw,
+                            is_dc=is_dc,
+                            created=create_new_account,
+                            host=target_host,
+                            host_fqdn=target_fqdn,
                             pdc_ip=target_pdc_ip or None,
-                            prompt_for_user_privs_after=True,
-                            credential_origin="mssql_seimpersonate",
                             trusted_manual_validation=True,
                         )
                     except Exception as inconclusive_handoff_exc:  # noqa: BLE001
@@ -4777,9 +5053,13 @@ def run_xpcmdshell_system_escalation_followup(
             if create_new_account:
                 try:
                     from adscan_internal.services.mssql_admin_account_cleanup import (  # noqa: PLC0415
+                        owe_removal_at_route_end,
                         register_deferred_admin_account_revert,
                     )
 
+                    _store_host = _created_local_admin_store_host(
+                        target_host, target_fqdn
+                    )
                     register_deferred_admin_account_revert(
                         shell,
                         change_id=session.minted_account_change_id,
@@ -4788,7 +5068,22 @@ def run_xpcmdshell_system_escalation_followup(
                         is_dc=is_dc,
                         target_host=target_host,
                         target_hostname=target_fqdn,
+                        store_host=_store_host,
                     )
+                    # A member server's account is LOCAL to that host: only this
+                    # route's next steps can sign in as it, so it is removed when
+                    # the route ends (CLAUDE.md, route-consumed artifacts) and is
+                    # the route's own created material. A domain controller's
+                    # account is a domain principal that later phases still
+                    # authenticate as; its removal stays with the end of the run.
+                    if not is_dc:
+                        owe_removal_at_route_end(
+                            shell,
+                            domain=target_domain,
+                            username=admin_user,
+                            host=_store_host,
+                            change_id=session.minted_account_change_id,
+                        )
                 except Exception as revert_exc:  # noqa: BLE001
                     telemetry.capture_exception(revert_exc)
                     print_exception(exception=revert_exc)
@@ -4808,6 +5103,10 @@ def run_xpcmdshell_system_escalation_followup(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         print_warning(f"MSSQL SYSTEM escalation follow-up raised: {exc}.")
+        if step.tried:
+            # Tried and interrupted by an error: the shared resolver classifies
+            # the cause from the text (``cause_not_recorded`` when nothing does).
+            step.record("attempted", {"fail_reason": f"execution_error: {exc}"})
     finally:
         # 9) ALWAYS revert the deferred xp_cmdshell exactly once.
         revert_deferred_xp_cmdshell(
@@ -5461,6 +5760,47 @@ def _delete_minted_account_as(
     )
 
 
+def _dc_escalation_group(shell: Any, domain: str) -> Any:
+    """The group an MSSQL SYSTEM escalation uses on a domain controller.
+
+    The domain's ``BUILTIN\\Administrators``, resolved by SID (``S-1-5-32-544``)
+    to the name the directory gives it. It is the least privilege that carries
+    the route on (replication), the same group a Group Policy immediate task
+    places its account in. It was Domain Admins before 15.1.0.
+    """
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        BUILTIN_ADMINISTRATORS_SID,
+        resolve_builtin_alias,
+    )
+
+    return resolve_builtin_alias(shell, domain, BUILTIN_ADMINISTRATORS_SID)
+
+
+def _dc_administrators_label(shell: Any, domain: str) -> str:
+    """The graph label of the domain's Administrators (``NAME@DOMAIN``), or ""."""
+    name = str(getattr(_dc_escalation_group(shell, domain), "name", "") or "").strip()
+    realm = str(domain or "").strip().upper()
+    return f"{name.upper()}@{realm}" if name and realm else ""
+
+
+def _escalation_group_name(shell: Any, domain: str, *, is_dc: bool) -> str:
+    """The group the MSSQL escalation adds to, as recorded on the ledger entry.
+
+    On a DC: the domain's Administrators (S-1-5-32-544) under the name the directory uses. On a
+    member server: the host's local Administrators alias (RID 544), whose name
+    follows that host's OS language, which the directory does not record; its
+    revert goes through SAMR by RID, so the recorded label never drives an undo.
+    """
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        BUILTIN_ADMINISTRATORS_SID,
+        ENGLISH_DEFAULT_ALIAS_NAMES,
+    )
+
+    if is_dc:
+        return _dc_escalation_group(shell, domain).name
+    return ENGLISH_DEFAULT_ALIAS_NAMES[BUILTIN_ADMINISTRATORS_SID]
+
+
 def _remove_da_membership_as(
     shell: MssqlShell,
     candidate: Any,
@@ -5469,7 +5809,13 @@ def _remove_da_membership_as(
     pdc_host: str,
     admin_username: str,
 ) -> tuple[bool, str | None]:
-    """Remove ``admin_username`` from Domain Admins as ``candidate``, then re-read."""
+    """Remove ``admin_username`` from the domain's Administrators as ``candidate``, then re-read.
+
+    The group is addressed by its SID (``S-1-5-32-544``), which needs no
+    name: a domain created in another language calls it something else, and a
+    removal that names a group that does not exist would leave the change in
+    place. Without a known domain SID the directory's own name is used.
+    """
     from adscan_internal.services.native_account_cleanup import (  # noqa: PLC0415
         remove_group_member_as_candidate,
     )
@@ -5478,10 +5824,148 @@ def _remove_da_membership_as(
         shell,
         candidate,
         domain=domain,
-        group="Domain Admins",
+        group=_dc_escalation_group(shell, domain).directory_identity,
         member=admin_username,
         pdc_host=pdc_host,
     )
+
+
+def _created_local_admin_store_host(host: str, host_fqdn: str = "") -> str:
+    """The host key a member's created local administrator is stored under (shared seam)."""
+    from adscan_internal.services.created_local_admin_credential import (  # noqa: PLC0415
+        created_local_admin_store_host,
+    )
+
+    return created_local_admin_store_host(host, host_fqdn)
+
+
+def _store_escalated_admin_credential(
+    shell: MssqlShell,
+    *,
+    domain: str,
+    username: str,
+    password: str,
+    is_dc: bool,
+    created: bool,
+    host: str,
+    host_fqdn: str = "",
+    pdc_ip: str | None = None,
+    trusted_manual_validation: bool = False,
+    force_recheck_user_privs: bool = False,
+) -> None:
+    """Store the escalation's account in the store its scope names (one decision).
+
+    The scope is the CREATOR's own decision (``is_dc``, resolved once by the
+    escalation from the domain-controller topology) and is never derived a
+    second time here:
+
+    * **Domain controller**: ``net user`` there writes the DOMAIN database, so
+      the account is a domain account and a domain credential, verified against
+      the domain as before.
+    * **Member server, account created by ADscan**: the account exists only in
+      that host's SAM. It is a LOCAL credential of that host
+      (``local_credentials[host][smb]``): filed as a domain credential it was
+      verified against a domain controller that has no such account. It is
+      confirmed by ONE sign-in to the host as a local account, stored without a
+      reuse sweep (ADscan chose the password, so it is valid nowhere else), and
+      becomes the route's own local material through the credential seam.
+    * **Member server, existing account promoted**: that account is a domain
+      account whose credential is in the store; it stays a domain credential.
+    """
+    if is_dc or not created:
+        shell.add_credential(
+            domain,
+            username,
+            password,
+            # A domain credential either way; off a domain controller the host is
+            # only the label of the member it was promoted on.
+            scope="domain",
+            host=None if is_dc else host,
+            pdc_ip=pdc_ip,
+            prompt_for_user_privs_after=True,
+            credential_origin="mssql_seimpersonate",
+            trusted_manual_validation=trusted_manual_validation,
+            force_recheck_user_privs=force_recheck_user_privs,
+        )
+        return
+
+    from adscan_internal.services.created_local_admin_credential import (  # noqa: PLC0415
+        store_created_local_admin_credential,
+    )
+
+    store_created_local_admin_credential(
+        shell,
+        domain=domain,
+        username=username,
+        password=password,
+        host=host,
+        host_fqdn=host_fqdn,
+        # A host this vantage cannot reach (the caller already established it)
+        # is not signed in to: the account is stored as created, unconfirmed.
+        sign_in=not trusted_manual_validation,
+    )
+
+
+def _defer_mssql_account_revert_to_route_end(
+    shell: MssqlShell,
+    *,
+    domain: str,
+    host: str,
+    admin_username: str,
+    is_dc: bool,
+    revert: "Callable[[], None]",
+    change_id: str | None = None,
+) -> bool:
+    """Defer the minted-account revert to route end when inside an attack route.
+
+    Returns ``True`` after scheduling the revert for the end of the current route and
+    recording the account as the route's own material (so the actor resolver prefers
+    it over another route's ticket); ``False`` when there is no active route and the
+    caller must revert now. Never raises — on any failure it returns ``False`` so the
+    account is reverted at step end (the safe default).
+    """
+    try:
+        from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+            get_active_execution_run,
+        )
+
+        run = get_active_execution_run(shell)
+        if run is None:
+            return False
+        from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+            route_key_for_record,
+        )
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            MATERIAL_DOMAIN_CREDENTIAL,
+            MATERIAL_LOCAL_CREDENTIAL,
+            record_route_material,
+            register_route_deferred_revert,
+        )
+
+        record_route_material(
+            shell,
+            kind=MATERIAL_DOMAIN_CREDENTIAL if is_dc else MATERIAL_LOCAL_CREDENTIAL,
+            principal=admin_username,
+            host="" if is_dc else host,
+            scope="domain" if is_dc else "local",
+            route_key=route_key_for_record(getattr(run, "summary", None) or {}),
+            created=True,
+        )
+        register_route_deferred_revert(
+            shell,
+            key=f"mssql-escalation:{str(admin_username).strip().lower()}@{host}",
+            description=(
+                "MSSQL SYSTEM-escalation created/promoted administrator "
+                f"{str(admin_username).strip()}"
+            ),
+            revert=revert,
+            change_ids=(change_id,) if change_id else (),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - on any failure, revert now (safe default)
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
 
 
 def _auto_revert_minted_account(
@@ -5513,7 +5997,7 @@ def _auto_revert_minted_account(
 
       ``mode == "promoted"`` (an already-controlled EXISTING user was added to
         Domain Admins): NEVER delete the user, it predates ADscan. Remove ONLY
-        the Domain Admins membership ADscan added, and only when
+        the Administrators membership ADscan added, and only when
         ``already_member`` is False. When it is True the user was a Domain Admin
         before ADscan touched it: ADscan changed nothing, so the record is
         discarded and nothing is undone.
@@ -5555,7 +6039,7 @@ def _auto_revert_minted_account(
 
     if mode == "promoted":
         print_info(
-            f"Revert: removing {marked} from Domain Admins in {marked_domain} "
+            f"Revert: removing {marked} from the domain's Administrators in {marked_domain} "
             "(the existing account itself is preserved)..."
         )
 
@@ -5569,11 +6053,14 @@ def _auto_revert_minted_account(
             )
 
         verification = VERIFY_GROUP_MEMBERSHIP
+        # The directory's own name when it was read, else the group's SID
+        # (Remove-ADGroupMember accepts a SID as -Identity in any language).
+        da_manual_identity = _dc_escalation_group(shell, domain).manual_identity
         manual = (
-            'Remove-ADGroupMember -Identity "Domain Admins" '
+            f'Remove-ADGroupMember -Identity "{da_manual_identity}" '
             f"-Members '{admin_username}' -Confirm:$false"
         )
-        description = "Domain Admins membership removal"
+        description = "Administrators membership removal"
     else:
         print_info(f"Auto-revert: removing the minted account {marked} on {marked_host}...")
 
@@ -5686,8 +6173,8 @@ def _select_takeover_da_target(
 
     Presents a two-way operator choice (mirrors the HasSession flow):
 
-      * Create a brand-new domain account, then add it to Domain Admins.
-      * Promote an already-controlled existing domain user to Domain Admins.
+      * Create a brand-new domain account, then add it to the domain's Administrators.
+      * Promote an already-controlled existing domain user to the domain's Administrators.
 
     Returns a tuple ``(create_new, admin_username, admin_password,
     already_member)`` or ``None`` when the operator cancels. Non-interactive
@@ -5705,8 +6192,8 @@ def _select_takeover_da_target(
         return True, fallback_username, fallback_password, False
 
     options = [
-        "Create a new domain account, then add it to Domain Admins (Recommended)",
-        "Add an already-controlled domain user to Domain Admins",
+        "Create a new domain account, then add it to the domain's Administrators (Recommended)",
+        "Add an already-controlled domain user to the domain's Administrators",
         "Cancel",
     ]
     choice = shell._questionary_select(
@@ -5729,7 +6216,7 @@ def _select_takeover_da_target(
     if owned_users:
         sel_options = owned_users + ["Enter username", "Cancel"]
         sel_idx = shell._questionary_select(
-            "Select the controlled domain user to add to Domain Admins:",
+            "Select the controlled domain user to add to the domain's Administrators:",
             sel_options,
             default_idx=0,
         )
@@ -5788,13 +6275,14 @@ def _select_takeover_da_target(
             shell,
             domain,
             selected_user,
-            512,
-            operation_name="MSSQL takeover pre-add Domain Admins membership check",
+            544,
+            exact_sid="S-1-5-32-544",
+            operation_name="MSSQL takeover pre-add Administrators membership check",
         )
         if probe is None:
             print_warning(
                 f"Could not confirm whether {mark_sensitive(selected_user, 'user')} is "
-                "already a Domain Admin; revert will NOT remove the membership to avoid "
+                "already in the domain's Administrators; revert will NOT remove the membership to avoid "
                 "corrupting prior state."
             )
             already_member = True
@@ -5872,7 +6360,7 @@ def run_mssql_takeover(
     # Domain-Controller detection — computed UP FRONT so the escalation-mode
     # choice and the identity prompt below can depend on it. When the SQL host
     # IS the DC, ``net user``/``net group`` operate on the DOMAIN database, so
-    # the escalated account is a DOMAIN account added to "Domain Admins" and the
+    # the escalated account is a DOMAIN account added to the domain's Administrators and the
     # credential is registered as a DOMAIN credential. Compare the target host
     # against the resolved DC FQDN/IP.
     from adscan_internal.models.domain import resolve_dc_fqdn  # noqa: PLC0415
@@ -5887,7 +6375,7 @@ def run_mssql_takeover(
     )
 
     # Escalation mode. ``create_new`` mints a brand-new account; ``promoted``
-    # adds an already-controlled existing user to Domain Admins (DC path only,
+    # adds an already-controlled existing user to the domain's Administrators (DC path only,
     # less noisy). ``already_member`` records whether a promoted user was a
     # Domain Admin before this operation — read by the mode-aware revert.
     create_new = True
@@ -5921,7 +6409,7 @@ def run_mssql_takeover(
                     default_password=admin_password,
                 )
         else:
-            # Member server: create-new only (no Domain Admins promotion path).
+            # Member server: create-new only (no Administrators promotion path).
             admin_username, admin_password = _prompt_minted_account_identity(
                 shell, default_username=_gen_name, default_password=_gen_pw
             )
@@ -5992,7 +6480,7 @@ def run_mssql_takeover(
                     detail={
                         "account": admin_username,
                         "scope": "domain" if is_dc else "local",
-                        "group": "Domain Admins" if is_dc else "Administrators",
+                        "group": _escalation_group_name(shell, domain, is_dc=is_dc),
                         "mode": mode,
                         "already_member": already_member,
                     },
@@ -6018,36 +6506,55 @@ def run_mssql_takeover(
         # store), and only a forced re-enumeration surfaces its new Domain-Admin
         # status → DCSync / flag follow-ups.
         try:
-            shell.add_credential(
-                domain,
-                admin_username,
-                admin_password,
-                host=None if is_dc else host,
+            _store_escalated_admin_credential(
+                shell,
+                domain=domain,
+                username=admin_username,
+                password=admin_password,
+                is_dc=is_dc,
+                created=create_new,
+                host=host,
+                host_fqdn=host if "." in str(host or "") else "",
                 pdc_ip=_kdc_host or None,
-                prompt_for_user_privs_after=True,
-                credential_origin="mssql_seimpersonate",
                 force_recheck_user_privs=not create_new,
             )
         finally:
-            # Automatic rollback AFTER the credential pipeline has consumed the
-            # account (DCSync / flag collection / dump complete). Disable with
+            # Rollback of the created/promoted SYSTEM-escalation account. When this
+            # escalation is a step of an attack route, the account is the credential a
+            # LATER step of the route authenticates as (a DCSync / DumpLSA drawn as a
+            # separate step since bd0152ab2), so it is reverted at the END OF THE
+            # ROUTE, not here, and recorded as the route's own material — the same rule
+            # as ScheduledTask and GPOImmediateTask. Outside a route the inline
+            # credential pipeline already consumed it, so it reverts now. Disable with
             # ``no_revert`` for engagements that deliberately keep the change.
             if not no_revert:
-                _auto_revert_minted_account(
+                def _revert_minted_account_now() -> None:
+                    _auto_revert_minted_account(
+                        shell,
+                        backend=backend,
+                        domain=domain,
+                        host=host,
+                        admin_username=admin_username,
+                        admin_password=admin_password,
+                        ledger=ledger,
+                        change_id=change_id,
+                        mode=mode,
+                        already_member=already_member,
+                        pdc_host=_kdc_host or host,
+                        scope="domain" if is_dc else "local",
+                        kdc_ip=_kdc_host or None,
+                    )
+
+                if not _defer_mssql_account_revert_to_route_end(
                     shell,
-                    backend=backend,
                     domain=domain,
                     host=host,
                     admin_username=admin_username,
-                    admin_password=admin_password,
-                    ledger=ledger,
+                    is_dc=is_dc,
+                    revert=_revert_minted_account_now,
                     change_id=change_id,
-                    mode=mode,
-                    already_member=already_member,
-                    pdc_host=_kdc_host or host,
-                    scope="domain" if is_dc else "local",
-                    kdc_ip=_kdc_host or None,
-                )
+                ):
+                    _revert_minted_account_now()
 
     # Report whether this run actually escalated, so callers can gate follow-ups
     # (e.g. the filesystem search) on whether SYSTEM/DA access was obtained. A

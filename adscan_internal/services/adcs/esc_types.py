@@ -26,6 +26,19 @@ def esc15_confirm_only_enabled() -> bool:
     }
 
 
+class EscStepRefused(RuntimeError):
+    """The environment refused one protocol exchange of an ESC flow.
+
+    Raised (so the flow's rollback scope undoes what it already wrote) when the
+    certification authority does not issue the requested certificate or the
+    domain controller does not accept the certificate for sign-in. Both are
+    answers of the client's environment, expected on a hardened or differently
+    configured estate, never an ADscan fault: the runner turns the exception
+    into a failed :class:`EscResult` whose ``error`` the step-reason resolver
+    classifies, and keeps the traceback out of the default terminal output.
+    """
+
+
 @dataclass
 class EscConfig:
     esc: int

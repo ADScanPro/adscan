@@ -35,7 +35,8 @@ from adscan_internal.rich_output import (
 from adscan_internal.interaction import is_non_interactive
 from adscan_internal.services.listener_ip import myip_is_declared
 from rich.prompt import Confirm, Prompt
-from adscan_internal.workspaces.io import read_json_file
+from adscan_core.workspace_sealing import WorkspaceSealedError
+from adscan_internal.workspaces.sealing_io import read_workspace_variables
 from adscan_internal.workspaces.state import apply_workspace_variables_to_shell
 from adscan_internal.cli.common import build_telemetry_context
 
@@ -507,6 +508,41 @@ def _sync_tunnel_pivot_host_ip(
                 f"[workspace_load] Failed to update IP in {mark_sensitive(rpath, 'path')}: {exc}"
             )
 
+
+
+def _dns_restore_domains(
+    shell: WorkspaceLoaderShell, *, pivot_dns_domains: Any
+) -> tuple[list[dict], list[dict]]:
+    """The domains whose resolver a workspace load restores, split direct / pivot.
+
+    Every domain with a stored PDC, except one a recorded engagement-scope
+    decision keeps out: restoring its resolver queries its controller, and the
+    engagement excluded it. It stays mapped from the stored data. A domain the
+    scope has not decided yet is restored as before.
+    """
+    from adscan_internal.services.engagement_scope import domain_kept_out_of_scope
+
+    direct_domains: list[dict] = []
+    pivot_domains: list[dict] = []
+    for domain_name, domain_info in (shell.domains_data or {}).items():
+        if not isinstance(domain_info, dict) or not domain_info.get("pdc"):
+            continue
+        if domain_kept_out_of_scope(shell, domain_name):
+            print_info_debug(
+                "[workspace_load] DNS restore skipped for "
+                f"{mark_sensitive(domain_name, 'domain')}: outside the engagement scope"
+            )
+            continue
+        entry = {
+            "domain": domain_name,
+            "pdc": domain_info.get("pdc"),
+            "pdc_hostname": domain_info.get("pdc_hostname"),
+        }
+        if domain_name in pivot_dns_domains:
+            pivot_domains.append(entry)
+        else:
+            direct_domains.append(entry)
+    return direct_domains, pivot_domains
 
 def _restore_saved_domain_dns_context(
     shell: WorkspaceLoaderShell,
@@ -1053,9 +1089,8 @@ def load_workspace_data(shell: WorkspaceLoaderShell, workspace_path: str) -> Non
 
     # Load variables
     try:
-        variables = (
-            read_json_file(variables_file) if os.path.exists(variables_file) else None
-        )
+        # Opened in memory on a sealed (appliance) workspace; plain JSON elsewhere.
+        variables = read_workspace_variables(variables_file)
         if variables is not None:
             # The workspace identity is ACTIVATION-OWNED, not variables-owned:
             # activate_workspace() (and every caller of this loader) sets
@@ -1218,16 +1253,11 @@ def load_workspace_data(shell: WorkspaceLoaderShell, workspace_path: str) -> Non
                     if isinstance(shell.variables, dict)
                     else None
                 )
-                if isinstance(spraying_history, dict):
-                    for domain_hist in spraying_history.values():
-                        if not isinstance(domain_hist, dict):
-                            continue
-                        for user_passwords in domain_hist.values():
-                            if not isinstance(user_passwords, dict):
-                                continue
-                            for pwd in user_passwords.keys():
-                                if isinstance(pwd, str) and pwd:
-                                    password_candidates.append(pwd)
+                from adscan_core.spray_history import (  # noqa: PLC0415
+                    spray_history_passwords,
+                )
+
+                password_candidates.extend(sorted(spray_history_passwords(spraying_history)))
                 telemetry.set_workspace_users(user_candidates)
                 telemetry.set_workspace_passwords(password_candidates)
                 telemetry.set_workspace_base_dns(base_dn_candidates)
@@ -1321,169 +1351,171 @@ def load_workspace_data(shell: WorkspaceLoaderShell, workspace_path: str) -> Non
                     f"[attack-graph] Refresh failed: {type(exc).__name__}: {exc}"
                 )
 
-            # Clean DNS entries for loaded domains to ensure clean state
-            # This prevents stale entries from previous sessions with different IPs
-            domains_to_clean = []
-            if shell.domain:
-                domains_to_clean.append(shell.domain)
-            if shell.domains:
-                domains_to_clean.extend(shell.domains)
+            # An offline analysis (``adscan remediation``: graph computation on a
+            # frozen workspace) contacts no host: no DNS restore, no pivot relaunch,
+            # no vantage refresh. It reads the workspace as it is.
+            if not getattr(shell, "offline_analysis", False):
+                # Clean DNS entries for loaded domains to ensure clean state
+                # This prevents stale entries from previous sessions with different IPs
+                domains_to_clean = []
+                if shell.domain:
+                    domains_to_clean.append(shell.domain)
+                if shell.domains:
+                    domains_to_clean.extend(shell.domains)
 
-            # Also check domains_data for additional domains
-            if shell.domains_data:
-                for domain_name in shell.domains_data.keys():
-                    if domain_name not in domains_to_clean:
-                        domains_to_clean.append(domain_name)
+                # Also check domains_data for additional domains
+                if shell.domains_data:
+                    for domain_name in shell.domains_data.keys():
+                        if domain_name not in domains_to_clean:
+                            domains_to_clean.append(domain_name)
 
-            # Clean entries for all domains found in workspace
-            if domains_to_clean:
-                for domain_to_clean in domains_to_clean:
-                    shell._clean_domain_entries(domain_to_clean)
+                # Clean entries for all domains found in workspace
+                if domains_to_clean:
+                    for domain_to_clean in domains_to_clean:
+                        shell._clean_domain_entries(domain_to_clean)
 
-            # Restore unified krb5.conf if present in the workspace root.
-            krb5_conf_path = os.path.join(workspace_path, "krb5.conf")
-            if os.path.exists(krb5_conf_path):
-                os.environ["KRB5_CONFIG"] = krb5_conf_path
-                marked_krb5 = mark_sensitive(krb5_conf_path, "path")
-                print_info_debug(
-                    f"Restored KRB5_CONFIG from workspace krb5.conf: {marked_krb5}"
-                )
+                # Restore unified krb5.conf if present in the workspace root.
+                krb5_conf_path = os.path.join(workspace_path, "krb5.conf")
+                if os.path.exists(krb5_conf_path):
+                    os.environ["KRB5_CONFIG"] = krb5_conf_path
+                    marked_krb5 = mark_sensitive(krb5_conf_path, "path")
+                    print_info_debug(
+                        f"Restored KRB5_CONFIG from workspace krb5.conf: {marked_krb5}"
+                    )
 
-            # DNS restore uses a 3-phase strategy to handle pivot-dependent domains
-            # robustly even when the primary domain IP has rotated:
-            #
-            #   Phase 1 — DNS for directly reachable domains (e.g. ping.htb).
-            #             Configured (and interactively repaired) without any tunnel.
-            #             Kerberos auth for the pivot relaunch depends on these first.
-            #
-            #   Phase 2 — Pivot relaunch.
-            #             Primary DNS is now correct; WinRM+Kerberos can authenticate.
-            #             Offered for any domain with a persisted tunnel record that is
-            #             currently inactive — regardless of network_vantage.mode.
-            #
-            #   Phase 3 — DNS for pivot-dependent domains (e.g. pong.htb).
-            #             Only reachable through the Ligolo tunnel from Phase 2.
+                # DNS restore uses a 3-phase strategy to handle pivot-dependent domains
+                # robustly even when the primary domain IP has rotated:
+                #
+                #   Phase 1 — DNS for directly reachable domains (e.g. ping.htb).
+                #             Configured (and interactively repaired) without any tunnel.
+                #             Kerberos auth for the pivot relaunch depends on these first.
+                #
+                #   Phase 2 — Pivot relaunch.
+                #             Primary DNS is now correct; WinRM+Kerberos can authenticate.
+                #             Offered for any domain with a persisted tunnel record that is
+                #             currently inactive — regardless of network_vantage.mode.
+                #
+                #   Phase 3 — DNS for pivot-dependent domains (e.g. pong.htb).
+                #             Only reachable through the Ligolo tunnel from Phase 2.
 
-            relaunch_domains, pivot_dns_domains = _classify_workspace_pivot_domains(
-                shell,
-                workspace_path=workspace_path,
-                reconciliation_results=reconciliation_results,
-            )
-
-            # Collect all domains with a stored PDC IP and split by reachability.
-            direct_domains: list[dict] = []
-            pivot_domains: list[dict] = []
-
-            if shell.domains_data:
-                for domain_name, domain_info in shell.domains_data.items():
-                    if not domain_info.get("pdc"):
-                        continue
-                    entry = {
-                        "domain": domain_name,
-                        "pdc": domain_info.get("pdc"),
-                        "pdc_hostname": domain_info.get("pdc_hostname"),
-                    }
-                    if domain_name in pivot_dns_domains:
-                        pivot_domains.append(entry)
-                    else:
-                        direct_domains.append(entry)
-            else:
-                print_warning_verbose(
-                    "No domains_data found in workspace variables; skipping DNS reconfiguration."
-                )
-
-            # ── Phase 1: DNS for directly reachable domains ──────────────────────
-            if pivot_dns_domains:
-                print_info_debug(
-                    "[workspace_load] DNS phase 1: configuring direct domains; "
-                    f"pivot-dependent deferred: {sorted(pivot_dns_domains)}"
-                )
-            for domain_info in direct_domains:
-                _restore_saved_domain_dns_context(
+                relaunch_domains, pivot_dns_domains = _classify_workspace_pivot_domains(
                     shell,
-                    domain=domain_info["domain"],
-                    pdc_ip=domain_info["pdc"],
-                    pdc_hostname=domain_info.get("pdc_hostname"),
+                    workspace_path=workspace_path,
+                    reconciliation_results=reconciliation_results,
                 )
 
-            # ── Phase 2: Pivot relaunch ───────────────────────────────────────────
-            # Uses relaunch_domains (tunnel-record-based), NOT pivot_dns_domains.
-            # This correctly handles the case where network_vantage.mode was already
-            # reset to "direct" from a previous session's reconciliation save.
-            if relaunch_domains:
-                print_info_debug(
-                    "[workspace_load] DNS phase 2: offering pivot relaunch for: "
-                    f"{sorted(relaunch_domains)}"
-                )
-            try:
-                from adscan_internal.services.pivot_relaunch_service import (
-                    maybe_offer_previous_pivot_relaunch,
-                )
+                # Collect all domains with a stored PDC IP and split by reachability.
+                if shell.domains_data:
+                    direct_domains, pivot_domains = _dns_restore_domains(
+                        shell, pivot_dns_domains=pivot_dns_domains
+                    )
+                else:
+                    direct_domains, pivot_domains = [], []
+                    print_warning_verbose(
+                        "No domains_data found in workspace variables; skipping DNS reconfiguration."
+                    )
 
-                interactive_relaunch = not bool(getattr(shell, "auto", False))
-                for domain in sorted(relaunch_domains):
-                    maybe_offer_previous_pivot_relaunch(
+                # ── Phase 1: DNS for directly reachable domains ──────────────────────
+                if pivot_dns_domains:
+                    print_info_debug(
+                        "[workspace_load] DNS phase 1: configuring direct domains; "
+                        f"pivot-dependent deferred: {sorted(pivot_dns_domains)}"
+                    )
+                for domain_info in direct_domains:
+                    _restore_saved_domain_dns_context(
                         shell,
-                        domain=domain,
-                        interactive=interactive_relaunch,
+                        domain=domain_info["domain"],
+                        pdc_ip=domain_info["pdc"],
+                        pdc_hostname=domain_info.get("pdc_hostname"),
+                    )
+
+                # ── Phase 2: Pivot relaunch ───────────────────────────────────────────
+                # Uses relaunch_domains (tunnel-record-based), NOT pivot_dns_domains.
+                # This correctly handles the case where network_vantage.mode was already
+                # reset to "direct" from a previous session's reconciliation save.
+                if relaunch_domains:
+                    print_info_debug(
+                        "[workspace_load] DNS phase 2: offering pivot relaunch for: "
+                        f"{sorted(relaunch_domains)}"
+                    )
+                try:
+                    from adscan_internal.services.pivot_relaunch_service import (
+                        maybe_offer_previous_pivot_relaunch,
+                    )
+
+                    interactive_relaunch = not bool(getattr(shell, "auto", False))
+                    for domain in sorted(relaunch_domains):
+                        maybe_offer_previous_pivot_relaunch(
+                            shell,
+                            domain=domain,
+                            interactive=interactive_relaunch,
+                            trigger="workspace_load",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+                    print_info_debug(f"[workspace_load] pivot relaunch offer failed: {exc}")
+
+                # ── Phase 3: DNS for pivot-dependent domains ─────────────────────────
+                # Tunnel is now up (or user declined). Attempt DNS regardless — if the
+                # tunnel is still down, the repair flow will prompt as usual.
+                if pivot_domains:
+                    print_info_debug(
+                        "[workspace_load] DNS phase 3: configuring pivot-dependent domains"
+                    )
+                for domain_info in pivot_domains:
+                    _restore_saved_domain_dns_context(
+                        shell,
+                        domain=domain_info["domain"],
+                        pdc_ip=domain_info["pdc"],
+                        pdc_hostname=domain_info.get("pdc_hostname"),
+                    )
+
+                # Check whether the stored myip is still valid on the configured
+                # interface.  DHCP may have assigned a new IP after a reboot or
+                # VPN reconnect, causing reverse-connection operations to silently
+                # fail.  This surfaces the change immediately and auto-corrects it.
+                try:
+                    from adscan_internal.services.myip_staleness import (
+                        check_and_refresh_myip,
+                    )
+
+                    check_and_refresh_myip(shell, context="workspace load")
+                except Exception as _myip_exc:
+                    print_info_debug(
+                        f"[workspace_load] myip staleness check failed: {_myip_exc}"
+                    )
+
+                try:
+                    from adscan_internal.services.current_vantage_inventory_refresh_service import (
+                        maybe_offer_workspace_current_vantage_refresh,
+                    )
+
+                    maybe_offer_workspace_current_vantage_refresh(
+                        shell,
                         trigger="workspace_load",
                     )
-            except Exception as exc:  # noqa: BLE001
-                telemetry.capture_exception(exc)
-                print_exception(exception=exc)
-                print_info_debug(f"[workspace_load] pivot relaunch offer failed: {exc}")
-
-            # ── Phase 3: DNS for pivot-dependent domains ─────────────────────────
-            # Tunnel is now up (or user declined). Attempt DNS regardless — if the
-            # tunnel is still down, the repair flow will prompt as usual.
-            if pivot_domains:
-                print_info_debug(
-                    "[workspace_load] DNS phase 3: configuring pivot-dependent domains"
-                )
-            for domain_info in pivot_domains:
-                _restore_saved_domain_dns_context(
-                    shell,
-                    domain=domain_info["domain"],
-                    pdc_ip=domain_info["pdc"],
-                    pdc_hostname=domain_info.get("pdc_hostname"),
-                )
-
-            # Check whether the stored myip is still valid on the configured
-            # interface.  DHCP may have assigned a new IP after a reboot or
-            # VPN reconnect, causing reverse-connection operations to silently
-            # fail.  This surfaces the change immediately and auto-corrects it.
-            try:
-                from adscan_internal.services.myip_staleness import (
-                    check_and_refresh_myip,
-                )
-
-                check_and_refresh_myip(shell, context="workspace load")
-            except Exception as _myip_exc:
-                print_info_debug(
-                    f"[workspace_load] myip staleness check failed: {_myip_exc}"
-                )
-
-            try:
-                from adscan_internal.services.current_vantage_inventory_refresh_service import (
-                    maybe_offer_workspace_current_vantage_refresh,
-                )
-
-                maybe_offer_workspace_current_vantage_refresh(
-                    shell,
-                    trigger="workspace_load",
-                )
-            except Exception as exc:  # noqa: BLE001
-                telemetry.capture_exception(exc)
-                print_exception(exception=exc)
-                print_info_debug(
-                    f"[workspace_load] current-vantage refresh offer failed: {exc}"
-                )
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+                    print_info_debug(
+                        f"[workspace_load] current-vantage refresh offer failed: {exc}"
+                    )
 
         else:
             print_warning(
                 f"Variables file not found: {variables_file}. Using defaults."
             )
             shell.variables = {}
+    except WorkspaceSealedError as e:
+        # Nothing was applied. Freeze the workspace so no autosave of this session
+        # writes an emptied store over the sealed one, then stop the activation.
+        from adscan_core.workspace_freeze import freeze_workspace
+
+        freeze_workspace(workspace_path)
+        print_error(str(e))
+        print_exception(show_locals=False, exception=e)
+        raise
     except json.JSONDecodeError as e:
         telemetry.capture_exception(e)
         print_error(f"Error decoding JSON from {variables_file}.")
@@ -1512,6 +1544,35 @@ def load_workspace_data(shell: WorkspaceLoaderShell, workspace_path: str) -> Non
 
             apply_pending_memory_stop(shell, workspace_path)
             point_sentinel_marker_at(getattr(shell, "current_workspace_dir", None) or workspace_path)
+        except Exception as exc:  # noqa: BLE001 - never break a workspace load
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        # Opening a workspace is one of the three cheap moments the downloaded
+        # copies whose retention has run out are removed at (the others are the
+        # start of a scan and ``workspace purge-secrets``). Never a timer, and
+        # only the trees a file review recorded.
+        try:
+            from adscan_internal.services.share_content_retention import (
+                sweep_workspace_downloads,
+            )
+
+            sweep_workspace_downloads(
+                shell, trigger="workspace_load", workspace_dir=workspace_path
+            )
+        except Exception as exc:  # noqa: BLE001 - never break a workspace load
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        # Changes an interrupted run left in the environment are DETECTED and
+        # SHOWN here, never reverted automatically (founder decision: ADscan
+        # never reverts leftover changes on its own, not at session start, not
+        # at the next scan, not at worker boot). An interactive session is
+        # offered the review; a non-interactive one (ci/execute) is only told.
+        try:
+            from adscan_internal.cli.interrupted_changes import (
+                offer_review_at_load,
+            )
+
+            offer_review_at_load(shell)
         except Exception as exc:  # noqa: BLE001 - never break a workspace load
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -1548,9 +1609,7 @@ def load_workspace_variables(variables_file: str) -> dict[str, Any] | None:
         OSError: On filesystem errors while reading.
         json.JSONDecodeError: If the JSON is malformed.
     """
-    if not os.path.exists(variables_file):
-        return None
-    return read_json_file(variables_file)
+    return read_workspace_variables(variables_file)
 
 
 def apply_loaded_workspace_variables(

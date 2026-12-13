@@ -28,6 +28,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+from adscan_core.reporting.i18n import format_list, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: How many leaking objects the sentence names before it states a count instead.
 #: A client reading more than a handful of clauses stops reading them, and the
 #: per-asset rows carry the complete set regardless.
@@ -54,18 +57,6 @@ class CrossAttributedLeak:
     compromised_displays: tuple[str, ...] = ()
 
 
-def _join(names: Sequence[str]) -> str:
-    """Return ``a``, ``a and b``, or ``a, b and c`` for a list of names."""
-    clean = [str(name).strip() for name in names if str(name or "").strip()]
-    if not clean:
-        return ""
-    if len(clean) == 1:
-        return clean[0]
-    if len(clean) == 2:
-        return f"{clean[0]} and {clean[1]}"
-    return ", ".join(clean[:-1]) + f" and {clean[-1]}"
-
-
 def _leak_sentences(leak: CrossAttributedLeak) -> str:
     """Return the sentences describing one leaking object and what it opened.
 
@@ -75,32 +66,34 @@ def _leak_sentences(leak: CrossAttributedLeak) -> str:
     "it does not open A, it opens B" clause: the two facts carry equal weight
     and the reader has to take both.
     """
-    opened = _join(leak.compromised_displays)
+    opened = format_list([str(name).strip() for name in leak.compromised_displays if str(name or "").strip()])
     if not opened:
         return ""
     field = str(leak.attribute or "").strip()
     holder = str(leak.leaking_display or "").strip()
 
     if holder and field:
-        where = f"The value stored in the {field} attribute of {holder}"
-        refused = f" did not authenticate as {holder}."
-        action = (
-            f" Clear the {field} attribute on {holder}, and rotate {opened}, "
-            "treating the value as known."
+        return tr(
+            "The value stored in the {field} attribute of {holder} did not authenticate as {holder}. It "
+            "authenticates as {opened}. Clear the {field} attribute on {holder}, and rotate {opened}, treating "
+            "the value as known.",
+            field=field,
+            holder=holder,
+            opened=opened,
         )
-    elif holder:
-        where = f"The value stored in a readable attribute of {holder}"
-        refused = f" did not authenticate as {holder}."
-        action = (
-            f" Clear the attribute holding it on {holder}, and rotate {opened}, "
-            "treating the value as known."
+    if holder:
+        return tr(
+            "The value stored in a readable attribute of {holder} did not authenticate as {holder}. It "
+            "authenticates as {opened}. Clear the attribute holding it on {holder}, and rotate {opened}, "
+            "treating the value as known.",
+            holder=holder,
+            opened=opened,
         )
-    else:
-        where = "A value recovered from a readable directory attribute"
-        refused = " did not authenticate as the account that held it."
-        action = f" Rotate {opened}, treating the value as known."
-
-    return f"{where}{refused} It authenticates as {opened}.{action}"
+    return tr(
+        "A value recovered from a readable directory attribute did not authenticate as the account that held "
+        "it. It authenticates as {opened}. Rotate {opened}, treating the value as known.",
+        opened=opened,
+    )
 
 
 def cross_attributed_secret_statement(leaks: Sequence[CrossAttributedLeak]) -> str:
@@ -134,15 +127,15 @@ def cross_attributed_secret_statement(leaks: Sequence[CrossAttributedLeak]) -> s
     remaining = len(usable) - _MAX_NAMED_LEAKS
     if remaining > 0:
         parts.append(
-            f"A further {remaining} attribute values in this finding "
-            "authenticate as an account other than the one holding them; "
-            "the affected objects are listed above."
-            if remaining > 1
-            else "One further attribute value in this finding authenticates "
-            "as an account other than the one holding it; the affected "
-            "objects are listed above."
+            trn(
+                "One further attribute value in this finding authenticates as an account other than the one "
+                "holding it; the affected objects are listed above.",
+                "A further {n} attribute values in this finding authenticate as an account other than the one "
+                "holding them; the affected objects are listed above.",
+                remaining,
+            )
         )
-    return " ".join(parts)
+    return join_sentences(parts)
 
 
 __all__ = [

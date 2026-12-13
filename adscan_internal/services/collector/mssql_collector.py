@@ -44,6 +44,7 @@ import asyncio
 import binascii
 import dataclasses
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -178,6 +179,25 @@ class MSSQLPrincipalFact:
     # Graph node (objectId) the SID correlated to, when an AD-backed login matched.
     matched_object_id: str | None = None
     matched_label: str | None = None
+    # How this principal was resolved. ``None`` for a row read directly from
+    # ``sys.server_principals``; ``"low_privilege_suser_name"`` for a role member
+    # the connecting login could not see in the catalog and that was resolved via
+    # ``SUSER_NAME`` / ``SUSER_SID`` (so the graph pass sets user-vs-group from the
+    # SID-matched node rather than from an MSSQL type we could not read).
+    resolution: str | None = None
+    # Whether this principal can reach OS command execution on the instance
+    # (``xp_cmdshell``): the three-state verdict of
+    # ``adscan_core.reporting.mssql_rce_reach``, with the OS identity lane it
+    # yields and the facts it was computed from (each observed true / false, or
+    # ``None`` when not visible to the collector). Empty on a unit collected
+    # before this verdict existed; the engine then reads ``SQLAdmin`` as the
+    # structural sysadmin lane and ``SQLAccess`` as unknown.
+    xp_cmdshell_reach: str = ""
+    xp_cmdshell_reach_reason: str = ""
+    xp_cmdshell_os_identity: str = ""
+    xp_cmdshell_os_account: str = ""
+    xp_cmdshell_enabled: bool | None = None
+    xp_cmdshell_facts: dict[str, Any] | None = None
 
 
 @dataclass
@@ -390,8 +410,11 @@ def _compute_effective_ids_for_roles_and_permission(
         if _reaches_target(pid):
             effective.add(pid)
 
-    # Explicit permission grant is equivalent to the role membership above.
+    # Explicit permission grant is equivalent to the role membership above. An
+    # empty permission name asks for role membership alone.
     permission_name_lower = target_permission_name.strip().lower()
+    if not permission_name_lower:
+        return effective
     for row in permissions:
         perm = str(row.get("permission_name") or "").strip().lower()
         state = str(row.get("state_desc") or "").strip().upper()
@@ -459,6 +482,297 @@ def compute_effective_bulk_admin_ids(
         target_role_names=frozenset({_SYSADMIN_ROLE, _BULK_ADMIN_ROLE}),
         target_permission_name=_BULK_OPERATIONS_PERMISSION,
     )
+
+
+# ---------------------------------------------------------------------------
+# xp_cmdshell reachability — pure logic, L1-tested
+# ---------------------------------------------------------------------------
+
+_SERVERADMIN_ROLE = "serveradmin"
+_ALTER_SETTINGS_PERMISSION = "alter settings"
+_MASTER_DB_OWNER_ROLE = "db_owner"
+_MASTER_GUEST_USER = "guest"
+_MASTER_PUBLIC_ROLE_ID = 0
+
+
+def _login_short_name(name: str) -> str:
+    """``DOMAIN\\user`` and ``user`` compare equal (the connecting login is typed
+    without its domain)."""
+    text = str(name or "").strip().lower()
+    return text.rsplit("\\", 1)[-1]
+
+
+def _master_execute_verdicts(master: Mapping[str, Any]) -> Callable[[str | None], bool]:
+    """A function ``sid -> has EXECUTE on master.sys.xp_cmdshell``.
+
+    Built from the three ``master`` rowsets read as a sysadmin (complete). A login
+    maps to its ``master`` user by SID, or to ``guest`` when it has none (guest
+    cannot be disabled in ``master``); every user is also in ``public``. A DENY on
+    any principal of that set wins; ``db_owner`` membership confers EXECUTE
+    implicitly (fixed-role rights have no ``sys.database_permissions`` row);
+    otherwise any GRANT confers it.
+    """
+    by_sid: dict[str, int] = {}
+    role_ids: set[int] = set()
+    guest_id: int | None = None
+    db_owner_id: int | None = None
+    for row in master.get("principals") or ():
+        pid = _to_int(row.get("principal_id"))
+        if pid is None:
+            continue
+        name = str(row.get("name") or "").strip().lower()
+        type_code = str(row.get("type") or "").strip().upper()
+        if type_code == "R":
+            role_ids.add(pid)
+            if name == _MASTER_DB_OWNER_ROLE:
+                db_owner_id = pid
+        if name == _MASTER_GUEST_USER:
+            guest_id = pid
+        sid = _coerce_sid_value(row.get("sid"))
+        if sid and type_code != "R":
+            by_sid.setdefault(sid.upper(), pid)
+    member_to_roles: dict[int, set[int]] = {}
+    for row in master.get("role_members") or ():
+        member = _to_int(row.get("member_principal_id"))
+        role = _to_int(row.get("role_principal_id"))
+        if member is not None and role is not None:
+            member_to_roles.setdefault(member, set()).add(role)
+    granted: set[int] = set()
+    denied: set[int] = set()
+    for row in master.get("execute") or ():
+        grantee = _to_int(row.get("grantee_principal_id"))
+        if grantee is None:
+            continue
+        state = str(row.get("state_desc") or "").strip().upper()
+        if state == "DENY":
+            denied.add(grantee)
+        elif state in {"GRANT", "GRANT_WITH_GRANT_OPTION"}:
+            granted.add(grantee)
+
+    def _closure(start: int) -> set[int]:
+        seen: set[int] = set()
+        stack = [start]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(member_to_roles.get(current, ()))
+        return seen
+
+    def verdict(sid: str | None) -> bool:
+        user = by_sid.get(str(sid or "").upper()) if sid else None
+        if user is None:
+            user = guest_id
+        principals = {_MASTER_PUBLIC_ROLE_ID}
+        if user is not None:
+            principals |= _closure(user)
+        if principals & denied:
+            return False
+        if db_owner_id is not None and db_owner_id in principals:
+            return True
+        return bool(principals & granted)
+
+    return verdict
+
+
+def compute_xp_cmdshell_reach(
+    *,
+    principals: Iterable[MSSQLPrincipalFact],
+    raw_principals: Iterable[dict[str, Any]],
+    role_members: Iterable[dict[str, Any]],
+    permissions: Iterable[dict[str, Any]],
+    connecting_login: str,
+    connecting_is_sysadmin: bool,
+    run_value: int | None,
+    proxy_configured: bool | None,
+    proxy_identity: str,
+    self_execute: bool | None,
+    self_alter_settings: bool | None,
+    master: Mapping[str, Any] | None,
+) -> dict[int, Any]:
+    """The xp_cmdshell verdict of every principal fact, keyed by principal id.
+
+    * A ``sysadmin`` ROLE member reaches it through the SQL Server service account
+      (the role bypasses every permission check: structural).
+    * Every other caller runs it through ``##xp_cmdshell_proxy_account##``, an
+      explicit ``CONTROL SERVER`` holder included: SQL Server decides the proxy by
+      role membership, not by permission. ``CONTROL SERVER`` implies EXECUTE and
+      ``ALTER SETTINGS``, so for it only the proxy decides.
+    * Anyone else is classified by
+      :func:`adscan_core.reporting.mssql_rce_reach.classify_non_sysadmin` from what
+      was visible: their ``master`` grants (read only as a sysadmin), the server
+      roster (``ALTER SETTINGS`` via ``serveradmin`` or a grant; complete only as a
+      sysadmin) or, for the connecting login itself, ``fn_my_permissions``.
+
+    Pure over the collected rowsets; a fact that could not be read is ``None`` and
+    leaves the verdict unknown, never reachable and never unreachable.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_IDENTITY_PROXY,
+        OS_IDENTITY_SERVICE_ACCOUNT,
+        REACHABLE,
+        REASON_SYSADMIN,
+        MssqlRceReach,
+        classify_non_sysadmin,
+    )
+
+    raw_principals = list(raw_principals)
+    role_members = list(role_members)
+    permissions = list(permissions)
+    role_sysadmin_ids = _compute_effective_ids_for_roles_and_permission(
+        raw_principals,
+        role_members,
+        permissions,
+        target_role_names=frozenset({_SYSADMIN_ROLE}),
+        target_permission_name="",
+    )
+    control_server_grant_ids = {
+        grantee
+        for row in permissions
+        if str(row.get("permission_name") or "").strip().lower() == _CONTROL_SERVER_PERMISSION
+        and str(row.get("state_desc") or "").strip().upper() in {"GRANT", "GRANT_WITH_GRANT_OPTION"}
+        and (grantee := _to_int(row.get("grantee_principal_id"))) is not None
+    }
+    alter_settings_ids = _compute_effective_ids_for_roles_and_permission(
+        raw_principals,
+        role_members,
+        permissions,
+        target_role_names=frozenset({_SYSADMIN_ROLE, _SERVERADMIN_ROLE}),
+        target_permission_name=_ALTER_SETTINGS_PERMISSION,
+    )
+    enabled = None if run_value is None else run_value == 1
+    master_execute = _master_execute_verdicts(master) if master is not None else None
+    connector = _login_short_name(connecting_login)
+
+    verdicts: dict[int, Any] = {}
+    for fact in principals:
+        control_server_only = (
+            fact.principal_id in control_server_grant_ids
+            and fact.principal_id not in role_sysadmin_ids
+        )
+        is_connector = bool(connector) and _login_short_name(fact.name) == connector
+        if fact.effective_sysadmin and not control_server_only:
+            verdicts[fact.principal_id] = MssqlRceReach(
+                REACHABLE,
+                REASON_SYSADMIN,
+                OS_IDENTITY_SERVICE_ACCOUNT,
+                "",
+                enabled,
+                {"sysadmin_role": True, "enabled": enabled},
+            )
+            continue
+        if control_server_only:
+            execute: bool | None = True
+            can_enable: bool | None = True
+        else:
+            if master_execute is not None:
+                execute = master_execute(fact.sid)
+            elif is_connector:
+                execute = self_execute
+            else:
+                execute = None
+            if connecting_is_sysadmin:
+                can_enable = fact.principal_id in alter_settings_ids
+            elif is_connector:
+                can_enable = self_alter_settings
+            else:
+                can_enable = None
+        state, reason = classify_non_sysadmin(
+            execute_granted=execute,
+            proxy_configured=proxy_configured,
+            enabled=enabled,
+            can_enable=can_enable,
+        )
+        verdicts[fact.principal_id] = MssqlRceReach(
+            state,
+            reason,
+            OS_IDENTITY_PROXY if state == REACHABLE else "",
+            proxy_identity if state == REACHABLE else "",
+            enabled,
+            {
+                "sysadmin_role": False,
+                "control_server": control_server_only,
+                "execute": execute,
+                "alter_settings": can_enable,
+                "enabled": enabled,
+                "proxy": proxy_configured,
+            },
+        )
+    return verdicts
+
+
+def _stamp_xp_cmdshell_reach(
+    out: "MSSQLInstanceAuthorization",
+    run_query: Callable[[str], Any],
+    queries: Any,
+    raw_principals: list[dict[str, Any]],
+) -> None:
+    """Read the xp_cmdshell facts (SELECT only) and stamp each principal's verdict.
+
+    Best-effort: a probe that fails leaves its facts ``None`` (the verdict reads
+    unknown for whoever depended on it), never aborts the instance. Nothing here
+    enables the option, configures a proxy or runs a command.
+    """
+    run_value: int | None = None
+    proxy_configured: bool | None = None
+    proxy_identity = ""
+    instance_result = run_query(queries.XP_CMDSHELL_INSTANCE_PROBE)
+    if getattr(instance_result, "success", False) and instance_result.rows:
+        row = instance_result.rows[0]
+        run_value = _to_int(row.get("xp_cmdshell_run_value"))
+        if out.connecting_is_sysadmin or _truthy(row.get("alter_any_credential")):
+            proxy_configured = (_to_int(row.get("proxy_credentials")) or 0) > 0
+            proxy_identity = str(row.get("proxy_identity") or "").strip()
+
+    self_execute: bool | None = None
+    self_alter_settings: bool | None = None
+    self_result = run_query(queries.XP_CMDSHELL_SELF_PROBE)
+    if getattr(self_result, "success", False) and self_result.rows:
+        row = self_result.rows[0]
+        self_execute = (_to_int(row.get("self_execute")) or 0) > 0
+        self_alter_settings = (_to_int(row.get("self_alter_settings")) or 0) > 0
+
+    master: dict[str, Any] | None = None
+    if out.connecting_is_sysadmin:
+        rowsets: dict[str, list[dict[str, Any]]] = {}
+        for key, query in (
+            ("principals", queries.XP_CMDSHELL_MASTER_PRINCIPALS),
+            ("role_members", queries.XP_CMDSHELL_MASTER_ROLE_MEMBERS),
+            ("execute", queries.XP_CMDSHELL_MASTER_EXECUTE),
+        ):
+            result = run_query(query)
+            if not getattr(result, "success", False):
+                rowsets = {}
+                break
+            rowsets[key] = list(result.rows or [])
+        if rowsets:
+            master = rowsets
+
+    verdicts = compute_xp_cmdshell_reach(
+        principals=out.principals,
+        raw_principals=raw_principals,
+        role_members=out.role_members,
+        permissions=out.permissions,
+        connecting_login=out.connecting_login,
+        connecting_is_sysadmin=out.connecting_is_sysadmin,
+        run_value=run_value,
+        proxy_configured=proxy_configured,
+        proxy_identity=proxy_identity,
+        self_execute=self_execute,
+        self_alter_settings=self_alter_settings,
+        master=master,
+    )
+    for fact in out.principals:
+        reach = verdicts.get(fact.principal_id)
+        if reach is None:
+            continue
+        fact.xp_cmdshell_reach = reach.state
+        fact.xp_cmdshell_reach_reason = reach.reason
+        fact.xp_cmdshell_os_identity = reach.os_identity
+        fact.xp_cmdshell_os_account = reach.os_account
+        fact.xp_cmdshell_enabled = reach.enabled
+        fact.xp_cmdshell_facts = dict(reach.facts or {})
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +1002,11 @@ def _enumerate_one_instance(
             queries.COLLECT_SERVER_PRINCIPALS: "mssql.server_principals",
             queries.COLLECT_SERVER_ROLE_MEMBERS: "mssql.server_role_members",
             queries.COLLECT_SERVER_PERMISSIONS: "mssql.server_permissions",
+            queries.XP_CMDSHELL_INSTANCE_PROBE: "mssql.xp_cmdshell_instance",
+            queries.XP_CMDSHELL_SELF_PROBE: "mssql.xp_cmdshell_self",
+            queries.XP_CMDSHELL_MASTER_PRINCIPALS: "mssql.xp_cmdshell_master",
+            queries.XP_CMDSHELL_MASTER_ROLE_MEMBERS: "mssql.xp_cmdshell_master",
+            queries.XP_CMDSHELL_MASTER_EXECUTE: "mssql.xp_cmdshell_master",
         }
 
         def _run(query: str):
@@ -768,11 +1087,65 @@ def _enumerate_one_instance(
                 )
             )
 
+        # Role members the connecting login cannot see in sys.server_principals.
+        # A low-priv (CONNECT-only) login reads only its own principal row, so
+        # sys.server_role_members returns member ids with no matching visible row.
+        # Those members never become a principal fact above, so an AD-backed login
+        # that really is a member of the fixed sysadmin role gets no SQLAdmin edge.
+        # Resolve each missing id read-only via SUSER_NAME / SUSER_SID and append a
+        # fact carrying the AD SID; the graph pass correlates it to its node.
+        visible_ids = {_to_int(row.get("principal_id")) for row in raw_principals}
+        visible_ids.discard(None)
+        hidden_ids = sorted(
+            {
+                mid
+                for row in out.role_members
+                if (mid := _to_int(row.get("member_principal_id"))) is not None
+                and mid not in visible_ids
+            }
+        )
+        if hidden_ids:
+            resolved = _run(queries.resolve_hidden_role_members(hidden_ids))
+            for row in resolved.rows or []:
+                pid = _to_int(row.get("principal_id"))
+                if pid is None or pid in visible_ids:
+                    continue
+                sid = _coerce_sid_value(row.get("sid"))
+                if not sid:
+                    # A SQL login or a local account has no AD SID, so it can
+                    # correlate to no AD node and would yield no edge: skip it
+                    # rather than record a principal that leads nowhere.
+                    continue
+                out.principals.append(
+                    MSSQLPrincipalFact(
+                        principal_id=pid,
+                        name=str(row.get("name") or "").strip(),
+                        # The connecting login cannot read this principal's catalog
+                        # row, so its MSSQL type is unknown. It is AD-backed (it has
+                        # an AD SID); "U" keeps it inside the AD-backed set the edge
+                        # derivation requires, and the graph pass sets the real
+                        # user-vs-group from the SID-matched node.
+                        type_code="U",
+                        type_desc="",
+                        is_disabled=False,
+                        sid=sid,
+                        is_group=False,
+                        effective_sysadmin=(pid in effective_ids) or _truthy(row.get("is_sysadmin")),
+                        effective_bulk_admin=pid in bulk_admin_effective_ids,
+                        resolution="low_privilege_suser_name",
+                    )
+                )
+                visible_ids.add(pid)
+
         # Linked-server discovery (READ-ONLY). Both queries are SELECT / EXEC
         # sp_help* — they enumerate configured linked servers + their login
         # mappings; they NEVER enable xp_cmdshell or configure anything. Degrades
         # gracefully: a non-sysadmin login may see an empty login map.
         out.linked_servers = _collect_linked_servers(_run, queries, link_gate=config.link_gate)
+        # Whether each principal can reach OS command execution (xp_cmdshell):
+        # SELECT-only facts, run last so its ``USE master`` cannot affect the
+        # server-scope reads above.
+        _stamp_xp_cmdshell_reach(out, _run, queries, raw_principals)
         return out
     except Exception as exc:  # noqa: BLE001 — enumeration must never raise
         telemetry.capture_exception(exc)
@@ -1075,6 +1448,7 @@ def _principal_evidence(fact: MSSQLPrincipalFact) -> dict[str, Any]:
         "is_group": fact.is_group,
         "effective_sysadmin": fact.effective_sysadmin,
         "effective_bulk_admin": fact.effective_bulk_admin,
+        "resolution": fact.resolution,
     }
 
 
@@ -1251,6 +1625,116 @@ def _record_bulk_operations_overprivilege_finding(
         )
 
 
+def _xp_cmdshell_reach_of(fact: MSSQLPrincipalFact) -> Any:
+    """The fact's xp_cmdshell verdict; for a unit collected before it existed,
+    the same reading the engine gives that unstamped arrival edge."""
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        MssqlRceReach,
+        reach_for_arrival,
+    )
+
+    if fact.xp_cmdshell_reach:
+        return MssqlRceReach(
+            fact.xp_cmdshell_reach,
+            fact.xp_cmdshell_reach_reason,
+            fact.xp_cmdshell_os_identity,
+            fact.xp_cmdshell_os_account,
+            fact.xp_cmdshell_enabled,
+            fact.xp_cmdshell_facts,
+        )
+    return reach_for_arrival("SQLAdmin" if fact.effective_sysadmin else "SQLAccess", {})
+
+
+def _record_xp_cmdshell_reach_evidence(shell: object, domain: str) -> None:
+    """Stamp the SQL Server OS-command coverage gap and record its positive control.
+
+    Read from the MSSQL stage's STORED units, not from this pass's results: the
+    store keeps the richest view per instance, so a later, narrower pass never
+    degrades the verdicts, and the post-compromise collection as a held sysadmin
+    (which can read every account's grants) resolves the earlier unknowns. Only
+    the accounts that get an edge count (an AD-backed login that can connect and
+    correlates to a directory object), the same population the graph draws.
+
+    * the ``unknown`` accounts become the declared gap
+      (``adscan_core.reporting.mssql_rce_coverage``), never a route;
+    * the accounts OBSERVED unable to reach it make the positive control
+      ``mssql_os_command_execution_restricted``.
+
+    Best-effort: never breaks collection.
+    """
+    try:
+        from adscan_core.reporting.mssql_rce_coverage import (  # noqa: PLC0415
+            MssqlRceArrival,
+            build_mssql_rce_coverage,
+        )
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            record_mssql_rce_coverage,
+        )
+        from adscan_internal.services.collector.store_writer import (  # noqa: PLC0415
+            store_writer_for_shell,
+        )
+        from adscan_internal.services.graph_build.passes import mssql as mssql_pass  # noqa: PLC0415
+        from adscan_internal.services.positive_control_evidence import (  # noqa: PLC0415
+            emit_mssql_os_command_control,
+        )
+
+        writer = store_writer_for_shell(shell, domain)
+        arrivals: list[Any] = []
+        for datum in writer.store.iter_data(mssql_pass.DATUM_MSSQL_AUTHORIZATION):
+            body = datum.body or {}
+            authorization = mssql_pass.authorization_from_body(body)
+            host = str(body.get("fqdn") or authorization.instance.fqdn or authorization.instance.host or "")
+            for fact in mssql_pass.connectable_ad_principals(authorization):
+                record = writer.store.get_object(fact.sid)
+                if record is None:
+                    continue
+                arrivals.append(
+                    MssqlRceArrival(
+                        host=host,
+                        principal=str(record.name or fact.name or ""),
+                        reach=_xp_cmdshell_reach_of(fact),
+                    )
+                )
+        record_mssql_rce_coverage(shell, domain, coverage=build_mssql_rce_coverage(arrivals))
+        emit_mssql_os_command_control(shell, domain, arrivals)
+    except Exception as exc:  # noqa: BLE001 — reporting must never break collection
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_info_debug(f"[mssql-collector] xp_cmdshell reach evidence failed: {exc}")
+
+
+def _authorization_richness(authorization: Any) -> tuple[int, int]:
+    """A per-instance "how complete is this view" key for keep-richest.
+
+    Keyed on CATALOG VISIBILITY, not on counts: full cross-principal visibility
+    first, then a connecting sysadmin. A login with narrower visibility sees a
+    STRICT subset of what a fuller one saw, so comparing visibility is what
+    distinguishes "this login could not see everything" from "the estate changed".
+    Two passes at the SAME visibility are NOT ordered, so the fresher one replaces
+    the stored unit — a genuine revocation or grant by an equally-privileged login
+    is reflected, while a later narrower pass (e.g. a domain admin that is not a
+    SQL sysadmin) can never drop edges a fuller earlier pass proved.
+    """
+    return (
+        1 if authorization.view_any_definition else 0,
+        1 if authorization.connecting_is_sysadmin else 0,
+    )
+
+
+def _stored_unit_richness(writer: Any, unit: str) -> tuple[int, int] | None:
+    """Richness of the instance's already-stored unit, or ``None`` if none exists."""
+    from adscan_internal.services.graph_build.passes import mssql as mssql_pass  # noqa: PLC0415
+
+    try:
+        for datum in writer.store.iter_data(mssql_pass.DATUM_MSSQL_AUTHORIZATION):
+            if str(datum.key) == unit:
+                return _authorization_richness(mssql_pass.authorization_from_body(datum.body or {}))
+    except Exception as exc:  # noqa: BLE001 — a read problem must not block the commit
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return None
+
+
 def _commit_instance_units(
     shell: object,
     domain: str,
@@ -1294,6 +1778,21 @@ def _commit_instance_units(
                 )
                 summary.negative_facts += 1
                 continue
+            unit = mssql_pass.instance_unit(result.instance)
+            # Keep the richest view per instance: a later collection by a login
+            # with narrower catalog visibility must not replace a fuller earlier
+            # one. A domain admin is NOT a SQL sysadmin by default (since SQL
+            # Server 2008), so a post-compromise re-collection can see LESS than
+            # the first pass; replacing with force would drop real edges. Compare
+            # against any already-stored unit and skip when ours is poorer.
+            new_richness = _authorization_richness(result)
+            stored_richness = _stored_unit_richness(writer, unit)
+            if stored_richness is not None and stored_richness > new_richness:
+                print_info_debug(
+                    f"[mssql-collector] {mark_sensitive(unit, 'hostname')}: keeping the "
+                    f"richer stored view (stored {stored_richness} > this login {new_richness})"
+                )
+                continue
             access = admin = 0
             for fact in mssql_pass.connectable_ad_principals(result):
                 record = writer.store.get_object(fact.sid)
@@ -1315,7 +1814,6 @@ def _commit_instance_units(
             summary.linked_server_edges += linked
             if not (access or admin or linked):
                 summary.negative_facts += 1
-            unit = mssql_pass.instance_unit(result.instance)
             body = mssql_pass.authorization_body(
                 result, host_record=mssql_pass.host_record_for(host_node, fqdn), fqdn=fqdn
             )
@@ -1438,6 +1936,10 @@ async def collect_mssql_authorization(
         # longer modelled as a MssqlOpenRowsetBulkRead attack edge. Reads the
         # per-principal facts populated by the upsert above (matched_label set).
         _record_bulk_operations_overprivilege_finding(shell, domain_clean, results)
+        # Which accounts can reach OS command execution: the unknown ones are a
+        # declared gap, the ones observed unable make a positive control. Read
+        # from the stored units this commit just updated (richest per instance).
+        _record_xp_cmdshell_reach_evidence(shell, domain_clean)
         if cut_off:
             declare_mssql_collection_integrity(shell, domain_clean, cut_off)
     except Exception as exc:  # noqa: BLE001 — collection must never raise upward

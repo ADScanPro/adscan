@@ -118,7 +118,7 @@ def resolve_da_escalation_credential(shell: Any, domain: str) -> tuple[str, str]
             pick_credential_for_local_admin,
         )
 
-        picked = pick_credential_for_local_admin(shell, domain=domain)
+        picked = pick_credential_for_local_admin(shell, domain=domain, for_revert=True)
     except Exception as exc:  # noqa: BLE001 - an ungraded graph means "no escalation"
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

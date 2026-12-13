@@ -80,6 +80,7 @@ from adscan_internal.services.environment_change_ledger import (
     CHANGE_CLASS_OPERATOR_CONFIRMED,
 )
 from adscan_internal.services.listener_ip import present_pending_callback_advice
+from adscan_core.workspace_runtime_files import ticket_file_path
 from adscan_core.rich_output import print_exception
 
 # Supported write methods (selector + feasibility key).
@@ -114,8 +115,12 @@ class RelayRbcdArgs:
         actor_sid: SID of an already-controlled delegate machine account (RBCD
             only). When set, NO new account is minted; this SID is granted
             delegation. Ignored for the shadow-creds method.
-        impersonate: User to impersonate in the RBCD S4U step (default
-            ``Administrator``). Unused for shadow-creds.
+        impersonate: User to impersonate in the RBCD S4U step. ``None`` (the
+            default) lets the shared service-ticket selector choose: the
+            victim's own machine account on a domain controller, an eligible
+            Domain Admin on a member, never a protected or sensitive account
+            (``services.st_impersonation``). An explicit ``--impersonate`` is
+            the operator's choice and is used as given. Unused for shadow-creds.
         spn: Service SPN to request in the RBCD S4U step (default
             ``cifs/<victim-fqdn>``). Must be an FQDN-based SPN when set.
         domain: Explicit target domain. ``None`` -> inferred from shell context.
@@ -127,7 +132,7 @@ class RelayRbcdArgs:
     listener_ip: Optional[str] = None
     socks5: Optional[str] = None
     actor_sid: Optional[str] = None
-    impersonate: str = "Administrator"
+    impersonate: Optional[str] = None
     spn: Optional[str] = None
     domain: Optional[str] = None
     method: Optional[str] = None
@@ -212,7 +217,7 @@ def parse_relay_rbcd_args(args: str) -> RelayRbcdArgs:
         listener_ip=parsed.get("listener_ip"),
         socks5=parsed.get("socks5"),
         actor_sid=parsed.get("actor_sid"),
-        impersonate=parsed.get("impersonate") or "Administrator",
+        impersonate=(parsed.get("impersonate") or "").strip() or None,
         spn=parsed.get("spn"),
         domain=parsed.get("domain"),
         method=method,
@@ -479,6 +484,12 @@ def _select_method(shell: Any, parsed: RelayRbcdArgs, *, adcs_pki_present: Optio
     return _METHOD_RBCD
 
 
+#: Shell attribute carrying the victim host's refusal of the chain's minted
+#: ticket (the sentence from the persistence seam), read by the attack-path step
+#: to record why the relay did not complete. ``None`` when nothing was refused.
+TICKET_REJECTION_ATTR = "_relay_rbcd_ticket_rejection"
+
+
 def run_relay_rbcd(shell: Any, args: str) -> None:
     """[DEPRECATED] Alias for :func:`run_relay_ldap` forcing the RBCD method.
 
@@ -489,7 +500,11 @@ def run_relay_rbcd(shell: Any, args: str) -> None:
 
 
 def run_relay_ldap(
-    shell: Any, args: str, *, forced_method: Optional[str] = None
+    shell: Any,
+    args: str,
+    *,
+    forced_method: Optional[str] = None,
+    actor: Optional[tuple[str, str]] = None,
 ) -> Optional[str]:
     """Entry point for the ``relay_ldap`` REPL verb (RBCD / shadow-creds).
 
@@ -505,6 +520,11 @@ def run_relay_ldap(
         args: Raw argument string from the REPL.
         forced_method: When set (the deprecated ``relay_rbcd`` alias), pins the
             method and skips the selector.
+        actor: ``(username, secret)`` of the account that coerces, creates the
+            delegate and reverts. An attack-path step passes the account the
+            actor SSOT resolved for it (``resolve_step_execution_actor``), so the
+            route records who acted. ``None`` (the REPL verb, outside a route
+            step) uses the domain's session account.
     """
     parsed = parse_relay_rbcd_args(args)
     if not parsed.victim:
@@ -537,7 +557,10 @@ def run_relay_ldap(
         )
         return
 
-    username, secret = _shell_domain_creds(shell, domain)
+    if actor is not None:
+        username, secret = str(actor[0] or "").strip(), str(actor[1] or "").strip()
+    else:
+        username, secret = _shell_domain_creds(shell, domain)
     if not username or not secret:
         print_error(
             "This attack requires authenticated domain credentials in the current "
@@ -566,8 +589,10 @@ def run_relay_ldap(
 
     # The relayed computer writes these attributes on itself and its identity is
     # gone when they are reverted, so only the client's cleanup account (or a
-    # verified privileged credential) can undo them. Under a policy that allows
-    # no manual cleanup the chain runs only once that account is verified here.
+    # verified privileged credential) can undo them. The answer is the resolved
+    # policy's, fixed before the attack phase: an explicit "on" for the relay
+    # technique runs (listed for manual cleanup if nobody can undo it), and
+    # nothing is re-verified here.
     from adscan_internal.services.revert_permission import (  # noqa: PLC0415
         cleanup_write_permitted,
     )
@@ -578,7 +603,14 @@ def run_relay_ldap(
         else ("machine_account_created", "rbcd_delegation_added")
     )
     if not cleanup_write_permitted(
-        shell, domain=domain, kinds=relay_kinds, surface="relay_ldap", target=parsed.victim or ""
+        shell,
+        domain=domain,
+        kinds=relay_kinds,
+        surface="relay_ldap",
+        target=parsed.victim or "",
+        check_id=(
+            "step:ntlmv1relayshadowcreds" if method == _METHOD_SHADOW else "step:ntlmv1relayrbcd"
+        ),
     ):
         return RELAY_OUTCOME_NOT_PERMITTED
 
@@ -933,6 +965,7 @@ def _run_chain(
 
     # 5. S4U with the delegate's creds (only meaningful for a minted account
     #    whose password we hold; for --actor-sid we have only the SID).
+    setattr(shell, TICKET_REJECTION_ATTR, None)
     ccache_path = _run_s4u(
         shell,
         parsed=parsed,
@@ -940,13 +973,18 @@ def _run_chain(
         dc_ip=dc_ip,
         delegate=delegate,
     )
+    if not ccache_path and getattr(shell, TICKET_REJECTION_ATTR, None):
+        # A ticket was minted and the victim host refused every one presented to
+        # it: the delegation entry landed but opens nothing, so the chain did not
+        # succeed (and the entry is reverted with the rest of a failed chain).
+        success["ok"] = False
 
     # 6. Premium result panel.
     _print_result_panel(
         victim=parsed.victim or "",
         dc_ip=dc_ip,
         delegate=delegate,
-        impersonate=parsed.impersonate,
+        impersonate=_relay_impersonated_principal(shell, parsed),
         ccache_path=ccache_path,
         already_set=bool(meta.get("already_set")),
     )
@@ -1573,6 +1611,88 @@ def _resolve_victim_spn_host(
     return None
 
 
+def _resolve_relay_impersonation(
+    shell: Any, *, parsed: "RelayRbcdArgs", domain: str, spn_host: str
+) -> Optional[str]:
+    """Who the relay's S4U step impersonates on the victim.
+
+    An explicit ``--impersonate`` is the operator's choice. Otherwise the ONE
+    service-ticket selector decides (``services.st_impersonation``): the
+    victim's own machine account when it is a domain controller, an eligible
+    Domain Admin on a member, with the Protected Users, sensitive-account,
+    logon-denied and cleanup-account filters. Nothing eligible returns ``None``
+    after saying why: a ticket is never requested for a guessed name.
+    """
+    from adscan_internal.services.st_impersonation import (  # noqa: PLC0415
+        KIND_OPERATOR_SPECIFIED,
+        LAST_SELECTION_ATTR,
+        ImpersonationSelection,
+        select_st_impersonation_principal,
+    )
+
+    explicit = str(parsed.impersonate or "").strip()
+    if explicit:
+        try:
+            setattr(
+                shell,
+                LAST_SELECTION_ATTR,
+                ImpersonationSelection(
+                    principal=explicit, kind=KIND_OPERATOR_SPECIFIED, operator_choice=True
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return explicit
+
+    domains_data = getattr(shell, "domains_data", {}) or {}
+    target_is_dc = False
+    excluded: set[str] = set()
+    try:
+        from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+            logon_denied_principals_for_host,
+        )
+        from adscan_internal.services.domain_controller_classifier import (  # noqa: PLC0415
+            is_dc_host,
+        )
+
+        target_is_dc = bool(
+            is_dc_host(host=spn_host, domains_data=domains_data, domain=domain)
+        )
+        excluded = set(logon_denied_principals_for_host(domains_data, domain, host=spn_host))
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    target_samname = str(spn_host or "").split(".", 1)[0].rstrip("$").upper()
+    target_samname = f"{target_samname}$" if target_samname else ""
+    selection = select_st_impersonation_principal(
+        shell,
+        domain=domain,
+        target_samname=target_samname,
+        target_is_dc=target_is_dc,
+        purpose="Relayed RBCD impersonation (S4U)",
+        prompt_title=f"Impersonation target for the relayed RBCD on {target_samname}",
+        excluded=excluded,
+    )
+    if not selection.principal:
+        print_warning(
+            "Skipping S4U: "
+            f"{selection.reason or 'no principal can be impersonated on this target'} "
+            "(the RBCD write already landed and is reverted with the route)."
+        )
+        return None
+    return selection.principal
+
+
+def _relay_impersonated_principal(shell: Any, parsed: "RelayRbcdArgs") -> str:
+    """The principal the relay's S4U step used, for the result panel and notes."""
+    from adscan_internal.services.st_impersonation import last_selection  # noqa: PLC0415
+
+    selection = last_selection(shell)
+    return str(
+        (selection.principal if selection is not None else None) or parsed.impersonate or ""
+    )
+
+
 def _run_s4u(
     shell: Any,
     *,
@@ -1652,20 +1772,45 @@ def _run_s4u(
             host=spn_host, domains_data=getattr(shell, "domains_data", {}), domain=domain
         )
         services = ["cifs", "ldap"] if is_dc else ["cifs"]
-        spns_to_mint = [f"{svc}/{spn_host}" for svc in services]
+        # Each service name is requested in the form the KDC resolves to the
+        # VICTIM's own account (the registrant rule, ``spn_registrant``): a name
+        # registered on another account would yield a ticket the victim cannot
+        # read. A name only the delegate itself holds is not requested at all.
+        from adscan_internal.services.spn_registrant import host_service_spn  # noqa: PLC0415
+
+        spns_to_mint = []
+        for svc in services:
+            choice = host_service_spn(
+                shell,
+                domain=domain,
+                service=svc,
+                target_host=spn_host,
+                requester=delegate.sam or "",
+            )
+            if choice.draws_step and choice.spn:
+                spns_to_mint.append(choice.spn)
+
+    impersonate = _resolve_relay_impersonation(
+        shell, parsed=parsed, domain=domain, spn_host=spn_host
+    )
+    if not impersonate:
+        return None
 
     workspace_dir = _get_workspace_dir(shell)
     safe_target = (parsed.victim or "victim").replace("/", "_").replace("\\", "_")
     primary_ccache: Optional[str] = None
     for svc_spn in spns_to_mint:
         svc_class = svc_spn.split("/", 1)[0].strip().lower()
-        ccache_path = os.path.join(
-            workspace_dir,
-            f"{parsed.impersonate}@{safe_target}.{svc_class}.{domain}.ccache",
+        # In memory on the appliance (workspace sealing); the same path elsewhere.
+        ccache_path = ticket_file_path(
+            os.path.join(
+                workspace_dir,
+                f"{impersonate}@{safe_target}.{svc_class}.{domain}.ccache",
+            )
         )
         print_info(
             f"Requesting S4U ticket as {mark_sensitive(delegate.sam, 'user')} "
-            f"impersonating {mark_sensitive(parsed.impersonate, 'user')} for "
+            f"impersonating {mark_sensitive(impersonate, 'user')} for "
             f"{mark_sensitive(svc_spn, 'service')}…"
         )
         try:
@@ -1675,7 +1820,7 @@ def _run_s4u(
                 username=delegate.sam,
                 password=delegate.password,
                 nt_hash=None,
-                impersonate_user=parsed.impersonate,
+                impersonate_user=impersonate,
                 service_spn=svc_spn,
                 ccache_output_path=ccache_path,
             )
@@ -1692,16 +1837,26 @@ def _run_s4u(
             # principal (cifs → DumpLSA, ldap → DCSync) instead of re-deriving a
             # generic (under-privileged) credential. Derived service ticket (NOT a
             # TGT) — the shared helper routes it to service_tickets.
-            persist_service_ticket(
+            persistence = persist_service_ticket(
                 getattr(shell, "domains_data", {}),
                 domain=domain,
                 ccache_path=produced_ccache,
                 kind=ServiceTicketKind.RBCD,
                 owner_principal=delegate.sam or "",
-                impersonated_user=parsed.impersonate,
+                impersonated_user=impersonate,
                 spn=svc_spn,
                 target_host=spn_host,
+                shell=shell,
             )
+            if persistence.rejected:
+                # The seam presented the ticket and the victim host refused it:
+                # nothing was stored, and this service is not a credential for
+                # the follow-up. With no accepted ticket the chain returns None
+                # and the step fails with the host's status.
+                rejection = persistence.rejection_sentence()
+                setattr(shell, TICKET_REJECTION_ATTR, rejection)
+                print_warning(f"S4U ticket for {mark_sensitive(svc_spn, 'service')} was not accepted: {rejection}.")
+                continue
             # Return the cifs ticket as the primary (back-compat with callers that
             # treat the result as the SMB/DumpLSA credential); fall back to the
             # first minted service if cifs was not requested.
@@ -2707,8 +2862,17 @@ def run_operator_confirmed_exit_cleanup(shell: Any) -> None:
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return
+    from adscan_internal.services.environment_change_ledger import (  # noqa: PLC0415
+        change_is_inherited,
+    )
+
+    # Only THIS run's changes. A change an earlier (interrupted) run left is
+    # never reverted or marked kept on its own: it stays pending for the
+    # operator (``revert_interrupted``, the platform's pending-changes page).
     entries = [
-        e for e in entries if str(e.get("kind") or "") in _EXIT_REVERTABLE_KINDS
+        e
+        for e in entries
+        if str(e.get("kind") or "") in _EXIT_REVERTABLE_KINDS and not change_is_inherited(e)
     ]
     if not entries:
         return

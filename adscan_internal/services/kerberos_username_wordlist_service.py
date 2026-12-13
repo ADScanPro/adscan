@@ -19,6 +19,7 @@ import unicodedata
 from adscan_core.pal.paths import wordlists_dir
 from adscan_core.username_patterns import (
     USERNAME_PATTERN_LABELS,
+    build_username_pattern_candidate_sets,
     generate_username_candidates_for_name_pairs,
     normalize_username_candidate,
 )
@@ -233,6 +234,12 @@ class KerberosUsernameWordlistService:
         for full_name in full_names:
             parsed = self._split_linkedin_name(full_name)
             if not parsed:
+                # A name in another script has no Latin tokens to split: the
+                # locale pack of its script romanizes it (nothing when none does).
+                for values in build_username_pattern_candidate_sets(
+                    full_name, pattern_keys=(pattern_key,)
+                ).values():
+                    candidates.update(value for value in values if value)
                 continue
             first = parsed["first"]
             secondary_last = parsed["second"]

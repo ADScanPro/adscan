@@ -28,6 +28,45 @@ STRONG_CERTIFICATE_BINDING_VALUE = "StrongCertificateBindingEnforcement"
 CERTIFICATE_MAPPING_METHODS_VALUE = "CertificateMappingMethods"
 
 
+class RegistryReadRefused(RuntimeError):
+    """The domain controller refused the remote registry read.
+
+    An answer of the client's environment, expected for an account that is not
+    an administrator of the domain controller (access denied) or where the
+    Remote Registry service does not answer it (the pipe is not available). It
+    is the read's outcome, never an ADscan fault: the caller records the setting
+    as not read and nothing is rendered as an error.
+    """
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+
+
+#: Failure-vocabulary codes that mean "the host refused this read".
+_REGISTRY_REFUSAL_CODES = frozenset({"STATUS_ACCESS_DENIED", "STATUS_PIPE_NOT_AVAILABLE"})
+
+
+def registry_read_refusal(exc: BaseException) -> RegistryReadRefused | None:
+    """``exc`` as a typed refusal when the host refused the registry read, else ``None``.
+
+    Decided by the shared failure vocabulary
+    (``adscan_core.reporting.execution_failure_explanations``), so the codes that
+    count as a refusal are named once. A timeout, an unreachable host or any
+    error the vocabulary does not know stays unexpected.
+    """
+    if isinstance(exc, RegistryReadRefused):
+        return exc
+    from adscan_core.reporting.execution_failure_explanations import (  # noqa: PLC0415
+        explain_failure,
+    )
+
+    explanation = explain_failure(exc)
+    if explanation is None or explanation.code not in _REGISTRY_REFUSAL_CODES:
+        return None
+    return RegistryReadRefused(explanation.code, str(exc))
+
+
 @dataclass(frozen=True, slots=True)
 class CertificateBindingState:
     """Registry-backed certificate binding posture for one DC."""
@@ -112,8 +151,14 @@ class CertificateMappingService(BaseService):
             )
             return state
         except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
+            refusal = registry_read_refusal(exc)
+            if refusal is None:
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+            # An expected refusal (the account may not read the registry, or the
+            # Remote Registry service does not answer it) is this read's ordinary
+            # outcome for a standard account: one debug line, no traceback, no
+            # error on screen. The caller records the check as not assessed.
             error_text = f"{type(exc).__name__}: {exc}"
             print_info_debug(
                 "[cert-binding] registry state unavailable: "

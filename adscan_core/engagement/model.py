@@ -30,6 +30,10 @@ class Transition(str, Enum):
     REOPENED = "reopened"
     NOT_REEVALUATED = "not_reevaluated"
     TERMINAL_UNCHANGED = "terminal_unchanged"
+    #: The item is absent because the run read the object it acts on as
+    #: deleted (in the Recycle Bin). Not a fix: nothing about the item's own
+    #: condition was observed to change.
+    OBJECT_REMOVED = "object_removed"
 
 
 class Vantage(IntEnum):
@@ -52,6 +56,9 @@ STATUS_REOPENED = "reopened"
 STATUS_REMEDIATED = "remediated"
 STATUS_ACCEPTED = "accepted"
 STATUS_FALSE_POSITIVE = "false_positive"
+#: Closed because the object it acts on is no longer in the directory. Neither
+#: open (there is nothing left to act on) nor remediated (no fix was observed).
+STATUS_OBJECT_REMOVED = "object_removed"
 TERMINAL_STATUSES = frozenset({STATUS_ACCEPTED, STATUS_FALSE_POSITIVE})
 STATUS_ACTIVE = "active"  # attack paths (findings use STATUS_OPEN)
 ACTIVE_STATUSES = frozenset({STATUS_OPEN, STATUS_ACTIVE, STATUS_REOPENED})
@@ -115,3 +122,51 @@ class ItemResult:
     item_id: str
     transition: Transition
     reason: str = ""
+
+
+#: :meth:`DirectoryPresence.absence` verdicts.
+OBJECT_DELETED = "deleted"
+OBJECT_NOT_SEEN = "not_seen"
+
+
+@dataclass(frozen=True)
+class DirectoryPresence:
+    """What one run established about the domain's security principals.
+
+    Built from the graph the run wrote (``engagement_items.directory_presence``).
+    Only an object of THIS domain (its SID under ``domain_sid``) is judged: a
+    foreign principal, a well-known SID or a GUID-keyed object is never
+    classified, because this domain's collection does not enumerate it.
+
+    Deletion is a positive observation, never an inference from absence. An
+    object is DELETED only when the run read it in the Recycle Bin (the
+    collector stamps it ``tombstoned``, which needs a read of
+    ``CN=Deleted Objects``). An object the run neither found live nor found
+    deleted is NOT SEEN: it may be gone, or hidden from this run's account by
+    its permissions, and the run cannot tell which (gate finding R54).
+
+    Attributes:
+        domain_sid: The domain's SID (``S-1-5-21-a-b-c``); empty disables the rule.
+        live_object_ids: Object ids of the principals the run collected as existing.
+        deleted_object_ids: Object ids the run read as deleted in the Recycle Bin.
+    """
+
+    domain_sid: str = ""
+    live_object_ids: frozenset[str] = frozenset()
+    deleted_object_ids: frozenset[str] = frozenset()
+
+    def absence(self, object_id: Optional[str]) -> Optional[str]:
+        """Why an object of this domain is not live in the run, or ``None``.
+
+        Returns:
+            ``OBJECT_DELETED`` when the run read it deleted, ``OBJECT_NOT_SEEN``
+            when the run neither found it live nor found it deleted, ``None``
+            when it is live or not a principal of this domain.
+        """
+        sid = str(self.domain_sid or "").strip().upper()
+        oid = str(object_id or "").strip().upper()
+        if not sid or not oid.startswith(sid + "-") or oid in self.live_object_ids:
+            return None
+        if oid in self.deleted_object_ids:
+            return OBJECT_DELETED
+        return OBJECT_NOT_SEEN

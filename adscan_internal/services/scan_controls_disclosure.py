@@ -29,6 +29,28 @@ from adscan_core.rich_output import print_exception
 
 #: Shell attribute: the clear record this session has already disclosed.
 _CLEAR_DISCLOSED_ATTR = "_scan_policy_clear_disclosed"
+#: Shell attribute: this process continues a scan that already ended.
+_POST_SCAN_CONTINUATION_ATTR = "_post_scan_continuation"
+
+
+def mark_post_scan_continuation(shell: Any) -> None:
+    """Declare that ``shell`` continues a scan that ended (no attack phase here).
+
+    The coverage and pace blocks are a record of what the SCAN executed. A
+    continuation (password recovery after the scan) resolves the policy in
+    another context (the cleanup account was removed at scan end), so it must
+    not re-derive them: the seam keeps the scan's record and refreshes only the
+    figures that depend on the route listing it re-computed.
+    """
+    try:
+        setattr(shell, _POST_SCAN_CONTINUATION_ATTR, True)
+    except Exception as exc:  # noqa: BLE001 - a marker never breaks the caller
+        telemetry.capture_exception(exc)
+
+
+def is_post_scan_continuation(shell: Any) -> bool:
+    """Whether ``shell`` was marked by :func:`mark_post_scan_continuation`."""
+    return getattr(shell, _POST_SCAN_CONTINUATION_ATTR, False) is True
 
 
 def _run_domains(shell: Any) -> list[str]:
@@ -133,12 +155,7 @@ def build_blocks(
     """Return ``(scan_policy_coverage, scan_pacing)`` for the run on ``shell``."""
     from adscan_core.reporting.scan_pacing_disclosure import scan_pacing_disclosure_view
     from adscan_core.scan_policy import gate
-    from adscan_core.scan_policy.annotate import (
-        annotate_policy_exclusions,
-        count_routes_not_executed,
-        excluded_relations_from_block,
-    )
-    from adscan_core.scan_policy.execution import execution_decision
+    from adscan_core.scan_policy.execution import execution_decision, run_execution
     from adscan_core.scan_policy.coverage import build_scan_policy_coverage
     from adscan_core.version import get_version
     from adscan_internal.services.revert_permission import (
@@ -173,18 +190,121 @@ def build_blocks(
         revert_verdicts=[v.to_dict() for v in verdicts_for_report(shell)],
         reversal_capability=_reversal_capability_block(shell),
         agreed_policy=getattr(getattr(shell, "scan_config", None), "agreed_policy", None),
+        run_execution=run_execution(shell),
+        operator_live_changes=_live_policy_changes(shell),
     )
     if listings:
-        # Display metadata only (never the path set or a status), the same
-        # annotation the report seam applies, so the count matches what renders.
-        relations = excluded_relations_from_block(policy_block)
-        total = 0
-        for records in listings.values():
-            batch = [r for r in (records or ()) if isinstance(r, dict)]
-            annotate_policy_exclusions(batch, relations)
-            total += count_routes_not_executed(batch)
-        policy_block["routes_not_executed"] = total
+        _apply_listing_figures(policy_block, listings)
     return policy_block, pacing_block
+
+
+def _apply_listing_figures(
+    policy_block: dict[str, Any], listings: Mapping[str, Iterable[Any]]
+) -> None:
+    """Fill the figures that depend on the route listing, from ``policy_block``. In place.
+
+    Display metadata only (never the path set or a status), the same annotation
+    the report seam applies, so the count matches what renders. The excluded
+    relations come from the block itself, so a continuation counts against the
+    scan's own resolution.
+    """
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        annotate_policy_exclusions,
+        count_routes_not_executed,
+        excluded_relations_from_block,
+    )
+    from adscan_core.scan_policy.coverage import (  # noqa: PLC0415
+        ROUTES_BY_OPERATOR_DECISION_KEY,
+    )
+
+    relations = excluded_relations_from_block(policy_block)
+    total = 0
+    decisions: dict[str, Any] = {"declined": 0, "no_answer": 0, "timeout_seconds": 0}
+    for records in listings.values():
+        batch = [r for r in (records or ()) if isinstance(r, dict)]
+        annotate_policy_exclusions(batch, relations)
+        total += count_routes_not_executed(batch)
+        _count_operator_decisions(batch, decisions)
+    policy_block["routes_not_executed"] = total
+    if decisions["declined"] or decisions["no_answer"]:
+        policy_block[ROUTES_BY_OPERATOR_DECISION_KEY] = decisions
+    else:
+        policy_block.pop(ROUTES_BY_OPERATOR_DECISION_KEY, None)
+
+
+def _count_operator_decisions(records: list[dict[str, Any]], into: dict[str, Any]) -> None:
+    """Add the routes an operator decision left unexecuted to ``into``.
+
+    Read from the annotated listing (the same step notes the report labels): a
+    route whose first cause is ``operator_declined`` was declined; one stopped on
+    an approval request that waited and got no answer counts as ``no_answer``,
+    with the longest wait. A map-only run's "left to an operator" is neither.
+    """
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        route_awaiting_question,
+        route_awaiting_wait_seconds,
+        route_not_executed_cause,
+    )
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        REASON_AWAITING_APPROVAL,
+        REASON_OPERATOR_DECLINED,
+    )
+
+    for record in records:
+        cause = route_not_executed_cause(record)
+        if cause == REASON_OPERATOR_DECLINED:
+            into["declined"] += 1
+        elif cause == REASON_AWAITING_APPROVAL:
+            waited = route_awaiting_wait_seconds(record)
+            if waited > 0:
+                into["no_answer"] += 1
+                into["timeout_seconds"] = max(into["timeout_seconds"], waited)
+                # Which question went unanswered, so the platform names it (a
+                # step approval inside a chosen route, or the route choice).
+                question = route_awaiting_question(record) or "unknown"
+                questions = into.setdefault("questions", {})
+                questions[question] = int(questions.get(question) or 0) + 1
+
+
+def _stamp_decided_steps(shell: Any, domain: str, block: dict[str, Any]) -> None:
+    """Record the attack steps an operator decision kept from running in ``domain``. In place.
+
+    Read from the domain's attack graph (the edge notes the decision seam
+    writes), so a decision about a step that is on no route of the client
+    listing is stated too, each with its own reason. Never raises.
+    """
+    from adscan_core.scan_policy.coverage import OPERATOR_DECIDED_STEPS_KEY  # noqa: PLC0415
+
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            load_attack_graph,
+        )
+        from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+            decided_steps_from_graph,
+        )
+
+        rows = decided_steps_from_graph(load_attack_graph(shell, domain))
+    except Exception as exc:  # noqa: BLE001 - the disclosure still renders
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        rows = []
+    if rows:
+        block[OPERATOR_DECIDED_STEPS_KEY] = [{**row, "domain": domain} for row in rows]
+    else:
+        block.pop(OPERATOR_DECIDED_STEPS_KEY, None)
+
+
+def _live_policy_changes(shell: Any) -> list[dict[str, Any]]:
+    """The checks the operator turned on live in this run (interactive ``start``)."""
+    try:
+        from adscan_internal.services.policy_off_step import (  # noqa: PLC0415
+            live_policy_changes,
+        )
+
+        return live_policy_changes(shell)
+    except Exception as exc:  # noqa: BLE001 - the disclosure still renders
+        telemetry.capture_exception(exc)
+        return []
 
 
 def _in_engagement_scope(shell: Any, domain: str) -> bool:
@@ -207,7 +327,11 @@ def stamp_scan_controls_disclosure(
         domains = _run_domains(shell)
         if not domains or not getattr(shell, "current_workspace_dir", None):
             return
+        if is_post_scan_continuation(shell):
+            _restamp_continuation(shell, domains, listings)
+            return
         from adscan_core.reporting.technical_report import (
+            record_forest_dns_name,
             record_scan_pacing,
             record_scan_policy_coverage,
         )
@@ -228,8 +352,29 @@ def stamp_scan_controls_disclosure(
                 # in-scope forests; a domain the engagement does not cover
                 # (a trust partner only mapped) carries none.
                 domain_policy.pop("reversal_capability", None)
+            # Whether the post-compromise phase ran for this domain (and what the
+            # route limit left out), or why not: the annotation reads it to say
+            # why a step did not run, on the report and the web alike.
+            from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+                post_compromise_record_for,
+            )
+            from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+                POST_COMPROMISE_KEY,
+            )
+
+            domain_policy[POST_COMPROMISE_KEY] = post_compromise_record_for(shell, domain)
+            _stamp_decided_steps(shell, domain, domain_policy)
             record_scan_policy_coverage(shell, domain, block=domain_policy)
             record_scan_pacing(shell, domain, block=domain_pacing)
+            # The forest the scope block names beside the domain, from recorded
+            # data only (no network at scan end).
+            from adscan_internal.services.forest_topology import (  # noqa: PLC0415
+                known_forest_root,
+            )
+
+            record_forest_dns_name(
+                shell, domain, forest=known_forest_root(shell, domain) or ""
+            )
 
         cleared = policy_block.get("cleared")
         if isinstance(cleared, Mapping) and cleared and not isinstance(
@@ -246,4 +391,37 @@ def stamp_scan_controls_disclosure(
         print_exception(exception=exc)
 
 
-__all__ = ["build_blocks", "stamp_scan_controls_disclosure"]
+def _restamp_continuation(
+    shell: Any, domains: Iterable[str], listings: Mapping[str, Iterable[Any]] | None
+) -> None:
+    """Keep each domain's recorded block; refresh only its route-listing figures.
+
+    The scan's resolution (exclusions, the cleanup-dependent view, the safety
+    summary, the counts, the cleanup account's verdicts and capability, the
+    post-compromise record) and its pace block stay as the scan wrote them. A
+    domain the scan recorded no block for gets none: deriving one here is the
+    re-resolution this path exists to avoid.
+    """
+    from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+        read_scan_policy_coverage,
+        record_scan_policy_coverage,
+    )
+
+    if not listings:
+        return
+    for domain in domains:
+        recorded = read_scan_policy_coverage(shell, domain)
+        if recorded is None:
+            continue
+        block = dict(recorded)
+        _apply_listing_figures(block, listings)
+        if block != recorded:
+            record_scan_policy_coverage(shell, domain, block=block)
+
+
+__all__ = [
+    "build_blocks",
+    "is_post_scan_continuation",
+    "mark_post_scan_continuation",
+    "stamp_scan_controls_disclosure",
+]

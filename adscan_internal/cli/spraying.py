@@ -20,10 +20,10 @@ import os
 import re
 import shlex
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol
 
 from adscan_internal import (
     print_error,
@@ -107,6 +107,7 @@ from adscan_internal.services.spray_policy_service import (
 )
 
 if TYPE_CHECKING:
+    from adscan_core.scan_control.fanout import SweepCoverage
     from adscan_internal.services.spray_policy_service import (
         EffectiveLockout,
         SprayPolicyResult,
@@ -247,6 +248,7 @@ def handle_validated_domain_hits_followup(
     source_steps: list[object] | None = None,
     discovery_label: str = "validated",
     credential_origin: str = ORIGIN_SPRAY,
+    offer_routes: bool = True,
 ) -> bool:
     """Handle post-validation UX for confirmed domain credentials.
 
@@ -260,6 +262,12 @@ def handle_validated_domain_hits_followup(
             Defaults to the generic ``spray`` slug; spray callers pass the
             mode-specific origin so the Provenance column differentiates by
             spray type.
+        offer_routes: When False, the hits are stored, attributed and shown
+            (credential store, provenance, harvest records) but no attack-path
+            offer or pivot follows. Callers pass False on a domain already
+            compromised: re-executing routes there belongs to the
+            post-compromise validation phase, while the credential the scan
+            proved is still a fact the report must carry.
     """
     from adscan_internal.cli.attack_path_execution import (
         offer_attack_paths_for_execution_for_principals,
@@ -357,6 +365,13 @@ def handle_validated_domain_hits_followup(
         console = getattr(shell, "console", None)
         if console is not None:
             console.print(build_credential_harvest_panel(harvest_records))
+
+    if not offer_routes:
+        print_info_debug(
+            "[spray] validated hits stored without an attack-path offer: "
+            f"domain={mark_sensitive(domain, 'domain')} hits={len(normalized_hits)}"
+        )
+        return False
 
     harvest_by_user = {r.username: r for r in harvest_records}
     _neutral_record = HarvestedPrincipal(
@@ -620,6 +635,7 @@ _SPRAYING_OPTION_USER_AS_PASS_UPPER = "Username as password in uppercase"
 _SPRAYING_OPTION_BLANK_PASSWORD = "Users with a blank password"
 _SPRAYING_OPTION_CUSTOM_PASSWORD = "Username with a specific password"
 _SPRAYING_OPTION_MONTH_SEASON = "Password by month/season + year (e.g. March2026, Verano2026)"
+_SPRAYING_OPTION_CONTEXT = "Password from each account's own context + year (e.g. Jira2026, Barcelona2024)"
 _SPRAYING_OPTION_COMPUTER_PRE2K = "Computer accounts (pre2k: hostname as password)"
 _SPRAYING_OPTION_RETRY_PASSWORDS = "Retry saved password candidates"
 _SPRAYING_OPTION_RETRY_DOMAIN_REUSE = "Retry saved SAM -> domain reuse candidates"
@@ -634,6 +650,7 @@ _SPRAY_OPTION_CHECKS: dict[str, str] = {
     _SPRAYING_OPTION_BLANK_PASSWORD: "step:blankpassword",
     _SPRAYING_OPTION_CUSTOM_PASSWORD: "step:passwordspray",
     _SPRAYING_OPTION_MONTH_SEASON: "module:password_spraying.month_season",
+    _SPRAYING_OPTION_CONTEXT: "module:password_spraying.context",
     _SPRAYING_OPTION_COMPUTER_PRE2K: "step:computerpre2k",
     _SPRAYING_OPTION_RETRY_PASSWORDS: "step:passwordspray",
     _SPRAYING_OPTION_RETRY_DOMAIN_REUSE: "module:password_spraying.reuse",
@@ -645,6 +662,7 @@ _SPRAY_CHOICE_CHECKS: dict[str, str] = {
     "retry_reuse": "module:password_spraying.reuse",
     "month_year": "module:password_spraying.month_season",
     "season_year": "module:password_spraying.month_season",
+    "context": "module:password_spraying.context",
     "custom": "step:passwordspray",
     "mined": "step:passwordspray",
     "retry_found": "step:passwordspray",
@@ -1231,8 +1249,12 @@ def _build_domain_reuse_eligibility(
     ):
         return None
     if not eligibility.eligible_users:
-        print_warning(
-            "No eligible users available for domain reuse validation with current safety rules."
+        _report_no_eligible_users(
+            domain,
+            eligibility,
+            message=(
+                "No eligible users available for domain reuse validation with current safety rules."
+            ),
         )
         return None
     return eligibility
@@ -1790,8 +1812,27 @@ def _persist_and_record_spray_hits(
     persist_via_add_credential: bool = False,
     allow_empty_credential: bool = False,
     run_validated_hits_followup: bool = True,
+    spray_categories: "Mapping[str, str] | None" = None,
+    confirmed_offline: bool = False,
 ) -> None:
-    """Persist spray hits and record related attack-graph provenance."""
+    """Persist spray hits and record related attack-graph provenance.
+
+    ``spray_categories`` maps a casefolded username to the per-account queue
+    category its combo carried (``SprayCategory`` value). A hit with one is
+    recorded as a spray entry edge whose ``notes.spray_category`` is that stable
+    value, so the report and the web say WHY the password was guessable.
+
+    ``confirmed_offline`` marks hits on accounts whose credential was ALREADY
+    held and that were matched in memory (``check_candidates_offline``). The
+    finding, the attack step and the candidate's source provenance are recorded
+    exactly as for an online hit, with the evidence saying how it was
+    confirmed. What an online hit on a NEW account needs is skipped, because
+    none of it applies to an account already explored and each would cost a
+    sign-in: no ticket is minted, nothing is verified against the domain
+    controller, no privilege enumeration or attack-path search is re-run and no
+    new "credential obtained" event is raised. The cleartext is stored only
+    when just a hash was held (``_store_offline_confirmed_cleartext``).
+    """
     from adscan_internal.services.attack_graph_service import (
         record_credential_source_steps,
         upsert_domain_password_reuse_edges,
@@ -1799,21 +1840,101 @@ def _persist_and_record_spray_hits(
     )
     from adscan_internal.services.share_credential_provenance_service import (
         ShareCredentialProvenanceService,
+        candidate_source_context,
     )
 
     typed_source_steps = _extract_typed_source_steps(source_steps)
     share_provenance_service = ShareCredentialProvenanceService()
-    artifact_source_steps = (
-        share_provenance_service.build_password_artifact_source_steps(
-            source_context=source_context,
-            spray_type=spray_type,
-            secret=None,
-            verified_via="spraying",
-            domain=domain,
-            shell=shell,
-        )
+    from adscan_internal.services.spray_offline_verification import (  # noqa: PLC0415
+        OFFLINE_MATCH_EVIDENCE,
+        RUNG_CLEARTEXT,
+        VERIFIED_VIA_OFFLINE,
     )
+
+    if confirmed_offline:
+        # No guess was sent, so the step never says "spraying": it carries how
+        # the candidate was confirmed instead.
+        typed_source_steps = [
+            type(step)(
+                relation=getattr(step, "relation", ""),
+                edge_type=getattr(step, "edge_type", ""),
+                entry_label=getattr(step, "entry_label", "Domain Users"),
+                entry_kind=getattr(step, "entry_kind", ""),
+                notes={
+                    **(dict(step.notes) if isinstance(getattr(step, "notes", None), dict) else {}),
+                    "verified_via": VERIFIED_VIA_OFFLINE,
+                    "confirmation": OFFLINE_MATCH_EVIDENCE,
+                },
+                record_on_failure=getattr(step, "record_on_failure", False),
+            )
+            for step in typed_source_steps
+        ]
+    # One set of provenance steps per CANDIDATE: a batch context names every
+    # host and share the batch read, and each hit is attributed to the places
+    # its own password was found in (``candidate_source_context``).
+    artifact_steps_by_candidate: dict[str, list[object]] = {}
+
+    def _artifact_steps_for(candidate: str) -> list[object]:
+        if candidate not in artifact_steps_by_candidate:
+            artifact_steps_by_candidate[candidate] = (
+                share_provenance_service.build_password_artifact_source_steps(
+                    source_context=candidate_source_context(source_context, candidate),
+                    spray_type=None if confirmed_offline else spray_type,
+                    secret=None,
+                    verified_via=VERIFIED_VIA_OFFLINE if confirmed_offline else "spraying",
+                    domain=domain,
+                    shell=shell,
+                )
+            )
+        return artifact_steps_by_candidate[candidate]
+
     hits_sorted = sorted(hits, key=lambda item: str(item.get("username", "")).lower())
+
+    # Tell every step window open on the shell which accounts THIS spray
+    # recovered (``services/step_credential_products``). This is the spray's
+    # recovery seam, the mirror of the crack-outcome seam for cracks: every
+    # spray hit passes here whether it is persisted through ``add_credential`` or
+    # a direct store write, so a step whose product is a recovered password reads
+    # this window to decide success instead of the credential store (which after
+    # a DCSync already holds every account's secret). Best-effort.
+    try:
+        from adscan_internal.services.step_credential_products import (  # noqa: PLC0415
+            SOURCE_STORE,
+            record_step_product,
+        )
+
+        for _hit in hits_sorted:
+            _hit_user = str(_hit.get("username") or "").strip()
+            if _hit_user:
+                record_step_product(
+                    shell,
+                    domain=domain,
+                    account=_hit_user,
+                    secret=str(_hit.get("password") or ""),
+                    source=SOURCE_STORE,
+                )
+    except Exception as _exc:  # noqa: BLE001 - a record never fails a spray
+        telemetry.capture_exception(_exc)
+        print_exception(exception=_exc)
+    artifact_source_steps = [
+        step
+        for candidate in dict.fromkeys(str(hit.get("password") or "") for hit in hits_sorted)
+        for step in _artifact_steps_for(candidate)
+    ]
+    # An offline match on the cleartext already stored, for a candidate with no
+    # source of its own (an owned account's password checked for reuse), tells
+    # nothing new about THAT account. It still counts toward the reuse group
+    # below, and nothing else is recorded for it.
+    has_candidate_source = bool(typed_source_steps or artifact_source_steps)
+    known_only = (
+        {
+            str(hit.get("username") or "").casefold()
+            for hit in hits_sorted
+            if str(hit.get("offline_rung") or "") == RUNG_CLEARTEXT
+        }
+        if confirmed_offline and not has_candidate_source
+        else set()
+    )
 
     grouped_hits: dict[str, set[str]] = {}
     for hit in hits_sorted:
@@ -1823,11 +1944,11 @@ def _persist_and_record_spray_hits(
             continue
         grouped_hits.setdefault(credential.lower(), set()).add(username)
 
-    evidence_source = "password_spraying"
+    evidence_source = "offline_credential_match" if confirmed_offline else "password_spraying"
     if isinstance(source_context, dict):
         origin = str(source_context.get("origin") or "").strip().lower()
         if origin:
-            evidence_source = f"password_spraying:{origin}"
+            evidence_source = f"{evidence_source}:{origin}"
 
     domain_reuse_created = 0
     for hit in hits_sorted:
@@ -1867,9 +1988,24 @@ def _persist_and_record_spray_hits(
         or spray_type_label == "Computer Pre2k"
     )
 
+    categories = {str(k).casefold(): str(v) for k, v in (spray_categories or {}).items() if v}
     for hit in hits_sorted:
         username = str(hit.get("username") or "")
         password = str(hit.get("password") or "")
+        if username.casefold() in known_only:
+            continue
+        hit_category = categories.get(username.casefold(), "")
+        if not confirmed_offline:
+            # The category of the guess that recovered this account, for the
+            # client's credential testing coverage (never the guess itself).
+            # An offline match sent no guess, so it is not a spray hit there.
+            from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+                record_spray_hit,
+            )
+
+            record_spray_hit(
+                shell, domain, username, hit_category or _normalize_spray_type_key(spray_type)
+            )
         if typed_source_steps:
             try:
                 record_credential_source_steps(
@@ -1886,7 +2022,7 @@ def _persist_and_record_spray_hits(
                     "[spray] Failed to record inherited credential provenance "
                     "steps in attack graph (continuing)."
                 )
-        if should_record_spray_edge and not typed_source_steps:
+        if (should_record_spray_edge or hit_category) and not typed_source_steps and not confirmed_offline:
             try:
                 upsert_password_spray_entry_edge(
                     shell,
@@ -1894,7 +2030,7 @@ def _persist_and_record_spray_hits(
                     username=username,
                     password=password,
                     spray_type=spray_type,
-                    spray_category=_normalize_spray_type_key(spray_type),
+                    spray_category=hit_category or _normalize_spray_type_key(spray_type),
                     status="success",
                     entry_label=entry_label or "Domain Users",
                 )
@@ -1904,10 +2040,11 @@ def _persist_and_record_spray_hits(
                 print_info_debug(
                     "[spray] Failed to record spray entry edge in attack graph (continuing)."
                 )
-        if artifact_source_steps:
+        hit_artifact_steps = _artifact_steps_for(password)
+        if hit_artifact_steps:
             try:
                 typed_artifact_source_steps = []
-                for step in artifact_source_steps:
+                for step in hit_artifact_steps:
                     notes = getattr(step, "notes", None)
                     copied_notes = dict(notes) if isinstance(notes, dict) else {}
                     if password or allow_empty_credential:
@@ -1935,6 +2072,43 @@ def _persist_and_record_spray_hits(
                 print_info_debug(
                     "[spray] Failed to record artifact/share credential provenance edge (continuing)."
                 )
+
+    if confirmed_offline:
+        newly_stored: dict[str, str] = {}
+        for hit in hits_sorted:
+            username = str(hit.get("username") or "").strip()
+            if not username or username.casefold() in known_only:
+                continue
+            if _store_offline_confirmed_cleartext(
+                shell,
+                domain=domain,
+                username=username,
+                password=str(hit.get("password") or ""),
+                evidence=_first_step_relation(typed_source_steps or artifact_source_steps),
+            ):
+                newly_stored[username] = str(hit.get("password") or "")
+        if newly_stored:
+            # The password-hygiene figures fold a later recovery in through
+            # their own seam (the one the background crack drain uses), so a
+            # reuse group whose password is now known reads as recovered.
+            from adscan_internal.services.password_hygiene_persistence import (  # noqa: PLC0415
+                reconcile_password_hygiene_after_recovery,
+            )
+
+            reconcile_password_hygiene_after_recovery(
+                shell,
+                domain=domain,
+                recovered_accounts=list(newly_stored),
+                secrets=newly_stored,
+            )
+        save_fn = getattr(shell, "save_workspace_data", None)
+        if callable(save_fn):
+            try:
+                save_fn()
+            except Exception as exc:  # noqa: BLE001 - the in-memory store is already updated
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        return
 
     # Mint a Kerberos TGT for every validated hit as soon as the
     # credential is confirmed. Without this, downstream operations that
@@ -2042,6 +2216,101 @@ def _persist_and_record_spray_hits(
         )
 
 
+def _first_step_relation(steps: "Iterable[object] | None") -> str | None:
+    """The relation of the first provenance step, as an evidence pointer."""
+    for step in steps or ():
+        relation = str(getattr(step, "relation", "") or "").strip()
+        if relation:
+            return relation
+    return None
+
+
+def _store_offline_confirmed_cleartext(
+    shell: SprayShell,
+    *,
+    domain: str,
+    username: str,
+    password: str,
+    evidence: str | None = None,
+) -> bool:
+    """Keep the cleartext an offline match revealed, when only a hash was held.
+
+    Record-only: the credential store, its provenance and the credential
+    testing ledger. Nothing is verified against the domain controller, no
+    ticket is requested, no enumeration runs and no "credential obtained" event
+    is raised, because the account was already held. When the identical
+    cleartext is already the stored secret, nothing is written.
+
+    Returns:
+        Whether the cleartext was newly stored.
+    """
+    if not username or not password:
+        return False
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            record_recovered_credential,
+        )
+        from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+            CredentialStoreService,
+        )
+        from adscan_internal.services.credentials import (  # noqa: PLC0415
+            append_credential_origin,
+            set_credential_secret_kind,
+        )
+        from adscan_internal.services.credentials.credential_origin import (  # noqa: PLC0415
+            ORIGIN_OFFLINE_CRACK,
+        )
+        from adscan_internal.services.credentials.privilege_role import (  # noqa: PLC0415
+            CredentialKind,
+        )
+
+        creds = (shell.domains_data.get(domain, {}) or {}).get("credentials", {}) or {}
+        current = creds.get(username.lower()) if isinstance(creds, dict) else None
+        _record_cross_attributed_leak_hits(
+            shell, domain=domain, credential=password, username=username
+        )
+        if current == password:
+            return False
+        result = CredentialStoreService().update_domain_credential(
+            domains_data=shell.domains_data,
+            domain=domain,
+            username=username,
+            credential=password,
+            is_hash=False,
+            origin=ORIGIN_OFFLINE_CRACK,
+        )
+        if result.is_hash:
+            # The store kept other material in front (it could not tell the two
+            # were one secret); the cleartext is retained in its typed slot.
+            return False
+        set_credential_secret_kind(
+            shell, domain=domain, username=username, secret_kind=CredentialKind.PASSWORD
+        )
+        # The cleartext came from comparing a candidate with a hash already
+        # held: a derived, offline acquisition, recorded beside the technique
+        # that produced the hash and never instead of it.
+        append_credential_origin(
+            shell,
+            domain=domain,
+            username=username,
+            origin=ORIGIN_OFFLINE_CRACK,
+            secret=password,
+            evidence=evidence,
+            verified=True,
+        )
+        if not str(username).endswith("$"):
+            record_recovered_credential(shell, domain, username, password, origin=ORIGIN_OFFLINE_CRACK)
+        print_info_verbose(
+            f"Stored the cleartext password of {mark_sensitive(username, 'user')} "
+            "beside the hash already held (confirmed offline)."
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - the finding is already recorded
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
 def validate_domain_reuse_with_ntlm_hash(
     shell: SprayShell,
     *,
@@ -2108,7 +2377,7 @@ def validate_domain_reuse_with_ntlm_hash(
     # the native password spray relies on.
 
     try:
-        hits, outcomes = run_on_new_loop(
+        hits, outcomes, coverage = run_on_new_loop(
             _run_native_domain_spray(
                 domain=domain,
                 dc_ip=str(dc_ip),
@@ -2116,6 +2385,7 @@ def validate_domain_reuse_with_ntlm_hash(
                 password=normalized_hash,
                 posture_snapshot=posture_snapshot,
                 credential_type="hash",
+                shell=shell,
             )
         )
     except Exception as exc:  # noqa: BLE001
@@ -2124,12 +2394,20 @@ def validate_domain_reuse_with_ntlm_hash(
         result["error"] = str(exc)
         return result
 
-    # Every eligible account received one failed-or-valid attempt: record it so
+    # A stop during the round leaves the queued accounts untried: name them as
+    # "not checked", and record attempts only for the accounts actually tried
+    # (the untried ones must stay re-checkable, and spent no attempt).
+    _announce_spray_accounts_not_checked(coverage)
+    _not_checked = {str(u).strip().casefold() for u in getattr(coverage, "not_checked", [])}
+    _checked_users = [
+        user for user in eligible_users if str(user).strip().casefold() not in _not_checked
+    ]
+    # Every tried account received one failed-or-valid attempt: record it so
     # the per-window accounting sees it when the lockout counter is unreadable.
     register_user_spray_attempts(
         shell,
         domain=domain,
-        combos=[(user, normalized_hash) for user in eligible_users],
+        combos=[(user, normalized_hash) for user in _checked_users],
         mode="domain_reuse",
     )
     result["hits"] = hits
@@ -4007,15 +4285,195 @@ def compute_computer_spraying_eligibility(
     )
 
 
+#: Shell attribute: per-domain fingerprint of the last eligibility panel that
+#: showed nothing to spray, so an unchanged "0 to spray" state is drawn once and
+#: the following candidate batches get one line instead of the same panel.
+_ELIGIBILITY_PANEL_MEMO_ATTR = "_spray_eligibility_panel_memo"
+
+#: Deferral reasons that claim an operator made a choice. The one writer of the
+#: pending-candidates file refuses them when nobody was there to choose.
+_DEFERRED_BY_OPERATOR_SELECTION = "Deferred by user selection."
+_DEFERRED_BY_OPERATOR_SKIP = "User skipped automated password spraying for now."
+_OPERATOR_CHOICE_DEFERRAL_REASONS = frozenset(
+    {_DEFERRED_BY_OPERATOR_SELECTION, _DEFERRED_BY_OPERATOR_SKIP}
+)
+
+
+def _accounts_awaiting_spray(eligibility: SprayEligibilityResult) -> int:
+    """Accounts a candidate password could still be sent to, now or later.
+
+    The accounts that will be sprayed now plus the ones the lockout rules hold
+    back (they become sprayable when their counter resets). An account whose
+    credential is held is not one of them: it is never sprayed, a candidate is
+    compared with it offline, a managed account's password is never a guess and
+    a held crackable hash is tested by offline cracking.
+    """
+    # ``getattr``: flows hand over reduced eligibility objects (tests, legacy
+    # callers); a missing list is an empty one.
+    return len(getattr(eligibility, "eligible_users", None) or ()) + len(
+        getattr(eligibility, "excluded_users", None) or ()
+    )
+
+
+def _nothing_left_to_spray_line(domain: str, eligibility: SprayEligibilityResult) -> str | None:
+    """The one line for a spray set that is empty for good, else ``None``.
+
+    "For good" means no account is sprayable now and none is held back by the
+    lockout rules: every listed account was resolved without a sign-in. A set
+    that is empty only because accounts are held back for safety is not this
+    case (the panel explains it, and candidates wait for those accounts).
+    """
+    if _accounts_awaiting_spray(eligibility):
+        return None
+    marked_domain = mark_sensitive(domain, "domain")
+    owned_drop = getattr(eligibility, "owned_drop", None)
+    listed = (
+        owned_drop.list_size
+        if owned_drop
+        else len(getattr(eligibility, "input_users", None) or ())
+    )
+    if not listed:
+        return f"Nothing left to spray in {marked_domain}: the user list holds no account to spray."
+    n_offline = len(getattr(owned_drop, "offline_checkable", ()) or ())
+    if n_offline >= listed:
+        return (
+            f"Nothing left to spray in {marked_domain}: every account's current credential is "
+            "already held, so candidates are compared with it offline and no sign-in is sent."
+        )
+    parts: list[str] = []
+    if n_offline:
+        parts.append(f"{n_offline} checked offline against the credential held")
+    n_owned_unchecked = max((owned_drop.dropped if owned_drop else 0) - n_offline, 0)
+    if n_owned_unchecked:
+        parts.append(f"{n_owned_unchecked} already compromised")
+    n_managed = getattr(owned_drop, "managed_service", 0) or 0
+    if n_managed:
+        parts.append(f"{n_managed} managed service account(s)")
+    n_held_hash = getattr(owned_drop, "crackable_hash_held", 0) or 0
+    if n_held_hash:
+        parts.append(f"{n_held_hash} left to offline cracking")
+    detail = f" ({', '.join(parts)})" if parts else ""
+    return (
+        f"Nothing left to spray in {marked_domain}: none of the {listed} listed account(s) "
+        f"needs a sign-in{detail}."
+    )
+
+
+def _report_no_eligible_users(
+    domain: str,
+    eligibility: SprayEligibilityResult,
+    *,
+    message: str = "No eligible users available for spraying with the current safety rules.",
+    warn: bool = True,
+) -> None:
+    """Say why nothing is sprayed, once.
+
+    When the spray set is empty for good, the eligibility step already printed
+    the line (:func:`_nothing_left_to_spray_line`), so nothing is added here.
+    """
+    if _nothing_left_to_spray_line(domain, eligibility) is not None:
+        return
+    (print_warning if warn else print_info)(message)
+
+
+def _no_spray_set_reason(eligibility: SprayEligibilityResult) -> str:
+    """Why no credential can be sprayed when no account is eligible."""
+    held_back = len(getattr(eligibility, "excluded_users", None) or ())
+    if held_back:
+        return (
+            f"No account can be sprayed safely right now: {held_back} account(s) are held "
+            "back by the lockout rules (locked out, near lockout or no counter data)."
+        )
+    return "No account is left to spray: every listed account was resolved without a sign-in."
+
+
+def _operator_selects_spray_values(shell: object) -> bool:
+    """True when a person, not ADscan, picks which candidates are sprayed."""
+    if bool(getattr(shell, "auto", False)):
+        return False
+    if not callable(getattr(shell, "_questionary_checkbox", None)):
+        return False
+    from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+
+    return not is_non_interactive(shell)
+
+
+def _selection_deferral_reason(
+    shell: object, *, budget: int, requested: int, budget_reason: str
+) -> str:
+    """Why the candidates left out of this spray were left out.
+
+    A person who picked the set is the cause only when a person picked it. In
+    an unattended run the cause is the budget, and the budget's own reason
+    (the lockout policy, the counter lag) is carried with it.
+    """
+    if _operator_selects_spray_values(shell):
+        return _DEFERRED_BY_OPERATOR_SELECTION
+    return (
+        f"Not sprayed in this run: the safe budget allowed {budget} of {requested} "
+        f"candidate(s). {budget_reason}"
+    ).strip()
+
+
+def _eligibility_panel_fingerprint(eligibility: SprayEligibilityResult) -> tuple:
+    """What the eligibility panel shows, reduced to a comparable value."""
+    owned_drop = getattr(eligibility, "owned_drop", None)
+    return (
+        eligibility.lockout_threshold,
+        eligibility.safe_remaining_threshold,
+        eligibility.used_policy_data,
+        tuple(eligibility.eligible_users),
+        tuple((e.username, e.reason, e.badpwd_count) for e in eligibility.excluded_users),
+        (
+            owned_drop.list_size,
+            owned_drop.dropped,
+            len(owned_drop.offline_checkable or ()),
+            owned_drop.managed_service,
+            owned_drop.crackable_hash_held,
+        )
+        if owned_drop
+        else None,
+        tuple(str(note) for note in eligibility.notes),
+    )
+
+
 def print_spraying_eligibility(
     shell: SprayShell, domain: str, eligibility: SprayEligibilityResult
 ) -> bool:
     """Render eligibility info for spraying and confirm continuation when needed.
 
+    One evaluation shows at most one panel, and a spray set with nothing to
+    spray is never drawn twice: when it is empty for good the whole result is
+    one line, and when it is empty only because accounts are held back the
+    panel is drawn once per unchanged state (the caller's own line says the
+    rest). A set with accounts to spray always gets its panel, because a
+    sign-in follows it.
+
     Returns:
         bool: True when the calling flow should continue, False when the user
             cancels after reviewing excluded accounts.
     """
+    nothing_left = _nothing_left_to_spray_line(domain, eligibility)
+    if nothing_left is not None:
+        print_info(nothing_left)
+        return True
+    if not eligibility.eligible_users:
+        fingerprint = _eligibility_panel_fingerprint(eligibility)
+        memo = getattr(shell, _ELIGIBILITY_PANEL_MEMO_ATTR, None)
+        if not isinstance(memo, dict):
+            memo = {}
+            try:
+                setattr(shell, _ELIGIBILITY_PANEL_MEMO_ATTR, memo)
+            except Exception:  # noqa: BLE001 - a shell that takes no attribute redraws
+                pass
+        key = str(domain).casefold()
+        if memo.get(key) == fingerprint:
+            print_info_verbose(
+                f"Spray eligibility for {mark_sensitive(domain, 'domain')} is unchanged since "
+                "the last check (no account to spray); the panel is not repeated."
+            )
+            return True
+        memo[key] = fingerprint
     from adscan_core.theme import (
         COLOR_AMBER,
         COLOR_CRIMSON,
@@ -4079,6 +4537,8 @@ def print_spraying_eligibility(
     )
     owned_drop = getattr(eligibility, "owned_drop", None)
     n_owned = owned_drop.dropped if owned_drop else 0
+    n_managed = getattr(owned_drop, "managed_service", 0) or 0
+    n_held_hash = getattr(owned_drop, "crackable_hash_held", 0) or 0
     # No drop recorded (legacy result) — the list IS what eligibility evaluated.
     n_listed = owned_drop.list_size if owned_drop else n_candidates
 
@@ -4109,15 +4569,46 @@ def print_spraying_eligibility(
     )
     funnel.add_column("why", style=f"dim {COLOR_MUTED}", footer="")
 
+    n_offline = len(getattr(owned_drop, "offline_checkable", ()) or ())
+    n_owned_unchecked = max(n_owned - n_offline, 0)
     funnel.add_row("Users in the list", Text(str(n_listed), style="bold"), "")
-    if n_owned:
+    if n_offline:
+        # Steel, not amber: the credential of these accounts is already held,
+        # so a candidate is compared with it offline instead of being sent.
+        funnel.add_row(
+            Text("Checked offline", style=COLOR_STEEL),
+            Text(f"-{n_offline}", style=COLOR_STEEL),
+            "credential held: compared in memory, no sign-in",
+        )
+    if n_owned_unchecked:
         # Steel, not amber: these accounts are already compromised. That is the
         # engagement working, never a limitation, so it must not read as a warning.
         funnel.add_row(
             Text("Already compromised", style=COLOR_STEEL),
-            Text(f"-{n_owned}", style=COLOR_STEEL),
+            Text(f"-{n_owned_unchecked}", style=COLOR_STEEL),
             "",
         )
+    if n_managed or n_held_hash:
+        from adscan_internal.services.spray_offline_exclusion import (  # noqa: PLC0415
+            EXCLUDED_CRACKABLE_HASH_HELD,
+            EXCLUDED_MANAGED_SERVICE,
+            EXCLUSION_LABEL,
+        )
+
+        # Steel too: neither is a limitation. A managed account's password is
+        # generated by the system, and a held hash is tested offline instead.
+        if n_managed:
+            funnel.add_row(
+                Text("Managed service accounts", style=COLOR_STEEL),
+                Text(f"-{n_managed}", style=COLOR_STEEL),
+                EXCLUSION_LABEL[EXCLUDED_MANAGED_SERVICE],
+            )
+        if n_held_hash:
+            funnel.add_row(
+                Text("Crackable hash held", style=COLOR_STEEL),
+                Text(f"-{n_held_hash}", style=COLOR_STEEL),
+                EXCLUSION_LABEL[EXCLUDED_CRACKABLE_HASH_HELD],
+            )
     if n_excluded:
         if n_locked and n_locked < n_excluded:
             why = f"{n_locked} locked out, {n_excluded - n_locked} near lockout"
@@ -4156,14 +4647,32 @@ def print_spraying_eligibility(
     # where a hit would have been new intelligence — correct policy, real
     # limitation, and not something the operator can infer from the counts.
     note_lines: list[tuple[str, str]] = []
-    if n_owned:
+    if n_offline:
+        note_lines.append(
+            (
+                f"{n_offline} account(s) already have their current credential in hand: "
+                "every candidate password is compared with it offline, so they are "
+                "tested without a sign-in and the spray is sent only to the rest.",
+                f"dim {COLOR_MUTED}",
+            )
+        )
+    if n_owned_unchecked:
         # The names stay out of the panel on purpose: at 177 accounts a list is
         # noise and pushes the tables below off screen. The count is here, the
         # roster is one command away, and --debug logs the full set.
         note_lines.append(
             (
-                f"{n_owned} account(s) are already compromised: spraying them would "
+                f"{n_owned_unchecked} account(s) are already compromised: spraying them would "
                 "add lockout noise without new access. Run 'creds show' to list them.",
+                f"dim {COLOR_MUTED}",
+            )
+        )
+    if n_held_hash:
+        note_lines.append(
+            (
+                f"{n_held_hash} account(s) have a crackable hash of their current "
+                "password in hand, so offline cracking tests them with no lockout "
+                "cost instead of a password guess.",
                 f"dim {COLOR_MUTED}",
             )
         )
@@ -4364,6 +4873,13 @@ def _resolve_multi_credential_spray_budget(
     if requested_count <= 0:
         return 0, "No sprayable credentials were provided."
 
+    # No account to spray is not "policy unknown". The eligibility result
+    # carries no remaining-attempt figure when nobody is eligible (there is no
+    # account to take a minimum over), and reading that as an unreadable
+    # threshold handed out a one-credential budget for an empty set.
+    if not eligibility.eligible_users:
+        return 0, _no_spray_set_reason(eligibility)
+
     # Read the structured flag, never the note text: a note is display copy and
     # a reworded one must not be able to unlock an unlimited budget.
     if eligibility.no_lockout_enforced:
@@ -4397,6 +4913,16 @@ def _resolve_multi_credential_spray_budget(
             "BadPwdCount value."
         )
 
+    if eligibility.used_policy_data and eligibility.lockout_threshold is not None:
+        # The policy WAS read: the same result the eligibility panel shows. What
+        # is missing is a remaining-attempt figure for the accounts to spray
+        # (none of them can lock under its own policy while others can), so the
+        # one-credential limit stays and the reason says what is true.
+        return 1, (
+            f"The lockout policy was read (threshold {eligibility.lockout_threshold}), but it "
+            "gives no remaining-attempt figure for the accounts to spray. Restricting automated "
+            "multi-credential attempts to one credential."
+        )
     if policy_settings.is_lab(shell):
         return 1, (
             "Lockout threshold could not be determined. Restricting automated multi-credential "
@@ -4639,7 +5165,12 @@ def select_domain_reuse_candidates_for_validation(
         domain=domain,
         candidates=deferred_candidates,
         source_scope=source_scope,
-        reason="Deferred by user selection.",
+        reason=_selection_deferral_reason(
+            shell,
+            budget=min(budget, len(option_values)),
+            requested=len(option_values),
+            budget_reason=budget_reason,
+        ),
     )
     preview_values = [
         f"{candidate.credential_type}:{mark_sensitive(candidate.credential, 'password')}"
@@ -4659,38 +5190,37 @@ def select_domain_reuse_candidates_for_validation(
     return selected_candidates, eligibility
 
 
+def _json_safe_context_value(value: object) -> object:
+    """A JSON-safe copy of one context value (nested lists and dicts kept)."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_context_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_safe_context_value(item) for key, item in value.items()}
+    return str(value)
+
+
 def _sanitize_spraying_context_for_json(
     source_context: dict[str, object] | None,
 ) -> dict[str, object]:
-    """Best-effort JSON-safe serialization of spraying source context."""
+    """Best-effort JSON-safe serialization of spraying source context.
+
+    The per-candidate origin map of a whole batch (keyed by candidate value) is
+    never serialized: a persisted context is one candidate's own
+    (``candidate_source_context``).
+    """
     if not source_context:
         return {}
-    sanitized: dict[str, object] = {}
-    for key, value in source_context.items():
-        if value is None or isinstance(value, (str, int, float, bool)):
-            sanitized[str(key)] = value
-            continue
-        if isinstance(value, list):
-            sanitized[str(key)] = [
-                item
-                if isinstance(item, (str, int, float, bool)) or item is None
-                else str(item)
-                for item in value
-            ]
-            continue
-        if isinstance(value, dict):
-            sanitized[str(key)] = {
-                str(sub_key): (
-                    sub_value
-                    if isinstance(sub_value, (str, int, float, bool))
-                    or sub_value is None
-                    else str(sub_value)
-                )
-                for sub_key, sub_value in value.items()
-            }
-            continue
-        sanitized[str(key)] = str(value)
-    return sanitized
+    from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
+        CANDIDATE_ORIGINS_KEY,
+    )
+
+    return {
+        str(key): _json_safe_context_value(value)
+        for key, value in source_context.items()
+        if key != CANDIDATE_ORIGINS_KEY
+    }
 
 
 def _get_pending_spraying_passwords_path(shell: SprayShell, *, domain: str) -> str:
@@ -4785,14 +5315,38 @@ def _persist_deferred_spraying_passwords(
     domain: str,
     passwords: list[str],
     reason: str,
+    eligibility: SprayEligibilityResult,
     source_context: dict[str, object] | None = None,
 ) -> str | None:
-    """Persist not-yet-sprayed password candidates for later manual reuse."""
+    """Persist not-yet-sprayed password candidates for a later spray.
+
+    The single writer of ``pending_password_candidates.json``. A saved
+    candidate re-enters a later spray (the account queue reads the file), so
+    two rules are enforced here, where no caller can skip them:
+
+    * A candidate is saved only while an account is left to send it to
+      (``eligibility`` is required for that). When every listed account was
+      resolved without a sign-in, the candidate was already compared with each
+      credential held and saving it would only queue a spray with no target.
+    * The recorded reason is the real cause. A reason that says an operator
+      chose is refused when no operator was there to choose.
+    """
     if not passwords:
         return None
+    if not _accounts_awaiting_spray(eligibility):
+        print_info_debug(
+            f"[spray] {len(passwords)} candidate(s) not deferred for "
+            f"{mark_sensitive(domain, 'domain')}: no account is left to spray them against."
+        )
+        return None
+    if reason in _OPERATOR_CHOICE_DEFERRAL_REASONS and not _operator_selects_spray_values(shell):
+        reason = "Not sprayed in this run: no safe budget was left for this candidate."
+
+    from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
+        candidate_source_context,
+    )
 
     existing_entries = _load_pending_spraying_password_candidates(shell, domain=domain)
-    source_payload = _sanitize_spraying_context_for_json(source_context)
     existing_keys = {
         (
             entry.password,
@@ -4804,6 +5358,10 @@ def _persist_deferred_spraying_passwords(
     now_iso = datetime.now(timezone.utc).isoformat()
     added = 0
     for password in passwords:
+        # Each candidate is saved with the places IT was found in.
+        source_payload = _sanitize_spraying_context_for_json(
+            candidate_source_context(source_context, password)
+        )
         entry = PendingSprayPasswordCandidate(
             password=password,
             reason_not_sprayed=reason,
@@ -5496,6 +6054,7 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
         # forced-rotation passwords); not offered in CTF workspaces.
         if audit_mode:
             options.append(_SPRAYING_OPTION_MONTH_SEASON)
+            options.append(_SPRAYING_OPTION_CONTEXT)
     options.append(_SPRAYING_OPTION_BLANK_PASSWORD)
     pending_candidates = _load_pending_spraying_password_candidates(
         shell, domain=domain
@@ -5603,6 +6162,9 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
     elif selected_option == _SPRAYING_OPTION_MONTH_SEASON:
         spraying_with_month_season(shell, domain)
         return
+    elif selected_option == _SPRAYING_OPTION_CONTEXT:
+        spraying_with_context(shell, domain)
+        return
     elif selected_option == _SPRAYING_OPTION_COMPUTER_PRE2K:
         spray_category = "computer_pre2k"
         user_as_pass = False
@@ -5641,9 +6203,7 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
         return
 
     if not eligibility.eligible_users:
-        print_warning(
-            "No eligible users available for spraying with the current safety rules."
-        )
+        _report_no_eligible_users(domain, eligibility)
         return
 
     # History check uses (user, password) combos — computed now that we have eligible_users.
@@ -5826,9 +6386,22 @@ def spraying_with_password(
     entry_label: str | None = None,
     source_context: dict[str, object] | None = None,
     source_steps: list[object] | None = None,
-) -> None:
+) -> list[dict[str, str]]:
     """
     Performs password spraying on the specified domain using a specific password.
+
+    Before anything is sent, the candidate is checked offline against every
+    account whose current credential is already held
+    (:func:`check_candidates_offline`): a match is a hit like an online one, a
+    mismatch is recorded and that account gets no online attempt. That check
+    sends nothing, so it runs even when the scan policy or a missing tool stops
+    the online spray. The accounts with nothing usable held are then sprayed
+    online exactly as before.
+
+    Returns:
+        Every account the candidate is the password of, as
+        ``{"username", "password"}`` dicts: the offline matches and the online
+        hits together.
 
     This is a simplified version of do_spraying that directly uses the provided password
     without showing a menu.
@@ -5849,14 +6422,25 @@ def spraying_with_password(
     """
     if not str(check_id or "").strip():
         raise ValueError("spraying_with_password needs the scan-policy check that owns the call")
+    all_hits: list[dict[str, str]] = [
+        {"username": hit["username"], "password": hit["password"]}
+        for hit in check_candidates_offline(
+            shell,
+            domain,
+            [password],
+            entry_label=entry_label,
+            source_context=source_context,
+            source_steps=source_steps,
+        )
+    ]
     if _spray_check_excluded(shell, check_id):
         _refuse_spray_check(shell, check_id)
-        return
+        return all_hits
     if not getattr(shell, "kerbrute_path", None):
         print_error(
             "kerbrute is not installed. Please run 'adscan install' to install it."
         )
-        return
+        return all_hits
 
     marked_domain = mark_sensitive(domain, "domain")
     auth_mode = shell.domains_data.get(domain, {}).get("auth")
@@ -5876,7 +6460,7 @@ def spraying_with_password(
         print_info_debug(
             f"[spray] Aborting spraying_with_password for {marked_domain}: no eligible execution context"
         )
-        return
+        return all_hits
     _swp_combos = [(u, password) for u in eligibility.eligible_users]
     _swp_accepted = confirm_with_history_check(
         shell,
@@ -5887,7 +6471,7 @@ def spraying_with_password(
     )
     if _swp_accepted is None:
         print_info("Password spraying cancelled by user.")
-        return
+        return all_hits
     _execute_single_password_spraying(
         shell,
         domain=domain,
@@ -5901,6 +6485,29 @@ def spraying_with_password(
     register_user_spray_attempts(
         shell, domain=domain, combos=_swp_combos, mode="password"
     )
+    # The credential testing ledger, as every other spray pass records it: one
+    # keyed fingerprint per guess per account, never the guess. This pass needs
+    # it MORE than the categorical ones, not less. Their candidates are
+    # re-derivable from the category and the password epoch, so the category
+    # identifies what was sent; here the category is the same token for every
+    # operator-chosen password, so only the candidate's own identity answers
+    # "was this one already sent to this account". The workspace spray history
+    # answers it too, but by value and only until the engagement is purged,
+    # while the ledger answers it across scans and holds no password.
+    from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+        record_spray_attempts,
+    )
+
+    owned_after = _owned_usernames(shell, domain)
+    online_hit_users = [user for (user, _c) in _swp_combos if str(user).casefold() in owned_after]
+    record_spray_attempts(
+        shell,
+        domain,
+        [(user, candidate, "custom_password") for (user, candidate) in _swp_combos],
+        hits=online_hit_users,
+    )
+    all_hits.extend({"username": str(user), "password": password} for user in online_hit_users)
+    return all_hits
 
 
 def _print_custom_password_guidance(shell: SprayShell) -> None:
@@ -5978,8 +6585,9 @@ def spraying_with_month_season(
             ci`` calls this with an explicit ``kind`` per coverage type
             (``month_year`` / ``season_year``), so no sub-prompt runs there.
         languages: Explicit language order for the generator. When ``None``, the
-            language is resolved from ADscan's environment inference plus a
-            show-once operator ask (see :func:`_resolve_month_season_languages`).
+            order comes from the environment language profile (see
+            :func:`_resolve_month_season_languages`); each account's own language
+            setting or country leads its own guess.
     """
     from adscan_internal.cli.kerberos import ensure_kerberos_output_dir  # noqa: PLC0415
     from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
@@ -6018,9 +6626,12 @@ def spraying_with_month_season(
         kind = "both"
         kinds = ("month", "season")
 
-    # Sub-prompt 2 (language) — resolve from inference + a show-once ask, unless
+    # Sub-prompt 2 (language): the environment language profile decides, unless
     # the caller supplied an explicit language order.
-    langs = tuple(languages) if languages else _resolve_month_season_languages(shell, domain)
+    profile = _month_season_profile(shell, domain)
+    langs = tuple(languages) if languages else _resolve_month_season_languages(shell, domain, profile)
+    period_hemisphere = getattr(profile, "hemisphere", "N")
+    period_seasons = bool(getattr(profile, "uses_seasons", True))
 
     eligibility = _prepare_password_spraying_eligibility(
         shell,
@@ -6033,9 +6644,7 @@ def spraying_with_month_season(
     if eligibility is None:
         return
     if not eligibility.eligible_users:
-        print_warning(
-            "No eligible users available for spraying with the current safety rules."
-        )
+        _report_no_eligible_users(domain, eligibility)
         return
 
     auth_state = str(shell.domains_data[domain].get("auth", "")).strip().lower()
@@ -6053,6 +6662,7 @@ def spraying_with_month_season(
             users=list(eligibility.eligible_users),
             languages=langs,
             kinds=kinds,
+            profile=profile,
         )
         adaptive_by_user: dict[str, str] = {}
         if plan is not None:
@@ -6064,6 +6674,7 @@ def spraying_with_month_season(
         fallback = month_season_passwords(
             month=current_month, year=current_year,
             languages=langs, include_symbols=False, kinds=kinds,
+            hemisphere=period_hemisphere, uses_seasons=period_seasons,
         )
         fallback_pw = fallback[0] if fallback else ""
         for user in eligibility.eligible_users:
@@ -6092,6 +6703,7 @@ def spraying_with_month_season(
         candidates = month_season_passwords(
             month=month, year=year,
             languages=langs, include_symbols=False, kinds=kinds,
+            hemisphere=period_hemisphere, uses_seasons=period_seasons,
         )
         top_pw = candidates[0] if candidates else ""
         if top_pw:
@@ -6160,6 +6772,346 @@ def spraying_with_month_season(
     )
 
 
+def spraying_with_context(
+    shell: SprayShell,
+    domain: str,
+    *,
+    source_context: dict[str, object] | None = None,
+    source_steps: list[object] | None = None,
+) -> None:
+    """One per-account context spray pass (spec 2026-11-18 §11.8).
+
+    Each eligible account is sprayed with ONE candidate built from its own
+    context: its highest-priority spray word (its service word for a service
+    account, else its name / site / organisation word, never its own personal
+    identifiers) plus the year of its ``pwdLastSet``. Context REORDERS and
+    personalises; it never adds an attempt, so this pass sprays at most one combo
+    per account, exactly like the month/season pass. The eligible set is read
+    fresh here, so a counter that moved since the last pass is honoured, and the
+    attempt budget and margin are the auth-attempt guard's, untouched.
+    """
+    from adscan_internal.cli.kerberos import ensure_kerberos_output_dir  # noqa: PLC0415
+    from adscan_internal.services.custom_wordlist_service import (  # noqa: PLC0415
+        build_context_spray_combos,
+    )
+
+    if not policy_settings.runs_full_assessment(shell, require_environment=True):
+        print_info(
+            "Context spraying runs only when the scan policy's objective is a full "
+            "assessment."
+        )
+        return
+    if not getattr(shell, "kerbrute_path", None):
+        print_error("kerbrute is not installed. Please run 'adscan install' to install it.")
+        return
+
+    eligibility = _prepare_password_spraying_eligibility(
+        shell,
+        domain=domain,
+        spray_category="context",
+        spray_password=None,
+        guardrail_prompt="Continue with per-account context spraying using the full user list?",
+        clock_sync_source="spraying_with_context",
+    )
+    if eligibility is None:
+        return
+    if not eligibility.eligible_users:
+        _report_no_eligible_users(domain, eligibility)
+        return
+
+    workspace_dir = str(getattr(shell, "current_workspace_dir", "") or "")
+    combos = build_context_spray_combos(
+        workspace_dir=workspace_dir,
+        domain=domain,
+        users=list(eligibility.eligible_users),
+    )
+    combos = [(u, p) for (u, p) in combos if u and p]
+    if not combos:
+        print_warning("No per-account context spray combos were generated.")
+        return
+
+    accepted = confirm_with_history_check(
+        shell,
+        domain=domain,
+        proposed_combos=combos,
+        mode_label="Per-account context password",
+        multi_combo=False,
+    )
+    if accepted is None:
+        print_info("Password spraying cancelled by user.")
+        return
+
+    kerberos_output_dir = ensure_kerberos_output_dir(shell, domain)
+    auth_state = str(shell.domains_data[domain].get("auth", "")).strip().lower()
+    is_auth = auth_state in {"auth", "pwned"}
+    combo_lines = [f"{user}:{password}" for (user, password) in combos]
+    combos_path = write_temp_combo_file(combo_lines, directory=kerberos_output_dir)
+    try:
+        output_file = os.path.join(
+            "domains", domain, "kerberos", f"{'auth' if is_auth else 'unauth'}_spray_context.log"
+        )
+        kerbrute_cmd = build_kerbrute_bruteforce_command(
+            kerbrute_path=shell.kerbrute_path,
+            domain=domain,
+            dc_ip=shell.domains_data[domain]["pdc"],
+            combos_file=combos_path,
+            output_file=output_file,
+        )
+        execute_spraying_command(
+            shell,
+            kerbrute_cmd,
+            domain,
+            spray_type="Context Password",
+            source_context={
+                **(source_context or {}),
+                "origin": str((source_context or {}).get("origin") or "context_spray"),
+                "context_spray": True,
+            },
+            source_steps=source_steps,
+            lockout_context=_build_lockout_context_from_eligibility(eligibility),
+        )
+    finally:
+        try:
+            os.remove(combos_path)
+        except OSError:
+            pass
+
+    register_user_spray_attempts(shell, domain=domain, combos=combos, mode="context")
+
+
+@dataclass
+class AccountQueuePassOutcome:
+    """What one per-account spray pass did (counts only, never a password).
+
+    ``status``: ``done`` (the pass ran, or nothing was left to send), ``no_data``
+    (no user list, eligibility, or kerbrute), ``no_eligible`` (every account is
+    locked, near lockout or owned), ``cancelled`` (the operator declined the pass).
+    """
+
+    status: str = "done"
+    attempted: int = 0
+    eligibility: "SprayEligibilityResult | None" = None
+    remaining: dict[str, int] = field(default_factory=dict)
+    by_category: dict[str, int] = field(default_factory=dict)
+
+
+#: The spray-type label of a per-account queue pass that is not username-as-
+#: password or blank (those keep their own labels so their hits keep their own
+#: attack-step relation).
+ACCOUNT_QUEUE_SPRAY_TYPE = "Per-Account Password"
+
+
+def spraying_with_account_queue_pass(
+    shell: SprayShell,
+    domain: str,
+    *,
+    pass_number: int,
+    enabled: "frozenset[Any]",
+    cache: Any,
+    interactive: bool,
+    source_context: dict[str, object] | None = None,
+    source_steps: list[object] | None = None,
+) -> AccountQueuePassOutcome:
+    """One per-account spray pass: each eligible account's next most likely password.
+
+    The eligible set is read fresh from the eligibility SSOT, each account's
+    ordered candidates are resolved and the already-tried ones dropped
+    (``cli/spray_queue.plan_queue_pass``), and each account gets at most ONE
+    combo. The combos travel the same seams as every other spray: the kerbrute
+    combo run (username-as-password combos keep their own label so a hit keeps
+    its ``UserAsPass`` relation), the native blank-password executor for blank
+    candidates (restricted to this pass's accounts, with its own fresh
+    eligibility read), and the spray history per category. The attempt budget and
+    the lockout margin are the eligibility SSOT's and the sign-in guard's,
+    untouched.
+
+    Args:
+        shell: The active shell.
+        domain: Target domain.
+        pass_number: 1-based pass index (operator copy and the log name).
+        enabled: The categories the scan policy permits.
+        cache: The run's ``QueueRunCache``.
+        interactive: ``adscan start`` (the operator confirms the pass).
+        source_context: Provenance carried into the hits.
+        source_steps: Typed provenance steps carried into the hits.
+
+    Returns:
+        The pass outcome.
+    """
+    from adscan_internal.cli.kerberos import ensure_kerberos_output_dir  # noqa: PLC0415
+    from adscan_internal.cli.spray_queue import (  # noqa: PLC0415
+        describe_categories,
+        plan_queue_pass,
+        resolve_account_inputs,
+        review_pass,
+    )
+    from adscan_internal.services.spray_account_queue import SprayCategory  # noqa: PLC0415
+
+    if not getattr(shell, "kerbrute_path", None):
+        print_error("kerbrute is not installed. Please run 'adscan install' to install it.")
+        return AccountQueuePassOutcome(status="no_data")
+
+    eligibility = _prepare_password_spraying_eligibility(
+        shell,
+        domain=domain,
+        spray_category="account_queue",
+        spray_password=None,
+        guardrail_prompt="Continue with per-account spraying using the full user list?",
+        clock_sync_source="spraying_with_account_queue_pass",
+    )
+    if eligibility is None:
+        return AccountQueuePassOutcome(status="no_data")
+    users = list(eligibility.eligible_users)
+    if not users:
+        _report_no_eligible_users(
+            domain,
+            eligibility,
+            message=(
+                "No eligible users remain (all locked, near lockout, or owned) — "
+                "password spraying complete."
+            ),
+            warn=False,
+        )
+        return AccountQueuePassOutcome(status="no_eligible", eligibility=eligibility)
+
+    def _plan():
+        # The operator's pre-pass choices (cache) narrow and reorder, never add.
+        allowed = cache.effective(enabled)
+        resolved = resolve_account_inputs(shell, domain, users, cache=cache, enabled=allowed)
+        return plan_queue_pass(shell, domain, resolved, enabled=allowed, priority=cache.priority)
+
+    plan = _plan()
+    if not plan.combos:
+        print_info("Every account has been tried with all of its spray candidates.")
+        return AccountQueuePassOutcome(eligibility=eligibility, remaining=dict(plan.remaining))
+
+    if interactive:
+        run, plan = review_pass(
+            shell, pass_number=pass_number, plan=plan, cache=cache, replan=_plan
+        )
+        if not run or not plan.combos:
+            print_info("Password spraying stopped by operator before this pass.")
+            return AccountQueuePassOutcome(
+                status="cancelled",
+                eligibility=eligibility,
+                remaining=dict(plan.remaining),
+                by_category=plan.by_category(),
+            )
+    else:
+        print_info(
+            f"Spray pass {pass_number}: {len(plan.combos)} account(s), one password each "
+            f"({describe_categories(plan.by_category())})."
+        )
+    by_category = plan.by_category()
+
+    pass_context: dict[str, object] = {
+        **(source_context or {}),
+        "origin": str((source_context or {}).get("origin") or "account_queue_spray"),
+        "account_queue_spray": True,
+        "queue_pass": int(pass_number),
+    }
+    blank_users = [user for (user, cand) in plan.combos if cand.category == SprayCategory.BLANK]
+    uap_combos = [
+        (user, cand.password)
+        for (user, cand) in plan.combos
+        if cand.category == SprayCategory.USERASPASS and cand.password
+    ]
+    other = [
+        (user, cand)
+        for (user, cand) in plan.combos
+        if cand.category not in (SprayCategory.BLANK, SprayCategory.USERASPASS) and cand.password
+    ]
+
+    attempted = 0
+    auth_state = str(shell.domains_data[domain].get("auth", "")).strip().lower()
+    is_auth = auth_state in {"auth", "pwned"}
+    kerberos_output_dir = ensure_kerberos_output_dir(shell, domain)
+    # Every hit seals the stable category of the combo that found it.
+    categories = {user.casefold(): cand.category.value for (user, cand) in plan.combos}
+    for run_label, slug, combos in (
+        ("Username as Password", "useraspass", uap_combos),
+        (ACCOUNT_QUEUE_SPRAY_TYPE, "accounts", [(u, c.password) for (u, c) in other]),
+    ):
+        if not combos:
+            continue
+        combos_path = write_temp_combo_file(
+            [f"{user}:{password}" for (user, password) in combos],
+            directory=kerberos_output_dir,
+        )
+        try:
+            output_file = os.path.join(
+                "domains",
+                domain,
+                "kerberos",
+                f"{'auth' if is_auth else 'unauth'}_spray_queue_{slug}_pass{int(pass_number)}.log",
+            )
+            kerbrute_cmd = build_kerbrute_bruteforce_command(
+                kerbrute_path=shell.kerbrute_path,
+                domain=domain,
+                dc_ip=shell.domains_data[domain]["pdc"],
+                combos_file=combos_path,
+                output_file=output_file,
+            )
+            execute_spraying_command(
+                shell,
+                kerbrute_cmd,
+                domain,
+                spray_type=run_label,
+                source_context=pass_context,
+                source_steps=source_steps,
+                lockout_context=_build_lockout_context_from_eligibility(eligibility),
+                eligibility=eligibility,
+                spray_categories=categories,
+            )
+        finally:
+            try:
+                os.remove(combos_path)
+            except OSError:
+                pass
+        attempted += len(combos)
+
+    if uap_combos:
+        register_user_spray_attempts(
+            shell, domain=domain, combos=uap_combos, mode=SprayCategory.USERASPASS.value
+        )
+    by_mode: dict[str, list[tuple[str, str]]] = {}
+    for user, cand in other:
+        by_mode.setdefault(cand.category.value, []).append((user, cand.password))
+    for mode, combos in by_mode.items():
+        register_user_spray_attempts(shell, domain=domain, combos=combos, mode=mode)
+
+    if blank_users:
+        attempted += spraying_with_blank_password(
+            shell,
+            domain,
+            restrict_to=blank_users,
+            source_context=pass_context,
+            source_steps=source_steps,
+        )
+
+    # The credential testing ledger keeps every guess sent, per account and
+    # password epoch, as a keyed fingerprint (never the guess); a guess that
+    # recovered its account stays that account's first guess on a later scan.
+    from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+        record_spray_attempts,
+    )
+
+    owned_after = _owned_usernames(shell, domain)
+    record_spray_attempts(
+        shell,
+        domain,
+        [(user, cand.password, cand.category.value) for (user, cand) in plan.combos],
+        hits=[user for (user, _cand) in plan.combos if str(user).casefold() in owned_after],
+    )
+
+    return AccountQueuePassOutcome(
+        attempted=attempted,
+        eligibility=eligibility,
+        remaining=dict(plan.remaining),
+        by_category=by_category,
+    )
+
+
 def _execute_single_password_spraying(
     shell: SprayShell,
     *,
@@ -6180,9 +7132,7 @@ def _execute_single_password_spraying(
     )
 
     if not eligibility.eligible_users:
-        print_warning(
-            "No eligible users available for spraying with the current safety rules."
-        )
+        _report_no_eligible_users(domain, eligibility)
         return False
 
     marked_domain = mark_sensitive(domain, "domain")
@@ -7445,9 +8395,7 @@ def spraying_with_username_as_password(
     if eligibility is None:
         return
     if not eligibility.eligible_users:
-        print_warning(
-            "No eligible users available for spraying with the current safety rules."
-        )
+        _report_no_eligible_users(domain, eligibility)
         return
 
     # History check for useraspass modes.
@@ -7553,8 +8501,14 @@ def spraying_with_blank_password(
     source_context: dict[str, object] | None = None,
     source_steps: list[object] | None = None,
     entry_label: str | None = None,
-) -> None:
+    restrict_to: "Iterable[str] | None" = None,
+) -> int:
     """Native (kerbad) blank-password spray over the eligible user base.
+
+    ``restrict_to`` limits the spray to those accounts (the per-account queue's
+    blank candidates of one pass); the eligible set is still read fresh here and
+    only its intersection with ``restrict_to`` is tried, so a restriction can
+    only ever shrink the attempt set. Returns how many accounts were tried.
 
     Migrated off NetExec/SMB to the native Kerberos stack (kerbad AS-REQ with an
     empty password). Validated against GOAD/Essos: detects a genuinely blank
@@ -7581,19 +8535,20 @@ def spraying_with_blank_password(
         clock_sync_source="spraying_with_blank_password",
     )
     if eligibility is None:
-        return
+        return 0
     users = list(eligibility.eligible_users)
+    if restrict_to is not None:
+        wanted = {str(user).casefold() for user in restrict_to if user}
+        users = [user for user in users if str(user).casefold() in wanted]
     if not users:
-        print_warning(
-            "No eligible users available for spraying with the current safety rules."
-        )
-        return
+        _report_no_eligible_users(domain, eligibility)
+        return 0
 
     domain_data = shell.domains_data.get(domain, {}) or {}
     kdc_ip = resolve_dc_ip(domain_data) or domain_data.get("pdc")
     if not kdc_ip:
         print_error("No KDC/DC IP resolved for blank-password spraying.")
-        return
+        return 0
 
     posture_snapshot = None
     try:
@@ -7711,6 +8666,7 @@ def spraying_with_blank_password(
         print_info(
             "Blank-password spray complete: no accounts with an empty password."
         )
+    return len(users)
 
 
 def _normalize_spray_type_key(spray_type: str | None) -> str:
@@ -7760,6 +8716,7 @@ def _spray_origin_for_type(spray_type: str | None) -> str:
         "batch password",
         "bruteforce",
         "near-threshold",
+        "per-account password",
     }:
         return ORIGIN_PASSWORD_SPRAY
     # Determinable nothing else — keep the generic spray origin.
@@ -7860,6 +8817,17 @@ def spraying_with_passwords(
     if not unique_passwords:
         return []
 
+    # The offline half of the owned-account exclusion: every candidate is
+    # compared with the credentials already held before any budget, prompt or
+    # compromised-domain exit below decides whether a guess is sent at all.
+    check_candidates_offline(
+        shell,
+        domain,
+        unique_passwords,
+        source_context=source_context,
+        source_steps=source_steps,
+    )
+
     if policy_settings.aims_at_domain_compromise(shell):
         is_pwned = getattr(shell, "_is_ctf_domain_pwned", None)
         if callable(is_pwned):
@@ -7903,6 +8871,33 @@ def spraying_with_passwords(
         print_info("Password spraying cancelled by user.")
         return []
 
+    if not eligibility.eligible_users:
+        # Nothing can be sprayed: no plan, no selection, no result panel. The
+        # candidates wait only when accounts are held back for safety (the
+        # writer saves nothing once every account was resolved offline).
+        deferred_path = _persist_deferred_spraying_passwords(
+            shell,
+            domain=domain,
+            passwords=unique_passwords,
+            reason=_no_spray_set_reason(eligibility),
+            eligibility=eligibility,
+            source_context=source_context,
+        )
+        _report_no_eligible_users(
+            domain,
+            eligibility,
+            message=(
+                "No account can be sprayed safely right now"
+                + (
+                    f"; {len(unique_passwords)} candidate password(s) saved for a later spray at "
+                    f"{mark_sensitive(deferred_path, 'path')}."
+                    if deferred_path
+                    else "."
+                )
+            ),
+        )
+        return []
+
     budget, budget_reason = _resolve_multi_password_spray_budget(
         shell=shell,
         eligibility=eligibility,
@@ -7928,6 +8923,7 @@ def spraying_with_passwords(
             domain=domain,
             passwords=unique_passwords,
             reason=budget_reason,
+            eligibility=eligibility,
             source_context=source_context,
         )
         print_warning(
@@ -7962,9 +8958,14 @@ def spraying_with_passwords(
         password for password in unique_passwords if password not in selected_passwords
     ]
     deferred_reason = (
-        "Deferred by user selection."
+        _selection_deferral_reason(
+            shell,
+            budget=max_selectable,
+            requested=len(unique_passwords),
+            budget_reason=budget_reason,
+        )
         if selected_passwords
-        else "User skipped automated password spraying for now."
+        else _DEFERRED_BY_OPERATOR_SKIP
     )
     deferred_path = _persist_deferred_spraying_passwords(
         shell,
@@ -7973,6 +8974,7 @@ def spraying_with_passwords(
         if deferred_passwords
         else ([] if selected_passwords else unique_passwords),
         reason=deferred_reason,
+        eligibility=eligibility,
         source_context=source_context,
     )
     if not selected_passwords:
@@ -8373,14 +9375,16 @@ def retry_pending_domain_reuse_validation(shell: SprayShell, domain: str) -> lis
             ],
             title="Saved SAM -> Domain Reuse Validation Results",
         )
-    auth_state = str(shell.domains_data.get(domain, {}).get("auth", "")).strip().lower()
-    if validated_domain_hits and auth_state != "pwned":
+    if validated_domain_hits:
+        # Stored and attributed in every state; on a compromised domain only the
+        # attack-path offer is withheld (post-compromise validation owns it).
         handle_validated_domain_hits_followup(
             shell,
             domain=domain,
             hits=validated_domain_hits,
             discovery_label="validated",
             credential_origin=ORIGIN_CREDENTIAL_REUSE,
+            offer_routes=not _domain_is_pwned(shell, domain),
         )
     pending_path = _remove_pending_domain_reuse_candidates(
         shell,
@@ -8665,6 +9669,18 @@ def _run_spray_with_dashboard(
         # of freezing on the final tested count.
         _maybe_emit_spray_progress(force=True, done=True)
 
+    def _should_cancel() -> bool:
+        # kerbrute is terminal-isolated, so the operator's Ctrl+C reaches the
+        # scan control plane, not the child. Poll the running step's stop so a
+        # "Stop this step" kills the spray mid-round; the already-emitted VALID
+        # LOGIN lines (the hits found so far) are still drained and parsed.
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+        try:
+            return bool(scan_control().should_stop())
+        except Exception:  # noqa: BLE001 - a broken stop check never blocks a spray
+            return False
+
     try:
         with dashboard.live_session():
             streamed = stream_command_lines(
@@ -8673,6 +9689,7 @@ def _run_spray_with_dashboard(
                 timeout_seconds=None,
                 on_line=_on_line,
                 on_drain=_on_drain,
+                should_cancel=_should_cancel,
             )
         if streamed is not None:
             return streamed
@@ -8696,6 +9713,7 @@ def execute_spraying_command(
     render_hits_panel: bool = True,
     lockout_context: dict[str, object] | None = None,
     eligibility: "SprayEligibilityResult | None" = None,
+    spray_categories: "Mapping[str, str] | None" = None,
 ) -> list[dict[str, str]]:
     """Execute the spraying command and process results.
 
@@ -8800,10 +9818,34 @@ def execute_spraying_command(
                     source_context=source_context,
                     source_steps=source_steps,
                     run_validated_hits_followup=run_validated_hits_followup,
+                    spray_categories=spray_categories,
                 )
 
+        # A stop during the round (the operator's "Stop this step") kills the
+        # kerbrute child mid-list: the hits found so far are already parsed and
+        # persisted above; report the accounts it never reached as "not checked"
+        # for this password (never as a failed sign-in), and skip the error path
+        # below (a cancel returns a non-zero code, which is not a tool failure).
+        if getattr(completed_process, "cancelled", False) is True:
+            _total = _count_spray_attempt_total(command)
+            _tested = sum(
+                1 for line in output_lines if _is_kerbrute_login_attempt_line(line)
+            )
+            if _total and _total > _tested:
+                _skipped = _total - _tested
+                print_warning(
+                    f"Password spraying stopped early: {_tested} of {_total} accounts were "
+                    f"checked for this password. {_skipped} "
+                    f"{'account was' if _skipped == 1 else 'accounts were'} not checked, so "
+                    f"no result is recorded for {'it' if _skipped == 1 else 'them'}."
+                )
+            else:
+                print_warning(
+                    "Password spraying stopped early; the accounts not yet checked for this "
+                    "password are reported as not checked."
+                )
         # Handle command result
-        if completed_process.returncode != 0:
+        elif completed_process.returncode != 0:
             print_error(
                 f"Password spraying command failed with return code: {completed_process.returncode}"
             )
@@ -8943,7 +9985,9 @@ async def _run_native_domain_spray(
     password: str,
     posture_snapshot: object | None,
     credential_type: str = "password",
-) -> tuple[list[str], dict[str, int]]:
+    should_stop: "Callable[[], bool] | None" = None,
+    shell: "SprayShell | None" = None,
+) -> "tuple[list[str], dict[str, int], SweepCoverage]":
     """Authenticate the candidate credential as each user, ONE attempt each.
 
     Uses the native, Kerberos-first credential verifier
@@ -8959,47 +10003,64 @@ async def _run_native_domain_spray(
     NT hash). Both flow through the same single-attempt verifier, so the
     hash-reuse path inherits the identical lockout-safety guarantee.
 
-    Returns ``(hit_usernames, outcome_counts)`` in the same shape the retired
-    NetExec parser produced, so downstream rendering/persistence is unchanged.
+    The per-account fan-out is the shared stoppable pool
+    (:func:`adscan_core.scan_control.fanout.run_stoppable_fanout`): a stop during
+    the round (the operator's "Stop this step") is honoured BETWEEN accounts, so
+    accounts still queued are never tried, accounts already in flight get a
+    bounded grace to finish (their hit is kept), and the accounts not tried are
+    returned as the coverage's ``not_checked`` set — reported as "not checked",
+    never as a failed sign-in. Stopping early can only send FEWER attempts, so the
+    lockout-safety invariant is preserved.
+
+    Returns ``(hit_usernames, outcome_counts, coverage)``: the first two in the
+    same shape the retired NetExec parser produced (downstream rendering /
+    persistence unchanged), plus a :class:`SweepCoverage` describing what the stop
+    left unchecked.
     """
-    import asyncio  # noqa: PLC0415
+    from adscan_core.scan_control.fanout import (  # noqa: PLC0415
+        SweepCoverage,
+        run_stoppable_fanout,
+    )
 
     from adscan_internal.services.credential_service import (  # noqa: PLC0415
         CredentialService,
     )
+    from adscan_internal.services.engagement_scope import Contact  # noqa: PLC0415
+    from adscan_internal.services.engagement_scope_targets import (  # noqa: PLC0415
+        fanout_scope_gate,
+    )
 
     service = CredentialService()
     # AS-REQs in flight from the scan pacing (``kdc.spray``: 5 at the default
-    # level) plus its request rate. One attempt per user is unchanged.
+    # level) plus its request rate. One attempt per user is unchanged — the
+    # fan-out bounds concurrency; the rate limiter paces each attempt.
     from adscan_core.scan_pacing import active_pacing, component_pacing  # noqa: PLC0415
     from adscan_core.scan_pacing.pacing_runtime import RateLimiter  # noqa: PLC0415
 
     _spray_pacing = component_pacing(active_pacing(), "kdc.spray")
-    semaphore = asyncio.Semaphore(_spray_pacing["in_flight"])
     _spray_rate = RateLimiter(_spray_pacing["rate_per_s"])
     hit_usernames: dict[str, str] = {}
     outcome_counts: dict[str, int] = {}
 
     async def _verify_one(user: str) -> tuple[str, str]:
-        async with semaphore:
-            await _spray_rate.acquire()
-            try:
-                # Deliberate reuse of the canonical native, Kerberos-first
-                # credential verifier — the single-attempt classifier ADscan
-                # already trusts for VALID / INVALID / LOCKED / MUST_CHANGE.
-                result = await service._verify_via_kerberos(  # pylint: disable=protected-access
-                    domain=domain,
-                    kdc_ip=dc_ip,
-                    username=user,
-                    credential=password,
-                    credential_type=credential_type,
-                    posture_snapshot=posture_snapshot,
-                )
-                return user, str(getattr(result.status, "value", result.status))
-            except Exception as exc:  # noqa: BLE001
-                telemetry.capture_exception(exc)
-                print_exception(exception=exc)
-                return user, "error"
+        await _spray_rate.acquire()
+        try:
+            # Deliberate reuse of the canonical native, Kerberos-first
+            # credential verifier — the single-attempt classifier ADscan
+            # already trusts for VALID / INVALID / LOCKED / MUST_CHANGE.
+            result = await service._verify_via_kerberos(  # pylint: disable=protected-access
+                domain=domain,
+                kdc_ip=dc_ip,
+                username=user,
+                credential=password,
+                credential_type=credential_type,
+                posture_snapshot=posture_snapshot,
+            )
+            return user, str(getattr(result.status, "value", result.status))
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            return user, "error"
 
     # Every caller passes the users its eligibility SSOT selected from a fresh
     # read of their badPwdCount, with the scan policy's margin and one attempt
@@ -9008,16 +10069,78 @@ async def _run_native_domain_spray(
         live_counter_checked_by_caller,
     )
 
+    coverage = SweepCoverage()
     with live_counter_checked_by_caller():
-        tasks = [asyncio.ensure_future(_verify_one(user)) for user in users]
-        for coro in asyncio.as_completed(tasks):
-            user, status = await coro
-            code = _NATIVE_SPRAY_OUTCOME_CODE.get(status, "OTHER_FAILURE")
-            outcome_counts[code] = outcome_counts.get(code, 0) + 1
-            if status in _NATIVE_SPRAY_HIT_STATUSES:
-                hit_usernames.setdefault(user.lower(), user)
+        outcome = await run_stoppable_fanout(
+            users,
+            _verify_one,
+            concurrency=int(_spray_pacing["in_flight"]),
+            should_stop=should_stop,
+            # Every account is sprayed against the SAME domain controller, so the
+            # per-item scope gate judges that DC (not the user): a spray against a
+            # DC the asset scope excludes is held before the first contact. No
+            # asset scope -> the gate is ``None`` and every account runs.
+            before_item=fanout_scope_gate(
+                shell,
+                users,
+                surface="password_spray",
+                key=lambda _user: dc_ip,
+                address=lambda _user: dc_ip,
+                domain=domain,
+                contact=Contact("kerberos"),
+            ),
+        )
+    coverage.absorb(outcome, users)
+    for result in outcome.completed_results():
+        user, status = result
+        code = _NATIVE_SPRAY_OUTCOME_CODE.get(status, "OTHER_FAILURE")
+        outcome_counts[code] = outcome_counts.get(code, 0) + 1
+        if status in _NATIVE_SPRAY_HIT_STATUSES:
+            hit_usernames.setdefault(user.lower(), user)
 
-    return sorted(hit_usernames.values(), key=str.lower), outcome_counts
+    return sorted(hit_usernames.values(), key=str.lower), outcome_counts, coverage
+
+
+#: Accounts named one by one in the not-checked line before it summarises the rest.
+_SPRAY_NOT_CHECKED_NAMED_LIMIT = 10
+
+
+def _announce_spray_accounts_not_checked(
+    coverage: "SweepCoverage", *, checked: int | None = None, total: int | None = None
+) -> None:
+    """Tell the operator which accounts a stop left unchecked for this password.
+
+    A stop during a spray round is a declared coverage gap, not a result: the
+    accounts never tried are reported as "not checked", never as a failed
+    sign-in, so the operator can re-run them later. Nothing is printed when the
+    round ran to completion.
+    """
+    not_checked = [str(item) for item in getattr(coverage, "not_checked", []) if str(item or "").strip()]
+    count = len(not_checked)
+    if not getattr(coverage, "stopped", False) or count == 0:
+        if count == 0 and total and checked is not None and total > checked:
+            # The subprocess round knows the counts but not the names.
+            skipped = total - checked
+            print_warning(
+                f"Password spraying stopped early: {checked} of {total} accounts were "
+                f"checked for this password. {skipped} "
+                f"{'account was' if skipped == 1 else 'accounts were'} not checked, so no "
+                f"result is recorded for {'it' if skipped == 1 else 'them'}."
+            )
+        return
+    done = checked if checked is not None else getattr(coverage, "checked", 0)
+    whole = total if total is not None else getattr(coverage, "total", done + count)
+    shown = ", ".join(
+        mark_sensitive(name, "user") for name in not_checked[:_SPRAY_NOT_CHECKED_NAMED_LIMIT]
+    )
+    more = count - _SPRAY_NOT_CHECKED_NAMED_LIMIT
+    if more > 0:
+        shown = f"{shown} and {more} more"
+    print_warning(
+        f"Password spraying stopped early: {done} of {whole} accounts were checked for "
+        f"this password. {count} {'account was' if count == 1 else 'accounts were'} not "
+        f"checked, so no result is recorded for {'it' if count == 1 else 'them'}: {shown}."
+    )
 
 
 def execute_domain_spray_native(
@@ -9101,15 +10224,21 @@ def execute_domain_spray_native(
             spinner="dots",
         ):
             _native_started_at = _spray_monotonic()
-            hit_usernames, outcome_counts = run_on_new_loop(
+            hit_usernames, outcome_counts, coverage = run_on_new_loop(
                 _run_native_domain_spray(
                     domain=domain,
                     dc_ip=dc_ip,
                     users=unique_users,
                     password=password,
                     posture_snapshot=posture_snapshot,
+                    shell=shell,
                 )
             )
+
+        # A stop during the round is a declared coverage gap: name the accounts
+        # it left unchecked for this password so they read as "not checked",
+        # never as a failed sign-in.
+        _announce_spray_accounts_not_checked(coverage)
 
         hits = [
             {"username": username, "password": password}
@@ -9339,10 +10468,20 @@ def should_proceed_with_repeated_spraying(
 # entry with a nested month/season sub-prompt. Splitting them in the coverage
 # logic is what lets ci actually spray BOTH (the old single `month_season` type
 # was marked covered after month alone, so season never ran in ci).
+#
+# `context` (one spray per account with a word from its own context + the year
+# its password was set, spec 2026-11-18 §11.8) sits right after month/season:
+# it is the same one-combo-per-account cost and the same spray-eligibility
+# lockout guard, so it follows the two seasonal passes.
+# Since the per-account spray queue (cli/spray_queue.py) these are no longer
+# dispatched one type at a time: their COUNT is the queue's per-run pass budget
+# (services/spray_account_queue.QUEUE_PASSES_PER_RUN, locked to it by a test), so
+# the queue never makes more one-combo-per-account passes than this loop did.
 _SPRAY_CI_TYPES: tuple[str, ...] = (
     "useraspass",
     "month_year",
     "season_year",
+    "context",
     "reuse",
     "blank",
 )
@@ -9350,6 +10489,7 @@ _SPRAY_TYPE_LABEL: dict[str, str] = {
     "useraspass": "user-as-password",
     "month_year": "month + year",
     "season_year": "season + year",
+    "context": "account context + year",
     "reuse": "owned-credential reuse",
     "blank": "blank password",
 }
@@ -9415,32 +10555,533 @@ def _drop_owned_with_summary(
     should be told rather than left to infer it. The kept list is unaffected by
     the summary, so the spray set is unchanged.
     """
-    items = _drop_cleanup_accounts(shell, domain, names, context=context)
-    items = _drop_accounts_outside_engagement_scope(shell, domain, items, context=context)
+    listed = list(names)
+    after_cleanup = _drop_cleanup_accounts(shell, domain, listed, context=context)
+    items = _drop_accounts_outside_engagement_scope(shell, domain, after_cleanup, context=context)
     owned = _owned_usernames(shell, domain)
-    if not owned:
-        return items, OwnedPrincipalDrop(list_size=len(items))
     owned_bare = {name.rstrip("$") for name in owned}
 
     def _is_owned(name) -> bool:
         folded = str(name).casefold()
         return folded in owned or folded.rstrip("$") in owned_bare
 
-    kept = [name for name in items if not _is_owned(name)]
     dropped = [name for name in items if _is_owned(name)]
+    # The per-account decision (``services/spray_offline_verification``): an
+    # owned account whose CURRENT credential is held is checked offline and
+    # never sprayed; one whose held credential is dated and no longer current
+    # goes back to the online spray; one whose credential cannot be dated stays
+    # out, as before. Computer accounts (pre2k) are not part of it.
+    materials = _held_account_materials(shell, domain, dropped) if dropped and context != "pre2k" else {}
+    stale = {
+        str(name).casefold()
+        for name in dropped
+        if getattr(materials.get(str(name).casefold()), "rung", "") == _RUNG_ONLINE_STALE
+    }
+    if stale:
+        dropped = [name for name in dropped if str(name).casefold() not in stale]
+        print_info_debug(
+            f"[spray] {context}: {len(stale)} owned account(s) hold only a credential that is "
+            f"no longer current for {mark_sensitive(domain, 'domain')}; left to the online spray."
+        )
+    offline_checkable = tuple(
+        str(name)
+        for name in dropped
+        if getattr(materials.get(str(name).casefold()), "offline", False)
+    )
+    kept = [name for name in items if not _is_owned(name) or str(name).casefold() in stale]
+    if dropped:
+        print_info_debug(
+            f"[spray] {context}: excluded {len(dropped)} already-owned principal(s) "
+            f"from the spray set for {mark_sensitive(domain, 'domain')}: "
+            + ", ".join(mark_sensitive(str(name), "user") for name in dropped)
+        )
+
+    # The two offline exclusions apply to user accounts only: the pre2k step
+    # sprays computer accounts, which are neither MSAs nor roast targets.
+    offline_excluded: list[tuple[str, str]] = []
+    if context != "pre2k" and kept:
+        exclusion = _offline_spray_exclusion(shell, domain, kept)
+        still: list = []
+        for name in kept:
+            reason = exclusion.reason_for(str(name))
+            if reason is None:
+                still.append(name)
+            else:
+                offline_excluded.append((str(name), reason))
+        kept = still
+        if offline_excluded:
+            print_info_debug(
+                f"[spray] {context}: left {len(offline_excluded)} account(s) to offline "
+                f"work for {mark_sensitive(domain, 'domain')}: "
+                + ", ".join(
+                    f"{mark_sensitive(name, 'user')} ({reason})" for name, reason in offline_excluded
+                )
+            )
+
+    from adscan_internal.services.spray_offline_exclusion import (  # noqa: PLC0415
+        EXCLUDED_CRACKABLE_HASH_HELD,
+        EXCLUDED_MANAGED_SERVICE,
+    )
+
     drop = OwnedPrincipalDrop(
         list_size=len(items),
         dropped=len(dropped),
-        hash_only=_count_hash_only_owned(shell, domain, dropped),
+        hash_only=_count_hash_only_owned(shell, domain, dropped) if dropped else 0,
+        managed_service=sum(1 for _n, r in offline_excluded if r == EXCLUDED_MANAGED_SERVICE),
+        crackable_hash_held=sum(
+            1 for _n, r in offline_excluded if r == EXCLUDED_CRACKABLE_HASH_HELD
+        ),
+        offline_excluded=tuple(offline_excluded),
+        cleanup_excluded=max(len(listed) - len(after_cleanup), 0),
+        scope_excluded=max(len(after_cleanup) - len(items), 0),
+        offline_checkable=offline_checkable,
+        stale_kept=len(stale),
     )
-    if drop.dropped:
-        print_info_debug(
-            f"[spray] {context}: excluded {drop.dropped} already-owned principal(s) "
-            f"from the spray set for {mark_sensitive(domain, 'domain')} "
-            f"({drop.hash_only} hash-only): "
-            + ", ".join(mark_sensitive(str(name), "user") for name in dropped)
-        )
     return kept, drop
+
+
+#: Mirrors ``spray_offline_verification.RUNG_ONLINE_STALE`` (kept local so the
+#: exclusion point reads without a function-level import).
+_RUNG_ONLINE_STALE = "online_stale_material"
+
+#: Shell attribute: ``(domain, user, candidate digest, source digest)`` already
+#: checked offline this session, so a candidate handed over twice (a caller's
+#: early check, then the spray entry point) is decided once.
+_OFFLINE_CHECK_MEMO_ATTR = "_spray_offline_check_memo"
+
+
+def _spray_user_props(shell: "SprayShell", domain: str, wanted: set[str]) -> dict[str, dict]:
+    """Casefolded sAMAccountName -> graph properties, for the ``wanted`` users."""
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            load_attack_graph,
+        )
+
+        graph = load_attack_graph(shell, domain) or {}
+    except Exception as exc:  # noqa: BLE001 - no graph: no account facts
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        graph = {}
+    user_props: dict[str, dict] = {}
+    for node in (graph.get("nodes") or {}).values():
+        if not isinstance(node, dict) or node.get("kind") != "User":
+            continue
+        props = node.get("properties") or {}
+        sam = str(props.get("samaccountname") or "").strip().casefold()
+        if sam in wanted and sam not in user_props:
+            user_props[sam] = props
+    return user_props
+
+
+def _held_account_materials(shell: "SprayShell", domain: str, names) -> dict[str, Any]:
+    """What a candidate password is checked against, per owned account.
+
+    Returns ``{casefolded name: AccountMaterial}`` for the ``names`` the
+    credential store holds a password or an NT hash for. The store record and
+    the freshness inputs (the credential testing ledger's password epoch, the
+    account's ``pwdLastSet``, this session's start) are resolved here; the
+    decision is ``services/spray_offline_verification``. Any read failure
+    returns nothing, which keeps every owned account out of the spray exactly
+    as before and checks none.
+    """
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            captures_epoch_current,
+        )
+        from adscan_internal.services.credentials.privilege_role import (  # noqa: PLC0415
+            credential_secret_fingerprint,
+        )
+        from adscan_internal.services.spray_offline_exclusion import (  # noqa: PLC0415
+            HeldHash,
+            current_hash_holders,
+            pwdlastset_utc,
+        )
+        from adscan_internal.services.spray_offline_verification import (  # noqa: PLC0415
+            held_secrets,
+            resolve_account_material,
+        )
+
+        domain_data = shell.domains_data.get(domain, {}) or {}
+        creds = domain_data.get("credentials") or {}
+        meta = domain_data.get("credentials_meta") or {}
+        if not isinstance(creds, dict) or not creds:
+            return {}
+        if not isinstance(meta, dict):
+            meta = {}
+        creds_by_fold = {str(user).casefold(): (str(user), secret) for user, secret in creds.items()}
+        creds_by_bare = {key.rstrip("$"): value for key, value in creds_by_fold.items()}
+        meta_by_fold = {str(user).casefold(): record for user, record in meta.items()}
+
+        held: dict[str, list] = {}
+        for name in names:
+            folded = str(name).casefold()
+            if not folded or folded in held:
+                continue
+            found = creds_by_fold.get(folded) or creds_by_bare.get(folded.rstrip("$"))
+            if found is None:
+                continue
+            stored_user, secret = found
+            secrets = held_secrets(
+                secret,
+                meta_by_fold.get(stored_user.casefold()),
+                fingerprint=credential_secret_fingerprint,
+            )
+            if secrets:
+                held[folded] = secrets
+        if not held:
+            return {}
+
+        dated = [
+            (user, item.acquired_at)
+            for user, secrets in held.items()
+            for item in secrets
+            if item.acquired_at is not None
+        ]
+        ledger_verdicts = captures_epoch_current(shell, domain, dated) if dated else {}
+        props = _spray_user_props(shell, domain, set(held)) if dated else {}
+        session_started = _session_started_utc() if dated else None
+
+        def _is_current(user: str, when: datetime) -> bool:
+            verdict = ledger_verdicts.get((user, when))
+            if verdict is not None:
+                return bool(verdict)
+            return user in current_hash_holders(
+                [HeldHash(username=user, captured_at=when)],
+                pwdlastset_by_user={user: pwdlastset_utc((props.get(user) or {}).get("pwdlastset"))},
+                session_started_at=session_started,
+            )
+
+        out: dict[str, Any] = {}
+        for user, secrets in held.items():
+            material = resolve_account_material(
+                user, secrets, is_current=lambda when, _user=user: _is_current(_user, when)
+            )
+            if material is not None:
+                out[user] = material
+        return out
+    except Exception as exc:  # noqa: BLE001 - undecidable: owned accounts stay out, unchecked
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
+
+
+def _offline_check_user_names(shell: "SprayShell", domain: str) -> list[str]:
+    """The accounts an offline candidate check may consider, read quietly.
+
+    The spray's own user list when one exists (enabled users on an
+    authenticated domain), otherwise the user accounts the credential store
+    names. Nothing is printed: a missing list is not an error here.
+    """
+    try:
+        workspace_cwd = shell.current_workspace_dir or os.getcwd()
+        auth_state = str((shell.domains_data.get(domain, {}) or {}).get("auth", "")).strip().lower()
+        order = (
+            ("enabled_users.txt", "users.txt")
+            if auth_state in {"auth", "pwned"}
+            else ("users.txt", "enabled_users.txt")
+        )
+        for filename in order:
+            path = domain_subpath(workspace_cwd, shell.domains_dir, domain, filename)
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return [str(name) for name in read_user_list(path) if str(name).strip()]
+    except Exception as exc:  # noqa: BLE001 - fall back to the store's own names
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    creds = (shell.domains_data.get(domain, {}) or {}).get("credentials", {}) or {}
+    if not isinstance(creds, dict):
+        return []
+    return [str(user) for user in creds if not str(user).endswith("$")]
+
+
+def _offline_check_memo(shell: "SprayShell") -> set:
+    memo = getattr(shell, _OFFLINE_CHECK_MEMO_ATTR, None)
+    if not isinstance(memo, set):
+        memo = set()
+        try:
+            setattr(shell, _OFFLINE_CHECK_MEMO_ATTR, memo)
+        except Exception:  # noqa: BLE001 - no memo: the check simply repeats
+            pass
+    return memo
+
+
+def check_candidates_offline(
+    shell: "SprayShell",
+    domain: str,
+    passwords: Iterable[str],
+    *,
+    spray_type: str | None = "Custom Password",
+    entry_label: str | None = None,
+    source_context: dict[str, object] | None = None,
+    source_steps: list[object] | None = None,
+) -> list[dict[str, str]]:
+    """Check candidate passwords against the accounts whose credential is held.
+
+    The offline half of the spray's owned-account exclusion, and it runs
+    wherever a candidate is handed to the spray, including when the online
+    spray is skipped (a compromised domain, no budget, a declined prompt).
+    For every account ``_drop_owned_with_summary`` leaves out because its
+    CURRENT cleartext or NT hash is held, each candidate is compared with that
+    credential in memory: no sign-in, no lockout attempt, no prompt.
+
+    * A match is a hit. It goes through ``_persist_and_record_spray_hits``, the
+      seam every online hit uses, so the finding, the attack step and the
+      candidate's source provenance are created the same way.
+    * A mismatch is definitive: it is recorded in the account's tested-password
+      history, and the candidate is never sent to that account online.
+
+    The cleanup account and accounts outside the engagement scope are removed
+    by the exclusion point before anything is compared. Never raises.
+
+    Returns:
+        The hits as ``{"username", "password", "offline_rung"}`` dicts, the
+        shape online hits have (plus the rung).
+    """
+    try:
+        candidates = [c for c in dict.fromkeys(str(p or "") for p in passwords or ()) if c.strip()]
+        if not candidates or domain not in (getattr(shell, "domains_data", None) or {}):
+            return []
+        names = _offline_check_user_names(shell, domain)
+        if not names:
+            return []
+        _kept, drop = _drop_owned_with_summary(shell, domain, names, context="offline_check")
+        if not drop.offline_checkable:
+            return []
+        import hashlib  # noqa: PLC0415
+
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            record_offline_checked_candidates,
+        )
+        from adscan_internal.services.spray_offline_verification import (  # noqa: PLC0415
+            OFFLINE_CHECK_CATEGORY,
+            HeldCredentialIndex,
+        )
+
+        # ONE index per call (current NT hash / cleartext -> accounts): each
+        # candidate is hashed once and looked up, whatever the number of held
+        # accounts. Stale and undated material never enters the index.
+        index = HeldCredentialIndex(
+            _held_account_materials(shell, domain, drop.offline_checkable).values()
+        )
+        if not len(index) or not index.decides_nt_hash():
+            return []
+
+        memo = _offline_check_memo(shell)
+        source_digest = hashlib.sha256(
+            json.dumps(
+                _sanitize_spraying_context_for_json(source_context), sort_keys=True, default=str
+            ).encode("utf-8", "replace")
+        ).hexdigest()[:16]
+        hits: list[dict[str, str]] = []
+        mismatches: list[tuple[str, str]] = []
+        checked = 0
+        for candidate in candidates:
+            digest = hashlib.sha256(candidate.encode("utf-8", "replace")).hexdigest()[:16]
+            memo_key = (domain, digest, source_digest, len(index))
+            if memo_key in memo:
+                continue
+            memo.add(memo_key)
+            checked += 1
+            matched = index.lookup(candidate)
+            matched_users = {user for user, _rung in matched}
+            hits.extend(
+                {"username": user, "password": candidate, "offline_rung": rung}
+                for user, rung in matched
+            )
+            # Definitive for every other held account: recorded in its tested
+            # history (one keyed fingerprint each), never sent online.
+            mismatches.extend(
+                (user, candidate) for user in index.accounts if user not in matched_users
+            )
+        if not checked:
+            return []
+        checked_accounts = index.accounts
+
+        if mismatches:
+            record_offline_checked_candidates(
+                shell, domain, mismatches, category=OFFLINE_CHECK_CATEGORY
+            )
+        marked_domain = mark_sensitive(domain, "domain")
+        print_info(
+            f"Checked {checked} candidate password(s) offline against "
+            f"{len(checked_accounts)} account(s) in {marked_domain} whose current credential is "
+            f"already held: {len(hits)} match(es). No sign-in was made and no lockout attempt was spent."
+        )
+        if hits:
+            for hit in hits:
+                print_success(
+                    f"{mark_sensitive(hit['username'], 'user')}: the candidate "
+                    f"{mark_sensitive(hit['password'], 'password')} is this account's current "
+                    "password (confirmed offline, no sign-in)."
+                )
+            _persist_and_record_spray_hits(
+                shell,
+                domain=domain,
+                hits=hits,
+                spray_type=spray_type,
+                entry_label=entry_label,
+                source_context=source_context,
+                source_steps=source_steps,
+                confirmed_offline=True,
+            )
+        return hits
+    except Exception as exc:  # noqa: BLE001 - the offline check never fails a spray
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def check_pending_candidates_offline(shell: "SprayShell", domain: str) -> list[dict[str, str]]:
+    """Run the offline check for the candidates deferred for a later spray.
+
+    Called when the spray phase is reached, whether or not the online spray
+    then runs: a candidate saved for later (no budget, a compromised domain)
+    is still compared with the credentials held. Each candidate keeps the
+    source it was found in. Never raises.
+    """
+    hits: list[dict[str, str]] = []
+    try:
+        pending_path = _get_pending_spraying_passwords_path(shell, domain=domain)
+        if not os.path.exists(pending_path):
+            return []
+        for candidate in _load_pending_spraying_password_candidates(shell, domain=domain):
+            hits.extend(
+                check_candidates_offline(
+                    shell,
+                    domain,
+                    [candidate.password],
+                    source_context=candidate.source or None,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return hits
+
+
+def _held_capture_hashes(shell: "SprayShell", domain: str) -> list:
+    """The crackable hashes held on disk for ``domain``'s users.
+
+    Reads the files the roasting and capture flows write in
+    ``<domain>/cracking/``: ``hashes.kerberoast[.<suffix>]``,
+    ``hashes.asreproast[.<suffix>]`` and the NetNTLM captures
+    ``<user>_hashes.NTLMv1`` / ``NTLMv2`` (poisoning, share bait), with the
+    cracking parsers that already name a line's principal, and dates each by its
+    file's last write (the capture). Whether that capture is of the CURRENT
+    password is then decided against the credential testing ledger's epoch
+    (``credential_ledger_state.held_hash_epoch_current``), the date rules only
+    where the ledger cannot tell. Bounded by the captured accounts, never by
+    the estate.
+    """
+    from adscan_internal.cli.cracking import (  # noqa: PLC0415
+        _extract_asrep_username,
+        _extract_kerberoast_username,
+        _extract_netntlm_username,
+    )
+    from adscan_internal.services.spray_offline_exclusion import HeldHash  # noqa: PLC0415
+
+    try:
+        workspace_cwd = shell.current_workspace_dir or os.getcwd()
+        cracking_dir = domain_subpath(
+            workspace_cwd, shell.domains_dir, domain, getattr(shell, "cracking_dir", "cracking")
+        )
+    except Exception as exc:  # noqa: BLE001 - no workspace: nothing held
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+    if not os.path.isdir(cracking_dir):
+        return []
+    parsers = (
+        ("hashes.kerberoast", _extract_kerberoast_username),
+        ("hashes.asreproast", _extract_asrep_username),
+    )
+    netntlm_suffixes = ("_hashes.NTLMv1", "_hashes.NTLMv2")
+    held: list = []
+    for entry in sorted(os.listdir(cracking_dir)):
+        parser = next(
+            (fn for base, fn in parsers if entry == base or entry.startswith(base + ".")),
+            None,
+        )
+        if parser is None and entry.endswith(netntlm_suffixes):
+            parser = _extract_netntlm_username
+        path = os.path.join(cracking_dir, entry)
+        if parser is None or not os.path.isfile(path):
+            continue
+        try:
+            captured = datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc)
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    user = parser(line.strip())
+                    if user:
+                        held.append(HeldHash(username=user, captured_at=captured))
+        except OSError as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return held
+
+
+def _session_started_utc() -> "datetime | None":
+    """When this session (the engine process) started, in the CURRENT clock frame.
+
+    Now minus the process age, which the PAL reads from a clock a host clock
+    step does not move. So it is in the same frame as a capture file written
+    after any step, and a step taken before a capture cannot make an earlier
+    session's file read as this session's.
+    """
+    from datetime import timedelta  # noqa: PLC0415
+
+    from adscan_core.pal.process import process_age_seconds  # noqa: PLC0415
+
+    age = process_age_seconds()
+    if age is None:
+        return None
+    return datetime.now(timezone.utc) - timedelta(seconds=age)
+
+
+def _offline_spray_exclusion(shell: "SprayShell", domain: str, names) -> Any:
+    """Which of ``names`` a spray leaves to offline work (MSA, held current hash).
+
+    The account facts come from the domain's attack graph (its user nodes'
+    properties) and the held hashes from the harvest store plus the roast hash
+    files; the decision itself is ``services/spray_offline_exclusion``. Any read
+    failure keeps every account in the spray.
+    """
+    from adscan_internal.services.credential_harvest_store import (  # noqa: PLC0415
+        load_harvest_records,
+    )
+    from adscan_internal.services.spray_offline_exclusion import (  # noqa: PLC0415
+        OfflineExclusion,
+        current_hash_holders,
+        held_hashes_from_harvest,
+        managed_service_accounts,
+        pwdlastset_utc,
+    )
+
+    wanted = {str(name).casefold() for name in names if name}
+    if not wanted:
+        return OfflineExclusion()
+    user_props = _spray_user_props(shell, domain, wanted)
+    try:
+        held = held_hashes_from_harvest(load_harvest_records(shell), domain=domain)
+        held.extend(_held_capture_hashes(shell, domain))
+    except Exception as exc:  # noqa: BLE001 - unreadable hashes: keep spraying
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        held = []
+    managed = managed_service_accounts(user_props)
+    from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+        held_hash_epoch_current,
+    )
+
+    holders = current_hash_holders(
+        held,
+        pwdlastset_by_user={name: pwdlastset_utc(props.get("pwdlastset")) for name, props in user_props.items()},
+        session_started_at=_session_started_utc(),
+        epoch_current=lambda user, captured: held_hash_epoch_current(shell, domain, user, captured),
+    )
+    return OfflineExclusion(
+        managed_service=frozenset(managed & wanted),
+        crackable_hash_held=frozenset((holders & wanted) - managed),
+    )
 
 
 #: Shell attribute: domains whose cleanup-account exclusion was already announced.
@@ -9457,23 +11098,12 @@ def _drop_cleanup_accounts(shell: "SprayShell", domain: str, names, *, context: 
     listed, and the operator is told why it is missing.
     """
     items = list(names)
-    try:
-        from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
-            cleanup_account_names,
-        )
-
-        reserved = cleanup_account_names()
-    except Exception as exc:  # noqa: BLE001 - an unreadable store leaves nothing to drop
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        return items
-    if not reserved:
-        return items
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
 
     def _is_reserved(name) -> bool:
-        bare = str(name or "").strip()
-        bare = bare.split("\\", 1)[-1].split("@", 1)[0]
-        return bare.casefold() in reserved
+        return is_reserved_cleanup_principal(shell, domain, name)
 
     kept = [name for name in items if not _is_reserved(name)]
     dropped = [name for name in items if _is_reserved(name)]
@@ -9585,6 +11215,10 @@ def _owned_drop_hash_only_note(
         return None
     if owned_drop.hash_only < owned_drop.dropped:
         return None
+    if len(getattr(owned_drop, "offline_checkable", ()) or ()) >= owned_drop.dropped:
+        # Each of them is checked offline against its held hash, which is how
+        # a matching candidate reveals the cleartext without a sign-in.
+        return None
     if owned_drop.dropped == 1:
         return (
             "The excluded account is hash-only, so this spray cannot recover its "
@@ -9618,176 +11252,6 @@ def _count_hash_only_owned(shell: "SprayShell", domain: str, names) -> int:
         if secret and _domain_hit_is_hash(shell, str(secret)):
             total += 1
     return total
-
-
-def _eligible_remaining_count(eligible_users, covered_lower: set[str]) -> int:
-    """Eligible users not yet covered for a type (covered_lower is casefolded)."""
-    return sum(1 for u in eligible_users if u.casefold() not in covered_lower)
-
-
-def _coverage_row(spray_type: str, *, planned: int, covered: int, eligible: int) -> dict:
-    pct = int(round(covered / planned * 100)) if planned else 100
-    return {
-        "type": spray_type,
-        "planned": int(planned),
-        "covered": int(covered),
-        "pct": max(0, min(100, pct)),
-        "eligible": int(eligible),
-    }
-
-
-def _compute_spray_coverage_overview(shell: "SprayShell", domain: str):
-    """Compute per-type coverage rows + live eligibility. Read-only; None on failure.
-
-    Coverage is measured against the granular per-(user,password) spray history:
-      * user-as-password — covered for a user if ANY case mode (normal / lower /
-        upper) was already tried (one mode suffices, per the design).
-      * owned-credential reuse — only present when a cleartext credential is held;
-        a user is covered only when EVERY owned password was tried.
-      * blank — covered when the blank sentinel was tried for the user.
-    ``eligible`` is the count of lockout-safe users still uncovered for that type.
-    """
-    try:
-        auth_state = str(shell.domains_data.get(domain, {}).get("auth", "")).strip().lower()
-        requires_auth = auth_state in {"auth", "pwned"}
-        user_list = get_spraying_user_list_path(shell, domain, requires_auth)
-        if not user_list:
-            return None
-        eligibility = compute_spraying_eligibility(
-            shell,
-            domain=domain,
-            user_list_file=user_list,
-        )
-        if eligibility is None:
-            return None
-
-        eligible_users = list(eligibility.eligible_users)
-        # Locked-out accounts can NEVER be sprayed, so they must not inflate the
-        # coverage denominator (a locked account would make a type un-completable)
-        # nor count as "near lockout". Near-lockout / no-data exclusions DO stay in
-        # the denominator — they are coverable once their window resets.
-        non_locked_excluded = [
-            e for e in eligibility.excluded_users if e.reason != "Account locked out"
-        ]
-        all_users = eligible_users + [e.username for e in non_locked_excluded]
-        owned = _owned_cleartext_passwords(shell, domain)
-        owned_pwds = [pwd for (_owner, pwd) in owned]
-        threshold = eligibility.lockout_threshold
-        # Split "observed disabled" (threshold <= 0) from "not yet read" (None):
-        # an unknown threshold (e.g. a pre-auth spray with no LDAP read) can
-        # still lock real accounts and must never be labelled "disabled".
-        lockout_unknown = threshold is None
-        # "Disabled" only when no account can lock: a no-lockout domain policy
-        # with a PSO that bounds some accounts is NOT disabled.
-        lockout_disabled = (
-            threshold is not None
-            and int(threshold) <= 0
-            and bool(getattr(eligibility, "no_lockout_enforced", False))
-        )
-        near_lockout = len(non_locked_excluded)
-
-        rows: list[dict] = []
-
-        # user-as-password — any case variant counts as covered for that user.
-        uap_combos: list[tuple[str, str]] = []
-        for user in all_users:
-            uap_combos += [(user, user), (user, user.lower()), (user, user.capitalize())]
-        uap_hist = find_already_attempted_combos(shell, domain=domain, combos=uap_combos)
-        uap_covered = {ku.casefold() for (ku, _p) in uap_hist}
-        rows.append(
-            _coverage_row(
-                "useraspass",
-                planned=len(all_users),
-                covered=len(uap_covered),
-                eligible=_eligible_remaining_count(eligible_users, uap_covered),
-            )
-        )
-
-        # owned-credential reuse — only when we actually hold a cleartext credential.
-        if owned_pwds:
-            owned_combos = [(u, p) for u in all_users for p in owned_pwds]
-            owned_hist = find_already_attempted_combos(
-                shell, domain=domain, combos=owned_combos
-            )
-            owned_covered_users = {
-                u.casefold()
-                for u in all_users
-                if all((u, p) in owned_hist for p in owned_pwds)
-            }
-            rows.append(
-                _coverage_row(
-                    "reuse",
-                    planned=len(all_users) * len(owned_pwds),
-                    covered=len(owned_hist),
-                    eligible=_eligible_remaining_count(eligible_users, owned_covered_users),
-                )
-            )
-
-        # month+year and season+year — audit-engagement technique only, split into
-        # TWO independent coverage types so ci sprays BOTH (see _SPRAY_CI_TYPES).
-        # Each is measured against its own current-period candidate (a cheap,
-        # deterministic denominator); the executor sprays the richer per-user
-        # adaptive combo of that kind, and the ci one-shot guard runs each type
-        # once regardless of the display percentage. Symbols are off (Word+Year).
-        audit_mode = policy_settings.runs_full_assessment(shell, require_environment=True)
-        if audit_mode:
-            from adscan_internal.services.password_month_season_generator import (
-                month_season_passwords,
-            )
-            import datetime as _dt
-
-            _today = _dt.date.today()
-            for _ms_type, _ms_kinds in (
-                ("month_year", ("month",)),
-                ("season_year", ("season",)),
-            ):
-                _ms_candidates = month_season_passwords(
-                    month=_today.month, year=_today.year,
-                    include_symbols=False, kinds=_ms_kinds,
-                )
-                _ms_pw = _ms_candidates[0] if _ms_candidates else ""
-                if not _ms_pw:
-                    continue
-                _ms_combos = [(u, _ms_pw) for u in all_users]
-                _ms_hist = find_already_attempted_combos(
-                    shell, domain=domain, combos=_ms_combos
-                )
-                _ms_covered = {ku.casefold() for (ku, _p) in _ms_hist}
-                rows.append(
-                    _coverage_row(
-                        _ms_type,
-                        planned=len(all_users),
-                        covered=len(_ms_covered),
-                        eligible=_eligible_remaining_count(eligible_users, _ms_covered),
-                    )
-                )
-
-        # blank password
-        blank_covered = blank_already_attempted(shell, domain=domain, users=all_users)
-        rows.append(
-            _coverage_row(
-                "blank",
-                planned=len(all_users),
-                covered=len(blank_covered),
-                eligible=_eligible_remaining_count(eligible_users, blank_covered),
-            )
-        )
-
-        return {
-            "rows": rows,
-            "eligibility": eligibility,
-            "owned": owned,
-            "owned_pwds": owned_pwds,
-            "threshold": threshold,
-            "margin": 2,
-            "near_lockout": near_lockout,
-            "lockout_disabled": lockout_disabled,
-            "lockout_unknown": lockout_unknown,
-        }
-    except Exception as exc:  # noqa: BLE001 — overview must never block spraying
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        return None
 
 
 def _run_pre2k_step(shell: "SprayShell", domain: str, *, interactive: bool) -> None:
@@ -9856,22 +11320,6 @@ def _run_pre2k_step(shell: "SprayShell", domain: str, *, interactive: bool) -> N
     do_computer_pre2k_spraying(shell, domain)
 
 
-def _ci_pick_spray(rows: list[dict], done: set[str]) -> "str | None":
-    """ci auto-pick: highest-priority type not yet run, not 100% covered, eligible>0."""
-    priority = {t: i for i, t in enumerate(_SPRAY_CI_TYPES)}
-    candidates = sorted(
-        (r for r in rows if r["type"] in priority),
-        key=lambda r: priority[r["type"]],
-    )
-    for row in candidates:
-        if row["type"] in done:
-            continue
-        if row["pct"] >= 100 or row["eligible"] <= 0:
-            continue
-        return row["type"]
-    return None
-
-
 def _select_useraspass_transform(shell: "SprayShell", *, interactive: bool) -> "str | None":
     """Sub-selector for the username-as-password mode. ci default = lowercase."""
     options = ["Normal (as-is)", "lowercase", "uppercase (capitalize)"]
@@ -9900,70 +11348,62 @@ def _select_month_season_kind(shell: "SprayShell") -> str:
     return {0: "month", 1: "season", 2: "both"}.get(idx, "month")
 
 
-def _resolve_month_season_languages(shell: "SprayShell", domain: str) -> tuple[str, ...]:
-    """Resolve the spray languages for the month/season flow, with a show-once ask.
+def _month_season_profile(shell: "SprayShell", domain: str) -> Any:
+    """The domain's environment language profile, with the interactive offer applied."""
+    from adscan_internal.services.environment_language_profile import (  # noqa: PLC0415
+        offer_detected_languages,
+        resolve_language_profile,
+    )
 
-    Language is ENVIRONMENT CONFIG, not a safeguard, so it is asked at most once
-    per domain and then reused — exactly the "onboarding is seen once" rule. The
-    persistence lives in ``domains_data`` (via the environment-language module),
-    NOT ``first_run_notices``: that module already stores an operator override
-    per domain, so an override's presence IS the "don't re-ask" signal. Using it
-    keeps ONE source of truth for the resolved language instead of splitting the
-    decision (in ``domains_data``) from the "already asked" flag (in a notices
-    file) — the cleaner option the task called for.
+    profile = resolve_language_profile(shell, domain)
+    return offer_detected_languages(shell, domain, profile)
 
-    Flow:
-      * If the operator already chose a language for this domain (an override is
-        persisted), reuse it silently — no re-prompt.
-      * Otherwise, show ADscan's inferred language and let the operator accept it
-        or change it (EN / ES / Both), persisting the choice as an override so the
-        next spray does not re-ask.
-      * Non-interactive (``adscan ci``): never prompts; uses the inferred default
-        from :func:`spray_languages_for`.
+
+def _resolve_month_season_languages(shell: "SprayShell", domain: str, profile: Any = None) -> tuple[str, ...]:
+    """The languages the month/season spray tries, from the environment language profile.
+
+    The profile decides (detected, chosen, or both; English always; never a
+    language assumed). Interactively the operator sees why and may narrow the
+    order for this domain once per session; the choice changes WHICH word each
+    account gets, never how many attempts a pass makes. Non-interactive runs use
+    the profile's order as is.
     """
     from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
-    from adscan_internal.services.environment_language_inference_service import (  # noqa: PLC0415
-        get_environment_language,
-        set_environment_language,
-        spray_languages_for,
+    from adscan_internal.services.environment_language_profile import (  # noqa: PLC0415
+        operator_line,
+    )
+    from adscan_internal.services.password_month_season_generator import (  # noqa: PLC0415
+        languages_with_calendar_words,
     )
 
+    profile = profile if profile is not None else _month_season_profile(shell, domain)
+    ordered = languages_with_calendar_words(tuple(profile.run_languages)) or ("en",)
     if is_non_interactive(shell):
-        return spray_languages_for(shell, domain)
-
-    # An operator override already recorded for this domain = decision made once.
-    existing = get_environment_language(shell, domain)
-    if getattr(existing, "source", "") == "operator_override":
-        return spray_languages_for(shell, domain)
-
-    _LANG_LABELS = {"en": "English", "es": "Spanish", "unknown": "undetermined"}
-    inferred = existing.language if existing.language in ("en", "es") else "unknown"
-    inferred_label = _LANG_LABELS.get(inferred, "undetermined")
-    if inferred in ("en", "es"):
-        title = (
-            f"ADscan inferred this environment is {inferred_label}. "
-            "Generate month/season patterns in which language?"
-        )
-        default_idx = 0 if inferred == "en" else 1
-    else:
-        title = (
-            "ADscan could not determine this environment's language. "
-            "Generate month/season patterns in which language?"
-        )
-        default_idx = 2  # Both — never silently drop a language when unsure.
-
-    options = ["English (en)", "Spanish (es)", "Both (en + es)"]
-    idx = shell._questionary_select(title, options, default_idx=default_idx)
-    choice = {0: "en", 1: "es", 2: "both"}.get(
-        idx if idx is not None else default_idx, "both"
+        if profile.not_used:
+            # An unattended run never changes the policy's choice; it says what it left out.
+            print_info(operator_line(profile))
+        return ordered
+    if len(ordered) < 2:
+        return ordered
+    chosen_by_domain = getattr(shell, "_month_season_language_order", None)
+    if not isinstance(chosen_by_domain, dict):
+        chosen_by_domain = {}
+        setattr(shell, "_month_season_language_order", chosen_by_domain)
+    cached = chosen_by_domain.get(str(domain).lower())
+    if cached:
+        return tuple(cached)
+    print_info(operator_line(profile))
+    labels = {entry.code: entry.label for entry in profile.entries}
+    options = ["In this order: " + ", ".join(labels.get(code, code) for code in ordered)]
+    options += [f"{labels.get(code, code)} only" for code in ordered]
+    idx = shell._questionary_select(
+        "Month and season words: which languages, one word per account?",
+        options,
+        default_idx=0,
     )
-    if choice == "both":
-        # Record the explicit "both" decision as an override so we do not re-ask,
-        # but return both languages to the generator.
-        set_environment_language(shell, domain, "unknown")
-        return ("en", "es")
-    set_environment_language(shell, domain, choice)
-    return (choice,)
+    picked = ordered if not idx else (ordered[idx - 1],)
+    chosen_by_domain[str(domain).lower()] = tuple(picked)
+    return tuple(picked)
 
 
 def _select_owned_passwords(
@@ -10002,26 +11442,28 @@ def _interactive_select_spray(
 ) -> "str | None":
     """Render the coverage panel + spray selector. Returns a choice key or None (done)."""
     rows = overview["rows"]
-    try:
-        from adscan_internal import get_console
-        from adscan_internal.cli.widgets.spray_coverage_live import (
-            render_coverage_selector_panel,
-        )
-
-        get_console().print(
-            render_coverage_selector_panel(
-                rows,
-                domain=domain,
-                threshold=overview["threshold"],
-                margin=overview["margin"],
-                near_lockout=overview["near_lockout"],
-                lockout_disabled=overview["lockout_disabled"],
-                lockout_unknown=overview.get("lockout_unknown", False),
+    # Extras-only (after the per-account queue): no coverage rows to draw.
+    if rows:
+        try:
+            from adscan_internal import get_console
+            from adscan_internal.cli.widgets.spray_coverage_live import (
+                render_coverage_selector_panel,
             )
-        )
-    except Exception as exc:  # noqa: BLE001 — panel must never block the selector
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
+
+            get_console().print(
+                render_coverage_selector_panel(
+                    rows,
+                    domain=domain,
+                    threshold=overview["threshold"],
+                    margin=overview["margin"],
+                    near_lockout=overview["near_lockout"],
+                    lockout_disabled=overview["lockout_disabled"],
+                    lockout_unknown=overview.get("lockout_unknown", False),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — panel must never block the selector
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
 
     keys: list[str] = []
     labels: list[str] = []
@@ -10081,7 +11523,7 @@ def _dispatch_spray_choice(
         _refuse_spray_check(shell, _choice_check)
         return
     if choice in {
-        "blank", "useraspass", "reuse", "month_year", "season_year"
+        "blank", "useraspass", "reuse", "month_year", "season_year", "context"
     } and not subphase_is_enabled(shell, "password_spraying", _subphase_for_choice):
         from adscan_internal.services.scan_policy_notice import announce_phase_skip
 
@@ -10096,6 +11538,9 @@ def _dispatch_spray_choice(
         spraying_with_month_season(
             shell, domain, kind="month" if choice == "month_year" else "season"
         )
+        return
+    if choice == "context":
+        spraying_with_context(shell, domain)
         return
     if choice == "useraspass":
         transform = _select_useraspass_transform(shell, interactive=interactive)
@@ -10127,31 +11572,54 @@ def _dispatch_spray_choice(
         retry_pending_domain_reuse_validation(shell, domain)
 
 
-def _resolve_mined_spray_candidates(shell: "SprayShell", domain: str) -> list[str]:
+def _resolve_mined_spray_candidates(
+    shell: "SprayShell", domain: str, *, with_language_line: bool = False
+) -> "list[str] | tuple[list[str], str]":
     """Return environment-mined base-word candidates for a targeted spray.
 
     Thin wrapper over the SSOT ``custom_wordlist_service.build_spray_candidates``:
     resolves the workspace inventory dir + the domain's ``domains_data`` and asks
     the generator for the mined seed words (company/netbios/OU/description/host
-    tokens). Best-effort — any failure yields an empty list so the selector just
-    omits the option. These are SEED passwords the operator opts into; each is
-    sprayed through the existing lockout-aware executor unchanged.
+    tokens), with the locale packs ``password_locale_selection`` decides for the
+    domain ranked in. Best-effort — any failure yields an empty list so the
+    selector just omits the option. These are SEED passwords the operator opts
+    into; each pick is ONE spray through the existing lockout-aware executor, so
+    a pack changes which candidates lead the list, never how many attempts a
+    spray makes.
+
+    With ``with_language_line`` it also returns the operator sentence naming
+    the language the shortlist covers.
     """
+    language_line = ""
+    candidates: list[str] = []
     try:
         from adscan_internal.services import custom_wordlist_service as cwl
+        from adscan_internal.services.password_locale_selection import (
+            resolve_password_locale_packs,
+        )
 
         try:
             workspace_cwd = shell._get_workspace_cwd()  # noqa: SLF001
         except Exception:  # noqa: BLE001
             workspace_cwd = getattr(shell, "current_workspace_dir", "") or os.getcwd()
         domain_data = (getattr(shell, "domains_data", {}) or {}).get(domain, {}) or {}
-        return cwl.build_spray_candidates(
-            workspace_dir=workspace_cwd, domain=domain, domain_data=domain_data
+        objects = cwl.inventory_records(workspace_cwd, domain)
+        selection = resolve_password_locale_packs(shell, domain, objects=objects)
+        language_line = selection.operator_line()
+        candidates = cwl.build_spray_candidates(
+            workspace_dir=workspace_cwd,
+            domain=domain,
+            domain_data=domain_data,
+            language_packs=selection.packs,
+            objects=objects,
         )
     except Exception as exc:  # noqa: BLE001 — mining is optional, never blocks spray
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
-        return []
+        candidates = []
+    if with_language_line:
+        return candidates, language_line
+    return candidates
 
 
 def _spray_mined_base_word(shell: "SprayShell", domain: str) -> None:
@@ -10162,13 +11630,17 @@ def _spray_mined_base_word(shell: "SprayShell", domain: str) -> None:
     window + ``badPwdCount`` lockout safety and policy filtering are unchanged —
     this only pre-populates the base password from environment intelligence.
     """
-    candidates = _resolve_mined_spray_candidates(shell, domain)
+    candidates, language_line = _resolve_mined_spray_candidates(
+        shell, domain, with_language_line=True
+    )
     if not candidates:
         print_info(
             "No environment-mined base words available "
             "(collect inventory first, then retry)."
         )
         return
+    if language_line:
+        print_info(language_line)
     # Cap the menu so a large mined set stays readable; the highest-signal words
     # (env-structural provenance) are already ordered first by the generator.
     shortlist = candidates[:20]
@@ -10193,6 +11665,37 @@ def _spray_mined_base_word(shell: "SprayShell", domain: str) -> None:
             check_id=_SPRAY_CHOICE_CHECKS["mined"],
             entry_label="environment-mined base word",
         )
+
+
+def _run_interactive_spray_extras(
+    shell: "SprayShell", domain: str, *, spray_step: Any, entered_pwned: bool
+) -> None:
+    """After the per-account queue, offer the operator's own sprays (``adscan start``).
+
+    The queue already spent the run's budget on each account's most likely
+    candidates, so the selector offers only what an operator adds by hand: a
+    typed password, an environment-mined word, and the retries of found or
+    reused passwords. Each goes through its existing executor and its own check.
+    """
+    for _iteration in range(_SPRAY_SELECTOR_MAX_ITER):
+        if spray_step.should_stop():
+            return
+        if not entered_pwned and _domain_is_pwned(shell, domain):
+            print_info(_spray_stopped_on_compromise_note(domain))
+            return
+        has_pending = bool(_load_pending_spraying_password_candidates(shell, domain=domain))
+        has_reuse = bool(_load_pending_domain_reuse_candidates(shell, domain=domain))
+        choice = _interactive_select_spray(
+            shell, domain, {"rows": []}, has_pending=has_pending, has_reuse=has_reuse
+        )
+        if choice is None:
+            return
+        try:
+            _dispatch_spray_choice(shell, domain, choice, overview={}, interactive=True)
+        except Exception as exc:  # noqa: BLE001 — one spray must not abort the loop
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_error(f"Spray '{choice}' failed; continuing.")
 
 
 #: Scan-control identity of the password-spraying selector loop (one long step).
@@ -10252,6 +11755,11 @@ def run_spray_coverage(
             print_info(_spray_stopped_on_compromise_note(domain))
             return queue
 
+    # Candidates saved for a later spray are still compared with the credentials
+    # already held, whether or not the online spray runs below: on a compromised
+    # domain the spray is skipped, the check is not.
+    check_pending_candidates_offline(shell, domain)
+
     decision = resolve_user_spray_decision(
         shell, domain, origin=origin, interactive=interactive
     )
@@ -10259,90 +11767,61 @@ def run_spray_coverage(
         print_info(decision.note)
         return queue
 
-    # Step 2 — coverage-aware selector loop. One long scan-control step: Ctrl+C
-    # offers "stop this step and keep what it found", checked between spray
-    # rounds so a stop never leaves a password half-sent to an account list.
+    # Step 2 — the per-account spray queue (cli/spray_queue.py). One long
+    # scan-control step: Ctrl+C offers "stop this step and keep what it found",
+    # checked between passes so a stop never leaves a pass half-sent. Each pass
+    # re-reads the eligibility SSOT and sends each eligible account its single
+    # most likely untried candidate; the run makes at most QUEUE_PASSES_PER_RUN
+    # passes, the budget of the by-type loop it replaced.
     from adscan_core.scan_control import scan_control  # noqa: PLC0415
+    from adscan_internal.cli.spray_queue import run_account_queue  # noqa: PLC0415
 
-    ci_done: set[str] = set()
-    last_overview: "dict | None" = None
+    last_eligibility = None
     with scan_control().step(
         SPRAY_STEP_ID, label=SPRAY_STEP_LABEL, long=True, unit="spray rounds", domain=domain
     ) as spray_step:
-        for _iteration in range(_SPRAY_SELECTOR_MAX_ITER):
-            if spray_step.should_stop():
-                break
-            if not entered_pwned and _domain_is_pwned(shell, domain):
-                print_info(_spray_stopped_on_compromise_note(domain))
-                break
-            overview = _compute_spray_coverage_overview(shell, domain)
-            if overview is None:
-                # Coverage could not be computed (no user list / policy). Interactive
-                # falls back to the legacy menu once; ci has nothing safe to do - but
-                # it says so instead of returning silently.
-                if interactive:
-                    do_spraying(shell, domain)
-                else:
-                    print_info(
-                        "Password spraying skipped: no user list or account-lockout "
-                        "policy is available yet, so no spray can be run safely."
-                    )
-                break
-            last_overview = overview
-            # A spray type the scan policy excludes is never presented, auto-picked
-            # or dispatched: drop it from the selector rows up front (the dispatch
-            # seam still refuses, as defence in depth).
-            rows = [r for r in overview["rows"] if _spray_choice_allowed(shell, r["type"])]
-            overview = {**overview, "rows": rows}
-
-            # Nothing sprayable right now — every account is locked, near lockout, or
-            # owned. Re-prompting an empty selector is noise; finish the phase. (ci
-            # already terminates here because _ci_pick_spray finds no eligible type;
-            # this makes the interactive path stop too instead of looping on "Done".)
-            if not overview["eligibility"].eligible_users:
-                print_info(
-                    "No eligible users remain (all locked, near lockout, or owned) — "
-                    "password spraying complete."
-                )
-                break
-
+        queue_run = run_account_queue(
+            shell,
+            domain,
+            interactive=interactive,
+            spray_step=spray_step,
+            entered_pwned=entered_pwned,
+        )
+        last_eligibility = queue_run.eligibility
+        if queue_run.status == "no_data":
+            # No user list / policy yet. Interactive falls back to the legacy
+            # menu once; ci has nothing safe to do, and says so.
             if interactive:
-                has_pending = bool(
-                    _load_pending_spraying_password_candidates(shell, domain=domain)
-                )
-                has_reuse = bool(
-                    _load_pending_domain_reuse_candidates(shell, domain=domain)
-                )
-                choice = _interactive_select_spray(
-                    shell, domain, overview, has_pending=has_pending, has_reuse=has_reuse
-                )
-                if choice is None:
-                    break
-                row = next((r for r in rows if r["type"] == choice), None)
-                if row is not None and row["pct"] < 100 and row["eligible"] <= 0:
-                    print_warning(
-                        "No users are currently eligible for this spray — all are within "
-                        "the lockout safety margin. Re-run after the observation window resets."
-                    )
-                    continue
+                do_spraying(shell, domain)
             else:
-                choice = _ci_pick_spray(rows, ci_done)
-                if choice is None:
-                    break  # every type covered or no eligible users -> phase done
-                ci_done.add(choice)
-
-            try:
-                _dispatch_spray_choice(
-                    shell, domain, choice, overview=overview, interactive=interactive
+                print_info(
+                    "Password spraying skipped: no user list or account-lockout "
+                    "policy is available yet, so no spray can be run safely."
                 )
-            except Exception as exc:  # noqa: BLE001 — one spray must not abort the loop
-                telemetry.capture_exception(exc)
-                print_exception(exception=exc)
-                print_error(f"Spray '{choice}' failed; continuing.")
+        elif interactive and queue_run.status not in {"stopped", "compromised", "no_eligible"}:
+            _run_interactive_spray_extras(
+                shell, domain, spray_step=spray_step, entered_pwned=entered_pwned
+            )
+
+    # What this run tried and left out, per account and by reason, for the
+    # client's credential testing coverage (counts and categories only).
+    from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+        record_credential_testing_for_domain,
+        record_spray_run_summary,
+    )
+
+    record_spray_run_summary(
+        shell,
+        domain,
+        eligibility=last_eligibility,
+        not_run_by_category=queue_run.not_run_by_category,
+        ran=bool(queue_run.attempted),
+    )
+    record_credential_testing_for_domain(shell, domain)
 
     # Seed the deferred queue from the final near-threshold exclusions (best-effort).
     try:
-        eligibility = (last_overview or {}).get("eligibility")
+        eligibility = last_eligibility
         for entry in getattr(eligibility, "excluded_users", []) or []:
             queue.upsert(
                 DeferredSprayCombo(

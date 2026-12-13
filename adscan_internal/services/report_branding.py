@@ -7,6 +7,7 @@ a per-asset toggle.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from enum import Enum
@@ -148,6 +149,21 @@ def debrand_prose(obj: Any, branding: str) -> Any:
         # A NamedTuple (the diagram ``LegendEntry`` rows carry the state-track
         # legend copy) is walked field by field and rebuilt as its own type.
         return type(obj)(*(debrand_prose(v, branding) for v in obj))
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        # A dataclass instance (e.g. the shared ``RemediationBox`` whose ``body``
+        # names the product and the platform) is walked field by field and
+        # rebuilt, so its prose cannot bypass the white-label seam. Best-effort:
+        # a non-``init`` field or a reconstruction failure leaves it unchanged
+        # rather than failing a delivery.
+        try:
+            changes = {
+                f.name: debrand_prose(getattr(obj, f.name), branding)
+                for f in dataclasses.fields(obj)
+                if f.init
+            }
+            return dataclasses.replace(obj, **changes)
+        except Exception:
+            return obj
     return obj
 
 

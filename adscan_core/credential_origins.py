@@ -40,6 +40,17 @@ NON_COMPROMISE_ORIGINS: frozenset[str] = frozenset({"authenticated_scan", "user_
 #: Origin of the credential of an account ADscan itself created.
 ORIGIN_ADSCAN_PROVISIONED = "adscan_provisioned"
 
+#: ``credentials_meta[<user>]`` flag the engine stamps on a recovered secret that
+#: belongs to the CLEANUP account (the account the client supplies only to undo
+#: ADscan's changes). ADscan dumps that account's hash like any other during a
+#: DCSync, so its ``credential_origin`` flips to ``dcsync`` and the origin-based
+#: exclusion above no longer catches it, but ADscan never ACTS as it and it is not
+#: a client compromise — the secret is stored as evidence only. The marker is the
+#: SSOT (``adscan_internal.services.reserved_principals.RESERVED_FOR_CLEANUP_META_KEY``);
+#: it is named here, in the shared module, so the report and the web exclude the
+#: cleanup account from every "recovered / compromised" client list with ONE check.
+CLEANUP_RESERVED_META_KEY = "reserved_for_cleanup"
+
 #: Every origin whose credential is NOT a client credential the assessment
 #: recovered: the self-introduced ones plus ADscan's own provisioned accounts.
 #: This is the set a client-facing credential list or count excludes.
@@ -78,6 +89,78 @@ def is_recovered_credential_origin(origin: Any) -> bool:
     return str(origin or "").strip().lower() not in NOT_RECOVERED_ORIGINS
 
 
+#: Origins of a password that was FOUND in the client's environment rather than
+#: cracked or guessed: a directory description, a share, a policy file, a vault.
+#: Normalized form (lower-case, no ``-`` or ``_``), the form the credential-origin
+#: SSOT compares in. Drift-locked to ``CANDIDATE_PROVENANCE_ORIGINS`` there.
+ENVIRONMENT_FOUND_ORIGINS: frozenset[str] = frozenset(
+    {
+        "userdescription",
+        "gppcpassword",
+        "gppautologon",
+        "gpppassword",
+        "autologon",
+        "passwordinshares",
+        "passwordinshare",
+        "passwordinfile",
+        "passwordinkeepass",
+        "browsercredentialstore",
+    }
+)
+
+
+def _normalize_origin_slug(origin: Any) -> str:
+    return str(origin or "").strip().lower().replace("-", "").replace("_", "")
+
+
+def is_environment_found_origin(origin: Any) -> bool:
+    """True when ``origin`` names a password found in the environment."""
+    return _normalize_origin_slug(origin) in ENVIRONMENT_FOUND_ORIGINS
+
+
+def origin_declared_secret_kind(entry: Any) -> str:
+    """The secret kind an acquisition record DECLARED, normalized, else ``""``.
+
+    ``entry`` is one item of ``credentials_meta[user]["origins"]``: what a route
+    said it yielded when it recorded the acquisition. It is read with no secret
+    in hand, so it is a statement about the route, never an answer to "how do I
+    send this secret"; that question is ``resolve_secret_kind`` (in
+    ``adscan_internal.services.credentials.privilege_role``), which also checks
+    the stored secret's shape. This is the ONE reader of an origin record's
+    label, kept here because the web backend and the worker read routes and
+    cannot load the engine's credential package.
+    """
+    if not isinstance(entry, Mapping):
+        return ""
+    return str(entry.get("secret_kind") or "").strip().lower()
+
+
+def environment_found_origin(meta: Any) -> str:
+    """The origin slug of a VERIFIED found-in-the-environment password, else ``""``.
+
+    ``meta`` is one account's ``credentials_meta`` record. A value read out of a
+    description, a share or a policy file is a recovered password only once a
+    sign-in with it succeeded, so only an acquisition entry that records
+    ``secret_kind == "password"`` and ``verified is True`` counts: a value that
+    was read and never proven, or whose sign-in was rejected, is a candidate and
+    not a recovered password. The secret itself is never read here, and never
+    returned: the answer is the fact and where it came from.
+    """
+    if not isinstance(meta, Mapping):
+        return ""
+    for entry in meta.get("origins") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        origin = str(entry.get("origin") or "").strip()
+        if not is_environment_found_origin(origin):
+            continue
+        if origin_declared_secret_kind(entry) != "password":
+            continue
+        if entry.get("verified") is True:
+            return origin
+    return ""
+
+
 def normalize_account_name(name: Any) -> str:
     """Lower-cased bare account name: no realm, no NetBIOS qualifier."""
     text = str(name or "").strip().lower()
@@ -86,6 +169,21 @@ def normalize_account_name(name: Any) -> str:
     if "@" in text:
         text = text.split("@", 1)[0]
     return text
+
+
+def is_directory_key_account(name: Any) -> bool:
+    """Whether ``name`` is a Kerberos key distribution account.
+
+    ``krbtgt`` and the per-RODC ``krbtgt_<number>`` accounts. Their passwords
+    are random values the directory generates, so password recovery never
+    resolves one: their hashes are not cracked, sent to a breach lookup or
+    counted as an attempt.
+    """
+    text = normalize_account_name(name)
+    if text == "krbtgt":
+        return True
+    prefix, _, suffix = text.partition("_")
+    return prefix == "krbtgt" and suffix.isdigit()
 
 
 def _normalize_domain(domain: Any) -> str:
@@ -185,18 +283,35 @@ def is_adscan_created_account(
     return name in (created.get(_normalize_domain(domain)) or ()) or name in (created.get("") or ())
 
 
+def is_cleanup_reserved_credential(meta: Mapping[str, Any] | None) -> bool:
+    """True when a credential's ``credentials_meta`` marks it cleanup-reserved.
+
+    The engine stamps :data:`CLEANUP_RESERVED_META_KEY` on the cleanup account's
+    recovered secret. That account is ADscan's instrument for undoing its own
+    changes, never a client compromise, so every client-facing "recovered /
+    compromised" list excludes it even though a DCSync left its origin ``dcsync``.
+    """
+    if not isinstance(meta, Mapping):
+        return False
+    return bool(meta.get(CLEANUP_RESERVED_META_KEY))
+
+
 def is_client_recovered_credential(
     *,
     domain: Any,
     account: Any,
     origin: Any,
     created: Mapping[str, Iterable[str]] | None = None,
+    reserved_for_cleanup: bool = False,
 ) -> bool:
     """The one predicate a client-facing credential list or count applies.
 
     False for a self-introduced credential, for the credential of an account
-    ADscan created (by origin or by the ledger), True otherwise.
+    ADscan created (by origin or by the ledger), for the cleanup account's
+    secret (``reserved_for_cleanup``), True otherwise.
     """
+    if reserved_for_cleanup:
+        return False
     if not is_recovered_credential_origin(origin):
         return False
     return not is_adscan_created_account(created, domain=domain, account=account)
@@ -244,13 +359,19 @@ def mark_adscan_provisioned_origins(
 
 __all__ = [
     "ADSCAN_CREATED_ACCOUNT_KINDS",
+    "CLEANUP_RESERVED_META_KEY",
     "ENVIRONMENT_CHANGES_FILENAME",
     "NON_COMPROMISE_ORIGINS",
     "NOT_RECOVERED_ORIGINS",
     "ORIGIN_ADSCAN_PROVISIONED",
     "adscan_created_accounts",
     "is_adscan_created_account",
+    "is_cleanup_reserved_credential",
     "is_client_recovered_credential",
+    "ENVIRONMENT_FOUND_ORIGINS",
+    "environment_found_origin",
+    "is_environment_found_origin",
+    "is_directory_key_account",
     "is_recovered_credential_origin",
     "ledger_changes",
     "load_adscan_created_accounts",

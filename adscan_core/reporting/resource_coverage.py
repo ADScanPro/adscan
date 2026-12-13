@@ -35,6 +35,20 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import (
+    active_report_language,
+    gettext,
+    gettext_noop,
+    pgettext,
+    pgettext_noop,
+    report_language_scope,
+    tr,
+    trn,
+)
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: Per-domain key this block is stamped under, in ``technical_report.json`` and
 #: in the renderer's ``report_data``. One name, so the writer, the PDF and the web
 #: platform cannot drift apart on where the record lives.
@@ -52,6 +66,35 @@ REASON_LISTING_LIMIT = "listing_limit"
 #: Reason of a file listing that ended before the tree was read whole (the
 #: listing of a network share ran out of its time budget or ended on an error).
 REASON_LISTING_INCOMPLETE = "listing_incomplete"
+
+#: Reason of a stage that needed the host's one cracking device while another
+#: attempt held it, so its bounded wait for it expired. Like every reason,
+#: recorded for a machine consumer only: the client reads the boundary, never
+#: that ADscan was competing with itself for a GPU.
+REASON_DEVICE_BUSY = "device_busy"
+
+#: Reason of a review that stopped copying files once the copies it may hold on
+#: the assessing machine at one time reached their bound (the review of file
+#: contents on network shares), or that could not keep every file flagged for a
+#: manual look. Like every reason, recorded for a machine consumer only.
+REASON_DISK_LIMIT = "disk_limit"
+#: Password recovery handed to the platform at the end of the scan: it keeps
+#: running after this report was written and a new report version states the
+#: result (spec 2026-11-20 section 10). Counted in accounts.
+REASON_CONTINUES_AFTER_SCAN = "continues_after_scan"
+#: The continuation of password recovery after the scan was stopped (an
+#: operator stop, or a new assessment of the same workspace) before every
+#: wordlist tier ran for every account. Counted in accounts.
+REASON_CONTINUATION_STOPPED = "continuation_stopped"
+#: The continuation of password recovery after the scan ended before every
+#: wordlist tier ran for every account, and nobody stopped it: either its engine
+#: recorded that end itself (a tier the cracker could not run, a hash list no
+#: longer in the workspace), or the engine never recorded how far it got (it
+#: failed to start, or failed) and the worker settled the scan's "continues
+#: after the assessment" entry to this reason through
+#: :func:`settle_continued_recovery_coverage`. Counted in accounts; the sentence
+#: names the accounts left (``total - examined``).
+REASON_CONTINUATION_ENDED_EARLY = "continuation_ended_early"
 
 #: Key of a stage entry naming the run that recorded the stop (since
 #: ``technical_report.json`` 2.7). A stop of the graph build is not retried by the
@@ -85,6 +128,16 @@ STAGE_WINRM_POST_AUTH = "winrm_post_auth"
 #: The file listing on a host reached over Windows Remote Management, counted
 #: in files listed.
 STAGE_WINRM_FILE_REVIEW = "winrm_file_review"
+#: The review of file CONTENTS on a host reached over Windows Remote Management
+#: (fetch the candidate files, read them, keep only what yields evidence),
+#: counted in hosts: recorded when a host was read only in part because the
+#: copies the review may hold at one time reached their bound, or when files
+#: flagged for a manual look could not all be kept.
+STAGE_WINRM_CONTENT_REVIEW = "winrm_content_review"
+#: The review of file CONTENTS on a database server (fetch the candidate files,
+#: read them, keep only what yields evidence), counted in database servers:
+#: recorded on the same disk bound as :data:`STAGE_WINRM_CONTENT_REVIEW`.
+STAGE_MSSQL_CONTENT_REVIEW = "mssql_content_review"
 #: The file review of network shares as a whole (list every share, keep the
 #: files worth reading), counted in shares. Recorded when it stopped for memory.
 STAGE_SHARE_MAPPING = "share_mapping"
@@ -92,46 +145,113 @@ STAGE_SHARE_MAPPING = "share_mapping"
 #: the listing of some shares was cut short (its bound on kept files, its time
 #: budget, an error part-way) while the review as a whole went on.
 STAGE_SHARE_FILE_LISTING = "share_file_listing"
+#: The review of file contents on network shares (copy the candidate files,
+#: read them, keep only what yields evidence), counted in shares: recorded when
+#: some shares were read only in part because the copies the review may hold at
+#: one time reached their bound, or when files flagged for a manual look could
+#: not all be kept.
+STAGE_SHARE_CONTENT_REVIEW = "share_content_review"
+#: The analysis of the files the review of network shares copied (the
+#: credential scan of each file and the parsing of archives and dumps), counted
+#: in files: recorded when it stopped within the available memory, with what it
+#: found until then kept. Since ``technical_report.json`` 2.50.
+STAGE_SHARE_CONTENT_ANALYSIS = "share_content_analysis"
+#: The offline recovery of passwords from the hashes the assessment collected,
+#: counted in accounts. The host has ONE cracking device, so this stage can be
+#: bounded by another attempt holding it (``REASON_DEVICE_BUSY``) rather than by
+#: memory or a listing cap.
+STAGE_PASSWORD_RECOVERY = "password_recovery"
+#: Naming the accounts that can read a share file where two groups overlap
+#: only in part, counted in accounts: recorded when more accounts read the
+#: file than are named one by one (``share_effective_readers``).
+STAGE_SHARE_FILE_READERS = "share_file_readers"
+#: The remediation planner's own memory stage (``remediation_plan``): the plan a
+#: client generates on demand, and the scan-end pass that surfaces the routes the
+#: configure view offers. Neither declares a gap here: a generated plan states
+#: its own bound in its result document, and a scan no longer measures remediation
+#: (decision 2026-11-28, addendum 2). An entry an older scan recorded under this
+#: id renders nothing (:data:`STAGES_WITHOUT_CLIENT_GAP`).
+STAGE_REMEDIATION_PLAN = "remediation_plan"
 
 #: The stage the memory sentinel records when it stopped the process outside
 #: any memory-bounded stage. It has its own sentence: there is no stage to name.
 STAGE_UNKNOWN = "unknown"
 
+# --- Hunting-stage assessment-integrity phase ids (R35) -----------------------
+#
+# A post-authentication filesystem hunting stage runs under whichever scan phase
+# launched it, so its MEMORY stop names no phase of its own. These ids give each
+# such stop a scan-phase identity, read by
+# ``scan_progress.ASSESSMENT_INTEGRITY_PHASE_IDS`` so ``adscan ci`` exits 3 when
+# a stage stopped at the memory ceiling. ONLY a memory stop maps here: a routine
+# file-count or disk cap (a bounded listing, a content review that filled its
+# disk bound) is a declared coverage gap but keeps the run at exit 0, so its
+# stage id is deliberately absent from ``resource_coverage_recorder._STAGE_PHASES``.
+
+#: The database-server review after sign-in (``STAGE_MSSQL_POST_AUTH``).
+PHASE_MSSQL_POST_AUTH = "exploitation.mssql_post_auth"
+#: The host file search over Windows Remote Management (``STAGE_WINRM_POST_AUTH``).
+PHASE_WINRM_POST_AUTH = "exploitation.winrm_post_auth"
+#: The file review of network shares as a whole (``STAGE_SHARE_MAPPING``).
+PHASE_SHARE_MAPPING = "exploitation.share_mapping"
+
 #: Client-facing name for each stage, written as the subject of a sentence.
 _STAGE_LABELS: dict[str, str] = {
-    STAGE_COLLECTION: "Directory collection",
-    STAGE_GRAPH_BUILD: "Building the relationship graph",
-    STAGE_GRAPH_EXPORT: "Exporting the relationship graph",
-    STAGE_ATTACK_PATHS: "Attack-path discovery",
-    STAGE_CHOKEPOINT_ANALYSIS: "Choke-point analysis",
-    STAGE_REPORT: "Rendering this report",
-    STAGE_WEB_INGESTION: "Loading the assessment into the platform",
-    STAGE_WEB_LIVE_COMPUTE: "Live attack-path computation",
-    STAGE_MSSQL_POST_AUTH: "The review of a database server after sign-in",
-    STAGE_MSSQL_FILE_REVIEW: "The file review on a database server",
-    STAGE_WINRM_POST_AUTH: (
+    STAGE_COLLECTION: gettext_noop("Directory collection"),
+    STAGE_GRAPH_BUILD: gettext_noop("Building the relationship graph"),
+    STAGE_GRAPH_EXPORT: gettext_noop("Exporting the relationship graph"),
+    STAGE_ATTACK_PATHS: gettext_noop("Attack-path discovery"),
+    STAGE_CHOKEPOINT_ANALYSIS: gettext_noop("Choke-point analysis"),
+    STAGE_REPORT: gettext_noop("Rendering this report"),
+    STAGE_WEB_INGESTION: gettext_noop("Loading the assessment into the platform"),
+    STAGE_WEB_LIVE_COMPUTE: gettext_noop("Live attack-path computation"),
+    STAGE_MSSQL_POST_AUTH: gettext_noop("The review of a database server after sign-in"),
+    STAGE_MSSQL_FILE_REVIEW: gettext_noop("The file review on a database server"),
+    STAGE_WINRM_POST_AUTH: gettext_noop(
         "The file search on a host over Windows Remote Management after sign-in"
     ),
-    STAGE_WINRM_FILE_REVIEW: "The file review on a host over Windows Remote Management",
-    STAGE_SHARE_MAPPING: "The file review of network shares",
-    STAGE_SHARE_FILE_LISTING: "The file listing of network shares",
+    STAGE_WINRM_FILE_REVIEW: gettext_noop("The file review on a host over Windows Remote Management"),
+    STAGE_WINRM_CONTENT_REVIEW: gettext_noop(
+        "The review of file contents on a host over Windows Remote Management"
+    ),
+    STAGE_MSSQL_CONTENT_REVIEW: gettext_noop("The review of file contents on a database server"),
+    STAGE_SHARE_MAPPING: gettext_noop("The file review of network shares"),
+    STAGE_SHARE_FILE_LISTING: gettext_noop("The file listing of network shares"),
+    STAGE_SHARE_CONTENT_REVIEW: gettext_noop("The review of file contents on network shares"),
+    STAGE_SHARE_CONTENT_ANALYSIS: gettext_noop("The analysis of files copied from network shares"),
+    STAGE_PASSWORD_RECOVERY: gettext_noop("Offline password recovery"),
+    STAGE_SHARE_FILE_READERS: gettext_noop("Naming the accounts that can read a share file"),
+    STAGE_REMEDIATION_PLAN: gettext_noop("Measuring the impact of each remediation"),
 }
 
-#: Stages whose stop is stated by one fixed sentence instead of the counted one.
-#: The choke-point analysis decorates the remediation order (which fix leaves an
-#: attacker no other route); it finds no exposure of its own, so "anything beyond
-#: that point was not evaluated" would misstate what its stop leaves out.
-_FIXED_STAGE_STATEMENTS: dict[str, str] = {
-    STAGE_CHOKEPOINT_ANALYSIS: (
-        "The choke-point analysis did not finish, so this report does not mark "
-        "which fixes leave an attacker no other route, and it leaves out the "
-        "choke-point summary. The attack paths and the remediation order do not "
-        "depend on it."
-    ),
-}
+#: Stages whose stop leaves nothing a client reads short, so it is never
+#: declared. The choke-point analysis (the dominator cut of
+#: ``chokepoint_cardinality``) feeds no surface: the attack paths, the exposure
+#: figures, the Tier 2 ratio and the most exposed accounts are all derived
+#: without it, and its own ranking is shown nowhere since remediation became a
+#: plan generated on demand. A stop of it is the operator's to read on the
+#: terminal; a block an older run recorded for it renders nothing. The same holds
+#: for the remediation stage: a scan used to measure each fix and declared
+#: "Remediation impact partly measured" when that measurement was bounded; the
+#: measurement now lives only in a plan generated on demand, so an entry an
+#: older scan recorded is no gap of the assessment and renders nothing.
+STAGES_WITHOUT_CLIENT_GAP: frozenset[str] = frozenset(
+    {STAGE_CHOKEPOINT_ANALYSIS, STAGE_REMEDIATION_PLAN}
+)
+
+#: ``scope`` value of a stage in the view (every declared stage leaves the
+#: assessment short; the field is kept for the readers of the view).
+SCOPE_ASSESSMENT = "assessment"
+
+#: The headline over the declaration.
+HEADLINE_ASSESSMENT = gettext_noop("Assessment not completed")
+#: The headline when the only stage cut short is password recovery: the rest of
+#: the assessment completed, and a headline naming the whole assessment read as
+#: if every phase had stopped (15.1.0 release candidate, LITE page 12).
+HEADLINE_PASSWORD_RECOVERY = gettext_noop("Password recovery not completed")
 
 #: Label for a stage id this module does not know.
-_GENERIC_STAGE_LABEL = "One part of this assessment"
+_GENERIC_STAGE_LABEL = gettext_noop("One part of this assessment")
 
 #: The unit a domain collection's DIRECTORY READ counts in. A collection stop
 #: in this unit means the directory itself was not read (nothing of the run was
@@ -139,6 +259,32 @@ _GENERIC_STAGE_LABEL = "One part of this assessment"
 #: in any other unit (the per-host sweep, ``"hosts"``) leaves the directory read
 #: whole: the graph exists and only the host enrichment is declared short.
 DIRECTORY_READ_UNIT = "directory objects"
+
+#: The units the bounded stages count in, singular and plural, marked so a count
+#: reads in the report language (``pgettext("coverage unit", ...)``). A unit not
+#: listed here reads as recorded, and a non-English render records the gap.
+_UNIT_FORMS: tuple[tuple[str, str], ...] = (
+    (pgettext_noop("coverage unit", "graph element"), pgettext_noop("coverage unit", "graph elements")),
+    (pgettext_noop("coverage unit", "share"), pgettext_noop("coverage unit", "shares")),
+    (pgettext_noop("coverage unit", "document"), pgettext_noop("coverage unit", "documents")),
+    (pgettext_noop("coverage unit", "report document"), pgettext_noop("coverage unit", "report documents")),
+    (pgettext_noop("coverage unit", "graph file"), pgettext_noop("coverage unit", "graph files")),
+    (pgettext_noop("coverage unit", "file"), pgettext_noop("coverage unit", "files")),
+    (pgettext_noop("coverage unit", "step"), pgettext_noop("coverage unit", "steps")),
+    (pgettext_noop("coverage unit", "directory analysis"), pgettext_noop("coverage unit", "directory analyses")),
+    (pgettext_noop("coverage unit", "collected relationship"), pgettext_noop("coverage unit", "collected relationships")),
+    (pgettext_noop("coverage unit", "relationship"), pgettext_noop("coverage unit", "relationships")),
+    (pgettext_noop("coverage unit", "directory object"), pgettext_noop("coverage unit", "directory objects")),
+    (pgettext_noop("coverage unit", "object"), pgettext_noop("coverage unit", "objects")),
+    (pgettext_noop("coverage unit", "host"), pgettext_noop("coverage unit", "hosts")),
+    (pgettext_noop("coverage unit", "edge"), pgettext_noop("coverage unit", "edges")),
+    (pgettext_noop("coverage unit", "route"), pgettext_noop("coverage unit", "routes")),
+    (pgettext_noop("coverage unit", "candidate route"), pgettext_noop("coverage unit", "candidate routes")),
+    (pgettext_noop("coverage unit", "candidate action"), pgettext_noop("coverage unit", "candidate actions")),
+    (pgettext_noop("coverage unit", "database server"), pgettext_noop("coverage unit", "database servers")),
+    (pgettext_noop("coverage unit", "item"), pgettext_noop("coverage unit", "items")),
+    (pgettext_noop("coverage unit", "account"), pgettext_noop("coverage unit", "accounts")),
+)
 
 #: Root key a reader's graph carries when the build of the domain's graph
 #: stopped at the memory ceiling in this session (``graph_runtime``): the graph
@@ -158,7 +304,7 @@ def stage_label(stage: Any) -> str:
             a stage added later still renders a complete sentence.
     """
 
-    return _STAGE_LABELS.get(str(stage or "").strip().lower(), _GENERIC_STAGE_LABEL)
+    return gettext(_STAGE_LABELS.get(str(stage or "").strip().lower(), _GENERIC_STAGE_LABEL))
 
 
 def _non_negative_int(value: Any) -> int | None:
@@ -190,8 +336,14 @@ def _singular(noun: str) -> str:
 
 
 def _count(number: int, noun: str) -> str:
-    """``1 host`` / ``12,000 hosts``."""
-    return f"{number:,} {_singular(noun) if number == 1 else noun}"
+    """``1 host`` / ``12,000 hosts``, in the report language.
+
+    A listed unit takes its declared singular (``directory analyses`` reads
+    ``directory analysis``); any other unit is singularised by rule.
+    """
+    declared = {plural: singular for singular, plural in _UNIT_FORMS}
+    form = (declared.get(noun) or _singular(noun)) if number == 1 else noun
+    return f"{format_int(number)} {pgettext('coverage unit', form)}"
 
 
 def stage_statement(*, stage: Any, unit: Any, examined: Any, total: Any = None) -> str:
@@ -209,11 +361,10 @@ def stage_statement(*, stage: Any, unit: Any, examined: Any, total: Any = None) 
         total: How many units it had in front of it, when known.
     """
 
-    fixed = _FIXED_STAGE_STATEMENTS.get(str(stage or "").strip().lower())
-    if fixed:
-        return fixed
+    if str(stage or "").strip().lower() in STAGES_WITHOUT_CLIENT_GAP:
+        return ""
     if str(stage or "").strip().lower() == STAGE_UNKNOWN:
-        return (
+        return gettext(
             "The assessment stopped before it finished. Anything it had not "
             "reached was not evaluated, so these results do not show whether it "
             "holds further exposure."
@@ -222,37 +373,172 @@ def stage_statement(*, stage: Any, unit: Any, examined: Any, total: Any = None) 
     noun = _clean_unit(unit)
     done = _non_negative_int(examined)
     if done is None:
-        return (
-            f"{label} stopped before it finished. Anything it had not reached was "
+        return tr(
+            "{label} stopped before it finished. Anything it had not reached was "
             "not evaluated, so this assessment does not show whether it holds "
-            "further exposure."
+            "further exposure.",
+            label=label,
         )
     whole = _non_negative_int(total)
     if whole is not None and whole < done:
         whole = done
     if done == 0:
-        return (
-            f"{label} stopped before it could start, so nothing it covers was "
-            "evaluated in this assessment."
+        return tr(
+            "{label} stopped before it could start, so nothing it covers was "
+            "evaluated in this assessment.",
+            label=label,
         )
     if whole is not None and whole > done:
         rest = whole - done
         if rest == 1:
-            remainder = (
+            remainder = gettext(
                 "The last one was not evaluated, so this assessment does not show "
                 "whether it holds further exposure."
             )
         else:
-            remainder = (
-                f"The other {rest:,} were not evaluated, so this assessment does "
-                "not show whether they hold further exposure."
+            remainder = tr(
+                "The other {rest} were not evaluated, so this assessment does "
+                "not show whether they hold further exposure.",
+                rest=format_int(rest),
             )
-        return f"{label} stopped after {done:,} of {_count(whole, noun)}. {remainder}"
-    return (
-        f"{label} stopped after {_count(done, noun)}. Anything beyond that point was "
+        return tr(
+            "{label} stopped after {done} of {count}. {remainder}",
+            label=label,
+            done=format_int(done),
+            count=_count(whole, noun),
+            remainder=remainder,
+        )
+    return tr(
+        "{label} stopped after {count}. Anything beyond that point was "
         "not evaluated, so this assessment does not show whether it holds further "
-        "exposure."
+        "exposure.",
+        label=label,
+        count=_count(done, noun),
     )
+
+
+def stage_scope(stage: Any) -> str:  # noqa: ARG001 - one scope since 2026-12-03
+    """What a stopped ``stage`` leaves short: always the assessment.
+
+    Kept as a function (and the view keeps its ``scope`` field) so readers of the
+    view need no change. The only "measurement" stage was the scan-end
+    remediation measurement, removed on 2026-12-03.
+    """
+    return SCOPE_ASSESSMENT
+
+
+def coverage_headline(stages: Iterable[Any]) -> str:
+    """The headline over the stopped stages' declaration, in the report language.
+
+    Names what was cut short: password recovery when it is the only stage
+    declared, the assessment otherwise.
+    """
+    names = {str(stage or "").strip().lower() for stage in stages}
+    if names == {STAGE_PASSWORD_RECOVERY}:
+        return gettext(HEADLINE_PASSWORD_RECOVERY)
+    return gettext(HEADLINE_ASSESSMENT)
+
+
+def _view_summary(stages: list[dict[str, Any]]) -> dict[str, Any]:
+    """The view fields every surface reads beside the per-stage list."""
+    statements: list[str] = []
+    for item in stages:
+        if item["statement"] not in statements:
+            statements.append(item["statement"])
+    return {
+        "has_gap": True,
+        "statement": join_sentences(statements),
+        "headline": coverage_headline(item.get("stage") for item in stages),
+        "assessment_incomplete": True,
+        "stages": stages,
+    }
+
+
+def _reason_statement(stage: Any, reason: Any, examined: int | None, total: int | None) -> str:
+    """The sentence a stage entry derives from its REASON, or ``""`` when none applies.
+
+    Password recovery that continues after the scan states its own boundary:
+    the stage did not stop for a resource, it was handed over or stopped by a
+    person. Neither sentence calls a password strong; a password not yet
+    recovered is only not shown weak.
+    """
+    if str(stage or "").strip().lower() != STAGE_PASSWORD_RECOVERY:
+        return ""
+    token = str(reason or "").strip().lower()
+    accounts = _non_negative_int(total)
+    if accounts is None:
+        accounts = _non_negative_int(examined) or 0
+    if token == REASON_CONTINUES_AFTER_SCAN:
+        return trn(
+            "Password recovery for {n} account was still running when this report was "
+            "written and continues after the assessment. A new version of this report "
+            "states what it recovers.",
+            "Password recovery for {n} accounts was still running when this report was "
+            "written and continues after the assessment. A new version of this report "
+            "states what it recovers.",
+            accounts,
+        )
+    if token == REASON_CONTINUATION_ENDED_EARLY:
+        # Counted in the accounts LEFT: an entry settled by the worker carries
+        # examined 0 (every account), one the engine recorded carries how many
+        # accounts it did try with every tier.
+        accounts = max(0, accounts - (_non_negative_int(examined) or 0))
+        if accounts <= 0:
+            return ""
+        return trn(
+            "Password recovery for {n} account was to continue after the assessment, "
+            "but it ended before it could try the remaining wordlist tiers. Its password "
+            "was not shown to be strong, only not recovered by the tiers this assessment ran.",
+            "Password recovery for {n} accounts was to continue after the assessment, "
+            "but it ended before it could try the remaining wordlist tiers. Their passwords "
+            "were not shown to be strong, only not recovered by the tiers this assessment ran.",
+            accounts,
+        )
+    if token == REASON_CONTINUATION_STOPPED:
+        not_finished = accounts - (_non_negative_int(examined) or 0)
+        if not_finished <= 0:
+            return ""
+        return trn(
+            "Password recovery after the assessment was stopped before every wordlist "
+            "tier was tried for {n} account. Its password was not shown to be strong, "
+            "only not recovered by the tiers that ran.",
+            "Password recovery after the assessment was stopped before every wordlist "
+            "tier was tried for {n} accounts. Their passwords were not shown to be "
+            "strong, only not recovered by the tiers that ran.",
+            not_finished,
+        )
+    return ""
+
+
+def _recorded_statement(entry: Mapping[str, Any], examined: int | None, total: int | None) -> str:
+    """A stage entry's recorded sentence, read in the report language.
+
+    The scan recorded the English this module derived (or a sentence the stage
+    wrote itself). An English render keeps the recorded text. Another language
+    re-derives it when the recorded text is exactly the English derivation of
+    the same fields; a sentence the stage authored itself is kept as recorded.
+    """
+    recorded = str(entry.get("statement") or "").strip()
+    stage = str(entry.get("stage") or "").strip().lower()
+    unit = entry.get("unit")
+    reason = entry.get("reason")
+    if _reason_statement(stage, reason, examined, total):
+        if active_report_language() == SOURCE_LANGUAGE:
+            return recorded or _reason_statement(stage, reason, examined, total)
+        with report_language_scope(SOURCE_LANGUAGE):
+            english = _reason_statement(stage, reason, examined, total)
+        if recorded and recorded != english:
+            return recorded
+        return _reason_statement(stage, reason, examined, total)
+    if not recorded:
+        return stage_statement(stage=stage, unit=unit, examined=examined, total=total)
+    if active_report_language() == SOURCE_LANGUAGE:
+        return recorded
+    with report_language_scope(SOURCE_LANGUAGE):
+        english = stage_statement(stage=stage, unit=unit, examined=examined, total=total)
+    if recorded != english:
+        return recorded
+    return stage_statement(stage=stage, unit=unit, examined=examined, total=total)
 
 
 def _stage_entry(
@@ -273,8 +559,10 @@ def _stage_entry(
     whole = _non_negative_int(total)
     if whole is not None and done is not None and whole < done:
         whole = done
-    text = str(statement or "").strip() or stage_statement(
-        stage=stage, unit=unit, examined=done, total=whole
+    text = (
+        str(statement or "").strip()
+        or _reason_statement(stage, reason, done, whole)
+        or stage_statement(stage=stage, unit=unit, examined=done, total=whole)
     )
     return {
         "stage": str(stage or "").strip().lower(),
@@ -329,6 +617,51 @@ def build_resource_coverage(
             )
         ],
     }
+
+
+def settle_continued_recovery_coverage(report: Any) -> bool:
+    """Settle a "continues after the assessment" entry its continuation never replaced.
+
+    The scan records, per domain, that password recovery continues after the
+    report (:data:`REASON_CONTINUES_AFTER_SCAN`); the continuation's engine
+    replaces that entry when it ends. When the continuation ended without its
+    engine recording anything (it could not start, or it failed), the sentence
+    would keep telling the client recovery continued. The worker calls this once
+    the continuation has ended: every such entry becomes
+    :data:`REASON_CONTINUATION_ENDED_EARLY`, its sentence derived from the same
+    fields. Mutates ``report`` (a ``technical_report.json`` document); returns
+    whether anything changed. Pure, never raises.
+    """
+    changed = False
+    try:
+        domains = report.get("domains") if isinstance(report, Mapping) else None
+        if not isinstance(domains, Mapping):
+            return False
+        for entry in domains.values():
+            block = entry.get(RESOURCE_COVERAGE_KEY) if isinstance(entry, Mapping) else None
+            stages = block.get("stages") if isinstance(block, Mapping) else None
+            if not isinstance(stages, list):
+                continue
+            for index, stage in enumerate(stages):
+                if not isinstance(stage, Mapping):
+                    continue
+                if str(stage.get("stage") or "").strip().lower() != STAGE_PASSWORD_RECOVERY:
+                    continue
+                if str(stage.get("reason") or "").strip().lower() != REASON_CONTINUES_AFTER_SCAN:
+                    continue
+                stages[index] = _stage_entry(
+                    stage=STAGE_PASSWORD_RECOVERY,
+                    unit=stage.get("unit"),
+                    examined=stage.get("examined"),
+                    total=stage.get("total"),
+                    reason=REASON_CONTINUATION_ENDED_EARLY,
+                )
+                for key, value in stage.items():
+                    stages[index].setdefault(key, value)
+                changed = True
+    except Exception:  # noqa: BLE001 - settling a sentence never breaks the caller
+        return changed
+    return changed
 
 
 def _iter_stage_entries(block: Any) -> Iterable[Mapping[str, Any]]:
@@ -433,11 +766,18 @@ STAGES_DECLARED_ELSEWHERE: frozenset[str] = frozenset({STAGE_ATTACK_PATHS})
 
 
 def _keep(entry: Mapping[str, Any], exclude_stages: Iterable[str]) -> bool:
-    return str(entry.get("stage") or "").strip().lower() not in exclude_stages
+    stage = str(entry.get("stage") or "").strip().lower()
+    return stage not in exclude_stages and stage not in STAGES_WITHOUT_CLIENT_GAP
 
 
 def _empty_view() -> dict[str, Any]:
-    return {"has_gap": False, "statement": "", "stages": []}
+    return {
+        "has_gap": False,
+        "statement": "",
+        "headline": "",
+        "assessment_incomplete": False,
+        "stages": [],
+    }
 
 
 def resource_coverage_view(
@@ -450,8 +790,14 @@ def resource_coverage_view(
     Returns a mapping with:
       * ``has_gap`` — whether to surface the declaration at all;
       * ``statement`` — every stopped stage's sentence, in pipeline order;
+      * ``headline`` — the title over the declaration (:func:`coverage_headline`):
+        "Assessment not completed" unless every stopped stage is a measurement
+        over the finished assessment, which the headline then names;
+      * ``assessment_incomplete`` — whether any stage leaves the collection, the
+        attack paths or the findings short;
       * ``stages`` — one dict per stopped stage (``stage``, ``label``, ``unit``,
-        ``examined``, ``total``, ``statement``) for a surface that lists them.
+        ``examined``, ``total``, ``statement``, ``scope``) for a surface that
+        lists them.
 
     An absent or unreadable block yields ``has_gap=False``: a scan predating this
     record must render exactly as it did, never grow a gap nobody observed.
@@ -473,9 +819,7 @@ def resource_coverage_view(
         stage = str(entry.get("stage") or "").strip().lower()
         examined = _non_negative_int(entry.get("examined"))
         total = _non_negative_int(entry.get("total"))
-        statement = str(entry.get("statement") or "").strip() or stage_statement(
-            stage=stage, unit=entry.get("unit"), examined=examined, total=total
-        )
+        statement = _recorded_statement(entry, examined, total)
         stages.append(
             {
                 "stage": stage,
@@ -484,13 +828,10 @@ def resource_coverage_view(
                 "examined": examined,
                 "total": total,
                 "statement": statement,
+                "scope": stage_scope(stage),
             }
         )
-    statements: list[str] = []
-    for item in stages:
-        if item["statement"] not in statements:
-            statements.append(item["statement"])
-    return {"has_gap": True, "statement": " ".join(statements), "stages": stages}
+    return _view_summary(stages)
 
 
 def merge_resource_coverage(
@@ -535,13 +876,9 @@ def merge_resource_coverage(
             item["domain"] = name
             if name_them:
                 text = item["statement"]
-                item["statement"] = f"In {name}, {text[:1].lower()}{text[1:]}"
+                item["statement"] = tr("In {domain}, {statement}", domain=name, statement=f"{text[:1].lower()}{text[1:]}")
             stages.append(item)
-    statements: list[str] = []
-    for item in stages:
-        if item["statement"] not in statements:
-            statements.append(item["statement"])
-    return {"has_gap": True, "statement": " ".join(statements), "stages": stages}
+    return _view_summary(stages)
 
 
 # --- "This domain's graph is not available" ------------------------------------
@@ -618,8 +955,8 @@ def graph_unavailable_stage(coverage: Any = None, *, graph: Any = None) -> str:
 
 #: What each downstream stage would have shown, for the not-evaluated sentence.
 _STAGE_SUBJECT: dict[str, str] = {
-    STAGE_ATTACK_PATHS: "attack paths",
-    STAGE_WEB_LIVE_COMPUTE: "attack paths",
+    STAGE_ATTACK_PATHS: gettext_noop("attack paths"),
+    STAGE_WEB_LIVE_COMPUTE: gettext_noop("attack paths"),
 }
 
 
@@ -636,10 +973,13 @@ def not_evaluated_statement(stage: Any, upstream: Any) -> str:
     label = stage_label(stage)
     before = stage_label(upstream)
     before = before[:1].lower() + before[1:]
-    subject = _STAGE_SUBJECT.get(str(stage or "").strip().lower(), "further exposure")
-    return (
-        f"{label} did not run, because {before} stopped before it finished. "
-        f"This assessment therefore does not show whether the domain holds {subject}."
+    subject = gettext(_STAGE_SUBJECT.get(str(stage or "").strip().lower(), gettext_noop("further exposure")))
+    return tr(
+        "{label} did not run, because {before} stopped before it finished. "
+        "This assessment therefore does not show whether the domain holds {subject}.",
+        label=label,
+        before=before,
+        subject=subject,
     )
 
 
@@ -652,30 +992,44 @@ __all__ = [
     "GRAPH_EXPORT_STATE_KEY",
     "graph_unavailable_stage",
     "not_evaluated_statement",
+    "REASON_CONTINUATION_ENDED_EARLY",
+    "REASON_CONTINUATION_STOPPED",
+    "REASON_CONTINUES_AFTER_SCAN",
+    "REASON_DISK_LIMIT",
     "REASON_LISTING_INCOMPLETE",
     "REASON_LISTING_LIMIT",
     "REASON_MEMORY",
     "RESOURCE_COVERAGE_KEY",
     "STAGE_ATTACK_PATHS",
     "STAGE_CHOKEPOINT_ANALYSIS",
+    "STAGE_MSSQL_CONTENT_REVIEW",
     "STAGE_MSSQL_FILE_REVIEW",
     "STAGE_MSSQL_POST_AUTH",
+    "STAGE_SHARE_CONTENT_ANALYSIS",
+    "STAGE_SHARE_CONTENT_REVIEW",
     "STAGE_SHARE_FILE_LISTING",
     "STAGE_SHARE_MAPPING",
     "STAGE_COLLECTION",
     "STAGE_GRAPH_BUILD",
     "STAGE_GRAPH_EXPORT",
     "STAGE_REPORT",
+    "STAGE_WINRM_CONTENT_REVIEW",
     "STAGE_WINRM_FILE_REVIEW",
     "STAGE_WINRM_POST_AUTH",
     "STAGE_UNKNOWN",
     "STAGE_WEB_INGESTION",
     "STAGE_WEB_LIVE_COMPUTE",
     "STAGES_DECLARED_ELSEWHERE",
+    "STAGES_WITHOUT_CLIENT_GAP",
+    "SCOPE_ASSESSMENT",
+    "HEADLINE_ASSESSMENT",
+    "coverage_headline",
+    "stage_scope",
     "build_resource_coverage",
     "merge_resource_coverage",
     "merge_stage_coverage",
     "replace_stage_coverage",
+    "settle_continued_recovery_coverage",
     "resource_coverage_view",
     "stage_label",
     "stage_statement",

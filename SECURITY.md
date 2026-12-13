@@ -15,7 +15,7 @@ To update on Linux or macOS, run `adscan update`. On Windows, download the lates
 
 Do not open public issues for vulnerabilities, exposed secrets, bypasses, or unsafe exploitation behavior.
 
-Email hello@adscanpro.com with:
+Email hello@adscan.eu with:
 
 - Affected ADscan version
 - Minimal reproduction steps

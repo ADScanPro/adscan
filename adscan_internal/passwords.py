@@ -15,6 +15,8 @@ import secrets
 import string
 from typing import TYPE_CHECKING
 
+from adscan_core.generated_secrets import register_generated_secret
+
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle
     from adscan_internal.services.domain_posture import ResultantPasswordPolicy
 
@@ -69,7 +71,9 @@ def generate_strong_password(length: int = 12) -> str:
     tail = chars[1:]
     while tail:
         shuffled.append(tail.pop(secrets.randbelow(len(tail))))
-    return first_char + "".join(shuffled)
+    # Masked from the moment it exists: registered with the secret masker
+    # before any command that embeds it can be built or logged.
+    return register_generated_secret(first_char + "".join(shuffled))
 
 
 def is_password_complex(value: str) -> bool:
@@ -184,13 +188,15 @@ def generate_compliant_password(
         )
         ok, _unmet = validate_against_policy(candidate, policy, machine=machine)
         if ok and not _has_trivial_run(candidate):
-            return candidate
+            return register_generated_secret(candidate)
 
     # Deterministic fallback that always satisfies the canonical classes.
-    return _draw_candidate(
-        length=target_len,
-        require_complexity=True,
-        required_classes=max(required_classes, 4),
+    return register_generated_secret(
+        _draw_candidate(
+            length=target_len,
+            require_complexity=True,
+            required_classes=max(required_classes, 4),
+        )
     )
 
 

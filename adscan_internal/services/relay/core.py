@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from adscan_core import telemetry
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_internal.rich_output import mark_sensitive, print_error_debug
 from adscan_core.rich_output import print_exception, print_warning
 from adscan_internal.services.listener_broker import (  # noqa: F401 - re-exported
@@ -207,6 +208,10 @@ class RelayEngine:
             )
 
 
+#: Bound on stopping a task this module started (listener servers, relay tasks).
+_TASK_STOP_GRACE_SECONDS = 5.0
+
+
 @contextlib.asynccontextmanager
 async def cancel_on_exit(task: asyncio.Task[Any]):
     """Cancel and drain a task when leaving an async context."""
@@ -214,6 +219,6 @@ async def cancel_on_exit(task: asyncio.Task[Any]):
     try:
         yield task
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        # Bounded: a plain ``cancel(); await`` hangs on a task that swallows
+        # the cancellation (see ``adscan_core.async_bridge.cancel_and_settle``).
+        await cancel_and_settle(task, grace=_TASK_STOP_GRACE_SECONDS, label="relay task")

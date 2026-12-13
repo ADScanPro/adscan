@@ -785,6 +785,9 @@ def commit_share_probe_read_sets(shell: object, domain: str, host: str, views: I
                         "verification": verification,
                         "mask": mask,
                         "label": str(entry.get("label") or ""),
+                        # A Deny ACE of the folder DACL, read by the share
+                        # readers SSOT only (``share_effective_readers``).
+                        **({"deny": True} if entry.get("deny") else {}),
                     },
                 )
             )

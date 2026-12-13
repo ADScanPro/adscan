@@ -22,10 +22,20 @@ between tiers.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
+from adscan_core.reporting.adscan_severity import (
+    VULN_MAP_BASELINE_KEY,
+    VULN_MAP_RATING_KEY,
+    recorded_baseline_severity,
+    reported_finding_severity,
+)
 from adscan_core.reporting.finding_aliases import collapse_finding_aliases
-from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META
+from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META, vuln_title
+
+#: A run of letters, for capitalising a finding key's words.
+_LETTER_RUN = re.compile(r"[^\W\d_]+")
 
 
 def is_catalog_finding_key(
@@ -59,6 +69,55 @@ def is_catalog_finding_key(
     if not isinstance(key, str):
         return False
     return key.strip() in catalog_meta
+
+
+def catalog_finding_title(
+    key: Any,
+    *,
+    catalog_meta: Mapping[str, dict[str, Any]] = VULN_CATALOG_META,
+) -> str:
+    """Return the client title of a finding key, from the finding catalog.
+
+    A surface that holds only a finding KEY (a scan snapshot records keys, not
+    rows) names the finding through this, never by printing the key: the
+    platform's scan comparison once listed ``raise_child_forest_root`` where
+    every other page said "Child Domain Can Escalate to Forest Root". The title
+    is the catalog's, drift-locked to the PRO ``VULN_CATALOG`` and equal to the
+    one the ingest stores on the finding row, so the comparison and the findings
+    page cannot name one finding two ways.
+
+    A key outside the catalog keeps the ingest's own fallback (its words,
+    capitalised), so it still reads the way its finding row does.
+
+    A catalog title is read in the active report language (``vuln_title``);
+    a key outside the catalog has no translation and stays as its words.
+
+    Args:
+        key: The finding key.
+        catalog_meta: The finding catalog. Defaults to :data:`VULN_CATALOG_META`.
+
+    Returns:
+        The title, or an empty string when ``key`` is empty or not a string.
+    """
+    if not isinstance(key, str) or not key.strip():
+        return ""
+    token = key.strip()
+    entry = catalog_meta.get(token)
+    title = entry.get("title") if isinstance(entry, Mapping) else None
+    if isinstance(title, str) and title.strip():
+        translated = vuln_title(token) if catalog_meta is VULN_CATALOG_META else ""
+        return (translated or title).strip()
+    return _capitalise_words(token.replace("_", " "))
+
+
+def _capitalise_words(text: str) -> str:
+    """Capitalise every run of letters, exactly as the ingest's fallback does.
+
+    The ingest names an uncatalogued key with ``str.title`` semantics
+    (``esc1abc`` reads ``Esc1Abc``); this matches it letter for letter, so the
+    comparison and the finding row still agree.
+    """
+    return _LETTER_RUN.sub(lambda match: match.group(0).capitalize(), text)
 
 
 #: Severity labels a genuine recorded finding carries. A record whose severity
@@ -174,6 +233,17 @@ def build_vuln_map_from_findings(
             mitre = (catalog_meta.get(key) or {}).get("mitre") or []
             if mitre:
                 entry["mitre"] = list(mitre)
+            # Carry the finding's rating on both its layers, under the same keys
+            # the PRO map uses, so a consumer of this map (the ATT&CK Navigator
+            # layer) colours a technique by the band the report prints. Without
+            # them every entry read as unrated and the layer graded every
+            # technique "low".
+            baseline = recorded_baseline_severity(finding)
+            if baseline:
+                entry[VULN_MAP_BASELINE_KEY] = baseline
+            rating = reported_finding_severity(finding)
+            if rating:
+                entry[VULN_MAP_RATING_KEY] = rating
             vuln_map[key] = entry
         else:
             # PRO base-map parity: detail-less findings collapse to ``True``.

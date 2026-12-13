@@ -25,6 +25,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, gettext, gettext_noop, tr, trn
+
 from adscan_core.scan_pacing.pacing_consumers import CONSUMERS, ParamRole
 from adscan_core.scan_pacing.pacing_knobs import (
     COMPONENT_DEFAULT,
@@ -46,6 +50,7 @@ from adscan_core.scan_pacing.pacing_profiles import (
     short_pace_digest,
 )
 from adscan_core.scan_pacing.pacing_resolver import ResolvedPacing, resolve_pacing
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 #: Per-domain key in ``technical_report.json`` and the renderer's ``report_data``.
 SCAN_PACING_KEY = "scan_pacing"
@@ -56,20 +61,28 @@ _CHOSEN_SOURCES = frozenset({"override", "legacy_env", "policy_cap", "invariant"
 
 #: Client words for where a knob value came from.
 SOURCE_LABELS: dict[str, str] = {
-    "level": "from the pace",
-    "override": "set for this assessment",
-    "profile": "from the saved pace profile",
-    "legacy_env": "set by an environment variable on the scanner",
-    "policy_cap": "limited by the scan policy",
-    "invariant": "fixed by ADscan",
+    "level": gettext_noop("from the pace"),
+    "override": gettext_noop("set for this assessment"),
+    "profile": gettext_noop("from the saved pace profile"),
+    "legacy_env": gettext_noop("set by an environment variable on the scanner"),
+    "policy_cap": gettext_noop("limited by the scan policy"),
+    "invariant": gettext_noop("fixed by ADscan"),
 }
 
 #: Hosts listed by name before the rest is counted.
 _MAX_HOSTS_NAMED = 10
 
 
-def _plural(count: int, singular: str, plural: str | None = None) -> str:
-    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
+def _join(parts: list[str]) -> str:
+    """``a``, ``a and b``, ``a, b and c`` in the report language."""
+    if len(parts) == 1:
+        return parts[0]
+    return tr("{head} and {last}", head=", ".join(parts[:-1]), last=parts[-1])
+
+
+def _source_label(source: Any) -> str:
+    label = SOURCE_LABELS.get(str(source or ""), "")
+    return gettext(label) if label else ""
 
 
 def _level_label(level: Any) -> str:
@@ -193,19 +206,33 @@ def _reduced_check_sentence(row: Mapping[str, Any]) -> str:
     target = str(row.get("target") or "host")
     attempts = int(row.get("attempts") or 0)
     standard = int(row.get("standard_attempts") or 0)
-    sentence = (
-        f"At this pace the {check} check makes {attempts:,} attempts on each {target} "
-        f"instead of the standard {standard:,}."
+    sentence = tr(
+        "At this pace the {check} check makes {attempts} attempts on each {target} "
+        "instead of the standard {standard}.",
+        check=check,
+        attempts=format_int(attempts),
+        target=target,
+        standard=format_int(standard),
     )
     miss = row.get("miss_probability")
     standard_miss = row.get("standard_miss_probability")
     if isinstance(miss, (int, float)) and isinstance(standard_miss, (int, float)):
-        article = "An" if target[:1].lower() in "aeiou" else "A"
-        sentence += (
-            f" {article} {target} it reports as not vulnerable therefore has about a "
-            f"{format_chance(miss)} chance of being vulnerable after all, against "
-            f"{format_chance(standard_miss)} at the standard budget."
-        )
+        fields = {"target": target, "chance": format_chance(miss), "standard": format_chance(standard_miss)}
+        if target[:1].lower() in "aeiou":
+            negative = tr(
+                "An {target} it reports as not vulnerable therefore has about a "
+                "{chance} chance of being vulnerable after all, against "
+                "{standard} at the standard budget.",
+                **fields,
+            )
+        else:
+            negative = tr(
+                "A {target} it reports as not vulnerable therefore has about a "
+                "{chance} chance of being vulnerable after all, against "
+                "{standard} at the standard budget.",
+                **fields,
+            )
+        sentence += f" {negative}"
     return sentence
 
 
@@ -361,27 +388,30 @@ def _limits_sentence(knobs: Mapping[str, Any]) -> str:
     hosts = _numeric(knobs.get(MAX_PARALLEL_HOSTS))
     per_host = _numeric(knobs.get(MAX_IN_FLIGHT_PER_HOST))
     if hosts is not None:
-        clause = f"worked at most {_plural(int(hosts), 'host')} at a time"
         if per_host is not None:
-            clause += f" with {_plural(int(per_host), 'connection')} each"
-        clauses.append(clause)
+            clauses.append(
+                trn(
+                    "worked at most {n} host at a time with {connections} each",
+                    "worked at most {n} hosts at a time with {connections} each",
+                    int(hosts),
+                    connections=trn("{n} connection", "{n} connections", int(per_host)),
+                )
+            )
+        else:
+            clauses.append(trn("worked at most {n} host at a time", "worked at most {n} hosts at a time", int(hosts)))
     delay = _numeric(knobs.get(PER_HOST_DELAY_MS))
     if delay:
-        clauses.append(f"waited {int(delay)} ms between operations on the same host")
+        clauses.append(tr("waited {delay} ms between operations on the same host", delay=int(delay)))
     rate = _numeric(knobs.get(MAX_REQUESTS_PER_SECOND))
     if rate:
-        clauses.append(f"sent no more than {int(rate)} requests per second across the network")
+        clauses.append(tr("sent no more than {rate} requests per second across the network", rate=int(rate)))
     bandwidth = _numeric(knobs.get(SHARE_BANDWIDTH_MIBPS))
     if bandwidth:
         shown = int(bandwidth) if float(bandwidth).is_integer() else bandwidth
-        clauses.append(f"held file downloads to {shown} MiB/s")
+        clauses.append(tr("held file downloads to {rate} MiB/s", rate=shown))
     if not clauses:
         return ""
-    if len(clauses) == 1:
-        joined = clauses[0]
-    else:
-        joined = ", ".join(clauses[:-1]) + " and " + clauses[-1]
-    return f"It {joined}."
+    return tr("It {limits}.", limits=_join(clauses))
 
 
 def _ceiling_sentence(block: Mapping[str, Any]) -> str:
@@ -391,15 +421,19 @@ def _ceiling_sentence(block: Mapping[str, Any]) -> str:
     policy = ceiling.get("policy") if isinstance(ceiling.get("policy"), Mapping) else {}
     name = str(policy.get("name") or "").strip()
     revision = policy.get("revision")
-    who = f"The scan policy '{name}'" if name else "The scan policy"
     if name and revision:
-        who += f" (revision {revision})"
+        who = tr("The scan policy '{name}' (revision {revision})", name=name, revision=revision)
+    elif name:
+        who = tr("The scan policy '{name}'", name=name)
+    else:
+        who = gettext("The scan policy")
     level = str(ceiling.get("level_label") or "")
-    sentence = f"{who} set {level} as the fastest pace allowed."
+    sentence = tr("{who} set {level} as the fastest pace allowed.", who=who, level=level)
     if block.get("level_capped"):
-        sentence += (
-            f" The assessment was asked to run at {block.get('requested_level_label')} "
-            f"and ran at {block.get('level_label')} instead."
+        sentence += " " + tr(
+            "The assessment was asked to run at {requested} and ran at {level} instead.",
+            requested=block.get("requested_level_label"),
+            level=block.get("level_label"),
         )
     return sentence
 
@@ -411,14 +445,21 @@ def _profile_sentences(block: Mapping[str, Any]) -> list[str]:
         return []
     name = str(profile.get("name")).strip()
     revision = profile.get("revision")
-    who = f"the saved pace profile '{name}'" + (f" (revision {revision})" if revision else "")
-    sentence = f"The pace came from {who}"
-    sentence += ", adjusted for this assessment." if profile.get("adjusted") else "."
+    if revision:
+        who = tr("the saved pace profile '{name}' (revision {revision})", name=name, revision=revision)
+    else:
+        who = tr("the saved pace profile '{name}'", name=name)
+    if profile.get("adjusted"):
+        sentence = tr("The pace came from {who}, adjusted for this assessment.", who=who)
+    else:
+        sentence = tr("The pace came from {who}.", who=who)
     out = [sentence]
     lowered = list(profile.get("lowered") or ())
     clause = lowered_clause(lowered)
     if clause:
-        out.append(f"{lowered_count_phrase(lowered)} lowered to fit the scan policy, {clause}.")
+        out.append(
+            tr("{values} lowered to fit the scan policy, {clause}.", values=lowered_count_phrase(lowered), clause=clause)
+        )
     return out
 
 
@@ -426,36 +467,51 @@ def _host_list(hosts: list[str]) -> str:
     named = hosts[:_MAX_HOSTS_NAMED]
     text = ", ".join(named)
     if len(hosts) > _MAX_HOSTS_NAMED:
-        text += f" and {_plural(len(hosts) - _MAX_HOSTS_NAMED, 'other')}"
+        others = trn("{n} other", "{n} others", len(hosts) - _MAX_HOSTS_NAMED)
+        text = tr("{head} and {last}", head=text, last=others)
     return text
 
 
 def _strain_sentences(strain: Mapping[str, Any]) -> list[str]:
     if not strain.get("enabled", True):
         return [
-            "The automatic slowdown for servers that struggle was turned off for this "
-            "assessment."
+            gettext(
+                "The automatic slowdown for servers that struggle was turned off for this "
+                "assessment."
+            )
         ]
     paused = list(strain.get("paused_hosts") or ())
     slowed = list(strain.get("slowed_hosts") or ())
     backoffs = int(strain.get("global_backoffs") or 0)
     if not paused and not slowed and not backoffs and not strain.get("acted"):
-        return ["ADscan did not need to slow down for any server."]
+        return [gettext("ADscan did not need to slow down for any server.")]
     out: list[str] = []
     if slowed:
         out.append(
-            f"ADscan slowed down on {_plural(len(slowed), 'server')} that responded more "
-            f"slowly during the assessment ({_host_list(slowed)})."
+            trn(
+                "ADscan slowed down on {n} server that responded more slowly during the assessment ({hosts}).",
+                "ADscan slowed down on {n} servers that responded more slowly during the assessment ({hosts}).",
+                len(slowed),
+                hosts=_host_list(slowed),
+            )
         )
     if paused:
         out.append(
-            f"It paused {_plural(len(paused), 'server')} that stopped responding "
-            f"({_host_list(paused)}). The checks it had not yet run there are not assessed."
+            trn(
+                "It paused {n} server that stopped responding ({hosts}). "
+                "The checks it had not yet run there are not assessed.",
+                "It paused {n} servers that stopped responding ({hosts}). "
+                "The checks it had not yet run there are not assessed.",
+                len(paused),
+                hosts=_host_list(paused),
+            )
         )
     if backoffs:
         out.append(
-            "When several servers struggled at once it also reduced how many it worked "
-            "in parallel, then recovered gradually."
+            gettext(
+                "When several servers struggled at once it also reduced how many it worked "
+                "in parallel, then recovered gradually."
+            )
         )
     return out
 
@@ -465,9 +521,9 @@ def _statement(block: Mapping[str, Any]) -> str:
     sentences: list[str] = []
     level = PacingLevel.coerce(block.get("level")) or DEFAULT_LEVEL
     if level == DEFAULT_LEVEL and not block.get("overrides"):
-        sentences.append(f"This assessment ran at the {label} pace, the standard ADscan pace.")
+        sentences.append(tr("This assessment ran at the {label} pace, the standard ADscan pace.", label=label))
     else:
-        sentences.append(f"This assessment ran at the {label} pace.")
+        sentences.append(tr("This assessment ran at the {label} pace.", label=label))
         limits = _limits_sentence(block.get("knobs") or {})
         if limits:
             sentences.append(limits)
@@ -480,11 +536,13 @@ def _statement(block: Mapping[str, Any]) -> str:
         sentences.append(ceiling)
     if block.get("fast_downgraded"):
         sentences.append(
-            "The workspace was set to the Fast pace, which an unattended run does not "
-            "carry over, so this run used Normal."
+            gettext(
+                "The workspace was set to the Fast pace, which an unattended run does not "
+                "carry over, so this run used Normal."
+            )
         )
     sentences.extend(_strain_sentences(block.get("strain") or {}))
-    return " ".join(sentences)
+    return join_sentences(sentences)
 
 
 def scan_pacing_disclosure_view(block: Any) -> dict[str, Any]:
@@ -506,7 +564,7 @@ def scan_pacing_disclosure_view(block: Any) -> dict[str, Any]:
             "label": str(r.get("label") or r.get("key") or ""),
             "value": str(r.get("display") or ""),
             "requested": str(r.get("requested_display") or ""),
-            "source": SOURCE_LABELS.get(str(r.get("source") or ""), ""),
+            "source": _source_label(r.get("source")),
         }
         for r in (block.get("overrides") or ())
         if isinstance(r, Mapping)
@@ -529,16 +587,30 @@ def scan_pacing_disclosure_view(block: Any) -> dict[str, Any]:
         or not strain.get("enabled", True)
     )
     label = str(block.get("level_label") or "")
-    headline = (
+    # The recorded statement is the English the scan wrote; another language
+    # words the same block again (``_statement`` is a function of its fields).
+    statement = (
         str(block.get("statement") or "")
+        if active_report_language() == SOURCE_LANGUAGE
+        else _statement(block)
+    )
+    headline = (
+        statement
         if prominent
-        else f"{label} pace, the standard ADscan pace. ADscan did not need to slow down for any server."
+        else tr(
+            "{label} pace, the standard ADscan pace. ADscan did not need to slow down for any server.",
+            label=label,
+        )
     )
     not_assessed_line = ""
     if paused:
-        not_assessed_line = (
-            f"{_plural(len(paused), 'server')} paused by the slowdown safeguard "
-            f"({_host_list(paused)}). The checks ADscan had not yet run there are not assessed."
+        not_assessed_line = trn(
+            "{n} server paused by the slowdown safeguard ({hosts}). "
+            "The checks ADscan had not yet run there are not assessed.",
+            "{n} servers paused by the slowdown safeguard ({hosts}). "
+            "The checks ADscan had not yet run there are not assessed.",
+            len(paused),
+            hosts=_host_list(paused),
         )
     digest = str(block.get("digest") or "")
     return {
@@ -550,13 +622,16 @@ def scan_pacing_disclosure_view(block: Any) -> dict[str, Any]:
         "profile_lowered_lines": lowered_lines((profile or {}).get("lowered") or ()),
         "digest": digest,
         "digest_short": short_pace_digest(digest) if digest else "",
-        "statement": str(block.get("statement") or ""),
+        "statement": statement,
         "level_label": label,
         "rows": rows,
         "legacy_env": legacy,
         "legacy_env_line": (
-            f"{_plural(len(legacy), 'deprecated scanner environment variable')} changed "
-            "the pace for this run."
+            trn(
+                "{n} deprecated scanner environment variable changed the pace for this run.",
+                "{n} deprecated scanner environment variables changed the pace for this run.",
+                len(legacy),
+            )
             if legacy
             else ""
         ),

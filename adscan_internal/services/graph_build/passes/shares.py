@@ -32,11 +32,35 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-#: Reader principals of one share: ``(artifact UNC, share name) -> [{"sid", "label",
-#: "verification", "method"}]`` (the PRIMARY tier).
-ReadSet = Callable[[str | None, str | None], list[dict[str, str]]]
+#: Reader principals of one share: ``(artifact UNC, share name, demote_single_layer)
+#: -> [{"sid", "label", "verification", "method"}]`` (the PRIMARY tier). The third
+#: argument demotes a single permission layer to no proven source (an authenticated
+#: edge), or keeps it (a proven credential-less read).
+ReadSet = Callable[[str | None, str | None, bool], list[dict[str, str]]]
 #: The graph node of a reader: ``(label, notes, sid) -> node id or None``.
 ResolveEntry = Callable[[str, dict[str, Any], str], "str | None"]
+
+
+def edge_source_is_measured_intersection(edge: dict[str, Any]) -> bool:
+    """Whether a share-file credential edge is already sourced from a measured reader.
+
+    A reader whose share AND folder permissions were both read and intersected
+    (``verification == ntfs_computed``) is recorded with its own SID
+    (``source_sid``). When the edge's source node is that SID, the edge is a
+    measured fact, even when the node is one a provisional fallback also uses
+    (Authenticated Users, Everyone, Domain Users): re-sourcing it would replace a
+    measured reader by the read set of whichever share alias the artifact names,
+    which is how a rebuild dropped the Authenticated Users source of a NETLOGON
+    credential the live graph kept.
+    """
+    notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+    if str(notes.get("verification") or "").strip().lower() != "ntfs_computed":
+        return False
+    sid = str(notes.get("source_sid") or "").strip().upper()
+    if not sid:
+        return False
+    from_id = str(edge.get("from") or "").strip().upper()
+    return from_id == sid or from_id.endswith(":" + sid)
 
 
 def reconcile_share_credential_edges(
@@ -68,6 +92,9 @@ def reconcile_share_credential_edges(
         _normalize_reached_via,
         _origin_is_unauthenticated_reachable,
     )
+    from adscan_core.reporting.share_credential_verification import (  # noqa: PLC0415
+        SOURCE_BASIS_SCAN_ACCOUNT_READ,
+    )
 
     edge_index = EdgeUpsertIndex()
     reconciled = 0
@@ -84,12 +111,39 @@ def reconcile_share_credential_edges(
         if origin not in _SHARE_FILE_EDGE_ORIGINS:
             continue
         from_id = str(edge.get("from") or "").strip()
-        if not _is_provisional_fallback_source(from_id):
+        # The account that read the file is a provisional source too: the step
+        # fell back to it because no read set existed for the share when it was
+        # recorded (``scan_account_read_tier_notes``).
+        scan_account_fallback = (
+            str(notes.get("source_basis") or "").strip().lower() == SOURCE_BASIS_SCAN_ACCOUNT_READ
+        )
+        if not _is_provisional_fallback_source(from_id) and not scan_account_fallback:
             continue  # already on a measured read-set principal — never rewrite
+        if edge_source_is_measured_intersection(edge):
+            continue  # a measured reader on a fallback-shaped node — never rewrite
 
         artifact = str(notes.get("artifact") or "").strip()
         share = str(notes.get("share") or notes.get("shares") or "").strip()
-        sources = list(read_set(artifact or None, share or None))
+        # A proven credential-less read keeps a single measured layer (the file was
+        # read over that token); an authenticated edge demotes it (one layer is an
+        # upper bound, never the proven source). So the read-set this edge upgrades
+        # to is re-sourced only when BOTH layers were read, except for the
+        # credential-less edge, which the token filter below narrows.
+        preserve_unauth_reachable = _origin_is_unauthenticated_reachable(origin)
+        demote = not preserve_unauth_reachable
+        if scan_account_fallback and isinstance(notes.get("shares_list"), list):
+            # Such a step names exactly the share(s) its credential sits in, so
+            # each one's readers are a source (deduplicated by SID).
+            sources = []
+            seen_sids: set[str] = set()
+            for share_name in notes["shares_list"]:
+                for src in read_set(None, str(share_name or "").strip() or None, demote):
+                    sid = str(src.get("sid") or "")
+                    if sid and sid not in seen_sids:
+                        seen_sids.add(sid)
+                        sources.append(src)
+        else:
+            sources = list(read_set(artifact or None, share or None, demote))
 
         # Preserve the proven-no-credential FACT across the source upgrade. The
         # source node is correctly rewritten to the measured read-set ("who can
@@ -99,7 +153,6 @@ def reconcile_share_credential_edges(
         # build-time notes (``null_session`` or ``guest_session``) so a guest read
         # stays a guest read through reconciliation; a legacy/missing value
         # normalizes to ``null_session``. Idempotent: re-stamping is a no-op.
-        preserve_unauth_reachable = _origin_is_unauthenticated_reachable(origin)
         preserved_reached_via = _normalize_reached_via(notes.get("reached_via"))
         authorized_by_acl: list[str] | None = None
         if preserve_unauth_reachable:
@@ -143,7 +196,11 @@ def reconcile_share_credential_edges(
         # provisional notes forever, never attaching the measured evidence.
         edge_updated_in_place = False
         for src in sources:
-            src_notes = {k: v for k, v in notes.items()}
+            src_notes = {
+                k: v
+                for k, v in notes.items()
+                if k not in {"source_basis", "verification_reason"}
+            }
             if preserve_unauth_reachable:
                 src_notes["unauthenticated_reachable"] = True
                 src_notes["reached_via"] = preserved_reached_via
@@ -243,7 +300,12 @@ def _probe_read_sets(store: Any) -> dict[str, list[dict[str, str]]]:
             continue
         verification = str(notes.get("verification") or "").strip().lower()
         grouped.setdefault((share, verification), []).append(
-            {"sid": fact.subject_id, "label": notes.get("label") or "", "mask": notes.get("mask") or 0}
+            {
+                "sid": fact.subject_id,
+                "label": notes.get("label") or "",
+                "mask": notes.get("mask") or 0,
+                "deny": bool(notes.get("deny")),
+            }
         )
     out: dict[str, list[dict[str, str]]] = {}
     seen: dict[str, set[str]] = {}
@@ -254,13 +316,17 @@ def _probe_read_sets(store: Any) -> dict[str, list[dict[str, str]]]:
         bucket = out.setdefault(share, [])
         known = seen.setdefault(share, set())
         for entry in entries:
-            if entry["sid"] not in known:
-                known.add(entry["sid"])
+            key = f"{entry['sid']}|{'deny' if entry.get('deny') else 'allow'}"
+            if key not in known:
+                known.add(key)
                 bucket.append(entry)
     return out
 
 
 def _has_candidates(graph: dict[str, Any]) -> bool:
+    from adscan_core.reporting.share_credential_verification import (  # noqa: PLC0415
+        SOURCE_BASIS_SCAN_ACCOUNT_READ,
+    )
     from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
         _SHARE_FILE_EDGE_ORIGINS,
         _SHARE_FILE_EDGE_RELATIONS,
@@ -275,6 +341,13 @@ def _has_candidates(graph: dict[str, Any]) -> bool:
         notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
         if str(notes.get("origin") or "").strip().lower() not in _SHARE_FILE_EDGE_ORIGINS:
             continue
+        # The account-read fallback (a single-layer or no-read-set edge) is a
+        # candidate too: a later collection that reads both layers re-sources it
+        # to the intersection, the same as a provisional-fallback edge.
+        if edge_source_is_measured_intersection(edge):
+            continue
+        if str(notes.get("source_basis") or "").strip().lower() == SOURCE_BASIS_SCAN_ACCOUNT_READ:
+            return True
         if _is_provisional_fallback_source(str(edge.get("from") or "")):
             return True
     return False
@@ -295,6 +368,7 @@ def reconcile_share_credential_sources(graph: dict[str, Any], store: Any) -> int
     from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
         ShareCredentialProvenanceService,
         read_set_tiers_from_records,
+        reader_context_from_graph,
     )
 
     records = _share_read_records(store)
@@ -308,14 +382,24 @@ def reconcile_share_credential_sources(graph: dict[str, Any], store: Any) -> int
             if sid:
                 node_by_sid.setdefault(sid, str(node_id))
     share_from_artifact = ShareCredentialProvenanceService._share_from_artifact  # noqa: SLF001
+    # The graph being built carries the directory membership and the stamped
+    # privilege tier the readers SSOT needs (``share_effective_readers``).
+    membership, is_tier0 = reader_context_from_graph(graph)
 
-    def _read_set(artifact: str | None, share: str | None) -> list[dict[str, str]]:
+    def _read_set(artifact: str | None, share: str | None, demote: bool) -> list[dict[str, str]]:
         name = str(share or "").strip() or share_from_artifact(artifact)
         if not name:
             return []
         # The probe's readers merge under 14.0.x's rule: a SID the
         # authenticated set already carries keeps its authenticated tier.
-        primary, _others = read_set_tiers_from_records(records, probe.get(name.lower(), ()), name)
+        primary, _others = read_set_tiers_from_records(
+            records,
+            probe.get(name.lower(), ()),
+            name,
+            membership=membership,
+            is_tier0=is_tier0,
+            demote_single_layer=demote,
+        )
         return primary
 
     def _resolve_entry(label: str, notes: dict[str, Any], sid: str) -> str | None:
@@ -329,6 +413,7 @@ def reconcile_share_credential_sources(graph: dict[str, Any], store: Any) -> int
 
 __all__ = (
     "ReadSet",
+    "edge_source_is_measured_intersection",
     "ResolveEntry",
     "reconcile_share_credential_edges",
     "reconcile_share_credential_sources",

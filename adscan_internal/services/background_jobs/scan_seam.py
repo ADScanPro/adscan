@@ -12,13 +12,16 @@ from __future__ import annotations
 from adscan_core.scan_policy import settings as policy_settings
 
 import os
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from adscan_core import telemetry
 from adscan_core.poisoning_decision import resolve_poisoning
 from adscan_core.rich_output import (
     confirm_ask,
+    print_exception,
     print_info,
+    print_info_debug,
+    print_info_verbose,
     print_instruction,
     print_warning,
 )
@@ -39,7 +42,6 @@ from adscan_internal.services.background_jobs.results_bus import (
 from adscan_internal.services.background_jobs.writeshare_bait_job import (
     WriteShareBaitJobRuntime,
 )
-from adscan_core.rich_output import print_exception
 
 _CI_OPT_OUT_ENV = "ADSCAN_NO_POISONING"
 _POISONING_KIND = "poisoning"
@@ -482,10 +484,18 @@ def maybe_launch_poisoning_job(
             # A named interface is the operator's chosen noise footprint and is
             # never widened; with none named, every segment interface is poisoned.
             if current:
+                # A named interface is the operator's chosen footprint: explicit,
+                # never widened after collection.
                 scopes: tuple[str, ...] = (current,)
+                _record_poisoning_mode(shell, _MODE_EXPLICIT)
             elif segments:
                 scopes = tuple(s.interface for s in segments)
+                _record_poisoning_mode(shell, _MODE_AUTOMATIC)
             else:
+                # No interface and nothing known yet: this is still the automatic
+                # decision, so the post-collection widening starts the segments
+                # collection goes on to find.
+                _record_poisoning_mode(shell, _MODE_AUTOMATIC)
                 warn_poisoning_skipped_no_interface(shell)
                 return None
         else:
@@ -495,6 +505,7 @@ def maybe_launch_poisoning_job(
                 # ctf → skip pre-selected).
                 _render_poisoning_consent_panel(current, segments=segments)
             default_launch = resolution.authoritative or not is_ctf
+            all_segment_ifaces = tuple(s.interface for s in segments)
             if len(segments) >= 2:
                 scopes = choose_poisoning_interfaces(
                     shell, default_launch=default_launch, segments=segments
@@ -503,10 +514,33 @@ def maybe_launch_poisoning_job(
                 chosen = choose_poisoning_interface(shell, default_launch=default_launch)
                 scopes = (chosen,) if chosen else ()
             if not scopes:
+                # The operator was offered poisoning and declined: the single
+                # decision is "no", so the post-collection widening never runs
+                # and never re-asks this session.
+                _record_poisoning_mode(shell, _MODE_DECLINED)
                 print_instruction(
                     "Skipped. Start it anytime with the 'poisoning' command."
                 )
                 return None
+            # The one decision: taking every known AD segment is AUTOMATIC (widen
+            # onto what collection finds); narrowing to a subset is EXPLICIT (the
+            # operator chose the footprint, so it is never widened).
+            _record_poisoning_mode(
+                shell,
+                _MODE_AUTOMATIC
+                if set(scopes) == set(all_segment_ifaces)
+                else _MODE_EXPLICIT,
+            )
+
+        # A poisoning job this workspace left wedged in ``running`` (its session
+        # died before finalizing) was reconciled to ``stopped`` at registry load;
+        # say so once as we start a fresh one, so a silent non-launch cannot be
+        # mistaken for "nothing to do".
+        if any(registry.take_reconciled_notice(_POISONING_KIND, scope) for scope in scopes):
+            print_info(
+                "An earlier poisoning job did not finish before its session ended. "
+                "Starting a new one."
+            )
 
         first_job: Optional[BackgroundJob] = None
         for scope in scopes:
@@ -521,24 +555,157 @@ def maybe_launch_poisoning_job(
         return None
 
 
+#: Shell attribute: the interface-selection decision the operator made ONCE at
+#: scan start. ``automatic`` starts on the known AD segments and widens onto the
+#: ones collection finds; ``explicit`` is a named interface that is never
+#: widened; ``declined`` never launches and is never re-asked. The coverage
+#: block reads it to say whether the widening ran.
+_POISONING_MODE_ATTR = "_poisoning_mode"
+_MODE_AUTOMATIC = "automatic"
+_MODE_EXPLICIT = "explicit"
+_MODE_DECLINED = "declined"
+#: Shell attribute: the union of interfaces seen as AD segments at any poisoning
+#: DECISION this session. The coverage block reads it so an interface whose AD
+#: asset was only discovered AFTER poisoning started reads "no known AD asset
+#: behind it when poisoning started", not a generic "not tested".
+_POISONING_SEGMENTS_SEEN_ATTR = "_poisoning_segments_seen"
+
+
+def _record_poisoning_mode(shell: Any, mode: str) -> None:
+    """Record the one interface-selection decision (automatic/explicit/declined)."""
+    try:
+        setattr(shell, _POISONING_MODE_ATTR, mode)
+    except Exception as exc:  # noqa: BLE001 - a frozen shell just does not widen
+        telemetry.capture_exception(exc)
+
+
+def reevaluate_poisoning_after_collection(shell: Any, domain: str) -> None:
+    """Widen AUTOMATIC poisoning onto AD segments found only after the scan began.
+
+    The operator decided ONCE, at scan start (:func:`maybe_launch_poisoning_job`):
+    automatic, a specific interface, or no. Only the AUTOMATIC decision widens.
+    The initial launch runs before collection, so on a fresh workspace only the
+    interfaces routed to the recorded domain controllers (and any in-scope scope
+    ranges) are poisoned. The authenticated collection then resolves the enabled
+    computers to IPs, which can reveal a workstation VLAN with no DC (where LLMNR
+    victims are). This re-runs the segment mapping with those IPs and starts a
+    job on each NEW interface, silently, while the rest of the scan runs. It
+    never prompts: a specific interface is never widened, a decline is never
+    re-asked, and automatic was already consented to. Called once per primary
+    domain only, never inside the trust-enum subworkspace loop. Never raises.
+    """
+    try:
+        # Only the primary domain re-evaluates: the trust-enum loop collects
+        # sibling domains and CLAUDE.md forbids a launch seam in that loop.
+        if str(domain or "") != str(getattr(shell, "domain", "") or ""):
+            return
+        # The single decision gates the widening. Only AUTOMATIC widens; an
+        # explicit interface and a decline do not (and leave no second prompt).
+        if getattr(shell, _POISONING_MODE_ATTR, None) != _MODE_AUTOMATIC:
+            return
+        if not _scan_policy_allows_job(shell, _POISONING_KIND):
+            return
+        registry = get_or_create_registry(shell)
+        segments = _segment_interfaces(shell)
+        new_segments = [
+            s
+            for s in segments
+            if registry.find_active(_POISONING_KIND, s.interface) is None
+        ]
+        if not new_segments:
+            return
+        for segment in new_segments:
+            job = _launch_poisoning_on(shell, registry, segment.interface, quiet=True)
+            if job is not None:
+                print_info(
+                    f"Broadcast poisoning also started on {segment.interface}, where "
+                    "collection found Active Directory hosts behind it."
+                )
+        _refresh_network_interface_usage(shell)
+    except Exception as exc:  # noqa: BLE001 — a re-evaluation must not abort the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def _segment_interfaces(shell: Any) -> tuple[Any, ...]:
     """Interfaces worth poisoning: callback-capable with an AD segment behind them.
 
-    Thin seam over the SSOT :mod:`adscan_internal.services.network_segments`.
+    Thin seam over the SSOT :mod:`adscan_internal.services.network_segments`. An
+    AD segment is any interface the kernel routes an in-scope AD asset through:
+    a recorded domain controller, an enabled computer collection resolved, OR a
+    representative address of a client-authorised engagement asset-scope range
+    (``include_scope_ranges=True``) — so a workstation VLAN with no DC that the
+    client put in scope still selects its NIC before collection has run.
+
     Best-effort: a mapping failure returns no segment, which keeps the old
     behaviour (ask, or skip with the visible warning when unattended).
     """
     try:
         from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            collect_in_scope_asset_ips,
             map_interface_segments,
             poisoning_interfaces,
         )
 
-        return poisoning_interfaces(map_interface_segments(shell))
+        assets = collect_in_scope_asset_ips(shell, include_scope_ranges=True)
+        mapped = map_interface_segments(shell, asset_ips=assets)
+        _declare_excluded_segments(shell, mapped)
+        segments = poisoning_interfaces(mapped)
+        _record_segments_seen(shell, segments)
+        return segments
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return ()
+
+
+#: Shell attribute: interfaces whose automatic exclusion was already declared.
+_EXCLUDED_DECLARED_ATTR = "_poisoning_excluded_interfaces_declared"
+
+
+def _declare_excluded_segments(shell: Any, segments: Iterable[Any]) -> None:
+    """Say, once per interface, that AD traffic uses it but automatic selection left it out.
+
+    The exclusion is never silent: the operator learns which interface, why (its
+    AD assets are reached only through a gateway, on a virtual interface, so a
+    callback may not arrive) and how to force it. Never raises.
+    """
+    try:
+        from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            excluded_interface_line,
+        )
+
+        declared = getattr(shell, _EXCLUDED_DECLARED_ATTR, None)
+        if not isinstance(declared, set):
+            declared = set()
+        for segment in segments:
+            if not getattr(segment, "excluded_gateway_only", False):
+                continue
+            name = str(getattr(segment, "interface", "") or "")
+            if not name or name in declared:
+                continue
+            declared.add(name)
+            print_warning(
+                excluded_interface_line(
+                    name, segment.addresses, segment.routed_asset_count
+                )
+            )
+        setattr(shell, _EXCLUDED_DECLARED_ATTR, declared)
+    except Exception as exc:  # noqa: BLE001 - a declaration aid, never a blocker
+        telemetry.capture_exception(exc)
+
+
+def _record_segments_seen(shell: Any, segments: tuple[Any, ...]) -> None:
+    """Union the segment interfaces into the session's 'seen at launch' set."""
+    try:
+        seen = getattr(shell, _POISONING_SEGMENTS_SEEN_ATTR, None)
+        if not isinstance(seen, set):
+            seen = set()
+        seen.update(str(getattr(s, "interface", "") or "") for s in segments)
+        seen.discard("")
+        setattr(shell, _POISONING_SEGMENTS_SEEN_ATTR, seen)
+    except Exception as exc:  # noqa: BLE001 - a frozen shell just records nothing
+        telemetry.capture_exception(exc)
 
 
 def _refresh_network_interface_usage(shell: Any) -> None:
@@ -554,8 +721,14 @@ def _refresh_network_interface_usage(shell: Any) -> None:
         print_exception(exception=exc)
 
 
-def _launch_poisoning_on(shell: Any, registry: Any, scope: str) -> Optional[BackgroundJob]:
-    """Launch (or return the live) poisoning job on ONE interface."""
+def _launch_poisoning_on(
+    shell: Any, registry: Any, scope: str, *, quiet: bool = False
+) -> Optional[BackgroundJob]:
+    """Launch (or return the live) poisoning job on ONE interface.
+
+    ``quiet`` suppresses the generic "started on <iface>" line, for a caller that
+    prints its own (the post-collection widening says where and why instead).
+    """
     # Idempotency on the resolved interface (an operator switch may land on an
     # interface that already has a job).
     existing = registry.find_active(_POISONING_KIND, scope)
@@ -592,10 +765,11 @@ def _launch_poisoning_on(shell: Any, registry: Any, scope: str) -> Optional[Back
         return None
     registry.attach_runtime(job.id, runtime)
     record_interface_role(shell, scope, ROLE_POISONING)
-    print_info(
-        f"Background poisoning started on {scope}. Results appear as they land; "
-        "'jobs' for status, 'stop_poisoning' to stop."
-    )
+    if not quiet:
+        print_info(
+            f"Background poisoning started on {scope}. Results appear as they land; "
+            "'jobs' for status, 'stop_poisoning' to stop."
+        )
     return job
 
 
@@ -646,21 +820,549 @@ def _declare_network_interface_usage(shell: Any) -> None:
     """
     try:
         from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            excluded_interface_lines,
             unpoisoned_segment_lines,
             unused_interface_lines,
             write_network_interface_usage,
         )
 
         record = write_network_interface_usage(shell)
-        notes =unused_interface_lines(record) + unpoisoned_segment_lines(record)
+        notes = (
+            excluded_interface_lines(record)
+            + unused_interface_lines(record)
+            + unpoisoned_segment_lines(record)
+        )
         if not notes:
             return
-        print_info("Network interfaces this scan did not use for every segment:")
+        from adscan_internal.services.network_segments import (  # noqa: PLC0415
+            interface_usage_summary_line,
+        )
+
+        print_info(interface_usage_summary_line(record, len(notes)))
+        # The full per-interface list belongs to the verbose view and its transcript.
+        print_info_verbose("Network interfaces this scan did not use for every segment:")
         for line in notes:
-            print_info(f"  {line}", spacing="none")
+            print_info_verbose(f"  {line}")
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
+
+
+def _crack_end_note(registry: Any, job_ids: Iterable[str]) -> str:
+    """Words how the cracks that were running ended, from each job's real state.
+
+    ``done`` means the ladder walked every candidate; ``stopped`` or ``failed``
+    means it ended before that (its own budget, a stop, an engine error).
+    """
+    ids = set(job_ids)
+    states = [
+        str(getattr(job, "state", ""))
+        for job in registry.list_jobs()
+        if getattr(job, "id", None) in ids
+    ]
+    total = len(states) or len(ids)
+    cut_short = sum(1 for state in states if state in {"stopped", "failed"})
+    if cut_short == 0:
+        return "Every crack finished"
+    if cut_short == total:
+        return "Every crack ended without trying every candidate"
+    return f"Every crack ended, {cut_short} of {total} before trying every candidate"
+
+
+def _operator_finished_scan() -> bool:
+    """Whether the operator asked to finish the scan now ("Finish now")."""
+    try:
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+        return scan_control().finish_requested()
+    except Exception:  # noqa: BLE001 - an unreadable control plane changes nothing
+        return False
+
+
+def settle_and_apply_background_cracks(shell: Any) -> None:
+    """At scan end, bring the background cracks' results into this scan.
+
+    An unattended scan waits for the cracks still running, up to the policy's
+    ``background_crack_wait`` minutes, so a password recovered close to the end
+    of the scan reaches this scan's attack graph, credential testing record and
+    report rather than the next one. An interactive scan does not wait: its
+    operator reads the crack at the prompt as it finishes. Then, in both,
+    whatever finished is drained and applied on the foreground thread (the drain
+    moves each crack's attack step through the crack-outcome seam and records
+    the testing block). The caller runs this BEFORE the scan-end activation and
+    the attack-path re-materialization, so the activation acts on the applied
+    credentials and the snapshot reflects the moved steps.
+
+    Best-effort: never raises.
+    """
+    try:
+        # Scan end: no attack-path discovery is left to wait for, so the results
+        # the scan held (scan_progress.background_results_held) drain now.
+        from adscan_internal.services.scan_progress import (  # noqa: PLC0415
+            release_background_results_for_scan,
+        )
+
+        release_background_results_for_scan(shell)
+        _wait_for_background_cracks(shell)
+        drain = getattr(shell, "_drain_and_render_background_notifications", None)
+        if callable(drain):
+            drain()
+        hand_over_running_cracks(shell)
+        # The whole recovery picture, once: what the stages in the scan flow
+        # and the stage that ran in the background recovered between them, and
+        # whether every stage ran to the end. Mid-scan the operator was only
+        # told what the quick stages had found.
+        from adscan_internal.services.cracking.local_nt_crack import (  # noqa: PLC0415
+            render_recovery_summary_at_scan_end,
+        )
+
+        render_recovery_summary_at_scan_end(shell)
+    except Exception as exc:  # noqa: BLE001 — a settle never blocks scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+#: Printed when the policy continues password recovery after the scan but no
+#: platform owns this run (a plain ``adscan ci``): the cracks stop as before.
+CONTINUATION_NOT_AVAILABLE_LINE = (
+    "This policy continues password recovery after the scan only when the platform "
+    "runs it. Here the cracks still running {wait} are stopped."
+)
+
+
+def _wait_phrase(minutes: int) -> str:
+    if minutes <= 0:
+        return "when the scan ends"
+    return f"after the {minutes}-minute wait"
+
+
+def _crack_account_tier(shell: Any, *, user: str, domain: str) -> Any:
+    """The :class:`PrivilegeTier` of a cracked account, or ``None``. Never raises."""
+    try:
+        from adscan_internal.services.captured_credential_policy import (  # noqa: PLC0415
+            classify_principal,
+        )
+        from adscan_internal.services.credential_harvest_classification import (  # noqa: PLC0415
+            classify_harvested_principal_tier,
+        )
+
+        account_type = classify_principal(user, getattr(shell, "domains_data", None), domain)
+        return classify_harvested_principal_tier(
+            shell, domain=domain, username=user, account_type=account_type
+        )
+    except Exception as exc:  # noqa: BLE001 - a tier read never blocks the scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
+def _workspace_relative(path: str, workspace_dir: str) -> str:
+    """``path`` relative to the workspace when it lives inside it, else as given.
+
+    A live scan writes into its EXECUTION workspace, which is promoted into the
+    logical one at the end, so an absolute path into the run directory stops
+    resolving after promotion. A relative reference keeps working.
+
+    Compared with ``abspath``, never ``realpath``: on the Enterprise appliance
+    the ``cracking`` directories are links into a memory-backed directory
+    (``adscan_core.workspace_runtime_files``), and resolving the link would put
+    the file outside the workspace. The workspace-relative name is what the
+    next engine run restores from the sealed copy.
+    """
+    try:
+        if path and workspace_dir:
+            abs_path = os.path.abspath(path)
+            abs_ws = os.path.abspath(workspace_dir)
+            if os.path.commonpath([abs_path, abs_ws]) == abs_ws:
+                return os.path.relpath(abs_path, abs_ws)
+    except (OSError, ValueError):
+        pass
+    return path
+
+
+def _crack_handover_record(shell: Any, runtime: Any, workspace_dir: str) -> dict[str, Any]:
+    """What ``recover_passwords`` needs to resume one crack after the scan."""
+    from adscan_internal.services.credential_ledger_state import scan_id  # noqa: PLC0415
+
+    user = str(getattr(runtime, "user", "") or "")
+    domain = str(getattr(runtime, "domain", "") or getattr(shell, "domain", "") or "")
+    tier = _crack_account_tier(shell, user=user, domain=domain)
+    return {
+        "domain": domain,
+        "user": user,
+        "mode": str(getattr(runtime, "mode", "") or ""),
+        "ntlm_version": str(getattr(runtime, "ntlm_version", "") or ""),
+        "effort": str(getattr(runtime, "max_effort", "") or ""),
+        "capture_origin": str(getattr(runtime, "capture_origin", "") or ""),
+        "hash_ref": _workspace_relative(str(getattr(runtime, "hash_file", "") or ""), workspace_dir),
+        "tiers_total": len(list(getattr(runtime, "tiers", []) or [])),
+        "privilege_tier": getattr(tier, "value", None),
+        # The credential-testing ledger counts a pass from THIS scan without
+        # asking; the continuation runs as the same scan so the tiers this
+        # scan already finished are left out (credential_ledger_state.scan_id).
+        "ledger_scan_id": scan_id(shell),
+    }
+
+
+def _declare_recovery_continues(shell: Any, per_domain: dict[str, tuple[str, ...]]) -> None:
+    """Declare, per domain, that password recovery continues after this report.
+
+    Through the ``resource_coverage`` SSOT, so this scan's report, the LITE
+    report and the platform all state the same boundary: the passwords still
+    being recovered are not shown strong, and a new report version states the
+    result. The continuation replaces this entry when it ends. Never raises.
+    """
+    try:
+        from adscan_core.reporting.resource_coverage import (  # noqa: PLC0415
+            REASON_CONTINUES_AFTER_SCAN,
+            STAGE_PASSWORD_RECOVERY,
+            build_resource_coverage,
+        )
+        from adscan_internal.services.resource_coverage_recorder import (  # noqa: PLC0415
+            record_stage_coverage,
+        )
+
+        for domain, names in per_domain.items():
+            count = len(names)
+            if not domain or not count:
+                continue
+            record_stage_coverage(
+                shell,
+                domain,
+                build_resource_coverage(
+                    stage=STAGE_PASSWORD_RECOVERY,
+                    unit="accounts",
+                    examined=0,
+                    total=count,
+                    reason=REASON_CONTINUES_AFTER_SCAN,
+                ),
+                replace_stage=STAGE_PASSWORD_RECOVERY,
+            )
+    except Exception as exc:  # noqa: BLE001 — declaring a boundary never fails a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def hand_over_running_cracks(shell: Any) -> Optional[dict[str, Any]]:
+    """Hand the cracks still running after the wait to the platform, if the policy says so.
+
+    Only an unattended run whose policy continues password recovery after the
+    scan (``background_crack_wait`` in ``continue`` mode) AND whose invocation
+    declares a platform owner (``adscan_core.scan_continuation``) hands over. A
+    run without an owner says once that its cracks stop after the wait, and the
+    session end stops them as before.
+
+    Each crack is stopped gracefully (the cracker flushes its potfile and the
+    crack reports the passes it finished), its partial result is drained and
+    applied through the crack-outcome seam (so THIS scan's report says what was
+    tested), then the job is parked ``handed_over`` with what a resume needs and
+    the continuation is recorded in the workspace's manifest, which travels with
+    the promotion. Returns the manifest entry, or ``None`` when nothing was
+    handed over. Never raises.
+    """
+    try:
+        if not is_non_interactive(shell):
+            return None
+        if (
+            policy_settings.background_crack_after_wait(shell)
+            != policy_settings.BACKGROUND_CRACK_AFTER_WAIT_CONTINUE
+        ):
+            return None
+        registry = get_or_create_registry(shell)
+        jobs = _running_crack_jobs(registry)
+        if not jobs:
+            return None
+        from adscan_core import scan_continuation  # noqa: PLC0415
+
+        if not scan_continuation.owner_declared():
+            print_info(
+                CONTINUATION_NOT_AVAILABLE_LINE.format(
+                    wait=_wait_phrase(policy_settings.background_crack_wait_minutes(shell))
+                )
+            )
+            return None
+        workspace_dir = str(getattr(shell, "current_workspace_dir", "") or "")
+        if not workspace_dir:
+            return None
+        parked: list[tuple[str, dict[str, Any]]] = []
+        for job in jobs:
+            runtime = registry.get_runtime(getattr(job, "id", ""))
+            if runtime is None:
+                continue
+            handover = _crack_handover_record(shell, runtime, workspace_dir)
+            registry.stop(job.id)
+            parked.append((job.id, handover))
+        if not parked:
+            return None
+        drain = getattr(shell, "_drain_and_render_background_notifications", None)
+        if callable(drain):
+            drain()
+        for job_id, handover in parked:
+            registry.hand_over(job_id, handover=handover)
+        tier0_values = {"tier0_direct", "tier0_escalation_capable"}
+        # Counted in ACCOUNTS still to recover, through the continuation's own
+        # derivation: a batch job holds many accounts, and counting jobs made
+        # this report say "2 accounts" for a continuation of 6.
+        from adscan_internal.services.background_jobs.password_recovery import (  # noqa: PLC0415
+            handover_pending_accounts,
+        )
+
+        per_domain = handover_pending_accounts(shell, [h for _job, h in parked], workspace_dir)
+        accounts = sum(len(names) for names in per_domain.values())
+        tier0 = sum(
+            1
+            for _job, h in parked
+            if h.get("privilege_tier") in tier0_values
+            and str(h.get("user") or "").casefold()
+            in {n.casefold() for n in per_domain.get(str(h.get("domain") or ""), ())}
+        )
+        entry = scan_continuation.record_handover(
+            workspace_dir,
+            kind=scan_continuation.PASSWORD_RECOVERY,
+            job_ids=[job_id for job_id, _h in parked],
+            summary={"accounts": accounts, "tier0_accounts": tier0, "recovered": 0},
+        )
+        _declare_recovery_continues(shell, per_domain)
+        print_info(
+            f"Password recovery continues after the scan for {accounts} "
+            f"account{'s' if accounts != 1 else ''}. The platform keeps cracking and "
+            "issues a new report version when it ends."
+        )
+        print_info_debug(
+            f"crack-handover: continuation={entry.get('id')} jobs={len(parked)} tier0={tier0}"
+        )
+        return entry
+    except Exception as exc:  # noqa: BLE001 — a hand-over never blocks scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
+def _wait_for_background_cracks(shell: Any) -> None:
+    """Block an unattended scan's end for its running cracks, within the budget.
+
+    Durations on ``time.monotonic`` (ADscan steps the wall clock mid-scan).
+    No-op interactively, when the budget is ``0``, or when nothing is running.
+    """
+    if not is_non_interactive(shell):
+        return
+    minutes = policy_settings.background_crack_wait_minutes(shell)
+    if minutes <= 0:
+        return
+    if _operator_finished_scan():
+        # "Finish now": the operator asked to end the scan, so its end is not
+        # held for the cracks. What they already proved is applied by the
+        # drain that follows; the rest stop at exit, reported as tested in part.
+        print_info_debug("background-crack-settle: skipped, the operator finished the scan")
+        return
+    registry = get_or_create_registry(shell)
+
+    def _running() -> int:
+        return sum(
+            1
+            for job in registry.active()
+            if getattr(job, "kind", "") == "cracking"
+            and getattr(job, "state", "") in {"running", "yielded"}
+        )
+
+    if _running() == 0:
+        return
+    from adscan_core.scan_control.visible_wait import visible_wait  # noqa: PLC0415
+
+    def _running_line(count: int) -> str:
+        return f"{count} crack{'s' if count != 1 else ''} still running."
+
+    started = _running()
+    started_ids = [
+        job.id
+        for job in registry.active()
+        if getattr(job, "kind", "") == "cracking"
+        and getattr(job, "state", "") in {"running", "yielded"}
+    ]
+    with visible_wait(
+        "Waiting for the background cracks still running, before validating and "
+        "reporting what they recover.",
+        cap_seconds=minutes * 60,
+        step_id="background_crack_settle",
+        label="Waiting for background password cracks",
+    ) as wait:
+        wait.set_status(_running_line(started))
+        while wait.remaining() > 0:
+            running = _running()
+            if running == 0:
+                wait.observed(_crack_end_note(registry, started_ids))
+                print_info_debug("background-crack-settle: every crack finished within the budget")
+                return
+            wait.set_status(_running_line(running))
+            if not wait.sleep(5.0):
+                break
+        if not wait.should_stop() and _running():
+            wait.gave_up(
+                "The cracks still running stop at exit and are reported as tested in part."
+            )
+    print_info_debug(
+        f"background-crack-settle: {_running()} crack(s) still running after the "
+        f"{minutes}-minute budget; they are stopped at exit and reported as tested in part"
+    )
+
+
+_EXIT_WAIT_LABEL = "Wait for them"
+_EXIT_STOP_LABEL = "Stop now (what was tested is recorded)"
+
+
+def _running_crack_jobs(registry: Any) -> list[Any]:
+    return [
+        job
+        for job in registry.active()
+        if getattr(job, "kind", "") == "cracking"
+        and getattr(job, "state", "") in {"running", "yielded"}
+    ]
+
+
+def _format_minutes(seconds: int) -> str:
+    minutes = max(1, int(round(seconds / 60.0)))
+    return f"about {minutes} minute{'s' if minutes != 1 else ''}"
+
+
+def _crack_exit_rows(shell: Any, registry: Any, jobs: list[Any]) -> tuple[list[str], Optional[int]]:
+    """One line per running crack (account, tier, measured remaining time).
+
+    Returns the lines and the total measured remaining seconds, ``None`` when
+    any crack has no measured estimate.
+    """
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        privilege_tier_label,
+    )
+    from adscan_internal.services.credential_harvest_classification import (  # noqa: PLC0415
+        classify_harvested_principal_tier,
+    )
+    from adscan_internal.services.captured_credential_policy import (  # noqa: PLC0415
+        classify_principal,
+    )
+    from adscan_internal.services.credential_harvest_view import (  # noqa: PLC0415
+        parse_cracking_job_scope,
+    )
+    from adscan_internal.rich_output import mark_sensitive  # noqa: PLC0415
+
+    lines: list[str] = []
+    total: Optional[int] = 0
+    for job in jobs:
+        user, _mode = parse_cracking_job_scope(getattr(job, "scope", ""))
+        runtime = registry.get_runtime(getattr(job, "id", ""))
+        domain = str(getattr(runtime, "domain", "") or getattr(shell, "domain", "") or "")
+        tier_text = "not graded"
+        try:
+            account_type = classify_principal(user, getattr(shell, "domains_data", None), domain)
+            tier = classify_harvested_principal_tier(
+                shell, domain=domain, username=user, account_type=account_type
+            )
+            if tier is not None:
+                tier_text = privilege_tier_label(tier)
+        except Exception as exc:  # noqa: BLE001 - a tier read never blocks the exit
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        remaining: Optional[int] = None
+        estimate = getattr(runtime, "remaining_seconds_estimate", None)
+        if callable(estimate):
+            try:
+                remaining = estimate()
+            except Exception as exc:  # noqa: BLE001
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        if remaining is None:
+            total = None
+            when = "no measured estimate yet"
+        else:
+            if total is not None:
+                total += remaining
+            when = f"{_format_minutes(remaining)} left"
+        lines.append(f"{mark_sensitive(user, 'user')} ({tier_text}): {when}")
+    return lines, total
+
+
+def offer_wait_for_running_cracks_at_exit(shell: Any) -> None:
+    """Interactive exit with background cracks running: ask, never stop silently.
+
+    Lists each running crack (account, tier, measured remaining time) and asks
+    through the centralized prompt helper whether to wait for them or stop now.
+    The default is to wait when every crack has a measured estimate and their
+    total fits within the policy's ``background_crack_wait``; otherwise to stop.
+    Waiting keeps draining each finished crack through the foreground drain
+    (which applies it through the crack-outcome seam) until none is running,
+    and returns to the exit. Stopping leaves them to the session end, which
+    records what each one tested, cut short. A non-interactive run never reaches
+    this prompt: its scan end already waited within the same budget.
+
+    Never raises.
+    """
+    try:
+        if is_non_interactive(shell):
+            return
+        registry = get_or_create_registry(shell)
+        jobs = _running_crack_jobs(registry)
+        if not jobs:
+            return
+        from adscan_core.rich_output import questionary_select_index  # noqa: PLC0415
+
+        lines, total = _crack_exit_rows(shell, registry, jobs)
+        count = len(jobs)
+        print_warning(
+            f"{count} password crack{'s are' if count != 1 else ' is'} still running in "
+            "the background:"
+        )
+        for line in lines:
+            print_info(f"  {line}", spacing="none")
+        budget_seconds = policy_settings.background_crack_wait_minutes(shell) * 60
+        wait_by_default = total is not None and total <= budget_seconds
+        choice = questionary_select_index(
+            title="Exit now or wait for the cracks to finish?",
+            options=[_EXIT_WAIT_LABEL, _EXIT_STOP_LABEL],
+            default_idx=0 if wait_by_default else 1,
+            shell=shell,
+        )
+        if choice != 0:
+            print_info(
+                "Stopping the cracks. Each account is recorded with the passes it "
+                "completed, as tested in part."
+            )
+            return
+        _wait_for_cracks_at_exit(shell, registry)
+    except Exception as exc:  # noqa: BLE001 - the exit always proceeds
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _wait_for_cracks_at_exit(shell: Any, registry: Any) -> None:
+    """Wait for the running cracks, applying each one as it finishes."""
+    from adscan_core.scan_control.visible_wait import visible_wait  # noqa: PLC0415
+
+    drain = getattr(shell, "_drain_and_render_background_notifications", None)
+
+    def _running_line(count: int) -> str:
+        return f"{count} crack{'s' if count != 1 else ''} still running."
+
+    # No maximum: the operator chose to wait for them. Results that land during
+    # the wait are applied by the drain and shown when the wait ends.
+    with visible_wait(
+        "Waiting for the background cracks to finish.",
+        cap_seconds=None,
+        step_id="exit_wait_for_cracks",
+        label="Waiting for background password cracks",
+    ) as wait:
+        waited_ids = [job.id for job in _running_crack_jobs(registry)]
+        while True:
+            running = len(_running_crack_jobs(registry))
+            if running == 0:
+                wait.observed(_crack_end_note(registry, waited_ids))
+                break
+            wait.set_status(_running_line(running))
+            if not wait.sleep(2.0):
+                print_info("Stopped waiting. The cracks still running are stopped at exit.")
+                break
+            if callable(drain):
+                drain()
+    if callable(drain):
+        drain()
 
 
 def reconcile_jobs_at_scan_end(shell: Any) -> None:
@@ -700,7 +1402,9 @@ def reconcile_jobs_at_scan_end(shell: Any) -> None:
         listeners = [j for j in active if j.kind not in _FINITE_JOB_KINDS]
 
         # Finite cracks: never prompted, never killed — they run to completion.
-        running_cracks = [j for j in cracking_jobs if j.state == "running"]
+        # A crack paused for the scan's own crack (``yielded``) is still running:
+        # it resumes on its own, so it counts here too.
+        running_cracks = [j for j in cracking_jobs if j.state in {"running", "yielded"}]
         if running_cracks:
             n = len(running_cracks)
             print_info(
@@ -783,6 +1487,10 @@ def _render_scan_end_harvest_summary(shell: Any) -> None:
     panel = build_credential_harvest_panel(records)
     if console is not None:
         console.print(panel)
+    if _operator_finished_scan():
+        # "Finish now": the scan end contacts nothing new. No escalated
+        # cracking, no credential activated to run another route, no prompt.
+        return
     if is_non_interactive(shell):
         # CI / non-interactive (adscan ci — the web/PoV worker): no operator to
         # review, so value-prioritize by the now-complete attack graph. Escalate

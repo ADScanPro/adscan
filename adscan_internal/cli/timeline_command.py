@@ -27,7 +27,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 from adscan_core.rich_output import (
     get_console,
@@ -220,11 +223,7 @@ def _render_run(run: _RunGroup, domain: str, *, run_index: int) -> None:
     table.add_column("Delta", overflow="fold")
 
     for i, row in enumerate(run.rows, start=1):
-        status_cell = (
-            Text("✓ ok", style="green")
-            if row.get("status") == "ok"
-            else Text("✗ err", style="bold red")
-        )
+        status_cell = _status_cell(row.get("status"))
         elapsed = Text(
             _format_seconds(float(row.get("elapsed_seconds") or 0)),
             style="cyan",
@@ -441,3 +440,16 @@ def _short_time(iso: str) -> str:
     if not iso:
         return "?"
     return iso.replace("T", " ").split("+", 1)[0].split(".", 1)[0]
+
+
+def _status_cell(status: Any) -> Text:
+    """One phase row's status; a phase cut short never reads as ``ok``."""
+    from rich.text import Text  # noqa: PLC0415
+
+    if status == "ok":
+        return Text("✓ ok", style="green")
+    if status == "stopped":
+        return Text("■ stop", style="bold yellow")
+    if status == "incomplete":
+        return Text("! part", style="bold yellow")
+    return Text("✗ err", style="bold red")

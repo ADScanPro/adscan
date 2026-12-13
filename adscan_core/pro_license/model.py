@@ -70,6 +70,37 @@ EDITION_LABELS = {
     EDITION_ENGAGEMENT: "PRO engagement (offline)",
 }
 
+#: The editions whose band report also carries each run's size counts and run
+#: status (:mod:`adscan_core.pro_license.run_size`). The engine sends them and
+#: the licence server keeps them for exactly these editions; every other one
+#: sends the size band only. Founder decision 2026-11-18: the trial joined the
+#: partner from 15.0.1 (an older engine on a trial still sends the band only).
+#: The ONE place this rule lives: :attr:`ProLicense.reports_run_sizes`, the
+#: licence server and the disclosure text all read it.
+RUN_SIZE_EDITIONS = frozenset({EDITION_TRIAL, EDITION_PARTNER})
+
+
+def edition_reports_run_sizes(edition: str) -> bool:
+    """True when a licence of ``edition`` reports each run's size counts (:data:`RUN_SIZE_EDITIONS`)."""
+    return edition in RUN_SIZE_EDITIONS
+
+
+#: The editions whose full scan of a domain counts (opens or joins a billable
+#: engagement, starts its window, consumes paid credits) only once the run
+#: completed the directory collection of that domain, never at admission
+#: (founder decision 2026-11-23, rule 4 of
+#: :mod:`adscan_core.pro_license.billable_engagements`). Paid PRO and
+#: partner/OEM. The free trial and the offline engagement licence keep
+#: counting at admission. The ONE place this rule lives: the engine
+#: (:attr:`ProLicense.counts_at_collection`) and the licence server read it.
+COLLECTION_COUNT_EDITIONS = frozenset({EDITION_PAID, EDITION_PARTNER})
+
+
+def edition_counts_at_collection(edition: str) -> bool:
+    """True when a full scan under ``edition`` counts at collection (:data:`COLLECTION_COUNT_EDITIONS`)."""
+    return edition in COLLECTION_COUNT_EDITIONS
+
+
 POLICY_DEFERRED = "deferred"
 POLICY_BLOCKING = "blocking"
 POLICY_CREDITS = "credits"
@@ -186,13 +217,24 @@ class ProLicense:
         return self.registration_policy != POLICY_OFFLINE
 
     @property
-    def reports_run_sizes(self) -> bool:
-        """True when each run's size counts reach the licence server (partner licences only).
+    def counts_at_collection(self) -> bool:
+        """True when a full scan counts at the domain's collection, not at admission.
 
-        Every other edition keeps the counts in its local register and sends a
-        size band only. The licence server enforces the same rule on its side.
+        Decided by :data:`COLLECTION_COUNT_EDITIONS`, for a licence that talks
+        to the licence server.
         """
-        return self.edition == EDITION_PARTNER and self.needs_server
+        return edition_counts_at_collection(self.edition) and self.needs_server
+
+    @property
+    def reports_run_sizes(self) -> bool:
+        """True when each run's size counts reach the licence server (trial and partner licences).
+
+        Decided by :data:`RUN_SIZE_EDITIONS`. Every other edition keeps the
+        counts in its local register and sends a size band only, and an
+        offline engagement licence sends nothing. The licence server enforces
+        the same rule on its side.
+        """
+        return edition_reports_run_sizes(self.edition) and self.needs_server
 
     def bound_to(self, installation_id: str, installation_key: str) -> bool:
         """True when this licence may be used by that installation."""
@@ -450,6 +492,10 @@ __all__ = [
     "PRO_EDITIONS",
     "PRO_LICENSE_SERVER_PUBLIC_KEYS",
     "ProLicense",
+    "RUN_SIZE_EDITIONS",
+    "COLLECTION_COUNT_EDITIONS",
+    "edition_counts_at_collection",
+    "edition_reports_run_sizes",
     "parse_pro_license",
     "validate_pro_license_payload",
     "verify_pro_envelope",

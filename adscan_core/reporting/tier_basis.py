@@ -35,12 +35,29 @@ can never drift.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+from adscan_core.reporting.i18n.runtime import (
+    gettext,
+    gettext_noop,
+    is_translation,
+    pgettext,
+    pgettext_noop,
+    tr,
+)
 
 #: Client-facing confidence of a verdict read DIRECTLY from the directory.
 CONFIDENCE_DETERMINISTIC = "deterministic"
 #: Client-facing confidence of a verdict we INFERRED from role / admin signals.
 CONFIDENCE_INFERRED = "inferred"
+
+#: Translation context of the confidence word shown before the reason.
+_CONFIDENCE_CONTEXT = "tier confidence"
+#: The confidence word as a client reads it (the token above stays the value).
+_CONFIDENCE_WORDS: dict[str, str] = {
+    CONFIDENCE_DETERMINISTIC: pgettext_noop("tier confidence", "deterministic"),
+    CONFIDENCE_INFERRED: pgettext_noop("tier confidence", "inferred"),
+}
 
 # The deterministic bases: the verdict was read from the directory (control-plane
 # group membership / DC role / an observed Tier-0 control relationship), not
@@ -53,20 +70,20 @@ _DETERMINISTIC_BASES = frozenset({"tier0_group", "tier0_control"})
 # stay in lockstep with ``compromise_class.TierBasis`` (locked by a structural
 # test). Plain English, no internal tool/signal names, no em-dash.
 _BASIS_PHRASE: dict[str, str] = {
-    "tier0_group": "control-plane group membership",
-    "tier0_control": "holds control over a Tier 0 asset",
-    "server_heuristic": "member server by operating-system role",
-    "app_spn": "runs a line-of-business application server",
-    "rds_downgrade": "multi-user session host where standard users log on interactively",
-    "service_identity": "service identity that runs a Tier 1 application",
-    "server_role_inferred": "member server by its server-role services",
+    "tier0_group": gettext_noop("control-plane group membership"),
+    "tier0_control": gettext_noop("holds control over a Tier 0 asset"),
+    "server_heuristic": gettext_noop("member server by operating-system role"),
+    "app_spn": gettext_noop("runs a line-of-business application server"),
+    "rds_downgrade": gettext_noop("multi-user session host where standard users log on interactively"),
+    "service_identity": gettext_noop("service identity that runs a Tier 1 application"),
+    "server_role_inferred": gettext_noop("member server by its server-role services"),
 }
 
 # Fallback reason when a verdict carries no stamped basis (an older graph, or a
 # deterministic Tier-0 from the DC fast-path which needs no basis). Keyed by the
 # tier family so the phrase still reads correctly.
-_TIER0_NO_BASIS_PHRASE = "domain controller or control-plane role"
-_TIER1_NO_BASIS_PHRASE = "member server"
+_TIER0_NO_BASIS_PHRASE = gettext_noop("domain controller or control-plane role")
+_TIER1_NO_BASIS_PHRASE = gettext_noop("member server")
 
 
 def _tier_is_tier0(tier: str | None) -> bool:
@@ -123,7 +140,7 @@ def tier_basis_reason(basis: str | None, tier: str | None = None) -> str | None:
     key = str(basis or "").strip().lower()
     phrase = _BASIS_PHRASE.get(key)
     if phrase:
-        return phrase
+        return gettext(phrase)
     if key:
         # A basis value we do not recognise (a newer engine value not yet mapped):
         # stay honest and say nothing rather than leak the raw token.
@@ -131,9 +148,9 @@ def tier_basis_reason(basis: str | None, tier: str | None = None) -> str | None:
     # No stamped basis: only a Tier-0 (deterministic) or Tier-1 verdict carries a
     # meaningful fallback; a plain Tier-2 shows no basis.
     if _tier_is_tier0(tier):
-        return _TIER0_NO_BASIS_PHRASE
+        return gettext(_TIER0_NO_BASIS_PHRASE)
     if _tier_is_tier1(tier):
-        return _TIER1_NO_BASIS_PHRASE
+        return gettext(_TIER1_NO_BASIS_PHRASE)
     return None
 
 
@@ -170,5 +187,41 @@ def describe_tier_basis(basis: str | None, tier: str | None = None) -> TierBasis
     """
     confidence = tier_confidence(basis, tier)
     reason = tier_basis_reason(basis, tier)
-    qualified = f"{confidence}: {reason}" if reason else None
+    qualified = (
+        tr(
+            "{confidence}: {reason}",
+            confidence=pgettext(_CONFIDENCE_CONTEXT, _CONFIDENCE_WORDS[confidence]),
+            reason=reason,
+        )
+        if reason
+        else None
+    )
     return TierBasisDisplay(confidence=confidence, reason=reason, qualified=qualified)
+
+
+def localized_tier_basis(stored: Any) -> str:
+    """A stamped ``tier_basis`` (``"<confidence>: <reason>"``) in the report language.
+
+    ``technical_report.json`` keeps the qualified phrase in English, the source
+    form every surface reads; a translated render re-words it here from the
+    confidence word and the reason phrase. A value already in the render's
+    language, or one this module did not author, is returned unchanged.
+    """
+    text = str(stored or "").strip()
+    if not text or is_translation(text):
+        return text
+    confidence_word, sep, reason = text.partition(": ")
+    if not sep:
+        return text
+    confidence = next(
+        (key for key, word in _CONFIDENCE_WORDS.items() if word == confidence_word),
+        None,
+    )
+    known_reasons = (*_BASIS_PHRASE.values(), _TIER0_NO_BASIS_PHRASE, _TIER1_NO_BASIS_PHRASE)
+    if confidence is None or reason not in known_reasons:
+        return text
+    return tr(
+        "{confidence}: {reason}",
+        confidence=pgettext(_CONFIDENCE_CONTEXT, _CONFIDENCE_WORDS[confidence]),
+        reason=gettext(reason),
+    )

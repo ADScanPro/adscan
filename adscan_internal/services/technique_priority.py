@@ -42,7 +42,7 @@ genuinely hold different records:
 * the persisted snapshot / attack-graph record — carries ``relations`` *and*
   ``steps``, plus ``nodes``, ``source`` and ``status``;
 * the report/web render record — carries only ``steps`` (each a mapping with an
-  ``action``), plus ``status`` and ``top_choke_point``.
+  ``action``), plus ``status``.
 
 ``steps`` is preferred when present and ``relations`` is the fallback, so a caller
 holding either one gets the same answer. On a real workspace the two agree edge for
@@ -51,10 +51,14 @@ edge; ``relations`` exists for records that never carried step detail.
 
 from __future__ import annotations
 
+import math
+
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from adscan_core.reporting.i18n import trn
 from adscan_core.reporting.user_exposure_ranking import affected_user_key
 from adscan_internal.services.attack_relation_labels import (
     format_business_relation_label,
@@ -153,8 +157,6 @@ _COMPLEXITY_ORDER: dict[str, int] = {
     "very_high": 3,
 }
 
-_SEVERITY_WEIGHT: dict[str, int] = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-
 
 def normalize_path_status(raw: Any) -> str:
     """Collapse any attack-path status token onto one of five display buckets.
@@ -209,7 +211,11 @@ def technique_label(technique: str) -> str:
         label = format_business_relation_label(raw)
     except Exception:  # pragma: no cover - defensive; a label is never fatal
         label = ""
-    return label or raw.replace("_", " ").title()
+    # The raw relation token, verbatim. The label SSOT already returns the token
+    # for a relation it does not carry, so this branch is reached only when the
+    # call raised; prettifying the token by English title case would be the one
+    # word of the row a Spanish reader could not place.
+    return label or raw
 
 
 def finding_technique_labels(key: str) -> set[str]:
@@ -342,25 +348,48 @@ def _step_source_label(step: Any, *, report_domain: str = "") -> str:
             suffix is stripped while a genuinely foreign realm is kept for
             disambiguation. Prefer the step's own stamped domain when it has one.
     """
+    return _step_principal_label(step, side="source", report_domain=report_domain)
+
+
+def _step_target_label(step: Any, *, report_domain: str = "") -> str:
+    """Return the principal this step ACTS ON (its target), humanized like the source.
+
+    A configuration fix names the target, not the holder: "Move {target} to a
+    group managed service account" for a roasted account. Same reading and
+    humanization as :func:`_step_source_label`.
+    """
+    return _step_principal_label(step, side="target", report_domain=report_domain)
+
+
+#: The detail and step keys each side of a step is read from, in preference order.
+_SIDE_KEYS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "source": ("source", ("source_samaccountname", "from", "source"), ("from", "source")),
+    "target": ("target", ("target_samaccountname", "to", "target"), ("to", "target")),
+}
+
+
+def _step_principal_label(step: Any, *, side: str, report_domain: str = "") -> str:
+    """One side of a step as the client-facing principal name (see the two callers)."""
     if not isinstance(step, Mapping):
         return ""
+    prefix, detail_keys, step_keys = _SIDE_KEYS[side]
     details = step.get("details")
     raw = ""
     samaccountname = ""
     kind = ""
     if isinstance(details, Mapping):
-        samaccountname = str(details.get("source_samaccountname") or "").strip()
-        kind = str(details.get("source_kind") or "").strip()
+        samaccountname = str(details.get(f"{prefix}_samaccountname") or "").strip()
+        kind = str(details.get(f"{prefix}_kind") or "").strip()
         stamped_domain = str(details.get("domain") or "").strip()
         if stamped_domain:
             report_domain = stamped_domain
-        for key in ("source_samaccountname", "from", "source"):
+        for key in detail_keys:
             value = details.get(key)
             if isinstance(value, str) and value.strip():
                 raw = value.strip()
                 break
     if not raw:
-        for key in ("from", "source"):
+        for key in step_keys:
             value = step.get(key)
             if isinstance(value, str) and value.strip():
                 raw = value.strip()
@@ -459,7 +488,25 @@ def path_technique_keys(path: Mapping[str, Any]) -> list[str]:
     return ordered
 
 
-def _build_domain_tier2_set(paths: Iterable[Mapping[str, Any]]) -> set[str] | None:
+def _normalize_account_population(
+    account_population: Iterable[str] | None,
+) -> set[str] | None:
+    """The account population as reach-comparison keys, or ``None`` when absent.
+
+    The names come from the account-population SSOT (``resolve_account_population``,
+    which already excludes inter-domain trust and managed service accounts), keyed
+    through :func:`affected_user_key` so they meet the tier map's own keys.
+    """
+    if account_population is None:
+        return None
+    keys = {affected_user_key(name) for name in account_population if isinstance(name, str) and name.strip()}
+    return keys or None
+
+
+def _build_domain_tier2_set(
+    paths: Iterable[Mapping[str, Any]],
+    account_population: Iterable[str] | None = None,
+) -> set[str] | None:
     """The DOMAIN-level ordinary Tier-2 user set, from every path's tier map.
 
     Aggregates ``meta.affected_users_tier_map`` across ALL paths and returns the
@@ -471,7 +518,17 @@ def _build_domain_tier2_set(paths: Iterable[Mapping[str, Any]]) -> set[str] | No
     standard users" figure). Returns ``None`` when NO path carries any tier data
     (an old snapshot) so callers degrade to an unfiltered union rather than a zero
     reach; returns a (possibly empty) set otherwise.
+
+    ``account_population`` (when given, the sAMAccountNames from the account-
+    population SSOT) is intersected with the result, so a principal a path reaches
+    that is NOT a member of the domain's account population — an inter-domain
+    trust account such as ``PARENT$`` that a cross-domain route touches — is
+    dropped. Without it the reach set over-counts against the exposure KPI, which
+    filters through that population (measured on a North GOAD run: 16 vs the KPI's
+    15, the trust account the difference). The KPI is the canonical figure, so the
+    reach must read the same population.
     """
+    population_keys = _normalize_account_population(account_population)
     result: set[str] = set()
     saw_tier_data = False
     for path in paths or ():
@@ -491,7 +548,11 @@ def _build_domain_tier2_set(paths: Iterable[Mapping[str, Any]]) -> set[str] | No
                 and str(tier).strip().lower() == "tier2"
             ):
                 result.add(affected_user_key(user))
-    return result if saw_tier_data else None
+    if not saw_tier_data:
+        return None
+    if population_keys is not None:
+        result &= population_keys
+    return result
 
 
 def _path_affected_users(
@@ -531,6 +592,95 @@ def _path_affected_users(
     return names
 
 
+# --------------------------------------------------------------------------- #
+# The exposure of a listing: one measure for the plan, the simulation and the
+# report. Public on purpose: no surface re-derives a piece of it.
+# --------------------------------------------------------------------------- #
+
+#: The evidence weight of a route by its display status (see the table above).
+STATUS_EVIDENCE_WEIGHT: Mapping[str, int] = _STATUS_EVIDENCE_WEIGHT
+
+
+def account_population_keys(account_population: Iterable[str] | None) -> set[str] | None:
+    """The report's account population as comparison keys, or ``None`` when absent."""
+    return _normalize_account_population(account_population)
+
+
+def route_evidence_weight(path: Mapping[str, Any]) -> int:
+    """How much evidence one OPEN route carries: 3 run end to end or partly, 2 attempted, 1 otherwise.
+
+    A status the table does not grade (a step ADscan has no surface to run)
+    weighs 1: the route is open, and nothing was demonstrated on it.
+    """
+    return _STATUS_EVIDENCE_WEIGHT.get(normalize_path_status(path.get("status")), 1)
+
+
+def route_starting_accounts(
+    path: Mapping[str, Any], population_keys: set[str] | None = None
+) -> set[str]:
+    """The accounts that can START one route, inside the report's population.
+
+    ``meta.affected_users`` (the membership SSOT's expansion of the route's
+    source: every account for a route from a broad group, one for a route from a
+    named account), intersected with ``population_keys`` when given so the count
+    is over the same population the report states. Unfiltered when the caller
+    has no population.
+    """
+    accounts = _path_affected_users(path, None)
+    return accounts & population_keys if population_keys is not None else accounts
+
+
+def listing_account_routes(
+    routes: Iterable[Mapping[str, Any]], population_keys: set[str] | None = None
+) -> int:
+    """How many (account, route) pairs a set of open routes holds.
+
+    Each open route counts once per account that can start it
+    (:func:`route_starting_accounts`, inside the report's population). The
+    difference between two listings is what a change removed: a route closed for
+    everyone removes all its accounts, a route narrowed from 100 accounts to 1
+    removes 99 (the route it was is gone, the one it became counts 1), and a
+    route that comes into view adds its own.
+    """
+    return sum(
+        len(route_starting_accounts(route, population_keys))
+        for route in routes
+        if isinstance(route, Mapping)
+    )
+
+
+def route_exposure_weight(accounts: int, evidence: int) -> float:
+    """The weight of ONE open route: ``evidence x (1 + log2(accounts that can start it))``.
+
+    More accounts weigh more, with diminishing returns: a route any of 11
+    accounts can start weighs about 4.5 times its evidence, not 11 times, so
+    narrowing fifty routes to one account does not look like closing them and a
+    route a single account can start still counts in full. A route nobody in the
+    population can start weighs 0, like a closed one.
+    """
+    if accounts <= 0:
+        return 0.0
+    return float(evidence) * (1.0 + math.log2(accounts))
+
+
+def listing_exposure(
+    routes: Iterable[Mapping[str, Any]], population_keys: set[str] | None = None
+) -> float:
+    """The exposure of a set of open routes: the sum of :func:`route_exposure_weight`.
+
+    The ONE definition, for the plan, the simulation and any report figure.
+    Always measured over a REAL listing (today's, a change's own build, a point
+    of a plan, a simulated selection); never estimated from how many routes a
+    step appears in. Rounded to two decimals so stored figures compare equal.
+    """
+    total = sum(
+        route_exposure_weight(len(route_starting_accounts(route, population_keys)), route_evidence_weight(route))
+        for route in routes
+        if isinstance(route, Mapping)
+    )
+    return round(total, 2)
+
+
 def _path_source_kind(path: Mapping[str, Any]) -> str:
     """Return the object kind of the principal a path STARTS from, lower-cased.
 
@@ -548,7 +698,10 @@ def _path_source_kind(path: Mapping[str, Any]) -> str:
     return str(details.get("source_kind") or "").strip().lower()
 
 
-def domain_affected_user_total(paths: Iterable[Mapping[str, Any]]) -> int:
+def domain_affected_user_total(
+    paths: Iterable[Mapping[str, Any]],
+    account_population: Iterable[str] | None = None,
+) -> int:
     """Return the size of the UNION of ``meta.affected_users`` over all paths.
 
     The domain denominator for the affected-user REACH metric. Numerator (a
@@ -560,7 +713,7 @@ def domain_affected_user_total(paths: Iterable[Mapping[str, Any]]) -> int:
     user counted in ten paths is one person here.
     """
     materialized = [p for p in (paths or ()) if isinstance(p, Mapping)]
-    tier2_set = _build_domain_tier2_set(materialized)
+    tier2_set = _build_domain_tier2_set(materialized, account_population)
     union: set[str] = set()
     for path in materialized:
         union |= _path_affected_users(path, tier2_set)
@@ -643,18 +796,8 @@ class TechniquePriority:
     worst_status: str
     #: Numeric form of :attr:`worst_status`; lower is worse.
     worst_status_severity: int
-    #: Largest blast radius among the affected paths' top choke points.
-    max_blast_radius: int
-    #: Highest choke-point severity among the affected paths.
-    max_choke_point_severity: str
     #: Strongest exploitation evidence among the affected paths (3 proven … 1 none).
     max_status_weight: int
-    #: Identifier of the node this technique's top choke point maps to, best-effort
-    #: — the object a client would fix. Taken from the max-blast affected path's
-    #: ``top_choke_point`` (its ``node_id`` when present, else ``source_label``).
-    #: Empty when no affected path carried a choke record. Used only to attach the
-    #: structural-choke durability badge; it never sets order.
-    top_choke_point_id: str
     remediation_complexity: str
     remediation_complexity_rank: int
     remediation_effort: str
@@ -698,6 +841,24 @@ class TechniquePriority:
     remediability_kind: str = ""
     remediability_verb: str = ""
     holder_label: str = ""
+    #: How many DISTINCT changes the remediable instances of this technique call
+    #: for (one per holder change: robb.stark out of Administrators, wang.xm out
+    #: of a custom group...). A row standing for four removals is not "closed in
+    #: one change", and a surface that says so contradicts its own work order.
+    #: ``0`` when no instance carried the engine's stamp, so the count is unknown
+    #: and no surface may claim a single change.
+    holder_change_count: int = 0
+    #: The holders whose change the ranked row's sentence NAMES (the same changes
+    #: ``remediability_verb`` lists, at most :data:`MAX_HOLDER_CHANGES`). Read by
+    #: the credential-testing decoration to tell the accounts the row already
+    #: names from the other accounts of the same technique.
+    named_holders: tuple[str, ...] = ()
+    #: For a technique whose steps act through a writable Group Policy object
+    #: (its control right, or the GPOImmediateTask step itself): the widest such
+    #: GPO's reach view (counts and link sites, never a computer list), so the
+    #: row can say how many computers the fix protects beyond the one route.
+    #: ``None`` for every other technique.
+    gpo_reach: dict[str, Any] | None = None
 
     @property
     def share(self) -> float:
@@ -731,9 +892,102 @@ def _with_assessed_domain(step: Mapping[str, Any], domain: str) -> dict[str, Any
     return rendered
 
 
+def _path_gpo_reach_by_gpo(steps: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Each GPO on a path (by its step label) mapped to its reach view.
+
+    Read from the path's ``GPOImmediateTask`` steps, whose details carry the view
+    the reach edge was stamped with, so a control-right step onto the same GPO
+    earlier in the path can name the same reach.
+    """
+    from adscan_core.reporting.gpo_reach_presentation import (  # noqa: PLC0415
+        GPO_REACH_RELATION,
+        reach_view_from_details,
+    )
+
+    by_gpo: dict[str, dict[str, Any]] = {}
+    for step in steps:
+        if not isinstance(step, Mapping) or _step_action(step).lower() != GPO_REACH_RELATION:
+            continue
+        details = step.get("details")
+        view = reach_view_from_details(details)
+        if view is None or not isinstance(details, Mapping):
+            continue
+        label = str(details.get("from") or "").strip().lower()
+        if label:
+            by_gpo[label] = view
+    return by_gpo
+
+
+def _step_gpo_reach(
+    step: Mapping[str, Any], by_gpo: Mapping[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The GPO reach a step acts through, or ``None``.
+
+    The ``GPOImmediateTask`` step carries it; a step whose TARGET is a Group Policy
+    object (the control right over it) takes the reach of that GPO on the path.
+    """
+    from adscan_core.reporting.gpo_reach_presentation import (  # noqa: PLC0415
+        reach_view_from_details,
+    )
+
+    details = step.get("details")
+    if not isinstance(details, Mapping):
+        return None
+    own = reach_view_from_details(details)
+    if own is not None:
+        return own
+    if str(details.get("target_kind") or "").strip().lower() != "gpo":
+        return None
+    return by_gpo.get(str(details.get("to") or "").strip().lower())
+
+
 #: How many distinct holder changes a ranked row names before it summarises the
 #: rest. Three keeps the row one short paragraph; the attack paths name the rest.
 MAX_HOLDER_CHANGES = 3
+
+
+def _principals_named_in(verb: str, candidates: Sequence[str]) -> list[str]:
+    """The candidates the sentence ``verb`` actually names, in candidate order.
+
+    Matched as whole names, case-insensitively, so ``jon`` never matches
+    ``jon.snow``.
+    """
+    named: list[str] = []
+    for name in candidates:
+        text = str(name or "").strip()
+        if not text or text in named:
+            continue
+        pattern = r"(?<![\w.$\\@-])" + re.escape(text) + r"(?![\w$\\@-]|\.\w)"
+        if re.search(pattern, verb or "", re.IGNORECASE):
+            named.append(text)
+    return named
+
+
+def _named_holders(state: Mapping[str, Any]) -> tuple[str, ...]:
+    """The principals the row's sentence names, in the order it names them.
+
+    Read from each shown change's sentence, not assumed to be its holder: a
+    holder change ("Remove robb.stark from Administrators") names the holder,
+    while a configuration change on the target ("Move jon.snow to a group
+    managed service account", for a roast whose holder is Authenticated Users)
+    names the target. A change whose sentence names neither keeps its holder,
+    the value this field carried before it read the sentence.
+    """
+    changes = state.get("holder_changes") or {}
+    ordered = sorted(
+        enumerate(changes.items()),
+        key=lambda item: (-len(item[1][1]["paths"]), item[0]),
+    )
+    names: list[str] = []
+    for _index, (_verb, change) in ordered[:MAX_HOLDER_CHANGES]:
+        named = list(change.get("named") or ())
+        if not named:
+            holder = str(change.get("holder") or "").strip()
+            named = [holder] if holder else []
+        for name in named:
+            if name not in names:
+                names.append(name)
+    return tuple(names)
 
 
 def _holder_action(state: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -764,10 +1018,10 @@ def _holder_action(state: Mapping[str, Any]) -> tuple[str, str, str]:
     sentence = " ".join(shown)
     extra = len(ordered) - len(shown)
     if extra > 0:
-        noun = "holder" if extra == 1 else "holders"
-        sentence += (
-            f" The same change is needed for {extra} more {noun}, named on the "
-            f"attack paths."
+        sentence += " " + trn(
+            "The same change is needed for {n} more holder, named on the attack paths.",
+            "The same change is needed for {n} more holders, named on the attack paths.",
+            extra,
         )
     lead = ordered[0][1][1]
     return str(lead.get("kind") or ""), sentence, str(lead.get("holder") or "")
@@ -895,6 +1149,7 @@ def compute_technique_priorities(
     *,
     domain: str = "",
     total_paths: int | None = None,
+    account_population: Iterable[str] | None = None,
 ) -> list[TechniquePriority]:
     """Rank the techniques that carry the most attack paths.
 
@@ -929,7 +1184,7 @@ def compute_technique_priorities(
     # paths (a per-path filter leaks the single-user paths). Materialize the
     # iterable because we pass over it twice (build the set, then accumulate).
     materialized_paths = list(paths or ())
-    tier2_set = _build_domain_tier2_set(materialized_paths)
+    tier2_set = _build_domain_tier2_set(materialized_paths, account_population)
 
     for path in materialized_paths:
         if not isinstance(path, Mapping):
@@ -946,35 +1201,14 @@ def compute_technique_priorities(
         principal = _path_principal(path)
         path_users = _path_affected_users(path, tier2_set)
 
-        choke_point = path.get("top_choke_point")
-        choke_id = ""
-        if isinstance(choke_point, Mapping):
-            try:
-                blast = int(choke_point.get("blast_radius") or 1)
-            except (TypeError, ValueError):
-                blast = 1
-            choke_severity = (
-                str(choke_point.get("severity") or "medium").strip().lower()
-            )
-            # The object a client would fix: an explicit node id when the graph
-            # stamped one, else the choke's source label. Carried through so the
-            # report can attach the structural-choke durability badge — it never
-            # affects ordering.
-            for _id_key in ("node_id", "source_label"):
-                _id_val = choke_point.get(_id_key)
-                if isinstance(_id_val, str) and _id_val.strip():
-                    choke_id = _id_val.strip()
-                    break
-        else:
-            blast = 1
-            choke_severity = "medium"
-
         steps = path.get("steps")
         step_list = (
             list(steps)
             if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes))
             else []
         )
+
+        path_gpo_reach = _path_gpo_reach_by_gpo(step_list)
 
         for technique in path_technique_keys(path):
             state = accumulators.get(technique)
@@ -987,11 +1221,8 @@ def compute_technique_priorities(
                     "domains": set(),
                     "exploited_paths": 0,
                     "worst_severity": severity,
-                    "max_blast": 0,
-                    "max_choke_severity": "low",
                     "max_evidence": 0,
                     "sample_step": None,
-                    "top_choke_point_id": "",
                     # Holder-aware remediation: every DISTINCT change the
                     # remediable instances of this technique call for, with the
                     # paths each one closes (see the holder loop below).
@@ -1012,17 +1243,6 @@ def compute_technique_priorities(
             if status == "exploited":
                 state["exploited_paths"] += 1
             state["worst_severity"] = min(state["worst_severity"], severity)
-            # The choke id follows the max-blast path: the widest-blast choke is
-            # the one whose durability badge is worth surfacing.
-            if blast > state["max_blast"] and choke_id:
-                state["top_choke_point_id"] = choke_id
-            elif not state["top_choke_point_id"] and choke_id:
-                state["top_choke_point_id"] = choke_id
-            state["max_blast"] = max(state["max_blast"], blast)
-            if _SEVERITY_WEIGHT.get(choke_severity, 0) > _SEVERITY_WEIGHT.get(
-                state["max_choke_severity"], 0
-            ):
-                state["max_choke_severity"] = choke_severity
             state["max_evidence"] = max(state["max_evidence"], evidence)
 
             # A representative step, used only to resolve the templated
@@ -1060,17 +1280,29 @@ def compute_technique_priorities(
                         step, report_domain=path_domain
                     )
                 if verdict is not None and verdict.verb:
-                    change = state["holder_changes"].setdefault(
-                        verdict.verb,
-                        {
+                    if verdict.verb not in state["holder_changes"]:
+                        holder = _step_source_label(step, report_domain=path_domain)
+                        target = _step_target_label(step, report_domain=path_domain)
+                        state["holder_changes"][verdict.verb] = {
                             "paths": set(),
                             "kind": verdict.kind.value,
-                            "holder": _step_source_label(
-                                step, report_domain=path_domain
+                            "holder": holder,
+                            # The principals the sentence itself names, so a
+                            # consumer that lists "the other accounts" leaves
+                            # out the one the row already printed.
+                            "named": _principals_named_in(
+                                verdict.verb, (holder, target)
                             ),
-                        },
-                    )
+                        }
+                    change = state["holder_changes"][verdict.verb]
                     change["paths"].add(path_key)
+                step_reach = _step_gpo_reach(step, path_gpo_reach)
+                if step_reach is not None and (
+                    state.get("gpo_reach") is None
+                    or step_reach["total_computers"]
+                    > state["gpo_reach"]["total_computers"]
+                ):
+                    state["gpo_reach"] = step_reach
                 has_details = isinstance(step.get("details"), Mapping)
                 if sample is None or (
                     has_details and not isinstance(sample.get("details"), Mapping)
@@ -1100,10 +1332,7 @@ def compute_technique_priorities(
                 domains=tuple(sorted(state["domains"])),
                 worst_status=_SEVERITY_TO_STATUS.get(worst_severity, "theoretical"),
                 worst_status_severity=worst_severity,
-                max_blast_radius=int(state["max_blast"]),
-                max_choke_point_severity=str(state["max_choke_severity"]),
                 max_status_weight=int(state["max_evidence"]),
-                top_choke_point_id=str(state["top_choke_point_id"]),
                 remediation_complexity=str(metadata["remediation_complexity"]),
                 remediation_complexity_rank=complexity_rank(
                     str(metadata["remediation_complexity"])
@@ -1126,6 +1355,9 @@ def compute_technique_priorities(
                 remediability_kind=holder_kind,
                 remediability_verb=holder_verb,
                 holder_label=holder_label,
+                holder_change_count=len(state.get("holder_changes") or {}),
+                named_holders=_named_holders(state),
+                gpo_reach=state.get("gpo_reach"),
             )
         )
 

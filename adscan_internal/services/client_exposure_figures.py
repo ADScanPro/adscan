@@ -41,6 +41,32 @@ from adscan_core.reporting.posture_inputs import (  # noqa: F401
     report_tier_for_record,
 )
 
+#: ``exposure_kpis`` key carrying the validated-account counts per class
+#: (``exposure_score_service.VALIDATED_ACCOUNTS_KEY``; restated here so this
+#: module keeps its dependency-light import set).
+VALIDATED_ACCOUNTS_KEY = "validated_accounts"
+
+
+def domain_validated_accounts(
+    kpis: Mapping[str, Any] | None, classes: tuple[str, ...]
+) -> int | None:
+    """The stamped validated-account count of one domain, or ``None``.
+
+    Only a single class has a stamped count: the union of two classes' validated
+    accounts cannot be summed from per-class figures, so a multi-class request
+    has no count and states none.
+    """
+    if not isinstance(kpis, Mapping) or len(classes) != 1:
+        return None
+    block = kpis.get(VALIDATED_ACCOUNTS_KEY)
+    if not isinstance(block, Mapping):
+        return None
+    value = block.get(classes[0])
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return max(0, value)
+
+
 def count_report_tiers(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -140,6 +166,11 @@ def aggregate_blast_radius(
     # Accounts graded Tier 1 by the stamped tier SSOT. Administrative, so they
     # are excluded from the ORDINARY (Tier 2) denominator the same way.
     population_tier1 = 0
+    # Ordinary accounts whose route ADscan executed end to end, summed across
+    # the domains the ordinary figure counts. ``None`` as soon as one of those
+    # domains carries no stamped count (an older scan): the proof half of the
+    # pair is then not stated at all, never stated for part of the estate.
+    validated: int | None = 0
     for _di in entries:
         _k = _di.get("exposure_kpis")
         if not isinstance(_k, dict):
@@ -189,7 +220,15 @@ def aggregate_blast_radius(
             affected += _dom_count
             tier0 += int(_dom_breakdown.get("tier0", 0) or 0)
             tier1 += int(_dom_breakdown.get("tier1", 0) or 0)
-            tier2 += int(_dom_breakdown.get("tier2", 0) or 0)
+            _dom_tier2 = int(_dom_breakdown.get("tier2", 0) or 0)
+            tier2 += _dom_tier2
+            _dom_validated = domain_validated_accounts(_k, classes)
+            if validated is not None and _dom_tier2 > 0:
+                validated = (
+                    None
+                    if _dom_validated is None
+                    else validated + min(_dom_validated, _dom_tier2)
+                )
         elif _dom_count == 0:
             # Sampled fallback: the control-mega-hub coverage collapsed
             # user_axis to 0 even on a compromised domain. The engine-stamped
@@ -204,6 +243,9 @@ def aggregate_blast_radius(
                 if _t2_with > 0:
                     affected += _t2_with
                     tier2 += _t2_with
+                    # No per-account route set under the sampled fallback: the
+                    # validated count cannot be stated for this estate.
+                    validated = None
         else:
             affected += _dom_count
     pct = 0.0
@@ -260,6 +302,14 @@ def aggregate_blast_radius(
             domain_user_count=total_users,
             population_tier0=population_tier0,
             population_tier1=population_tier1,
+        )
+        # The proof half of the account pair: of the ordinary accounts with a
+        # route, how many hold one ADscan executed end to end. Capped by the
+        # ordinary count so "K of those N" never reads K > N.
+        _ordinary_stat["ordinary_validated"] = (
+            None
+            if validated is None
+            else min(validated, int(_ordinary_stat["ordinary_with_breaker"]))
         )
     # Name the accounts with no route only when EVERY one of them is an
     # ordinary account — that is what makes the sentence a finding rather

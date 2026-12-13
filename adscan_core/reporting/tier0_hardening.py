@@ -22,7 +22,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META
+from adscan_core.reporting.i18n.runtime import gettext, tr, trn
+from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META, vuln_title
 
 #: ``control_evidence`` category the collector stamps on a control-plane sync
 #: account hardening item. A CONFIRMED account is a Tier 0 asset to protect; an
@@ -235,7 +236,7 @@ def build_tier0_hardening_items(
             )
             # A foreign-tenant account is promoted into the SAR as its own finding;
             # the coverage card cites it by name so the reader can jump to it.
-            row["sar_reference"] = FOREIGN_TENANT_SAR_FINDING
+            row["sar_reference"] = vuln_title(EXTERNAL_TENANT_REPLICATION_KEY) or FOREIGN_TENANT_SAR_FINDING
     # A foreign-tenant account (its sync target shares no client identity token) is
     # the highest-priority item to verify, so it leads above the same-tenant rows.
     # WITHIN the matched group the original ordering is preserved — a CONFIRMED Tier-0
@@ -269,22 +270,24 @@ def _authorization_action(row: Mapping[str, Any]) -> str:
     host = str(row.get("install_host") or "").strip()
     where = ""
     if tenant and host:
-        where = f" (target tenant {tenant}, running on {host})"
+        where = " " + tr("(target tenant {tenant}, running on {host})", tenant=tenant, host=host)
     elif tenant:
-        where = f" (target tenant {tenant})"
+        where = " " + tr("(target tenant {tenant})", tenant=tenant)
     elif host:
-        where = f" (running on {host})"
+        where = " " + tr("(running on {host})", host=host)
     if not row.get("tenant_matches", True):
-        return (
+        return tr(
             "Verify this account first: its synchronization target does not match "
-            "this organization's domains" + where + ". Confirm the installation is "
+            "this organization's domains{where}. Confirm the installation is "
             "authorized; if no such deployment exists, its directory-replication "
-            "rights are unauthorized and must be removed."
+            "rights are unauthorized and must be removed.",
+            where=where,
         )
     if not row.get("confirmed", False):
-        return (
+        return tr(
             "Confirm this account belongs to an authorized Azure AD Connect "
-            "installation" + where + " before treating it as benign."
+            "installation{where} before treating it as benign.",
+            where=where,
         )
     return ""
 
@@ -307,18 +310,19 @@ def _match_basis(
     tenants_clause = ""
     others = [t for t in matched_tenants if t and t != tenant]
     if others:
-        word = "tenant" if len(others) == 1 else "tenants"
-        tenants_clause = (
-            f", and the sync {word} already accepted as this organization's "
-            f"({', '.join(others)})"
+        tenants_clause = trn(
+            ", and the sync tenant already accepted as this organization's ({tenants})",
+            ", and the sync tenants already accepted as this organization's ({tenants})",
+            len(others),
+            tenants=", ".join(others),
         )
-    tenant_name = tenant or "this sync target"
-    return (
-        "Matched against this organization's domains ("
-        + ", ".join(org_domains)
-        + ")"
-        + tenants_clause
-        + f"; {tenant_name} carries none of those identifiers."
+    tenant_name = tenant or gettext("this sync target")
+    return tr(
+        "Matched against this organization's domains ({domains}){tenants_clause}; "
+        "{tenant} carries none of those identifiers.",
+        domains=", ".join(org_domains),
+        tenants_clause=tenants_clause,
+        tenant=tenant_name,
     )
 
 

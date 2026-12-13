@@ -247,12 +247,11 @@ def held_secret_for_account(
 ) -> Optional[HeldSecret]:
     """The previous secret of ``account`` the session holds, or None.
 
-    Answers two questions a password reset asks before it runs, from ONE place:
-    is the reset needed at all (when the credential is already held, it gains
-    nothing and breaks whatever already signs in with it, the scan's own
-    session included), and, when a reset happens anyway, can its previous value
-    be put back afterwards. Reads the domain credential store only: a host-local
-    credential is a different principal.
+    Answers ONE question a password reset asks before it runs: can its
+    previous value be put back afterwards. It never decides whether the reset
+    runs: a step executes even when its material is already held (CLAUDE.md
+    "A step runs even when its material is held"). Reads the domain credential
+    store only: a host-local credential is a different principal.
 
     Lives here, beside the destructive-target classifier, and not in
     ``destructive_action_policy``: that policy classifies what the TARGET is and

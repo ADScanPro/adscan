@@ -1755,6 +1755,17 @@ def run_user_postauth_access_with_orchestration(
     _objective_reached = policy_settings.domain_compromise_reached(shell, domain)
     if not _objective_reached:
         shell.ask_for_enum_shares(domain, username, password)
+    if not shell.is_hash(password):
+        # The account's own password, compared offline with the other
+        # credentials already held (password reuse). Nothing is sent, so it
+        # runs whatever the objective or the answer below.
+        try:
+            from adscan_internal.cli.spraying import check_candidates_offline  # noqa: PLC0415
+
+            check_candidates_offline(shell, domain, [password])
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
     if not _objective_reached:
         if shell.is_hash(password):
             marked_username = mark_sensitive(username, "user")

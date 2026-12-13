@@ -14,6 +14,7 @@ from adscan_core.reporting.engagement_scope import (
     DECIDED_BY_POLICY,
 )
 from adscan_core.scan_policy import settings as policy_settings
+from adscan_core.scan_policy import trust_scope as policy_trust_scope
 
 import os
 import sys
@@ -39,6 +40,7 @@ from adscan_internal.cli.dns import (
     prompt_pdc_ip_interactive,
 )
 from adscan_internal.cli.nmap import probe_host_reachability_with_nmap
+from adscan_internal.services.scan_timeline import close_phase_span
 from adscan_internal.services.domain_connectivity_service import (
     merge_domain_connectivity,
 )
@@ -456,14 +458,18 @@ def run_enum_trusts(shell: DomainShell, domain: str) -> None:
             show_exception=True,
             exception=exc,
         )
+        close_phase_span(_trust_phase_cm, exc)
+        _trust_phase_cm = None
+    except BaseException as exc:
+        # A stop unwinding (Ctrl+C, the platform's controls, a signal): the
+        # recap must not read this phase as complete.
+        close_phase_span(_trust_phase_cm, exc)
+        _trust_phase_cm = None
+        raise
     finally:
         # Always close the timeline span so the row + delta footer are
         # emitted even when the trust enumeration failed.
-        try:
-            if _trust_phase_cm is not None:
-                _trust_phase_cm.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001
-            pass
+        close_phase_span(_trust_phase_cm)
 
 
 def order_domains_for_scan(source_domain: str, domains: list[str]) -> list[str]:
@@ -652,8 +658,8 @@ def default_scope_for_selection(
     if explicit is not None:
         return explicit
 
-    # 3. the scan policy's scope-expansion setting.
-    if policy_settings.expands_scope_automatically(shell):
+    # 3. the scan policy (the shared trust-scope derivation).
+    if policy_trust_scope.outcome_selects_new_domains(_policy_trust_outcome(shell)):
         return _new_candidates(candidates, new_domains)
     # audit / default: a trusted forest stays opt-in — nothing pre-selected.
     return []
@@ -665,14 +671,50 @@ def _new_candidates(candidates: list[str], new_domains: list[str]) -> list[str]:
     return [d for d in candidates if str(d).strip().lower() in new_set]
 
 
+def _recorded_domain_list(shell: Any) -> list[str]:
+    """The engagement domain list recorded for the workspace (empty: none)."""
+    try:
+        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+            recorded_scope_domains,
+        )
+
+        return [str(d).strip().lower() for d in recorded_scope_domains(shell) if str(d).strip()]
+    except Exception as exc:  # noqa: BLE001 - no list readable: the ladder decides
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def _domain_list_decided_by(shell: Any) -> str:
+    """Who recorded the domain list, worded for the trust record."""
+    try:
+        from adscan_internal.services.engagement_scope import asset_scope_block  # noqa: PLC0415
+
+        block = asset_scope_block(shell) or {}
+    except Exception as exc:  # noqa: BLE001 - unknown author: the request set it
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        block = {}
+    if str(block.get("decided_by") or "") == DECIDED_BY_OPERATOR:
+        return TRUST_SCOPE_DECIDED_BY_OPERATOR
+    return TRUST_SCOPE_DECIDED_BY_CONFIGURATION
+
+
 def _explicit_scope_choice(shell: Any, all_new: list[str]) -> Optional[list[str]]:
     """The scope an EXPLICIT override settles, or ``None`` when none applies.
 
-    Reads the two overrides in precedence order (scan-config policy, then
-    ``ADSCAN_TRUST_SCOPE``) and nothing else: a policy of ``interactive`` and an
-    absent env var both return ``None``, which is the caller's signal that the
-    decision genuinely belongs to the operator.
+    Reads the overrides in precedence order (the recorded engagement domain
+    list, the scan-config policy, then ``ADSCAN_TRUST_SCOPE``) and nothing else:
+    a policy of ``interactive`` and an absent env var both return ``None``, which
+    is the caller's signal that the decision genuinely belongs to the operator.
     """
+    # 0. A recorded engagement domain list IS the answer: the listed domains
+    # that still need enumeration are selected, nothing else, and nobody is
+    # asked (the engine's verdict reads the same list first).
+    recorded = _recorded_domain_list(shell)
+    if recorded:
+        listed = set(recorded)
+        return [d for d in all_new if d.strip().lower() in listed]
     # 1. Explicit scan-config policy (the web forwards this one trust knob).
     scan_config = getattr(shell, "scan_config", None)
     trust_cfg = getattr(scan_config, "trust_enumeration", None)
@@ -767,6 +809,81 @@ def _policy_answers_trust_scope(shell: Any) -> bool:
         return False
 
 
+def _policy_trust_outcome(shell: Any) -> str:
+    """What the active policy does with trusted domains in this run.
+
+    The shared derivation (``adscan_core.scan_policy.trust_scope``) the web's
+    "As the policy decides" is worded from, fed with this run's facts: the
+    policy's ``scope_expansion`` setting and whether the policy answers the
+    question unattended.
+    """
+    return policy_trust_scope.policy_trust_outcome(
+        policy_settings.policy_setting(shell, policy_settings.SCOPE_EXPANSION),
+        unattended=_policy_answers_trust_scope(shell),
+    )
+
+
+def record_operator_answer_as_domain_list(shell: Any, *, candidates: list[str]) -> bool:
+    """Record an operator's trust-scope answer as the workspace's domain list.
+
+    The answer the operator gave (in ``start`` or on the platform's picker)
+    becomes the engagement domain list, so a later run of the same workspace,
+    ``scope domains`` and the web all read the same scope instead of asking
+    again. Only when no list is recorded yet: a recorded list already answered
+    the question and is never rewritten from here. The list is every candidate
+    the engine now holds in scope (the origin and what the operator selected,
+    plus a domain an earlier decision of this session kept in).
+
+    Returns:
+        True when a list was recorded. Best-effort: a failure leaves the trust
+        record (already written) as the decision, and is logged.
+    """
+    if _recorded_domain_list(shell):
+        return False
+    try:
+        from adscan_internal.services import engagement_scope as engine  # noqa: PLC0415
+        from adscan_internal.cli.asset_scope_cmd import (  # noqa: PLC0415
+            AssetScopeRequest,
+            record_scope,
+            scope_record_unreadable,
+        )
+        from adscan_core.engagement_scope_cli import ScopeInput  # noqa: PLC0415
+        from adscan_core.engagement_scope_model import AssetScope  # noqa: PLC0415
+
+        if scope_record_unreadable(shell):
+            return False
+        in_scope = [
+            str(d).strip().lower()
+            for d in candidates
+            if str(d).strip() and engine.domain_in_engagement_scope(shell, d)
+        ]
+        if not in_scope:
+            return False
+        current = engine.asset_scope(shell) or AssetScope()
+        record_scope(
+            shell,
+            current.evolve(domains=in_scope),
+            AssetScopeRequest(
+                scope_input=ScopeInput(),
+                decided_by=DECIDED_BY_OPERATOR,
+                source_kind=SOURCE_TRUST_DECISION,
+            ),
+        )
+        print_info(
+            "Engagement scope: the domains you selected are now the workspace's domain "
+            "list; later runs use it. Change it with 'scope domains'."
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - the trust record already holds the answer
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+#: ``source.kind`` of a domain list recorded from a trust-scope answer.
+SOURCE_TRUST_DECISION = "trust_decision"
+
+
 def resolve_trust_scope_decision(
     shell: DomainShell,
     *,
@@ -779,6 +896,8 @@ def resolve_trust_scope_decision(
 ) -> TrustScopeDecision:
     """Decide which domains stay in enumeration scope (the one ladder).
 
+    0. a recorded engagement DOMAIN list settles it (the listed domains are
+       selected) and NOTHING prompts;
     1. an EXPLICIT policy (scan config / ``ADSCAN_TRUST_SCOPE``) settles it and
        NOTHING prompts;
     2. an UNATTENDED scan policy settles it with its own default (the
@@ -799,20 +918,24 @@ def resolve_trust_scope_decision(
     collection (:func:`_keep_origin_in_scope`): the ladder only decides how far
     the scan EXPANDS, never whether the targeted domain is scanned.
     """
-    decided_by = TRUST_SCOPE_DECIDED_BY_CONFIGURATION
+    decided_by = (
+        _domain_list_decided_by(shell)
+        if _recorded_domain_list(shell)
+        else TRUST_SCOPE_DECIDED_BY_CONFIGURATION
+    )
     selected = resolve_explicit_trust_scope(
         shell,
         candidates=candidates,
         new_domains=new_domains,
         source_domain=source_domain,
     )
-    if selected is None and _policy_answers_trust_scope(shell):
+    outcome = _policy_trust_outcome(shell) if selected is None else ""
+    if selected is None and policy_trust_scope.outcome_settled_by_policy(outcome):
         decided_by = TRUST_SCOPE_DECIDED_BY_POLICY
-        selected = default_scope_for_selection(
-            shell,
-            candidates=candidates,
-            new_domains=new_domains,
-            source_domain=source_domain,
+        selected = (
+            _new_candidates(candidates, new_domains)
+            if policy_trust_scope.outcome_selects_new_domains(outcome)
+            else []
         )
         print_info_debug(
             "[scope] trust scope settled by the unattended scan policy: "
@@ -1783,6 +1906,8 @@ def _handle_trust_enumeration_result(
                 domain_pdc_mapping=domain_pdc_mapping,
                 decided_by=scope_decision.decided_by,
             )
+            if scope_decision.decided_by == TRUST_SCOPE_DECIDED_BY_OPERATOR:
+                record_operator_answer_as_domain_list(shell, candidates=all_reachable)
 
             if not selected_domains:
                 # Only reachable when the origin already completed its collection

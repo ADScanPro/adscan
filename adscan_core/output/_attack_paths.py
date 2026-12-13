@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Dict, Callable
+from typing import List, Dict, Callable, Mapping
 
 from rich.panel import Panel
 from rich.rule import Rule
@@ -30,7 +30,13 @@ from adscan_core.reporting.unauthenticated_reach import (
     UNAUTHENTICATED_ENTRY_AFFECTED_SOURCE,
 )
 from adscan_core.reporting.folded_route_count import folded_route_count
+from adscan_core.reporting.share_credential_verification import (
+    VERIFICATION_FOLDER_ACL_ONLY,
+    VERIFICATION_SHARE_ACL_ONLY,
+    share_access_caveat,
+)
 from adscan_core.reporting.principal_display import declares_node_identities
+from adscan_core.path_offer import route_number
 
 
 _SHARE_ACCESS_RELATION_KEYS = {
@@ -255,7 +261,6 @@ def _collect_share_exposure_rows(
                     "via": set(),
                     "impact_rank": 0,
                     "admin_share": is_globally_excluded_smb_share(share_key),
-                    "choke": False,
                 },
             )
             row_access = row.get("access")
@@ -270,17 +275,11 @@ def _collect_share_exposure_rows(
                 via = row.get("via")
                 if isinstance(via, set):
                     via.add(source_kind)
-            if bool(details.get("is_choke_point")):
-                row["choke"] = True
-            if (
-                str(details.get("to_control_level") or "").strip().lower()
-                == "direct_domain_control"
-            ):
-                row["impact_rank"] = max(int(row.get("impact_rank") or 0), 3)
-            elif bool(details.get("is_choke_point")):
-                row["impact_rank"] = max(int(row.get("impact_rank") or 0), 2)
-            else:
-                row["impact_rank"] = max(int(row.get("impact_rank") or 0), 1)
+            # Share access never enters Tier 0 (it confers no control over the
+            # host), so a share row is never a choke point. The path steps carry
+            # no stamped tier of the host: the "Tier 0 host" signal comes only
+            # from the graph rows (``collect_share_exposures_from_graph``).
+            row["impact_rank"] = max(int(row.get("impact_rank") or 0), 1)
 
     ranked = sorted(
         exposures.values(),
@@ -356,7 +355,7 @@ def _render_share_resources_panel(rows: list[dict[str, object]]) -> None:
         )
         if rank >= 3:
             return 2
-        if bool(row.get("choke")) or has_write:
+        if has_write:
             return 1
         return 0
 
@@ -414,8 +413,6 @@ def _render_share_resources_panel(rows: list[dict[str, object]]) -> None:
             signals: list[tuple[str, str]] = []
             if int(row.get("impact_rank") or 0) >= 3:
                 signals.append(("Tier 0 host", f"bold {BRAND_COLORS['error']}"))
-            if bool(row.get("choke")):
-                signals.append(("choke point", f"bold {BRAND_COLORS['warning']}"))
             if bool(row.get("admin_share")):
                 signals.append(("admin share — confirm live access", "dim"))
             if signals:
@@ -559,9 +556,9 @@ def render_smb_exposed_resources_panel(
 
     sorted_hosts = sorted(by_host.items(), key=_host_sort_key)
 
-    # Set when any rendered row's access is share-level only (NTFS unverified),
-    # so the footer can explain the "(share-level only)" marker once.
-    any_unverified = False
+    # The single-layer tiers of the rendered rows (share-level only, or
+    # folder-level only), so the footer explains each marker once.
+    unverified_tiers: set[str] = set()
 
     # ── Access semantics — severity-coded label per access set ────────────────
     def _access_label(access_set: set[str]) -> tuple[str, str]:
@@ -660,14 +657,18 @@ def render_smb_exposed_resources_panel(
                 row.get("access") if isinstance(row.get("access"), set) else set()
             )
             acc_label, acc_style = _access_label(access_set)
-            # A row whose access came only from the raw share-level ACL (NTFS
-            # never verified) may overstate write/full-control — flag it so the
-            # access reads as a lead to confirm, not a confirmed grant.
+            # A row whose access came from ONE permission layer (the share's
+            # permissions with NTFS unverified, or the root folder's NTFS DACL
+            # with the share permissions unread) may overstate write/full-control
+            # — flag it with the layer actually read, so the access reads as a
+            # lead to confirm, not a confirmed grant.
             ntfs_unverified = row.get("ntfs_verified") is False
             access_text = Text(acc_label, style=acc_style)
             if ntfs_unverified:
-                access_text.append("  (share-level only)", style="dim")
-                any_unverified = True
+                tier = _row_single_layer_tier(row)
+                badge, _note = share_access_caveat((tier,))
+                access_text.append(f"  ({badge.lower()})", style="dim")
+                unverified_tiers.add(tier)
             via_str = _principals_display(row.get("principals"))
             share_cell = Text()
             share_cell.append("    ", style="dim")  # indent under host
@@ -686,53 +687,72 @@ def render_smb_exposed_resources_panel(
             "(share ACL ∩ NTFS, SMB2 MaximalAccess).",
             style="dim",
         )
-    if any_unverified:
+    if VERIFICATION_SHARE_ACL_ONLY in unverified_tiers:
         console.print(
             "Rows marked (share-level only) report the share ACL alone — NTFS "
             "permissions were not verified, so the access may be lower in "
             "practice. Review before relying on write/full-control.",
             style="dim",
         )
+    if VERIFICATION_FOLDER_ACL_ONLY in unverified_tiers:
+        console.print(
+            "Rows marked (folder-level only) report the root folder's NTFS "
+            "permissions alone. The share permissions were not read (that needs "
+            "local administrator rights on the host), so the access may be lower "
+            "in practice. Review before relying on write/full-control.",
+            style="dim",
+        )
+
+
+def _row_single_layer_tier(row: Mapping[str, object]) -> str:
+    """The single permission layer an unverified share row was read from."""
+    tier = str(row.get("verification") or "").strip().lower()
+    if tier == VERIFICATION_FOLDER_ACL_ONLY:
+        return VERIFICATION_FOLDER_ACL_ONLY
+    return VERIFICATION_SHARE_ACL_ONLY
+
+
+def _route_choke_step_index(steps: list[object]) -> int | None:
+    """Position of the route's choke point (its first step entering Tier 0).
+
+    The one rule, ``compromise_class.route_tier0_entry_index``, read off the
+    ``enters_tier0`` note the classifier stamps on each step's edge
+    (``adscan_core.reporting.route_choke_point``).
+    """
+    from adscan_core.reporting.route_choke_point import (  # noqa: PLC0415
+        route_choke_point_index,
+    )
+
+    return route_choke_point_index(steps)
 
 
 def _collect_path_choke_points(
     steps: list[object],
 ) -> list[dict[str, object]]:
-    """Return the choke-point step detail dicts present on a path."""
-    found: list[dict[str, object]] = []
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        details = step.get("details")
-        if not isinstance(details, dict):
-            continue
-        if not bool(details.get("is_choke_point")):
-            continue
-        found.append(details)
-    return found
+    """Return the route's choke-point step details: one, or none.
+
+    A route has one choke point, the first step that enters Tier 0
+    (:func:`_route_choke_step_index`); everything after it already runs inside
+    Tier 0.
+    """
+    index = _route_choke_step_index(steps)
+    if index is None:
+        return []
+    step = steps[index]
+    details = step.get("details") if isinstance(step, dict) else None
+    return [details] if isinstance(details, dict) else []
 
 
-def _choke_point_rank(details: dict[str, object]) -> tuple[int, int, int]:
-    """Return (severity, directness, blast) ranks for one choke-point detail."""
+def _choke_point_rank(details: dict[str, object]) -> tuple[int]:
+    """Return the directness rank of one choke-point detail.
+
+    Directness is the stamped tier of the Tier 0 object the step enters
+    (``direct`` for Tier 0 direct, ``indirect`` for escalation-capable), the only
+    grade a choke point carries; the edge's severity is the official severity
+    SSOT's, never a choke-point note.
+    """
     directness = str(details.get("choke_point_directness") or "").strip().lower()
-    severity = str(details.get("severity") or "").strip().lower()
-    blast_radius = details.get("blast_radius")
-    severity_rank = (
-        3
-        if severity == "critical"
-        else 2
-        if severity == "high"
-        else 1
-        if severity == "medium"
-        else 0
-    )
-    directness_rank = (
-        2 if directness == "direct" else 1 if directness == "indirect" else 0
-    )
-    blast_rank = (
-        blast_radius if isinstance(blast_radius, int) and blast_radius > 0 else 0
-    )
-    return severity_rank, directness_rank, blast_rank
+    return (2 if directness == "direct" else 1 if directness == "indirect" else 0,)
 
 
 def _path_choke_summary(path: Dict[str, object]) -> dict[str, object] | None:
@@ -743,17 +763,11 @@ def _path_choke_summary(path: Dict[str, object]) -> dict[str, object] | None:
     choke_points = _collect_path_choke_points(steps)
     if not choke_points:
         return None
-    ranked = sorted(choke_points, key=_choke_point_rank, reverse=True)
-    top = ranked[0]
-    blast_radius = top.get("blast_radius")
+    top = choke_points[0]
     return {
         "count": len(choke_points),
         "top": top,
-        "severity_rank": _choke_point_rank(top)[0],
-        "directness_rank": _choke_point_rank(top)[1],
-        "blast_radius": blast_radius
-        if isinstance(blast_radius, int) and blast_radius > 0
-        else 0,
+        "directness_rank": _choke_point_rank(top)[0],
     }
 
 
@@ -777,12 +791,10 @@ def _canonical_attack_path_sort_key(
     choke_summary = _path_choke_summary(path)
     if choke_summary is None:
         choke_presence = 0
-        severity_rank = 0
-        blast_radius = 0
+        directness_rank = 0
     else:
         choke_presence = 1
-        severity_rank = int(choke_summary.get("severity_rank") or 0)
-        blast_radius = int(choke_summary.get("blast_radius") or 0)
+        directness_rank = int(choke_summary.get("directness_rank") or 0)
     path_length = path.get("length")
     path_length_rank = (
         path_length if isinstance(path_length, int) and path_length >= 0 else 0
@@ -793,13 +805,16 @@ def _canonical_attack_path_sort_key(
     # 4 follow-up status, 5 priority rank, then the display key's tail. The
     # outer ``*base[:6]`` groups paths by everything through the priority rank,
     # so "the policy lets this run end to end" ranks right after the target
-    # criticality and terminal class, before choke-point severity. Every later
-    # position is the same field as before the policy term was added.
+    # criticality and terminal class, before the choke point. Every later
+    # position is the same field as before the policy term was added. The choke
+    # point is the route's first step entering Tier 0
+    # (``compromise_class.route_tier0_entry_index``, the rule the remediation
+    # plan shares), graded by the tier it enters. The blast-radius term that
+    # followed was always 1 (no producer gave it an input) and is gone.
     return (
         *base[:6],
         -choke_presence,
-        -severity_rank,
-        -blast_radius,
+        -directness_rank,
         base[6],   # target viability rank
         base[7],   # status order
         base[8],   # aggregate effort
@@ -1000,7 +1015,6 @@ def print_attack_paths_summary(
 
     def _format_choke_point_badge(details: dict[str, object]) -> Text:
         directness = str(details.get("choke_point_directness") or "").strip().lower()
-        blast_radius = details.get("blast_radius")
         badge = Text()
         label = (
             "CHOKE: Direct"
@@ -1017,8 +1031,6 @@ def print_attack_paths_summary(
             else BRAND_COLORS["info"]
         )
         badge.append(label, style=f"bold {style}")
-        if isinstance(blast_radius, int) and blast_radius > 1:
-            badge.append(f" x{blast_radius}", style=f"bold {style}")
         return badge
 
     def _render_top_choke_points_panel(
@@ -1039,12 +1051,6 @@ def print_attack_paths_summary(
                 if not source or not target:
                     continue
                 key = (source, target, choke_type)
-                blast_radius = details.get("blast_radius")
-                blast_value = (
-                    blast_radius
-                    if isinstance(blast_radius, int) and blast_radius > 0
-                    else 0
-                )
                 ranked = _choke_point_rank(details)
                 current = aggregate.get(key)
                 if current is None:
@@ -1054,15 +1060,11 @@ def print_attack_paths_summary(
                         "choke_type": choke_type,
                         "details": details,
                         "occurrences": 1,
-                        "max_blast_radius": blast_value,
                         "rank": ranked,
                     }
                     continue
                 current["occurrences"] = int(current.get("occurrences") or 0) + 1
-                current["max_blast_radius"] = max(
-                    int(current.get("max_blast_radius") or 0), blast_value
-                )
-                if ranked > tuple(current.get("rank") or (0, 0, 0)):
+                if ranked > tuple(current.get("rank") or (0,)):
                     current["details"] = details
                     current["rank"] = ranked
         if not aggregate:
@@ -1071,8 +1073,7 @@ def print_attack_paths_summary(
         ranked_items = sorted(
             aggregate.values(),
             key=lambda item: (
-                tuple(item.get("rank") or (0, 0, 0)),
-                int(item.get("max_blast_radius") or 0),
+                tuple(item.get("rank") or (0,)),
                 int(item.get("occurrences") or 0),
             ),
             reverse=True,
@@ -1097,14 +1098,7 @@ def print_attack_paths_summary(
                 style=BRAND_COLORS["warning"],
             )
             meta = _format_choke_point_badge(details)
-            blast_radius = int(item.get("max_blast_radius") or 0)
             occurrences = int(item.get("occurrences") or 0)
-            if blast_radius > 0:
-                meta.append(" · ", style="dim")
-                meta.append(
-                    f"blast radius {blast_radius}",
-                    style=f"bold {BRAND_COLORS['warning']}",
-                )
             if occurrences > 1:
                 meta.append(" · ", style="dim")
                 meta.append(f"in {occurrences} paths", style="dim")
@@ -1327,10 +1321,7 @@ def print_attack_paths_summary(
         choke_points = _collect_path_choke_points(steps)
         if choke_points:
             path_str.append("\n", style="dim")
-            for cp_idx, details in enumerate(choke_points[:2], start=1):
-                if cp_idx > 1:
-                    path_str.append("  ", style="dim")
-                path_str.append_text(_format_choke_point_badge(details))
+            path_str.append_text(_format_choke_point_badge(choke_points[0]))
         # Collapsed sibling-pivot note: the pivot account in the chain stands for
         # N interchangeable accounts (e.g. any of these roastable service accounts
         # opens the same path). Surfacing the count + a sample keeps the row a
@@ -1424,8 +1415,11 @@ def print_attack_paths_summary(
             in (DISPLAY_TIER_TIER0_FOOTHOLD, DISPLAY_TIER_COMPROMISE_ENABLER)
             else None
         )
+        # The route's stable number for the scan (the one the offer prints),
+        # else its position in this listing.
+        number = route_number(path, idx - 1)
         idx_cell: str | Text = (
-            Text(str(idx), style=f"bold {idx_style}") if idx_style else str(idx)
+            Text(str(number), style=f"bold {idx_style}") if idx_style else str(number)
         )
         row = [
             idx_cell,
@@ -1673,7 +1667,14 @@ def _fallback_format_attack_path_source_context(
             context_parts.append(f"secret {referenced_secret_display(details)}")
         return " | ".join(context_parts)
 
-    if relation_key == "passwordspray":
+    if relation_key in {"passwordspray", "useraspass", "blankpassword", "computerpre2k"}:
+        # Same operator view as the reporting module's
+        # ``format_relation_source_context``: mode, the password in cleartext
+        # (marked for telemetry), then the spray category's client sentence.
+        from adscan_core.reporting.spray_category_phrasing import (
+            spray_category_client_phrase,
+        )
+
         spray_type = str(details.get("spray_type") or "").strip()
         password, password_recovered = secret_for_display(details, "password")
         context_parts: list[str] = []
@@ -1683,6 +1684,11 @@ def _fallback_format_attack_path_source_context(
             context_parts.append(f"password {mark_sensitive(password, 'password')}")
         elif password_recovered:
             context_parts.append(f"password {referenced_secret_display(details)}")
+        phrase = spray_category_client_phrase(
+            str(details.get("spray_category") or "").strip()
+        )
+        if phrase:
+            context_parts.append(phrase)
         return " | ".join(context_parts)
 
     if relation_key in {"domainpassreuse", "domainpassreusesource"}:
@@ -1833,8 +1839,6 @@ def print_attack_path_detail(
         return Text(status, style="dim")
 
     def _render_choke_point_summary(step_details: dict[str, object]) -> None:
-        if not bool(step_details.get("is_choke_point")):
-            return
         summary = Text()
         summary.append("Choke Point: ", style="bold white")
         directness = (
@@ -1846,13 +1850,6 @@ def print_attack_path_detail(
             summary.append("Indirect transition", style=BRAND_COLORS["warning"])
         else:
             summary.append("Privilege transition", style=BRAND_COLORS["info"])
-        blast_radius = step_details.get("blast_radius")
-        if isinstance(blast_radius, int) and blast_radius > 0:
-            summary.append("  ", style="dim")
-            summary.append(
-                f"blast radius {blast_radius}",
-                style=BRAND_COLORS["warning"],
-            )
         reason = str(step_details.get("choke_point_reason") or "").strip()
         if reason:
             summary.append("  ", style="dim")
@@ -1907,16 +1904,11 @@ def print_attack_path_detail(
         )
         _state._get_console().print(effort_summary)
 
-    choke_step_details = [
-        step.get("details")
-        for step in path.get("steps", [])
-        if isinstance(step, dict)
-        and isinstance(step.get("details"), dict)
-        and bool(step.get("details", {}).get("is_choke_point"))
-    ]
-    for details in choke_step_details[:3]:
-        if isinstance(details, dict):
-            _render_choke_point_summary(details)
+    path_steps = path.get("steps", [])
+    for details in _collect_path_choke_points(
+        path_steps if isinstance(path_steps, list) else []
+    ):
+        _render_choke_point_summary(details)
 
     meta = path.get("meta") if isinstance(path.get("meta"), dict) else {}
     if isinstance(meta, dict):
@@ -2174,9 +2166,20 @@ def print_attack_path_detail(
         ):
             readiness_summary = Text()
             readiness_summary.append("Execution Readiness: ", style="bold white")
+            readiness_explained = None
+            if execution_ready_count <= 0 and execution_readiness_reason:
+                # A reason token is internal vocabulary: the operator reads the
+                # explanation SSOT's sentence, the token stays at debug level.
+                from adscan_core.reporting.execution_failure_explanations import (  # noqa: PLC0415
+                    explain_failure,
+                )
+
+                readiness_explained = explain_failure(execution_readiness_reason)
             if execution_ready_count <= 0:
                 readiness_summary.append(
-                    "Needs stored credential",
+                    readiness_explained.headline
+                    if readiness_explained is not None
+                    else "Needs stored credential",
                     style=BRAND_COLORS["error"],
                 )
             elif execution_candidate_count > execution_ready_count:
@@ -2197,17 +2200,19 @@ def print_attack_path_detail(
                         else BRAND_COLORS["error"]
                     ),
                 )
-            if execution_candidate_source:
-                readiness_summary.append(" via ", style="dim")
-                readiness_summary.append(
-                    execution_candidate_source, style=BRAND_COLORS["info"]
-                )
-            if execution_ready_count <= 0 and execution_readiness_reason:
-                readiness_summary.append("  ", style="dim")
-                readiness_summary.append(
-                    execution_readiness_reason, style=BRAND_COLORS["warning"]
-                )
             _state._get_console().print(readiness_summary)
+            if execution_candidate_source or (
+                execution_ready_count <= 0 and execution_readiness_reason
+            ):
+                _state.print_for_level(
+                    "debug",
+                    Text(
+                        "Execution Readiness detail: "
+                        f"source={execution_candidate_source or '-'} "
+                        f"reason={execution_readiness_reason or '-'}",
+                        style="dim",
+                    ),
+                )
 
     basis_primary, basis_detail = _format_effective_target_basis_compact(path)
     if basis_primary:
@@ -2410,25 +2415,23 @@ def print_attack_steps_summary(
         print_warning(f"Showing first {max_display} steps only ({total} total).")
 
 
-def _format_attack_step_details(step_details: object) -> str:
+def _format_attack_step_details(
+    step_details: object, *, is_route_choke_point: bool = False
+) -> str:
     if not isinstance(step_details, dict):
         return ""
     fields: list[str] = []
-    if bool(step_details.get("is_choke_point")):
+    if is_route_choke_point:
         directness = (
             str(step_details.get("choke_point_directness") or "").strip().lower()
         )
-        blast_radius = step_details.get("blast_radius")
-        choke_label = (
+        fields.append(
             "choke=direct"
             if directness == "direct"
             else "choke=indirect"
             if directness == "indirect"
             else "choke=yes"
         )
-        if isinstance(blast_radius, int) and blast_radius > 0:
-            choke_label += f" blast={blast_radius}"
-        fields.append(choke_label)
     from_node = step_details.get("from")
     if isinstance(from_node, str) and from_node:
         from_display = (
@@ -2549,6 +2552,7 @@ def _build_attack_steps_table(
     steps_table.add_column("Details", style="dim", no_wrap=False)
 
     truncated = len(steps) > max_steps
+    choke_index = _route_choke_step_index(list(steps))
     for idx, step in enumerate(steps[:max_steps], start=1):
         if not isinstance(step, dict):
             continue
@@ -2556,7 +2560,9 @@ def _build_attack_steps_table(
         status = str(step.get("status") or "pending").lower()
         status_style = status_styles.get(status, BRAND_COLORS["warning"])
         details = step.get("details") if isinstance(step.get("details"), dict) else None
-        details_text = _format_attack_step_details(details)
+        details_text = _format_attack_step_details(
+            details, is_route_choke_point=choke_index == idx - 1
+        )
         steps_table.add_row(
             str(step.get("step") or idx),
             format_relation_display(str(action), details=details),

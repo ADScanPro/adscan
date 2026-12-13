@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.policy_matrix/1",
+  "title": "ADscan scan-policy matrix v1",
+  "description": "What each built-in scan policy runs, and the declared change and rollback of each technique: the data behind the public 'What each scan policy runs' table. Inclusion is computed by the scan-policy resolver for each built-in (Audit twice: without and with a cleanup account); safety wording comes from the check registry. Written by one writer (scripts/export_policy_matrix.py) to adscan-site/data/policy_matrix.json at release time. Version marker: schema_version, '1.<minor>'. 1.1 adds the optional comparison block. Declared objects may gain fields within a major; do not reject unknown keys.",
+  "type": "object",
+  "required": ["schema_version", "engine_version", "registry_version", "columns", "states", "environment_change_labels", "account_effects", "policies", "rows"],
+  "properties": {
+    "generated_at": {"type": "string"},
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "engine_version": {"type": "string", "$comment": "The engine version the catalogue was read from; empty when unknown."},
+    "registry_version": {"type": "integer", "minimum": 0},
+    "columns": {"type": "array", "items": {"type": "string"}},
+    "states": {"type": "array", "items": {"type": "string"}},
+    "environment_change_labels": {"type": "object", "$comment": "Registry wording of each environment_change value, keyed by the value."},
+    "account_effects": {
+      "type": "array",
+      "$comment": "The 'Accounts and privileges' effect switches: what a step leaves behind, whatever technique produced it.",
+      "items": {
+        "type": "object",
+        "required": ["key", "label", "description", "revert_mode", "revert_rights"],
+        "properties": {
+          "key": {"type": "string"},
+          "label": {"type": "string"},
+          "description": {"type": "string"},
+          "revert_mode": {"type": "string", "$comment": "self_provided, never or rights."},
+          "revert_rights": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "policies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "base", "label", "description", "cleanup_account", "environment", "execution_mode", "pacing_level", "summary", "account_effects"],
+        "properties": {
+          "id": {"type": "string", "$comment": "The column id: production_sensitive, audit, audit_cleanup_account or lab_ctf."},
+          "base": {"type": "string"},
+          "label": {"type": "string"},
+          "description": {"type": "string"},
+          "cleanup_account": {"type": "boolean", "$comment": "Resolved as if a cleanup account were supplied for the scan."},
+          "environment": {"type": "string"},
+          "execution_mode": {"type": "string", "$comment": "attended: an operator decides each attack step during the scan."},
+          "pacing_level": {"type": "string"},
+          "account_effects": {"type": "object", "$comment": "Effect key -> {enabled, basis} as the resolver decides it for this column."},
+          "summary": {
+            "type": "object",
+            "required": ["techniques_run", "techniques_off", "techniques_needing_cleanup_account", "techniques_not_executed", "techniques_never_executed", "writing_techniques_run", "undone_automatically", "undone_with_cleanup_account", "left_for_manual_cleanup", "lockout_bounded", "lockout_possible", "interfering", "detections_evaluated", "policy_counts"],
+            "properties": {
+              "techniques_run": {"type": "integer", "minimum": 0},
+              "techniques_off": {"type": "integer", "minimum": 0},
+              "techniques_needing_cleanup_account": {"type": "integer", "minimum": 0},
+              "techniques_not_executed": {"type": "integer", "minimum": 0},
+              "techniques_never_executed": {"type": "integer", "minimum": 0},
+              "writing_techniques_run": {"type": "integer", "minimum": 0},
+              "undone_automatically": {"type": "integer", "minimum": 0},
+              "undone_with_cleanup_account": {"type": "integer", "minimum": 0},
+              "left_for_manual_cleanup": {"type": "integer", "minimum": 0},
+              "lockout_bounded": {"type": "integer", "minimum": 0},
+              "lockout_possible": {"type": "integer", "minimum": 0},
+              "interfering": {"type": "integer", "minimum": 0},
+              "detections_evaluated": {"type": "integer", "minimum": 0},
+              "policy_counts": {
+                "type": "object",
+                "required": ["attack_steps_enabled", "attack_steps_with_cleanup_account", "attack_steps_total", "vulnerability_checks_enabled", "vulnerability_checks_with_cleanup_account", "vulnerability_checks_total"],
+                "properties": {
+                  "attack_steps_enabled": {"type": "integer", "minimum": 0},
+                  "attack_steps_with_cleanup_account": {"type": "integer", "minimum": 0},
+                  "attack_steps_total": {"type": "integer", "minimum": 0},
+                  "vulnerability_checks_enabled": {"type": "integer", "minimum": 0},
+                  "vulnerability_checks_with_cleanup_account": {"type": "integer", "minimum": 0},
+                  "vulnerability_checks_total": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "$comment": "Since 1.1. The compact comparison of the console's New scan page: one cell per (built-in policy, row), derived by adscan_core.scan_policy.comparison. Optional: absent when the catalogue predates it.",
+      "required": ["rows", "columns", "labels", "cells"],
+      "properties": {
+        "rows": {"type": "array", "items": {"type": "object", "required": ["key", "label"], "properties": {"key": {"type": "string"}, "label": {"type": "string"}}}, "$comment": "In display order: directory, cleanup, passwords, authenticate, pace, decides."},
+        "columns": {"type": "array", "items": {"type": "string"}, "$comment": "Built-in policy ids, narrowest first: production_sensitive, audit, lab_ctf."},
+        "labels": {"type": "object", "$comment": "Column id -> the policy's display name."},
+        "cells": {"type": "object", "$comment": "Column id -> row key -> cell; a cell is null when the engine reports nothing for it.", "additionalProperties": {"type": "object", "additionalProperties": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["value", "note", "tone"], "properties": {"value": {"type": "string"}, "note": {"type": "string", "$comment": "One quieter line under the value; empty when there is none."}, "tone": {"type": "string", "enum": ["good", "caution", "danger", "neutral"]}}}]}}}
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "check_id", "title", "source", "group", "group_label", "family", "family_label", "site_techniques", "derived_from", "policies", "environment_change", "environment_change_label", "change_scope", "rollback_detail", "lockout_risk", "lockout_guard", "lockout_statement", "service_interference", "interference_statement", "locked_state", "locked_state_label", "revert_requires", "revert_rights"],
+        "properties": {
+          "id": {"type": "string"},
+          "check_id": {"type": ["string", "null"], "$comment": "null for a site technique ADscan detects but does not execute."},
+          "title": {"type": "string"},
+          "source": {"type": "string"},
+          "group": {"type": "string"},
+          "group_label": {"type": "string"},
+          "family": {"type": "string"},
+          "family_label": {"type": "string"},
+          "site_techniques": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["relation", "display_name", "category", "category_label", "support_kind", "support_label"],
+              "properties": {
+                "relation": {"type": "string"},
+                "display_name": {"type": "string"},
+                "category": {"type": "string"},
+                "category_label": {"type": "string"},
+                "support_kind": {"type": "string"},
+                "support_label": {"type": "string"}
+              }
+            }
+          },
+          "derived_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["target_kind", "check_ids"],
+              "properties": {
+                "target_kind": {"type": "string"},
+                "check_ids": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
+          "policies": {
+            "type": "object",
+            "required": ["production_sensitive", "audit", "audit_cleanup_account", "lab_ctf"],
+            "properties": {
+              "production_sensitive": {"$ref": "#/$defs/state"},
+              "audit": {"$ref": "#/$defs/state"},
+              "audit_cleanup_account": {"$ref": "#/$defs/state"},
+              "lab_ctf": {"$ref": "#/$defs/state"}
+            }
+          },
+          "environment_change": {"type": "string"},
+          "environment_change_label": {"type": "string"},
+          "change_scope": {"type": "array", "items": {"type": "string"}},
+          "rollback_detail": {"type": "string"},
+          "lockout_risk": {"type": "string"},
+          "lockout_guard": {"type": "string", "$comment": "The named safeguard of a 'bounded' lockout risk; empty otherwise."},
+          "lockout_statement": {"type": "string"},
+          "service_interference": {"type": "string"},
+          "interference_statement": {"type": "string"},
+          "locked_state": {"type": "string"},
+          "locked_state_label": {"type": "string"},
+          "revert_requires": {"type": "string", "$comment": "cleanup_account, self_provided or empty."},
+          "revert_rights": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["token", "label"],
+              "properties": {
+                "token": {"type": "string"},
+                "label": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "state": {"enum": ["runs", "needs_cleanup_account", "off", "never_executed", "not_executed"]}
+  }
+}

@@ -64,6 +64,72 @@ def _extract_attribute_values(entries: list[LDAPEntry], attribute: str) -> list[
     return values
 
 
+def _entry_attributes(entry: LDAPEntry) -> dict[str, list[str]]:
+    """One entry as ``{attribute: [formatted values]}`` (attribute names as returned)."""
+    out: dict[str, list[str]] = {}
+    for key, candidate in entry.entry_attributes_as_dict.items():
+        iterable = candidate if isinstance(candidate, (list, tuple, set)) else [candidate]
+        out[str(key)] = [v for v in (_format_ldap_value(raw) for raw in iterable) if v]
+    dn = str(getattr(entry, "dn", "") or getattr(entry, "entry_dn", "") or "").strip()
+    if dn:
+        out.setdefault("distinguishedName", [dn])
+    return out
+
+
+def query_ldap_entries(
+    *,
+    operation_name: str,
+    target_domain: str,
+    dc_address: str,
+    ldap_filter: str,
+    attributes: list[str],
+    username: str | None = None,
+    password: str | None = None,
+    use_kerberos: bool = False,
+    prefer_ldaps: bool = True,
+    kerberos_target_hostname: str | None = None,
+    search_base: str | None = None,
+    allow_password_fallback_on_kerberos_failure: bool = True,
+    auth_domain: str | None = None,
+    auth_kdc: str | None = None,
+    search_scope: str = "SUBTREE",
+) -> tuple[list[LDAPEntry], bool]:
+    """Execute one LDAP filter and return the matching entries for ``attributes``.
+
+    ``search_scope="BASE"`` with ``search_base`` set to an object's DN reads a
+    constructed attribute such as ``tokenGroups``, which a domain controller
+    computes only for a base-scope read.
+    """
+    base_dn = str(search_base or "").strip() or domain_to_base_dn(target_domain)
+    if not base_dn:
+        raise ValueError(f"{operation_name} requires a search base or target domain.")
+
+    def _collect(connection: ADscanLDAPConnection) -> list[LDAPEntry]:
+        connection.search(
+            search_base=base_dn,
+            search_filter=ldap_filter,
+            attributes=list(attributes),
+            search_scope=search_scope,
+            paged_size=1000,
+        )
+        return list(connection.entries)
+
+    return execute_with_ldap_fallback(
+        operation_name=operation_name,
+        target_domain=target_domain,
+        dc_address=dc_address,
+        callback=_collect,
+        username=username,
+        password=password,
+        use_kerberos=use_kerberos,
+        prefer_ldaps=prefer_ldaps,
+        kerberos_target_hostname=kerberos_target_hostname,
+        allow_password_fallback_on_kerberos_failure=allow_password_fallback_on_kerberos_failure,
+        auth_domain=auth_domain,
+        auth_kdc=auth_kdc,
+    )
+
+
 def query_ldap_attribute_values(
     *,
     operation_name: str,
@@ -82,49 +148,34 @@ def query_ldap_attribute_values(
     auth_kdc: str | None = None,
     search_scope: str = "SUBTREE",
 ) -> tuple[list[str], bool]:
-    """Execute one LDAP filter and return values for one requested attribute.
-
-    ``search_scope="BASE"`` with ``search_base`` set to an object's DN reads a
-    constructed attribute such as ``tokenGroups``, which a domain controller
-    computes only for a base-scope read.
-    """
-    base_dn = str(search_base or "").strip() or domain_to_base_dn(target_domain)
-    if not base_dn:
-        raise ValueError(f"{operation_name} requires a search base or target domain.")
-
-    def _collect(connection: ADscanLDAPConnection) -> list[str]:
-        connection.search(
-            search_base=base_dn,
-            search_filter=ldap_filter,
-            attributes=[attribute],
-            search_scope=search_scope,
-            paged_size=1000,
-        )
-        return _extract_attribute_values(connection.entries, attribute)
-
-    values, used_ldaps = execute_with_ldap_fallback(
+    """Execute one LDAP filter and return values for one requested attribute."""
+    entries, used_ldaps = query_ldap_entries(
         operation_name=operation_name,
         target_domain=target_domain,
         dc_address=dc_address,
-        callback=_collect,
+        ldap_filter=ldap_filter,
+        attributes=[attribute],
         username=username,
         password=password,
         use_kerberos=use_kerberos,
         prefer_ldaps=prefer_ldaps,
         kerberos_target_hostname=kerberos_target_hostname,
+        search_base=search_base,
         allow_password_fallback_on_kerberos_failure=allow_password_fallback_on_kerberos_failure,
         auth_domain=auth_domain,
         auth_kdc=auth_kdc,
+        search_scope=search_scope,
     )
+    values = _extract_attribute_values(entries, attribute)
     return [str(v).strip() for v in values if str(v).strip()], used_ldaps
 
 
-def query_shell_ldap_attribute_values(
+def _query_shell_ldap(
     shell: Any,
     *,
     domain: str,
     ldap_filter: str,
-    attribute: str,
+    attributes: list[str],
     auth_username: str | None = None,
     auth_password: str | None = None,
     pdc: str | None = None,
@@ -133,8 +184,8 @@ def query_shell_ldap_attribute_values(
     operation_name: str = "LDAP query",
     search_base: str | None = None,
     search_scope: str = "SUBTREE",
-) -> list[str] | None:
-    """Resolve shell context and execute a native LDAP attribute query."""
+) -> list[LDAPEntry] | None:
+    """Resolve shell context and execute a native LDAP query (entries, or ``None``)."""
     from adscan_internal.services.ldap_transport_service import (
         bind_workspace_ticket_for_user,
         prepare_kerberos_ldap_environment,
@@ -229,12 +280,12 @@ def query_shell_ldap_attribute_values(
         f"[ldap-query] {operation_name} via native LDAP for {marked_domain} using {marked_dc}"
     )
     try:
-        values, _used_ldaps = query_ldap_attribute_values(
+        entries, _used_ldaps = query_ldap_entries(
             operation_name=operation_name,
             target_domain=domain,
             dc_address=dc_address,
             ldap_filter=ldap_filter,
-            attribute=attribute,
+            attributes=list(attributes),
             username=username,
             password=password,
             use_kerberos=kerberos_ready,
@@ -254,4 +305,79 @@ def query_shell_ldap_attribute_values(
             f"{mark_sensitive(str(exc), 'detail')}"
         )
         return None
-    return values
+    return entries
+
+
+def query_shell_ldap_attribute_values(
+    shell: Any,
+    *,
+    domain: str,
+    ldap_filter: str,
+    attribute: str,
+    auth_username: str | None = None,
+    auth_password: str | None = None,
+    pdc: str | None = None,
+    prefer_kerberos: bool = True,
+    allow_ntlm_fallback: bool = True,
+    operation_name: str = "LDAP query",
+    search_base: str | None = None,
+    search_scope: str = "SUBTREE",
+) -> list[str] | None:
+    """Resolve shell context and execute a native LDAP attribute query."""
+    entries = _query_shell_ldap(
+        shell,
+        domain=domain,
+        ldap_filter=ldap_filter,
+        attributes=[attribute],
+        auth_username=auth_username,
+        auth_password=auth_password,
+        pdc=pdc,
+        prefer_kerberos=prefer_kerberos,
+        allow_ntlm_fallback=allow_ntlm_fallback,
+        operation_name=operation_name,
+        search_base=search_base,
+        search_scope=search_scope,
+    )
+    if entries is None:
+        return None
+    return [str(v).strip() for v in _extract_attribute_values(entries, attribute) if str(v).strip()]
+
+
+def query_shell_ldap_entries(
+    shell: Any,
+    *,
+    domain: str,
+    ldap_filter: str,
+    attributes: list[str],
+    auth_username: str | None = None,
+    auth_password: str | None = None,
+    pdc: str | None = None,
+    prefer_kerberos: bool = True,
+    allow_ntlm_fallback: bool = True,
+    operation_name: str = "LDAP query",
+    search_base: str | None = None,
+    search_scope: str = "SUBTREE",
+) -> list[dict[str, list[str]]] | None:
+    """Like :func:`query_shell_ldap_attribute_values`, for several attributes.
+
+    Returns one ``{attribute: [values]}`` mapping per entry (``distinguishedName``
+    included), ``[]`` when nothing matched, or ``None`` when the read could not
+    be performed (no credential, no domain controller, a transport failure).
+    """
+    entries = _query_shell_ldap(
+        shell,
+        domain=domain,
+        ldap_filter=ldap_filter,
+        attributes=attributes,
+        auth_username=auth_username,
+        auth_password=auth_password,
+        pdc=pdc,
+        prefer_kerberos=prefer_kerberos,
+        allow_ntlm_fallback=allow_ntlm_fallback,
+        operation_name=operation_name,
+        search_base=search_base,
+        search_scope=search_scope,
+    )
+    if entries is None:
+        return None
+    return [_entry_attributes(entry) for entry in entries]

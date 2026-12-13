@@ -1,13 +1,17 @@
 """Vocabulary of the attack-path execution events (schema v2).
 
 One run of an attack path emits, through the same technical-event transport the
-web already relays (``source = attack_path_execution``), four stages:
+web already relays (``source = attack_path_execution``), these stages:
 
 * ``run_started``  carries the plan: every step, its kind and its catalog text;
 * ``step_started`` when an executable step begins;
 * ``step_finished`` with the honest outcome and, when it did not succeed, the
   two-layer explanation;
-* ``run_finished`` exactly once per run, with the result summary.
+* ``run_finished`` exactly once per run, with the result summary;
+* ``followup_started`` / ``followup_finished`` around work a step handed off to
+  run after its outcome was reported (offline password recovery, the lab
+  post-compromise actions). They come after the step's ``step_finished`` and,
+  for the last step, after ``run_finished``.
 
 Each v2 event's ``details`` carries ``schema = 2``, ``run_id`` and an
 ``execution`` dict. The legacy stages (``step_attempting`` ...) are unchanged.
@@ -32,6 +36,8 @@ from __future__ import annotations
 
 from typing import Any, Final, Mapping
 
+from adscan_core.reporting.i18n import gettext, gettext_noop
+
 #: Version stamped on every v2 event (``details["schema"]``).
 EXECUTION_EVENT_SCHEMA: Final[int] = 2
 
@@ -40,9 +46,45 @@ STAGE_RUN_STARTED: Final[str] = "run_started"
 STAGE_STEP_STARTED: Final[str] = "step_started"
 STAGE_STEP_FINISHED: Final[str] = "step_finished"
 STAGE_RUN_FINISHED: Final[str] = "run_finished"
+#: Work a step hands off to run after its own outcome is reported (the offline
+#: password recovery of a replicated credential database, the lab
+#: post-compromise actions). Emitted after the step's ``step_finished`` and,
+#: for the last step, after ``run_finished``: the work is a follow-up of the
+#: route, never part of how long the step took.
+STAGE_FOLLOWUP_STARTED: Final[str] = "followup_started"
+STAGE_FOLLOWUP_FINISHED: Final[str] = "followup_finished"
 EXECUTION_STAGES: Final[frozenset[str]] = frozenset(
-    {STAGE_RUN_STARTED, STAGE_STEP_STARTED, STAGE_STEP_FINISHED, STAGE_RUN_FINISHED}
+    {
+        STAGE_RUN_STARTED,
+        STAGE_STEP_STARTED,
+        STAGE_STEP_FINISHED,
+        STAGE_RUN_FINISHED,
+        STAGE_FOLLOWUP_STARTED,
+        STAGE_FOLLOWUP_FINISHED,
+    }
 )
+
+# ── Follow-ups ───────────────────────────────────────────────────────────────
+#: Offline recovery of the passwords behind the hashes a step obtained.
+FOLLOWUP_OFFLINE_PASSWORD_RECOVERY: Final[str] = "offline_password_recovery"
+#: The lab post-compromise actions (flag collection and the dump it needs).
+FOLLOWUP_POST_COMPROMISE_ACTIONS: Final[str] = "post_compromise_actions"
+#: Checking where credentials a dump obtained are reused (other hosts, domain).
+FOLLOWUP_CREDENTIAL_REUSE_VALIDATION: Final[str] = "credential_reuse_validation"
+#: Every follow-up kind with the line the run view prints while it runs. One
+#: table, so the CLI and the web word a follow-up the same way.
+FOLLOWUP_LABELS: Final[Mapping[str, str]] = {
+    FOLLOWUP_OFFLINE_PASSWORD_RECOVERY: "Recovering passwords from the obtained hashes, offline",
+    FOLLOWUP_POST_COMPROMISE_ACTIONS: "Running the post-compromise actions",
+    FOLLOWUP_CREDENTIAL_REUSE_VALIDATION: "Checking where the obtained credentials are reused",
+}
+#: The run-view line for a follow-up kind this table does not know.
+FOLLOWUP_FALLBACK_LABEL: Final[str] = "Running a follow-up of this route"
+
+
+def followup_label(kind: str) -> str:
+    """The run-view line for a follow-up ``kind`` (a generic line when unknown)."""
+    return FOLLOWUP_LABELS.get(str(kind or ""), FOLLOWUP_FALLBACK_LABEL)
 
 # ── Step kinds ───────────────────────────────────────────────────────────────
 KIND_EXECUTABLE: Final[str] = "executable"
@@ -60,9 +102,10 @@ OUTCOME_CLOSED_BY_CONFIGURATION: Final[str] = "closed_by_configuration"
 OUTCOME_NOT_VULNERABLE: Final[str] = "not_vulnerable"
 OUTCOME_SKIPPED: Final[str] = "skipped"
 OUTCOME_NOT_REACHED: Final[str] = "not_reached"
-#: Deliberately not run: what the step would obtain was already held (the
-#: password reset of an account whose credential the session holds). Neither a
-#: success (nothing was done) nor a failure (the path continues with it).
+#: READ-ONLY legacy outcome: a step an earlier build did not run because what it
+#: would obtain was already held. The engine no longer writes it (a step runs
+#: even when its material is held, CLAUDE.md), so it only renders the note an
+#: older workspace carries. It never completes a route.
 OUTCOME_NOT_NEEDED: Final[str] = "not_needed"
 STEP_OUTCOMES: Final[frozenset[str]] = frozenset(
     {
@@ -77,10 +120,13 @@ STEP_OUTCOMES: Final[frozenset[str]] = frozenset(
     }
 )
 
-# ── Steps not run because they were not needed ───────────────────────────────
+# ── Steps not run because they were not needed (legacy, read only) ──────────
 #: Edge-note key the engine writes on a step it deliberately did not run.
 NOT_EXECUTED_REASON_KEY: Final[str] = "not_executed_reason"
-#: The credential of the target account was already held.
+#: The credential of the target account was already held. Written by builds
+#: before 2026-11-26 only; kept so an older workspace still renders what
+#: happened then. Nothing may write it again (locked by
+#: ``tests/unit/cli/test_steps_execute_even_when_the_material_is_held.py``).
 NOT_NEEDED_CREDENTIAL_ALREADY_HELD: Final[str] = "credential_already_held"
 
 #: Every "not needed" reason, with the client wording each surface prints: the
@@ -88,12 +134,12 @@ NOT_NEEDED_CREDENTIAL_ALREADY_HELD: Final[str] = "credential_already_held"
 #: (``headline`` / ``detail``). One table, so no surface words it its own way.
 NOT_NEEDED_REASONS: Final[Mapping[str, Mapping[str, str]]] = {
     NOT_NEEDED_CREDENTIAL_ALREADY_HELD: {
-        "label": "Not needed, the account's credential was already held",
-        "headline": (
+        "label": gettext_noop("Not needed, the account's credential was already held"),
+        "headline": gettext_noop(
             "Not needed. The credential of the target account was already held, "
-            "so its password was not changed."
+            "so nothing was changed on that account."
         ),
-        "detail": "The path continued as that account with the credential already in hand.",
+        "detail": gettext_noop("The path continued as that account with the credential already in hand."),
     },
 }
 
@@ -113,6 +159,18 @@ NOT_EXECUTED_REVERSAL_NOT_PROVEN: Final[str] = "reversal_not_proven"
 #: A directory change: the policy allows no manual cleanup and the cleanup
 #: account could not be confirmed to undo it in that domain.
 NOT_EXECUTED_REVERT_NOT_PERMITTED: Final[str] = "revert_not_permitted"
+#: An "Accounts and privileges" switch of the scan policy is off (the values
+#: equal ``account_effects.AccountEffect.reason``; locked by a test).
+NOT_EXECUTED_LOCAL_ADMIN_CREATION_OFF: Final[str] = "local_admin_creation_off"
+NOT_EXECUTED_TIER0_ACCOUNT_CREATION_OFF: Final[str] = "tier0_account_creation_off"
+NOT_EXECUTED_TIER0_GROUP_GRANT_OFF: Final[str] = "tier0_group_grant_off"
+NOT_EXECUTED_COMPUTER_ACCOUNT_CREATION_OFF: Final[str] = "computer_account_creation_off"
+
+#: A takeover of the account this assessment runs as: the one declared
+#: exception to "a step runs even when its material is held" (founder decision
+#: 2026-11-26). Equals ``adscan_core.scan_policy.execution.REASON_ASSESSMENT_START_CREDENTIAL``
+#: (locked by a test); kept literal so this module stays import-light.
+NOT_EXECUTED_ASSESSMENT_START_CREDENTIAL: Final[str] = "assessment_start_credential"
 
 #: Every "declined before acting" reason, worded once for the run view, the
 #: run record and the web relay. Never a failure (nothing was attempted) and
@@ -120,28 +178,103 @@ NOT_EXECUTED_REVERT_NOT_PERMITTED: Final[str] = "revert_not_permitted"
 DECLINED_REASONS: Final[Mapping[str, Mapping[str, str]]] = {
     NOT_EXECUTED_REVERSAL_NOT_PROVEN: {
         # The chip every report and the platform draw beside the step.
-        "label": (
+        "label": gettext_noop(
             "Not executed: no account could be confirmed to revoke the "
             "certificate on this certification authority."
         ),
-        "headline": (
+        "headline": gettext_noop(
             "Not run. ADscan could not confirm that an account can revoke the "
             "certificate on this CA, so it requested none."
         ),
-        "detail": (
+        "detail": gettext_noop(
             "The weakness is still reported. An account holding \"Issue and Manage "
             "Certificates\" on the CA closes this gap."
         ),
     },
+    NOT_EXECUTED_ASSESSMENT_START_CREDENTIAL: {
+        # Same wording as the route-gap label of this reason, so one translation.
+        "label": gettext_noop(
+            "Not executed: the assessment started with this account, so how an attacker "
+            "would obtain it was mapped, not performed."
+        ),
+        "headline": gettext_noop(
+            "Not run. This is the account the assessment runs as, so ADscan did not "
+            "take it over."
+        ),
+        "detail": gettext_noop(
+            "The route continued as that account, the credential supplied for this assessment."
+        ),
+    },
     NOT_EXECUTED_REVERT_NOT_PERMITTED: {
-        "label": (
+        "label": gettext_noop(
             "Not executed: the cleanup account could not be confirmed to undo this change."
         ),
-        "headline": (
+        "headline": gettext_noop(
             "Not run. The scan policy accepts no manual cleanup, and the cleanup "
             "account could not be confirmed to undo this change."
         ),
-        "detail": "The weakness is still reported.",
+        "detail": gettext_noop("The weakness is still reported."),
+    },
+    # The "Accounts and privileges" switches of the scan policy
+    # (``adscan_core.scan_policy.account_effects``): one reason per switch, so
+    # the chip names the setting that kept the step from running.
+    NOT_EXECUTED_LOCAL_ADMIN_CREATION_OFF: {
+        "label": gettext_noop(
+            "Not executed: the scan policy does not allow creating a local "
+            "administrator on a computer that is not a domain controller."
+        ),
+        "headline": gettext_noop(
+            "Not run. The scan policy setting \"Create a local administrator on a "
+            "computer that is not a domain controller\" is off."
+        ),
+        "detail": gettext_noop(
+            "The weakness is still reported. The setting is off in this policy, either "
+            "because it was turned off or because no account known before the scan could "
+            "undo the change."
+        ),
+    },
+    NOT_EXECUTED_TIER0_ACCOUNT_CREATION_OFF: {
+        "label": gettext_noop(
+            "Not executed: the scan policy does not allow creating a temporary account "
+            "with domain-level privilege."
+        ),
+        "headline": gettext_noop(
+            "Not run. The scan policy setting \"Create a temporary account with "
+            "domain-level privilege\" is off."
+        ),
+        "detail": gettext_noop(
+            "The weakness is still reported. The setting is off in this policy, either "
+            "because it was turned off or because no account known before the scan could "
+            "undo the change."
+        ),
+    },
+    NOT_EXECUTED_TIER0_GROUP_GRANT_OFF: {
+        "label": gettext_noop(
+            "Not executed: the scan policy does not allow adding an existing account to "
+            "a protected (Tier 0) group."
+        ),
+        "headline": gettext_noop(
+            "Not run. The scan policy setting \"Add an existing account to a protected "
+            "(Tier 0) group\" is off."
+        ),
+        "detail": gettext_noop(
+            "The weakness is still reported. Removing the account from the group later "
+            "would leave adminCount and the protected access list on it, so this setting "
+            "is off unless you turn it on."
+        ),
+    },
+    NOT_EXECUTED_COMPUTER_ACCOUNT_CREATION_OFF: {
+        "label": gettext_noop(
+            "Not executed: the scan policy does not allow creating computer accounts."
+        ),
+        "headline": gettext_noop(
+            "Not run. The scan policy setting \"Create computer accounts\" is off."
+        ),
+        "detail": gettext_noop(
+            "The weakness is still reported. The setting is off in this policy, either "
+            "because it was turned off or because no account known before the scan could "
+            "undo the change."
+        ),
     },
 }
 
@@ -163,14 +296,20 @@ def declined_reason(notes: Mapping[str, Any] | None, reasons: Any = ()) -> str:
     return ""
 
 
+def _translated(text: Any) -> str:
+    """A table wording in the active report language (the tables keep their English)."""
+    value = str(text or "")
+    return gettext(value) if value else ""
+
+
 def declined_explanation(reason: str) -> dict[str, str]:
     """The run-summary explanation of a step declined before acting."""
     entry = DECLINED_REASONS.get(str(reason or "").strip().lower()) or {}
     return {
         "code": "",
         "reason_code": str(reason or ""),
-        "headline": str(entry.get("headline") or "Not run in this execution."),
-        "detail": str(entry.get("detail") or ""),
+        "headline": gettext(str(entry.get("headline") or gettext_noop("Not run in this execution."))),
+        "detail": _translated(entry.get("detail")),
         "next_step": "",
     }
 
@@ -181,8 +320,8 @@ def not_needed_explanation(reason: str) -> dict[str, str]:
     return {
         "code": "",
         "reason_code": str(reason or ""),
-        "headline": str(entry.get("headline") or "Not needed in this run."),
-        "detail": str(entry.get("detail") or ""),
+        "headline": gettext(str(entry.get("headline") or gettext_noop("Not needed in this run."))),
+        "detail": _translated(entry.get("detail")),
         "next_step": "",
     }
 
@@ -199,14 +338,52 @@ RUN_RESULTS: Final[frozenset[str]] = frozenset(
     {RESULT_COMPLETED, RESULT_PARTIAL, RESULT_STOPPED, RESULT_NOT_STARTED}
 )
 
+# ── Run result sentences ─────────────────────────────────────────────────────
+#: How a route's run result names the steps after its stop, says it left no
+#: change, and names a change it announced and then withdrew because it was
+#: never applied. One wording for the CLI panel and the web console: the engine
+#: stamps these sentences into the ``run_finished`` summary
+#: (``not_reached_sentence``, ``no_changes_sentence``, each
+#: ``withdrawn_changes[*].sentence``) and both surfaces print them as given.
+NOT_REACHED_IN_RUN_PREFIX: Final[str] = "Not reached in this run: "
+NO_CHANGES_LEFT_SENTENCE: Final[str] = "No changes were left in the environment."
+WITHDRAWN_CHANGE_PREFIX: Final[str] = "Announced and not applied, nothing to undo: "
+
+
+def not_reached_in_run_sentence(techniques: Any) -> str:
+    """``Not reached in this run: A, B``, or ``""`` when no step was left unreached.
+
+    Args:
+        techniques: The technique names of the steps after the stop, in route
+            order (blank names are skipped).
+    """
+    names = [str(name or "").strip() for name in (techniques or ())]
+    names = [name for name in names if name]
+    if not names:
+        return ""
+    return NOT_REACHED_IN_RUN_PREFIX + ", ".join(names)
+
+
+def withdrawn_change_sentence(kind: Any, target: Any) -> str:
+    """``Announced and not applied, nothing to undo: <kind> on <target>``."""
+    kind_text = str(kind or "").strip()
+    target_text = str(target or "").strip()
+    if kind_text and target_text:
+        return f"{WITHDRAWN_CHANGE_PREFIX}{kind_text} on {target_text}"
+    return WITHDRAWN_CHANGE_PREFIX + (kind_text or target_text)
+
+
 # ── Execution modes ──────────────────────────────────────────────────────────
 MODE_CONTINUOUS: Final[str] = "continuous"
 MODE_STEP: Final[str] = "step"
 EXECUTION_MODES: Final[frozenset[str]] = frozenset({MODE_CONTINUOUS, MODE_STEP})
 
-#: ``context["decision"]`` of the interactive request that picks the mode.
+#: ``context["decision"]`` of the retired "how to run this route" question.
+#: Nothing asks it since 2026-11-27 (a route where a person decides is walked
+#: one step at a time); kept so a reader of older events recognises it.
 DECISION_EXECUTION_MODE: Final[str] = "attack_path_execution_mode"
-#: ``context["decision"]`` of the per-step confirmation in step mode.
+#: ``context["decision"]`` of the per-step confirmation in step mode. Its
+#: context carries ``step_card`` (``attack_path_step_walk.build_step_card``).
 DECISION_STEP_GATE: Final[str] = "attack_path_step_gate"
 #: ``context["decision"]`` of the approval a step-mode run asks for a change made
 #: INSIDE an approved step (e.g. the SQL Server command-execution setting). It is
@@ -277,10 +454,10 @@ def summarize_run_result(outcomes: list[str], *, executable_total: int) -> str:
     ):
         return RESULT_NOT_STARTED
     succeeded = sum(1 for outcome in outcomes if outcome == OUTCOME_SUCCESS)
-    # A step not needed (its result was already held) does not stop the path:
-    # it counts toward completion, but only once something was actually run.
-    not_needed = sum(1 for outcome in outcomes if outcome == OUTCOME_NOT_NEEDED)
-    if executable_total > 0 and succeeded > 0 and succeeded + not_needed >= executable_total:
+    # Only steps that RAN and succeeded complete a route. A step not run (a
+    # legacy "not needed" note, written when a held credential skipped the
+    # step) was not validated, so the route reads partial.
+    if executable_total > 0 and succeeded >= executable_total:
         return RESULT_COMPLETED
     if succeeded > 0:
         return RESULT_PARTIAL
@@ -329,6 +506,18 @@ def relay_fields(details: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 __all__ = [
+    "NOT_REACHED_IN_RUN_PREFIX",
+    "NO_CHANGES_LEFT_SENTENCE",
+    "WITHDRAWN_CHANGE_PREFIX",
+    "not_reached_in_run_sentence",
+    "withdrawn_change_sentence",
+    "FOLLOWUP_CREDENTIAL_REUSE_VALIDATION",
+    "FOLLOWUP_LABELS",
+    "FOLLOWUP_OFFLINE_PASSWORD_RECOVERY",
+    "FOLLOWUP_POST_COMPROMISE_ACTIONS",
+    "STAGE_FOLLOWUP_FINISHED",
+    "STAGE_FOLLOWUP_STARTED",
+    "followup_label",
     "DECISION_EXECUTION_MODE",
     "DECISION_STEP_GATE",
     "EXECUTION_EVENT_SCHEMA",
@@ -350,6 +539,7 @@ __all__ = [
     "NOT_EXECUTED_REVERT_NOT_PERMITTED",
     "declined_explanation",
     "declined_reason",
+    "NOT_EXECUTED_ASSESSMENT_START_CREDENTIAL",
     "NOT_NEEDED_CREDENTIAL_ALREADY_HELD",
     "NOT_NEEDED_REASONS",
     "not_needed_reason",

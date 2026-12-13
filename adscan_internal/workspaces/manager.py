@@ -104,7 +104,9 @@ def delete_workspace_dir(workspaces_dir: str, workspace_name: str) -> WorkspaceP
     lines in the pre-workspace REPL history, and the hidden ``.run_*`` execution
     workspaces each of its scans wrote into (siblings of this directory, each
     holding a full copy of the engagement). See
-    ``adscan_core.workspace_residue``.
+    ``adscan_core.workspace_residue``. When a web console is installed on this
+    machine, its database records of the workspace are removed too, through a
+    notice the console acts on (``adscan_core.console_deletion_notice``).
     """
     from adscan_core.workspace_residue import (  # noqa: PLC0415
         purge_workspace_residue,
@@ -120,6 +122,11 @@ def delete_workspace_dir(workspaces_dir: str, workspace_name: str) -> WorkspaceP
     paths = resolve_workspace_paths(workspaces_dir, workspace_name)
     domains = workspace_domains(paths.root)
     _close_graph_stores_under(paths.root)
+    # Ticket and password-recovery files this process holds in memory for the
+    # workspace (appliance) go with it, unsealed copies included.
+    from adscan_core.workspace_runtime_files import discard as discard_runtime_files  # noqa: PLC0415
+
+    discard_runtime_files(paths.root)
     shutil.rmtree(paths.root)
     purged = purge_workspace_residue(
         workspace_name,
@@ -128,7 +135,21 @@ def delete_workspace_dir(workspaces_dir: str, workspace_name: str) -> WorkspaceP
         workspaces_dir=workspaces_dir,
     )
     _report_execution_workspaces_in_use(purged.get("execution_workspaces_in_use"))
+    _notify_console_of_deletion(workspaces_dir, workspace_name)
     return paths
+
+
+def _notify_console_of_deletion(workspaces_dir: str, workspace_name: str) -> None:
+    """Tell a web console on this machine to remove its records of the workspace.
+
+    The console's database holds what it ingested from the workspace, and this
+    process cannot reach it. When a console is installed it leaves a notice the
+    console acts on, now if it is running or at its next start
+    (``adscan_core.console_deletion_notice``). No console, no notice.
+    """
+    from adscan_core.console_deletion_notice import record_workspace_deletion  # noqa: PLC0415
+
+    record_workspace_deletion(workspaces_dir, workspace_name)
 
 
 def _release_workspace_logs() -> None:
@@ -185,25 +206,53 @@ def delete_workspace_at(workspace_dir: str) -> WorkspacePaths:
     return delete_workspace_dir(os.path.dirname(root), os.path.basename(root))
 
 
-def finish_ephemeral_workspace(workspace_dir: str, *, failed: bool) -> str:
+def finish_ephemeral_workspace(
+    workspace_dir: str, *, failed: bool, keep_failure_logs: bool = True
+) -> str:
     """End-of-run disposal of a workspace a run created for itself.
 
     A successful run deletes it. A failed run keeps only its ``logs/`` (see
     :func:`trim_workspace_to_logs`) so the operator can see why it failed, and
-    is told where they are and how to remove them.
+    is told where they are and how to remove them, unless the caller says its
+    output already is the record (``keep_failure_logs=False``: a connection
+    check, whose matrix or JSON document says what failed).
+
+    Either way the workspace is RETIRED for the rest of the process
+    (:func:`adscan_core.workspace_freeze.retire_workspace`): the shutdown that
+    follows (autosave, change-ledger flush, graph export) must not write the
+    deleted directory back.
 
     Returns:
         ``"deleted"`` or ``"kept_logs"``.
     """
-    if not failed:
+    from adscan_core.workspace_freeze import retire_workspace  # noqa: PLC0415
+
+    if not failed or not keep_failure_logs:
         delete_workspace_at(workspace_dir)
+        retire_workspace(workspace_dir)
         return "deleted"
     trim_workspace_to_logs(workspace_dir)
+    retire_workspace(workspace_dir)
     from adscan_core.rich_output import print_instruction, print_warning  # noqa: PLC0415
     from adscan_core.sensitive import mark_sensitive  # noqa: PLC0415
 
     root = os.path.abspath(workspace_dir)
     name = mark_sensitive(os.path.basename(root), "workspace")
+    from adscan_core.ephemeral_workspace import (  # noqa: PLC0415
+        UNDECLARED_RETENTION_SECONDS,
+        is_ephemeral_workspace_name,
+    )
+
+    if is_ephemeral_workspace_name(os.path.basename(root)):
+        # A hidden throwaway is in no workspace list, so it cannot be deleted
+        # by name from the shell: a later run removes it once it has sat idle.
+        days = UNDECLARED_RETENTION_SECONDS // 86400
+        print_warning(
+            "The run failed: its logs are kept at "
+            f"{mark_sensitive(os.path.join(root, 'logs'), 'path')} so you can see why. "
+            f"They are removed automatically after {days} days without use."
+        )
+        return "kept_logs"
     print_warning(
         f"The run failed: workspace '{name}' was emptied except for its logs, "
         f"kept at {mark_sensitive(os.path.join(root, 'logs'), 'path')} so you can see why."

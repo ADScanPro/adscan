@@ -44,6 +44,61 @@ from adscan_core.rich_output import print_exception
 
 CaHostSmbConfigBuilder = Callable[[str], Awaitable[Any]]
 
+#: The ports a certification authority's RPC enrollment interface answers on:
+#: the endpoint mapper (135, which the native MS-ICPR request uses to find the
+#: dynamic port) and SMB (445, the named-pipe transport). Certificate requests
+#: for a template go over this interface, never through the ``certsrv`` web
+#: enrollment pages, so this is the reach that decides whether a template
+#: escalation can be validated.
+CA_ENROLLMENT_PORTS: tuple[int, ...] = (135, 445)
+
+#: Per-CA enrollment reach, as the collector records it and the report reads it.
+#: One vocabulary for both, declared in
+#: :mod:`adscan_core.reporting.adcs_finding_state`.
+ENROLLMENT_REACHABLE = "reachable"
+ENROLLMENT_UNREACHABLE = "unreachable"
+ENROLLMENT_NOT_CONTACTED = "not_contacted"
+
+
+async def probe_ca_enrollment_reach(host: str, *, timeout: float = 5.0) -> str:
+    """Live-probe a CA host's RPC enrollment ports; never raises.
+
+    The ONE reachability probe of a certification authority, shared by the
+    collector (which records each CA's reach on the template escalations it
+    publishes) and attack-step execution (which picks a reachable publishing
+    CA). The caller has already judged the host in scope (the collector's
+    ownership verdict, the executor's step seam); a host the socket-level scope
+    guard still refuses reads ``not_contacted``, never ``unreachable``.
+
+    Returns ``reachable`` when any enrollment port answers, ``unreachable`` when
+    none does (refused or no answer within ``timeout``, a budget sized for a
+    VPN vantage), ``not_contacted`` when the probe did not go out.
+    """
+    from adscan_internal.services.network_probe_service import (  # noqa: PLC0415
+        PROBE_EXCLUDED,
+        tcp_probe,
+    )
+
+    target = str(host or "").strip()
+    if not target:
+        return ENROLLMENT_NOT_CONTACTED
+    excluded = 0
+    for port in CA_ENROLLMENT_PORTS:
+        try:
+            result = await tcp_probe(target, port, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - a probe never breaks a caller
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            continue
+        status = str(getattr(result, "status", "") or "")
+        if status == "open":
+            return ENROLLMENT_REACHABLE
+        if status == PROBE_EXCLUDED:
+            excluded += 1
+    if excluded == len(CA_ENROLLMENT_PORTS):
+        return ENROLLMENT_NOT_CONTACTED
+    return ENROLLMENT_UNREACHABLE
+
 
 def resolve_ca_connect_and_spn(
     shell: Any, *, domain: str, dc_ip: str | None, ca_host: str

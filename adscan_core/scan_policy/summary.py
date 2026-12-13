@@ -81,7 +81,11 @@ def revert_permission_lines(
     from adscan_core.scan_policy.revert_permission import (  # noqa: PLC0415
         conditional_ca_line,
         conditional_line,
-        excluded_line,
+        explicit_unrevertable_line,
+    )
+    from adscan_core.scan_policy.cleanup_dependent import (  # noqa: PLC0415
+        cleanup_dependent_view,
+        summary_line,
     )
     from adscan_core.scan_policy.revert_rights import (  # noqa: PLC0415
         SCOPE_CA,
@@ -106,12 +110,46 @@ def revert_permission_lines(
     lines = [
         conditional_line(_titles(set(resolved.revert_conditional_ids) - ca_ids)),
         conditional_ca_line(_titles(ca_ids)),
-        excluded_line(
-            _titles(resolved.revert_excluded_ids),
-            run_context=resolved.revert_permission is not None,
-        ),
+        summary_line(cleanup_dependent_view(resolved, reg)),
+        explicit_unrevertable_line(_titles(resolved.explicit_unrevertable_ids)),
+        *account_effect_lines(resolved),
     ]
     return [line for line in lines if line]
+
+
+def account_effect_lines(resolved: ResolvedScanPolicy) -> list[str]:
+    """One sentence per "Accounts and privileges" switch that is not simply on.
+
+    A switch on by default says nothing (a built-in's disclosure is unchanged);
+    one that is off says why, and one the policy turns on although no known
+    account can undo its change says that it will be listed for cleanup. Worded
+    in :mod:`adscan_core.reporting.scan_policy_copy`, stored in English.
+    """
+    from adscan_core.reporting import scan_policy_copy as copy  # noqa: PLC0415
+    from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+        ACCOUNT_EFFECTS,
+        BASIS_DEFAULT_OFF_UNREVERTABLE,
+    )
+
+    def why(basis: str) -> str:
+        if basis == BASIS_DEFAULT_OFF_UNREVERTABLE and resolved.revert_permission is None:
+            return "default_off_unrevertable_no_account"
+        return basis
+
+    lines: list[str] = []
+    for effect in ACCOUNT_EFFECTS:
+        decision = resolved.account_effect(effect.key)
+        if decision is None:
+            continue
+        if not decision.enabled:
+            lines.append(
+                copy.english(
+                    lambda e=effect, b=decision.basis: copy.account_effect_off_line(e.key, e.label, why(b))
+                )
+            )
+        elif decision.enabled_without_revert_path:
+            lines.append(copy.english(lambda e=effect: copy.account_effect_on_line(e.key, e.label)))
+    return lines
 
 
 def _join(parts: list[str]) -> str:
@@ -133,6 +171,46 @@ def _both(steps: int, vulns: int, one: str, many: str) -> str:
     if not parts:
         return ""
     return f"{' and '.join(parts)} {one if steps + vulns == 1 else many}"
+
+
+#: How a writing check's change is undone, in the order every surface states it.
+_WRITE_OUTCOMES: tuple[tuple[str, str], ...] = (
+    (ENV_REVERTED_AUTO, "roll back automatically when possible"),
+    (ENV_REVERTED_AT_EXIT, "roll back at exit when possible"),
+    (ENV_REVERTED_WHEN_PERMITTED, "roll back with the cleanup account"),
+    (ENV_MANUAL_CLEANUP, "need a manual cleanup step"),
+    (ENV_NOT_REVERSIBLE, "cannot be undone"),
+)
+
+
+def environment_change_parts(counts: Any) -> list[str]:
+    """``["21 roll back automatically when possible", "4 cannot be undone"]``.
+
+    One phrase per way a change is undone, for each non-zero count in
+    ``counts`` (keyed by ``environment_change`` value), in a fixed order. The
+    summary's statement and the policy comparison word them from here.
+    """
+    parts = []
+    for kind, phrase in _WRITE_OUTCOMES:
+        count = int((counts or {}).get(kind) or 0)
+        if count:
+            parts.append(f"{count} {phrase}")
+    return parts
+
+
+def environment_change_note(counts: Any) -> str:
+    """The phrases of :func:`environment_change_parts` joined ("a, b and c"); "" for none."""
+    parts = environment_change_parts(counts)
+    return _join(parts) if parts else ""
+
+
+def attack_steps_and_checks(steps: int, vulns: int) -> str:
+    """"3 attack steps and 2 vulnerability checks", either part left out at zero; "" at none.
+
+    The subject of :func:`_both` without a verb, for a cell or a label that
+    states a count on its own (the policy comparison).
+    """
+    return _both(steps, vulns, "", "").rstrip()
 
 
 def undeclared_lines(undeclared: dict[str, int]) -> list[str]:
@@ -248,7 +326,12 @@ def _client_units(reg: CheckRegistry) -> tuple[list[CheckDefinition], list[Check
     checks of their own, collection is neither group, and a check ADscan never
     executes is not something a policy can turn on.
     """
-    runnable = [c for c in reg.checks if c.locked_state != LOCKED_NEVER_EXECUTED]
+    # An ACL right is not a switch: the techniques it runs through are counted.
+    runnable = [
+        c
+        for c in reg.checks
+        if c.locked_state != LOCKED_NEVER_EXECUTED and not c.is_derived_right
+    ]
     steps = [c for c in runnable if c.group == GROUP_ATTACK_STEPS and c.kind == KIND_TECHNIQUE]
     vulns = [
         c for c in runnable if c.group == GROUP_VULNERABILITIES and not c.is_paired_detection
@@ -355,7 +438,10 @@ def build_policy_safety_summary(
 ) -> dict[str, Any]:
     """Counts and the client-facing statement for one resolved policy."""
     reg = registry or load_registry()
-    techniques = [c for c in reg.checks if c.kind == KIND_TECHNIQUE]
+    # An ACL right carries no safety metadata: what runs is its techniques.
+    techniques = [
+        c for c in reg.checks if c.kind == KIND_TECHNIQUE and not c.is_derived_right
+    ]
     detections = [c for c in reg.checks if c.kind == KIND_DETECTION]
     on = [c for c in techniques if c.check_id in resolved.effective_ids]
     detections_on = sum(1 for c in detections if c.check_id in resolved.effective_ids)
@@ -401,6 +487,17 @@ def build_policy_safety_summary(
             "enabled": enabled,
             "writes": [c for c in enabled if c.environment_change in _WRITING],
             "not_reversible": [c for c in enabled if c.environment_change == ENV_NOT_REVERSIBLE],
+            # How each writing check's change is undone, in the group's unit,
+            # so a surface states every outcome of ``writes`` with the words
+            # of :func:`environment_change_parts`.
+            ENV_REVERTED_AUTO: [c for c in enabled if c.environment_change == ENV_REVERTED_AUTO],
+            ENV_REVERTED_AT_EXIT: [
+                c for c in enabled if c.environment_change == ENV_REVERTED_AT_EXIT
+            ],
+            ENV_REVERTED_WHEN_PERMITTED: [
+                c for c in enabled if c.environment_change == ENV_REVERTED_WHEN_PERMITTED
+            ],
+            ENV_MANUAL_CLEANUP: [c for c in enabled if c.environment_change == ENV_MANUAL_CLEANUP],
             "password_attempts": [
                 c for c in enabled if c.lockout_risk in {LOCKOUT_BOUNDED, LOCKOUT_POSSIBLE}
             ],
@@ -438,22 +535,9 @@ def build_policy_safety_summary(
         f"and {len(vulns_on)} of {_n(len(vulns), 'vulnerability check', 'vulnerability checks')}."
     ]
     if step_writes_total:
-        parts = []
-        if step_writes[ENV_REVERTED_AUTO]:
-            parts.append(f"{step_writes[ENV_REVERTED_AUTO]} roll back automatically when possible")
-        if step_writes[ENV_REVERTED_AT_EXIT]:
-            parts.append(f"{step_writes[ENV_REVERTED_AT_EXIT]} roll back at exit when possible")
-        if step_writes[ENV_REVERTED_WHEN_PERMITTED]:
-            parts.append(
-                f"{step_writes[ENV_REVERTED_WHEN_PERMITTED]} roll back with the cleanup account"
-            )
-        if step_writes[ENV_MANUAL_CLEANUP]:
-            parts.append(f"{step_writes[ENV_MANUAL_CLEANUP]} need a manual cleanup step")
-        if step_writes[ENV_NOT_REVERSIBLE]:
-            parts.append(f"{step_writes[ENV_NOT_REVERSIBLE]} cannot be undone")
         sentences.append(
             f"{_n(step_writes_total, 'of those attack steps writes', 'of those attack steps write')} "
-            f"to your environment, of which {_join(parts)}."
+            f"to your environment, of which {environment_change_note(step_writes)}."
         )
     else:
         sentences.append("Nothing it runs writes to your environment.")
@@ -530,6 +614,9 @@ def policy_sends_password_attempts(safety_summary: Any) -> bool | None:
 
 __all__ = (
     "PolicyCounts",
+    "attack_steps_and_checks",
+    "environment_change_note",
+    "environment_change_parts",
     "build_policy_safety_summary",
     "policy_counts",
     "policy_views",

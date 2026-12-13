@@ -40,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import dataclasses
 import os
 import re
 import shlex
@@ -124,6 +125,7 @@ from adscan_internal.services.smb_sensitive_file_policy import (
     SMB_SENSITIVE_BENCHMARK_SCOPE_DOCUMENTS_DEPTH_EXPERIMENTAL,
     SMB_SENSITIVE_BENCHMARK_SCOPE_TEXT_ONLY,
     SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
+    SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS,
     SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
     get_manspider_phase_extensions,
     get_production_sensitive_scan_phase_sequence,
@@ -136,6 +138,20 @@ from adscan_internal.services.smb_sensitive_file_policy import (
 from adscan_internal.services.rclone_tuning_service import (
     RcloneTuning,
     choose_rclone_tuning,
+)
+from adscan_internal.services.share_content_retention import (
+    RetentionResult,
+    ShareContentBudget,
+    announce_budget_reached,
+    bytes_under,
+    discard_analysed_copy,
+    download_reached_budget,
+    rclone_disk_bound_args,
+    record_share_content_outcome,
+    resolve_download_budget_bytes,
+    retain_reviewed_content,
+    retention_plan_for_shell,
+    split_artifact_records,
 )
 from adscan_internal.services.loot_credential_analysis_service import (
     ENGINE_AI as _SMB_LOOT_ANALYSIS_ENGINE_AI,
@@ -2830,6 +2846,42 @@ def _gpp_target_unreachable(exc: BaseException) -> bool:
 async def _harvest_gpp_for_domain(
     shell: Any, *, target_domain: str, timeout_per_target: int = 120
 ):
+    """Harvest GPP credentials and record what the hunt read (its gap included).
+
+    The single seam of the authenticated GPP hunt: whatever the walk returns
+    (a definitive walk, a walk a budget cut short, a denial, no reachable or
+    in-scope domain controller) is recorded on the ``hunt.gpp`` family by
+    ``observe_gpp_hunt``, so a GPP finding of an earlier run never reads as
+    fixed on a walk that did not read the policy files. See
+    :func:`_harvest_gpp_walk` for the walk itself.
+    """
+    from adscan_internal.services.engagement.source_gap_observations import (  # noqa: PLC0415
+        observe_gpp_hunt,
+    )
+
+    result = await _harvest_gpp_walk(
+        shell, target_domain=target_domain, timeout_per_target=timeout_per_target
+    )
+    observe_gpp_hunt(shell, target_domain, result)
+    # The same SYSVOL pass read each GPO's Group Policy refresh settings from its
+    # Registry.pol; stamp them onto the GPO nodes so the GPOImmediateTask executor's
+    # window derivation and the report read one persisted fact (best-effort).
+    try:
+        from adscan_internal.services.gpo_refresh_window import (  # noqa: PLC0415
+            persist_gpo_refresh_settings,
+        )
+
+        persist_gpo_refresh_settings(
+            shell, target_domain, getattr(result, "refresh_settings_by_gpo", {}) or {}
+        )
+    except Exception as exc:  # noqa: BLE001
+        print_exception(exception=exc)
+    return result
+
+
+async def _harvest_gpp_walk(
+    shell: Any, *, target_domain: str, timeout_per_target: int = 120
+):
     """Harvest GPP credentials from the FIRST reachable DC of ``target_domain``.
 
     SYSVOL/NETLOGON (and the legacy FRS staging shares) are REPLICATED, so the GPP
@@ -4621,9 +4673,11 @@ def run_ask_for_smb_shares_write(
 def _graph_acl_implies_read(view: Any) -> bool:
     """True when the graph ACL records any READ/WRITE/FULL_CONTROL permission.
 
-    Used to surface NTFS-unverified share-ACL leads: the share ACL grants read
-    to some principal but the collector could not confirm it against the NTFS
-    folder ACL (``share_acl_only`` tier).
+    Used to surface unverified single-layer leads: one permission layer grants
+    read to some principal but the collector could not intersect it with the
+    other (``share_acl_only``: the share ACL read, NTFS not verified;
+    ``folder_acl_only``: the root folder's NTFS DACL read, share permissions
+    not read).
     """
     graph_acl = getattr(view, "graph_acl", None)
     if graph_acl is None:
@@ -4702,9 +4756,10 @@ def _offer_share_credential_hunt(
 
     if ntfs_unverified:
         print_warning(
-            "NTFS-unverified share lead(s) on "
-            f"{mark_sensitive(host, 'hostname')} (share-ACL grants read but the "
-            "NTFS folder ACL was not confirmed — effective access may be lower): "
+            "Unverified share lead(s) on "
+            f"{mark_sensitive(host, 'hostname')} (one permission layer grants read "
+            "but the share and folder permissions were not both read, so effective "
+            "access may be lower): "
             + ", ".join(mark_sensitive(n, "text") for n in ntfs_unverified)
         )
 
@@ -5741,8 +5796,15 @@ def _build_rclone_copy_command(
     extensions: tuple[str, ...],
     tuning: RcloneTuning,
     max_size_bytes: int | None = None,
+    max_transfer_bytes: int | None = None,
+    resume: bool = False,
 ) -> str:
-    """Build one rclone copy command for a filtered SMB share download."""
+    """Build one rclone copy command for a filtered SMB share download.
+
+    ``max_transfer_bytes`` bounds what this copy may write (the phase's disk
+    budget, share_content_retention); rclone exits with code 8 when it stopped
+    there. ``resume`` skips the files an earlier bounded round already copied.
+    """
     include_args = _build_rclone_include_args(extensions=extensions)
     destination_arg = shlex.quote(str(destination_dir))
     command_parts = [
@@ -5777,6 +5839,10 @@ def _build_rclone_copy_command(
     if bwlimit:
         # Scan pacing bandwidth cap (MiB/s, rclone's ``M`` suffix is MiB).
         command_parts.extend(["--bwlimit", f"{float(bwlimit):g}M"])
+    if max_transfer_bytes is not None:
+        command_parts.extend(rclone_disk_bound_args(max_transfer_bytes))
+    if resume:
+        command_parts.append("--ignore-existing")
     return " ".join(command_parts)
 
 
@@ -5788,8 +5854,13 @@ def _build_rclone_copy_files_from_command(
     files_from_path: str,
     tuning: RcloneTuning,
     max_size_bytes: int | None = None,
+    max_transfer_bytes: int | None = None,
+    resume: bool = False,
 ) -> str:
-    """Build one rclone copy command constrained by files-from manifest."""
+    """Build one rclone copy command constrained by files-from manifest.
+
+    ``max_transfer_bytes`` and ``resume``: see :func:`_build_rclone_copy_command`.
+    """
     destination_arg = shlex.quote(str(destination_dir))
     files_from_arg = shlex.quote(str(files_from_path))
     command_parts = [
@@ -5817,6 +5888,10 @@ def _build_rclone_copy_files_from_command(
     if isinstance(max_size_bytes, int) and max_size_bytes > 0:
         max_size_mb = max(1, int(max_size_bytes // (1024 * 1024)))
         command_parts.extend(["--max-size", f"{max_size_mb}M"])
+    if max_transfer_bytes is not None:
+        command_parts.extend(rclone_disk_bound_args(max_transfer_bytes))
+    if resume:
+        command_parts.append("--ignore-existing")
     return " ".join(command_parts)
 
 
@@ -6037,8 +6112,15 @@ def _run_rclone_copy_loot_download(
     mostly_small_files: bool = True,
     operation_label: str = "benchmark",
     max_size_bytes: int | None = None,
+    disk_budget_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Download matching SMB share files with rclone into one local loot tree."""
+    """Download matching SMB share files with rclone into one local loot tree.
+
+    ``disk_budget_bytes`` bounds what the copies may hold on disk at once
+    (share_content_retention): the parallel copies share it, and a share whose
+    copy stopped at its slice is returned in ``budget_cut_shares`` so the phase
+    declares it. ``None`` copies without a bound (a benchmark).
+    """
     from adscan_internal.services.rclone_share_mapping_service import (
         RcloneShareMappingService,
     )
@@ -6125,6 +6207,13 @@ def _run_rclone_copy_loot_download(
         target_count=len(target_pairs),
         mostly_small_files=mostly_small_files,
     )
+    budget = (
+        ShareContentBudget(disk_budget_bytes, workers=tuning.target_workers)
+        if disk_budget_bytes is not None
+        else None
+    )
+    reviewed_shares: list[tuple[str, str]] = []
+    budget_cut_shares: list[tuple[str, str]] = []
     copied_targets = 0
     failed_targets = 0
     partial_targets = 0
@@ -6155,19 +6244,18 @@ def _run_rclone_copy_loot_download(
         )
         target_loot_dir = os.path.join(loot_dir, host, share)
         os.makedirs(target_loot_dir, exist_ok=True)
-        command = _build_rclone_copy_command(
-            rclone_path=rclone_path,
-            remote=remote,
-            destination_dir=target_loot_dir,
-            extensions=extensions,
-            tuning=tuning,
-            max_size_bytes=max_size_bytes,
-        )
-        print_info_debug(
-            f"rclone {operation_label} download command: "
-            f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')} "
-            f"command={command}"
-        )
+        def _command(max_transfer_bytes: int | None, resume: bool, single: bool) -> str:
+            return _build_rclone_copy_command(
+                rclone_path=rclone_path,
+                remote=remote,
+                destination_dir=target_loot_dir,
+                extensions=extensions,
+                tuning=dataclasses.replace(tuning, transfers=1) if single else tuning,
+                max_size_bytes=max_size_bytes,
+                max_transfer_bytes=max_transfer_bytes,
+                resume=resume,
+            )
+
         rclone_env = service.build_rclone_env(obscured_password)
         run_kwargs: dict[str, Any] = {
             "timeout": 1200,
@@ -6178,21 +6266,24 @@ def _run_rclone_copy_loot_download(
         }
         if rclone_env is not None:
             run_kwargs["env"] = rclone_env
-        result = shell.run_command(command, **run_kwargs)
-        copied_file_count = _count_files_under_path(target_loot_dir)
-        if result is None:
-            return {"status": "failed", "host": host, "share": share, "rc": None}
-        return_code = int(getattr(result, "returncode", 1))
-        if return_code == 0:
-            return {"status": "copied", "host": host, "share": share, "rc": return_code}
-        if copied_file_count > 0:
-            return {
-                "status": "partial",
-                "host": host,
-                "share": share,
-                "rc": return_code,
-            }
-        return {"status": "failed", "host": host, "share": share, "rc": return_code}
+        result, reached = _run_share_copy_within_budget(
+            run=lambda command: shell.run_command(command, **run_kwargs),
+            build_command=_command,
+            target_loot_dir=target_loot_dir,
+            budget=budget,
+            transfers=tuning.transfers,
+            debug_label=(
+                f"rclone {operation_label} download command: "
+                f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')}"
+            ),
+        )
+        return _classify_share_copy(
+            result,
+            host=host,
+            share=share,
+            target_loot_dir=target_loot_dir,
+            budget_reached=reached,
+        )
 
     if target_pairs:
         # Live fetch progress: an X / N shares bar + rate + ETA over the
@@ -6227,6 +6318,11 @@ def _run_rclone_copy_loot_download(
                 if status == "outside_scope":
                     # Not contacted: neither copied nor failed.
                     outside_scope_targets += 1
+                    continue
+                reviewed_shares.append((host, share))
+                if result.get("budget_reached"):
+                    budget_cut_shares.append((host, share))
+                if status == "budget_reached":
                     continue
                 completed += 1
                 _report_share_progress(completed, len(target_pairs))
@@ -6263,6 +6359,9 @@ def _run_rclone_copy_loot_download(
         "failed_targets": failed_targets,
         "stopped_targets": stopped_targets,
         "outside_scope_targets": outside_scope_targets,
+        "reviewed_shares": reviewed_shares,
+        "budget_cut_shares": budget_cut_shares,
+        "disk_budget_bytes": budget.total if budget is not None else None,
     }
 
 
@@ -6278,8 +6377,15 @@ def _run_rclone_copy_mapped_loot_download(
     mostly_small_files: bool = True,
     operation_label: str = "mapped benchmark",
     max_size_bytes: int | None = None,
+    disk_budget_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Download exact remote paths with rclone using files-from manifests."""
+    """Download exact remote paths with rclone using files-from manifests.
+
+    ``disk_budget_bytes`` bounds what the copies may hold on disk at once
+    (share_content_retention): the parallel copies share it, and a share whose
+    copy stopped at its slice is returned in ``budget_cut_shares`` so the phase
+    declares it. ``None`` copies without a bound (a benchmark).
+    """
     from adscan_internal.services.rclone_share_mapping_service import (
         RcloneShareMappingService,
     )
@@ -6369,6 +6475,13 @@ def _run_rclone_copy_mapped_loot_download(
         target_count=len(grouped_remote_paths),
         mostly_small_files=mostly_small_files,
     )
+    budget = (
+        ShareContentBudget(disk_budget_bytes, workers=tuning.target_workers)
+        if disk_budget_bytes is not None
+        else None
+    )
+    reviewed_shares: list[tuple[str, str]] = []
+    budget_cut_shares: list[tuple[str, str]] = []
     copied_targets = 0
     failed_targets = 0
     partial_targets = 0
@@ -6406,19 +6519,18 @@ def _run_rclone_copy_mapped_loot_download(
         )
         target_loot_dir = os.path.join(loot_dir, host, share)
         os.makedirs(target_loot_dir, exist_ok=True)
-        command = _build_rclone_copy_files_from_command(
-            rclone_path=rclone_path,
-            remote=remote,
-            destination_dir=target_loot_dir,
-            files_from_path=manifest_path,
-            tuning=tuning,
-            max_size_bytes=max_size_bytes,
-        )
-        print_info_debug(
-            f"rclone {operation_label} download command: "
-            f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')} "
-            f"command={command}"
-        )
+        def _command(max_transfer_bytes: int | None, resume: bool, single: bool) -> str:
+            return _build_rclone_copy_files_from_command(
+                rclone_path=rclone_path,
+                remote=remote,
+                destination_dir=target_loot_dir,
+                files_from_path=manifest_path,
+                tuning=dataclasses.replace(tuning, transfers=1) if single else tuning,
+                max_size_bytes=max_size_bytes,
+                max_transfer_bytes=max_transfer_bytes,
+                resume=resume,
+            )
+
         rclone_env = service.build_rclone_env(obscured_password)
         run_kwargs: dict[str, Any] = {
             "timeout": 1200,
@@ -6429,21 +6541,24 @@ def _run_rclone_copy_mapped_loot_download(
         }
         if rclone_env is not None:
             run_kwargs["env"] = rclone_env
-        result = shell.run_command(command, **run_kwargs)
-        copied_file_count = _count_files_under_path(target_loot_dir)
-        if result is None:
-            return {"status": "failed", "host": host, "share": share, "rc": None}
-        return_code = int(getattr(result, "returncode", 1))
-        if return_code == 0:
-            return {"status": "copied", "host": host, "share": share, "rc": return_code}
-        if copied_file_count > 0:
-            return {
-                "status": "partial",
-                "host": host,
-                "share": share,
-                "rc": return_code,
-            }
-        return {"status": "failed", "host": host, "share": share, "rc": return_code}
+        result, reached = _run_share_copy_within_budget(
+            run=lambda command: shell.run_command(command, **run_kwargs),
+            build_command=_command,
+            target_loot_dir=target_loot_dir,
+            budget=budget,
+            transfers=tuning.transfers,
+            debug_label=(
+                f"rclone {operation_label} download command: "
+                f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')}"
+            ),
+        )
+        return _classify_share_copy(
+            result,
+            host=host,
+            share=share,
+            target_loot_dir=target_loot_dir,
+            budget_reached=reached,
+        )
 
     if grouped_remote_paths:
         with ThreadPoolExecutor(max_workers=tuning.target_workers) as executor:
@@ -6460,6 +6575,12 @@ def _run_rclone_copy_mapped_loot_download(
                 if status == "outside_scope":
                     # Not contacted: neither copied nor failed.
                     outside_scope_targets += 1
+                    continue
+                if status not in {"skipped", "stopped"}:
+                    reviewed_shares.append((host, share))
+                if result.get("budget_reached"):
+                    budget_cut_shares.append((host, share))
+                if status == "budget_reached":
                     continue
                 if status in {"copied", "skipped", "stopped"}:
                     if status == "copied":
@@ -6485,7 +6606,96 @@ def _run_rclone_copy_mapped_loot_download(
         "partial_targets": partial_targets,
         "failed_targets": failed_targets,
         "outside_scope_targets": outside_scope_targets,
+        "reviewed_shares": reviewed_shares,
+        "budget_cut_shares": budget_cut_shares,
+        "disk_budget_bytes": budget.total if budget is not None else None,
     }
+
+
+def _run_share_copy_within_budget(
+    *,
+    run: Callable[[str], Any],
+    build_command: Callable[[int | None, bool, bool], str],
+    target_loot_dir: str,
+    budget: ShareContentBudget | None,
+    transfers: int,
+    debug_label: str,
+) -> tuple[Any, bool]:
+    """Copy one share's candidate files while the phase's disk budget allows.
+
+    ``build_command(max_transfer_bytes, resume, single)`` builds the rclone copy
+    and ``run`` starts it (the caller's, after it asked the engagement scope).
+    Each round takes a slice of the budget. In ``cautious`` mode rclone checks a
+    file against the bytes already done, not those in flight, so its parallel
+    transfers could each start one file: a round with ``transfers`` parallel
+    copies hands rclone ``slice / transfers``, and a round that could start
+    nothing that way (a file larger than that share of the slice) is retried
+    one file at a time with the whole slice. Either way a round never writes
+    more than its slice. A round that stopped at its bound is followed by
+    another with ``--ignore-existing`` (it picks up where the last one stopped)
+    while the budget grants something and the round copied anything.
+
+    Returns:
+        ``(last rclone result, budget_reached)``: ``budget_reached`` is True when
+        files of the share were left unread because the budget ran out.
+    """
+    if budget is None:
+        command = build_command(None, False, False)
+        print_info_debug(f"{debug_label} command={command}")
+        return run(command), False
+    result: Any = None
+    resume = False
+    single = max(1, int(transfers)) == 1
+    while True:
+        granted = budget.reserve()
+        if granted <= 0:
+            return result, True
+        limit = granted if single else max(1, granted // max(1, int(transfers)))
+        before = bytes_under(target_loot_dir)
+        command = build_command(limit, resume, single)
+        print_info_debug(f"{debug_label} command={command}")
+        used = 0
+        try:
+            result = run(command)
+        finally:
+            used = max(0, bytes_under(target_loot_dir) - before)
+            budget.settle(granted, used=used)
+        return_code = getattr(result, "returncode", None) if result is not None else None
+        if not download_reached_budget(return_code, used=used, granted=limit):
+            return result, False
+        if used == 0:
+            if not single:
+                single = True
+                resume = True
+                continue
+            # Nothing more fits in what the budget can grant: the share stays
+            # part-read, and the phase declares it.
+            return result, True
+        resume = True
+
+
+def _classify_share_copy(
+    result: Any,
+    *,
+    host: str,
+    share: str,
+    target_loot_dir: str,
+    budget_reached: bool,
+) -> dict[str, Any]:
+    """Classify one share's copy; ``budget_reached`` marks files left unread."""
+    outcome: dict[str, Any] = {"host": host, "share": share}
+    if budget_reached:
+        outcome["budget_reached"] = True
+    if result is None:
+        status = "budget_reached" if budget_reached else "failed"
+        return {**outcome, "status": status, "rc": None}
+    return_code = int(getattr(result, "returncode", 1))
+    outcome["rc"] = return_code
+    if return_code == 0 and not budget_reached:
+        return {**outcome, "status": "copied"}
+    if budget_reached or _count_files_under_path(target_loot_dir) > 0:
+        return {**outcome, "status": "partial"}
+    return {**outcome, "status": "failed"}
 
 
 def _count_files_under_path(root_path: str) -> int:
@@ -9168,6 +9378,33 @@ def _run_sensitive_scan_phase_with_backend(
     shell: Any,
     *,
     domain: str,
+    phase: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run one deterministic sensitive-data phase as a memory-bounded stage.
+
+    The analysis of what the phase copied grows with the client's files, so it
+    runs inside the ``share_content_analysis`` stage: past the memory line it
+    opens no further file, keeps what it found and declares the rest.
+    """
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        run_share_content_analysis_bounded,
+    )
+
+    result = run_share_content_analysis_bounded(
+        shell,
+        domain,
+        lambda: _run_sensitive_scan_phase_with_backend_unbounded(
+            shell, domain=domain, phase=phase, **kwargs
+        ),
+    )
+    return result if isinstance(result, dict) else {"completed": False, "phase": phase}
+
+
+def _run_sensitive_scan_phase_with_backend_unbounded(
+    shell: Any,
+    *,
+    domain: str,
     shares: list[str],
     hosts: list[str],
     share_map: dict[str, dict[str, str]] | None = None,
@@ -9470,6 +9707,7 @@ def _run_rclone_credential_phase_download(
     cache_paths: dict[str, str],
     backend_context: dict[str, Any],
     max_document_file_size_bytes: int | None,
+    disk_budget_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Download deterministic rclone credential loot for one phase."""
     if str(backend_context.get("mode", "")) == "mapped":
@@ -9504,6 +9742,7 @@ def _run_rclone_credential_phase_download(
             mostly_small_files=True,
             operation_label="deterministic mapped scan",
             max_size_bytes=max_document_file_size_bytes,
+            disk_budget_bytes=disk_budget_bytes,
         )
     target_pairs = _resolve_cifs_host_share_targets(
         shell=shell,
@@ -9523,6 +9762,7 @@ def _run_rclone_credential_phase_download(
         mostly_small_files=True,
         operation_label="deterministic scan",
         max_size_bytes=max_document_file_size_bytes,
+        disk_budget_bytes=disk_budget_bytes,
     )
 
 
@@ -9542,8 +9782,13 @@ def _finalize_rclone_credential_phase(
     credsweeper_output_dir: str,
     credsweeper_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
     structured_stats: dict[str, Any],
+    download_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run post-download analysis and render final summary for one rclone credential phase."""
+    """Run post-download analysis and render final summary for one rclone credential phase.
+
+    Once everything is reported, the copies that yielded no evidence are deleted
+    and the phase's coverage is recorded (:func:`_retain_reviewed_share_content`).
+    """
     analysis_result = run_loot_credential_analysis(
         shell,
         domain=domain,
@@ -9632,8 +9877,9 @@ def _finalize_rclone_credential_phase(
     total_files_with_findings = (
         int(ai_files_with_findings) + structured_files_with_findings
     )
+    preview_review_paths: list[str] = []
     if not combined_findings and structured_files_with_findings == 0:
-        _print_analyzed_no_findings_preview(
+        preview_review_paths = _print_analyzed_no_findings_preview(
             loot_dir=loot_dir,
             loot_rel=loot_rel,
             candidate_files=candidate_files,
@@ -9650,6 +9896,25 @@ def _finalize_rclone_credential_phase(
         loot_dir=loot_dir,
         phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
     )
+    retention = _retain_reviewed_share_content(
+        shell,
+        domain=domain,
+        phase=phase,
+        loot_dir=loot_dir,
+        evidence_sources=(
+            credsweeper_findings,
+            combined_findings,
+            ai_findings,
+            list(analysis_result.secret_findings),
+            _structured_evidence_sources(structured_stats),
+        ),
+        review_sources=(
+            list(analysis_result.indicators),
+            list(structured_stats.get("review_paths") or []),
+            preview_review_paths,
+        ),
+        download_result=download_result,
+    )
     return {
         "completed": True,
         "credential_findings": int(ai_total_findings),
@@ -9660,6 +9925,8 @@ def _finalize_rclone_credential_phase(
         "cache_reused": False,
         "ai_attempted": ai_attempted,
         "ai_success": ai_success,
+        "budget_cut_shares": len(_download_cut_shares(download_result)),
+        "review_files_not_kept": retention.review_not_kept,
     }
 
 
@@ -9734,6 +10001,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
     os.makedirs(loot_dir, exist_ok=True)
     os.makedirs(manifest_dir, exist_ok=True)
     os.makedirs(cache_paths["credsweeper_dir"], exist_ok=True)
+    disk_budget_bytes = resolve_download_budget_bytes(loot_dir)
 
     cache_entries: list[Any] = []
     cache_signature = ""
@@ -9789,6 +10057,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         cache_paths=cache_paths,
         backend_context=backend_context,
         max_document_file_size_bytes=max_document_file_size_bytes,
+        disk_budget_bytes=disk_budget_bytes,
     )
     if not bool(download_result.get("success")):
         return {"completed": False, "credential_findings": 0, "phase": phase}
@@ -9854,8 +10123,11 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         credsweeper_output_dir=credsweeper_output_dir,
         credsweeper_findings=credsweeper_findings,
         structured_stats=structured_stats,
+        download_result=download_result,
     )
-    if cache_enabled and cache_entries:
+    # A phase cut at the disk bound is not cached: the next review reads it
+    # again instead of reusing a partial result.
+    if cache_enabled and cache_entries and not _download_cut_shares(download_result):
         cache_service.write_cache_manifest(
             manifest_path=cache_paths["manifest_path"],
             phase=phase,
@@ -9880,9 +10152,12 @@ def _print_analyzed_no_findings_preview(
     candidate_files: int,
     phase_label: str | None = None,
     preview_limit: int = 5,
-) -> None:
-    """Print a compact preview of analyzed files when no credentials were extracted."""
-    render_no_extracted_findings_preview(
+) -> list[str]:
+    """Print a compact preview of analyzed files when no credentials were extracted.
+
+    Returns the local paths it recommends a manual look at.
+    """
+    return render_no_extracted_findings_preview(
         loot_dir=loot_dir,
         loot_rel=loot_rel,
         analyzed_count=int(candidate_files or 0),
@@ -9890,6 +10165,95 @@ def _print_analyzed_no_findings_preview(
         phase_label=phase_label,
         preview_limit=preview_limit,
     )
+
+
+def _download_cut_shares(download_result: dict[str, Any] | None) -> list[Any]:
+    """The shares a phase's copy left part-read at its disk bound."""
+    if not isinstance(download_result, dict):
+        return []
+    return list(download_result.get("budget_cut_shares") or [])
+
+
+def _structured_evidence_sources(structured_stats: dict[str, Any] | None) -> dict[str, Any]:
+    """The part of a structured-file pass's stats that names evidence files.
+
+    ``review_paths`` is left out on purpose: those files are kept for a manual
+    look under their own cap, not as evidence.
+    """
+    stats = structured_stats if isinstance(structured_stats, dict) else {}
+    return {
+        "evidence_paths": list(stats.get("evidence_paths") or []),
+        "ntlm_hash_findings": list(stats.get("ntlm_hash_findings") or []),
+    }
+
+
+def _share_content_state_dir(shell: Any, domain: str) -> str:
+    """The domain's SMB folder, where the share content review state lives."""
+    return domain_path(
+        shell._get_workspace_cwd(),
+        shell.domains_dir,
+        domain,
+        shell.smb_dir,
+    )
+
+
+def _retain_reviewed_share_content(
+    shell: Any,
+    *,
+    domain: str,
+    phase: str,
+    loot_dir: str,
+    evidence_sources: tuple[Any, ...],
+    review_sources: tuple[Any, ...] = (),
+    download_result: dict[str, Any] | None = None,
+    preserve_dirs: tuple[str, ...] = (),
+) -> RetentionResult:
+    """Prune a reviewed phase's copies to what the policy keeps, and declare gaps.
+
+    The one seam every share-content phase ends through, once its results are
+    reported (the analyzers and renderers read the copies): prune and record the
+    copies for expiry through the retention SSOT
+    (:func:`~adscan_internal.services.share_content_retention.retain_reviewed_content`),
+    then record the phase's coverage (shares its copy left part-read at the disk
+    bound, files a manual look needed that were not kept). Never raises:
+    retention must not break a review that already produced its findings.
+    """
+    phase_label = str(get_sensitive_phase_definition(phase).get("label", phase))
+    try:
+        result = retain_reviewed_content(
+            shell,
+            domain=domain,
+            loot_dir=loot_dir,
+            phase_label=phase_label,
+            evidence_sources=evidence_sources,
+            review_sources=review_sources,
+            preserve_dirs=preserve_dirs,
+        )
+        download = download_result if isinstance(download_result, dict) else {}
+        cut = _download_cut_shares(download)
+        announce_budget_reached(
+            phase_label=phase_label,
+            partial=len(cut),
+            budget_bytes=int(download.get("disk_budget_bytes") or 0),
+        )
+        record_share_content_outcome(
+            shell,
+            domain=domain,
+            state_dir=_share_content_state_dir(shell, domain),
+            phase=phase,
+            shares=list(download.get("reviewed_shares") or []),
+            partial_shares=cut,
+            review_not_kept=result.review_not_kept,
+        )
+        return result
+    except Exception as exc:  # noqa: BLE001 - retention never breaks a finished review
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_warning(
+            f"Could not prune the reviewed copies of {mark_sensitive(phase_label, 'text')}; "
+            "they stay in the workspace until it is deleted."
+        )
+        return RetentionResult()
 
 
 def _collect_loot_file_preview(*, loot_dir: str, preview_limit: int = 5) -> list[str]:
@@ -9944,6 +10308,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
     manifest_dir = os.path.join(phase_root_abs, "manifests")
     os.makedirs(loot_dir, exist_ok=True)
     os.makedirs(manifest_dir, exist_ok=True)
+    disk_budget_bytes = resolve_download_budget_bytes(loot_dir)
     cache_entries: list[Any] = []
     cache_signature = ""
     if str(backend_context.get("mode", "")) == "mapped":
@@ -10081,6 +10446,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             manifest_dir=manifest_dir,
             mostly_small_files=False,
             operation_label="deterministic mapped artifact scan",
+            disk_budget_bytes=disk_budget_bytes,
         )
     else:
         target_pairs = _resolve_cifs_host_share_targets(
@@ -10100,6 +10466,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             extensions=get_sensitive_phase_extensions(phase),
             mostly_small_files=False,
             operation_label="deterministic artifact scan",
+            disk_budget_bytes=disk_budget_bytes,
         )
     if not bool(download_result.get("success")):
         return {"completed": False, "artifact_hits": 0, "phase": phase}
@@ -10107,7 +10474,21 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
     artifact_files = _list_files_under_path(loot_dir)
     spidering_service = shell._get_spidering_service()
     artifact_records: list[ArtifactProcessingRecord] = []
-    for file_path in artifact_files:
+    # An artifact is analysed one file at a time, so a policy that keeps no copy
+    # drops each one as its own analysis ends rather than at the end of the phase.
+    retention_plan = retention_plan_for_shell(shell)
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        analysis_should_stop,
+        mark_analysis_skipped,
+        register_analysis_files,
+    )
+
+    register_analysis_files(artifact_files)
+    for position, file_path in enumerate(artifact_files):
+        if analysis_should_stop():
+            # Past the memory line: open no further file, keep what was found.
+            mark_analysis_skipped(artifact_files[position:])
+            break
         artifact_records.append(
             spidering_service.process_found_file(
                 file_path,
@@ -10120,7 +10501,9 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
                 apply_actions=True,
             )
         )
+        discard_analysed_copy(file_path, loot_dir=loot_dir, plan=retention_plan)
     loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
+    preview_review_paths: list[str] = []
     if not artifact_files:
         print_info(f"No artifact candidates were detected for phase {phase_label}.")
     else:
@@ -10134,8 +10517,12 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             records=artifact_records,
             report_path=report_path,
         )
-        if artifact_records_extracted_nothing(artifact_records):
-            render_no_extracted_findings_preview(
+        if artifact_records_extracted_nothing(artifact_records) and not (
+            # The preview exists so the operator can decide which copies to open
+            # by hand. A policy that keeps none has already said it will not.
+            retention_plan.discards_immediately
+        ):
+            preview_review_paths = render_no_extracted_findings_preview(
                 loot_dir=loot_dir,
                 loot_rel=loot_rel,
                 analyzed_count=len(artifact_files),
@@ -10149,7 +10536,19 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
         f"artifact_hits={len(artifact_files)} "
         f"loot={mark_sensitive(loot_rel, 'path')}"
     )
-    if cache_enabled and cache_entries:
+    evidence_paths, review_paths = split_artifact_records(artifact_records)
+    retention = _retain_reviewed_share_content(
+        shell,
+        domain=domain,
+        phase=phase,
+        loot_dir=loot_dir,
+        evidence_sources=(evidence_paths,),
+        review_sources=(review_paths, preview_review_paths),
+        download_result=download_result,
+    )
+    # A phase cut at the disk bound is not cached: the next review reads it
+    # again instead of reusing a partial result.
+    if cache_enabled and cache_entries and not _download_cut_shares(download_result):
         cache_service.write_cache_manifest(
             manifest_path=cache_paths["manifest_path"],
             phase=phase,
@@ -10168,6 +10567,8 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
         "phase": phase,
         "loot_dir": loot_dir,
         "cache_reused": False,
+        "budget_cut_shares": len(_download_cut_shares(download_result)),
+        "review_files_not_kept": retention.review_not_kept,
     }
 
 
@@ -10492,6 +10893,12 @@ def _run_post_mapping_deterministic_cifs_artifact_scan(
 
     artifact_hits = 0
     artifact_records: list[ArtifactProcessingRecord] = []
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        analysis_should_stop,
+        mark_analysis_skipped,
+        register_analysis_files,
+    )
+
     try:
         spidering_service = shell._get_spidering_service()
         for file_path in _iter_cifs_phase_candidate_files(
@@ -10504,6 +10911,12 @@ def _run_post_mapping_deterministic_cifs_artifact_scan(
                 domain=domain,
             ),
         ):
+            if analysis_should_stop():
+                # Past the memory line: open no further file. The files the
+                # listing still holds are not counted: they were never read.
+                mark_analysis_skipped([file_path])
+                break
+            register_analysis_files([file_path])
             artifact_hits += 1
             artifact_records.append(
                 spidering_service.process_found_file(
@@ -11755,11 +12168,24 @@ def _handle_prioritized_findings_actions(
     seen_credential_candidates: set[tuple[str, str]] = set()
     spray_candidates: list[str] = []
     seen_spray_candidates: set[str] = set()
+    from adscan_internal.services.content_secret_candidate_guard import (  # noqa: PLC0415
+        looks_like_nonpassword_content_token,
+        names_an_account_not_a_password,
+    )
+    from adscan_internal.cli.creds import known_domain_account_names  # noqa: PLC0415
+
+    known_accounts: set[str] | None = None
+
     for finding in findings:
         username = str(getattr(finding, "username", "") or "").strip()
         secret = str(getattr(finding, "secret", "") or "").strip()
         cred_type = str(getattr(finding, "credential_type", "") or "").strip() or "-"
         if not secret or secret == "-":
+            continue
+        # A token with the shape of a command switch (``/user:...``), a bare
+        # ``DOMAIN\user`` principal, or binary content read as text is not a
+        # password: never store it and never spray it (lockout risk).
+        if looks_like_nonpassword_content_token(secret):
             continue
         if username and username != "-":
             key = (username, secret)
@@ -11768,6 +12194,16 @@ def _handle_prioritized_findings_actions(
                 seen_credential_candidates.add(key)
             continue
         if callable(getattr(shell, "is_hash", None)) and shell.is_hash(secret):
+            continue
+        # An account NAME the file states (``account: svc_app``) or one the
+        # domain already holds is never sprayed as a password.
+        if known_accounts is None:
+            known_accounts = known_domain_account_names(shell, domain)
+        if names_an_account_not_a_password(
+            secret,
+            context_line=str(getattr(finding, "evidence", "") or ""),
+            known_accounts=known_accounts,
+        ):
             continue
         if secret not in seen_spray_candidates:
             spray_candidates.append(secret)
@@ -11881,6 +12317,49 @@ def _handle_prioritized_findings_actions(
         gate_check_runner,
     )
 
+    def _candidate_source_context() -> dict[str, object] | None:
+        if provenance_service is None:
+            return None
+        from adscan_internal.services.share_credential_provenance_service import (  # noqa: PLC0415
+            resolve_ambient_share_read_provenance,
+        )
+
+        # A guest/null-bind read must not be silently attributed to
+        # "share_spidering" (authenticated) once the candidate is attributed
+        # to specific accounts.
+        _, reached_via, _ = resolve_ambient_share_read_provenance(
+            "share_spidering",
+            reader_username=auth_username,
+            shell=shell,
+            domain=domain,
+        )
+        return provenance_service.build_source_context(
+            hosts=[host] if host else None,
+            shares=[share] if share else None,
+            artifact=path or None,
+            auth_username=auth_username,
+            origin="share_spidering",
+            reached_via=reached_via,
+        )
+
+    if spray_candidates and domain in getattr(shell, "domains", []):
+        # Sends nothing, so neither the scan policy's spray check nor the
+        # question below gates it: every candidate is compared offline with the
+        # credentials already held, and a match is recorded with this file as
+        # its source.
+        try:
+            from adscan_internal.cli.spraying import check_candidates_offline  # noqa: PLC0415
+
+            check_candidates_offline(
+                shell,
+                domain,
+                list(spray_candidates),
+                source_context=_candidate_source_context(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
     if (
         spray_candidates
         and domain in getattr(shell, "domains", [])
@@ -11900,30 +12379,7 @@ def _handle_prioritized_findings_actions(
             "Run password spraying using selected secret without associated username?",
             default=False,
         ):
-            source_context = None
-            if provenance_service is not None:
-                from adscan_internal.services.share_credential_provenance_service import (
-                    resolve_ambient_share_read_provenance,
-                )
-
-                # Same ambient-scope fold as the credential-candidates branch
-                # above: a guest/null-bind read must not be silently
-                # attributed to "share_spidering" (authenticated) once
-                # spraying attributes it to specific accounts.
-                _, spray_reached_via, _ = resolve_ambient_share_read_provenance(
-                    "share_spidering",
-                    reader_username=auth_username,
-                    shell=shell,
-                    domain=domain,
-                )
-                source_context = provenance_service.build_source_context(
-                    hosts=[host] if host else None,
-                    shares=[share] if share else None,
-                    artifact=path or None,
-                    auth_username=auth_username,
-                    origin="share_spidering",
-                    reached_via=spray_reached_via,
-                )
+            source_context = _candidate_source_context()
             try:
                 shell.spraying_with_password(
                     domain,
@@ -12305,7 +12761,25 @@ def ask_for_smb_access(
         shell.ask_for_dump_lsass(domain, username, password, target_host, "false")
 
 
-def execute_manspider(
+def execute_manspider(shell: Any, *, domain: str, **kwargs: Any) -> dict[str, Any]:
+    """Run a share search and its analysis as a memory-bounded stage.
+
+    Same contract as :func:`_execute_manspider_unbounded`; the analysis of the
+    files it copies runs inside the ``share_content_analysis`` stage.
+    """
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        run_share_content_analysis_bounded,
+    )
+
+    result = run_share_content_analysis_bounded(
+        shell,
+        domain,
+        lambda: _execute_manspider_unbounded(shell, domain=domain, **kwargs),
+    )
+    return result if isinstance(result, dict) else {"completed": False}
+
+
+def _execute_manspider_unbounded(
     shell: Any,
     *,
     command: str,
@@ -12511,9 +12985,10 @@ def execute_manspider(
                 total_files_with_findings = (
                     int(files_with_findings) + structured_files_with_findings
                 )
+                preview_review_paths: list[str] = []
                 if not credentials and structured_files_with_findings == 0:
                     loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
-                    _print_analyzed_no_findings_preview(
+                    preview_review_paths = _print_analyzed_no_findings_preview(
                         loot_dir=loot_dir,
                         loot_rel=loot_rel,
                         candidate_files=_count_files_under_path(loot_dir),
@@ -12529,6 +13004,26 @@ def execute_manspider(
                     indicators=list(analysis_result.indicators),
                     loot_dir=loot_dir,
                     phase_label=phase_label,
+                )
+                # The spider copies whole matching files with no transfer bound
+                # of its own; what it copied is still pruned to the evidence.
+                _retain_reviewed_share_content(
+                    shell,
+                    domain=domain,
+                    phase=phase_name,
+                    loot_dir=loot_dir,
+                    evidence_sources=(
+                        credentials,
+                        list(analysis_result.ai_findings),
+                        list(analysis_result.secret_findings),
+                        _structured_evidence_sources(structured_stats),
+                    ),
+                    review_sources=(
+                        list(analysis_result.indicators),
+                        list(structured_stats.get("review_paths") or []),
+                        preview_review_paths,
+                    ),
+                    preserve_dirs=(".credsweeper",),
                 )
                 return {
                     "completed": True,
@@ -12641,8 +13136,9 @@ def execute_manspider(
                     records=artifact_records,
                     report_path=report_path,
                 )
+                preview_review_paths: list[str] = []
                 if artifact_records_extracted_nothing(artifact_records):
-                    render_no_extracted_findings_preview(
+                    preview_review_paths = render_no_extracted_findings_preview(
                         loot_dir=output_directory,
                         loot_rel=os.path.relpath(
                             output_directory, shell._get_workspace_cwd()
@@ -12651,6 +13147,21 @@ def execute_manspider(
                         category="artifact",
                         phase_label=str(scan_type).upper(),
                         preview_limit=5,
+                    )
+                if loot_dir:
+                    # Only a folder the spider owns is pruned: without one the
+                    # files sit in the shared spidering folder, beside the
+                    # other phases' copies and the saved credential files.
+                    evidence_paths, review_paths = split_artifact_records(
+                        artifact_records
+                    )
+                    _retain_reviewed_share_content(
+                        shell,
+                        domain=domain,
+                        phase=str(phase or SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS),
+                        loot_dir=loot_dir,
+                        evidence_sources=(evidence_paths,),
+                        review_sources=(review_paths, preview_review_paths),
                     )
                 return {"completed": True, "artifact_hits": len(files_found)}
             else:

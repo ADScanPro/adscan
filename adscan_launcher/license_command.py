@@ -48,6 +48,13 @@ _RELAY_HELP = (
 
 def add_license_subparser(sub: Any) -> None:
     """Register ``adscan license`` and its subcommands on the launcher parser."""
+    from adscan_core.pro_license.channel import (
+        BAND_ONLY_LICENCES,
+        RUN_SIZE_COUNTS_DESCRIPTION,
+        RUN_SIZE_LICENCES,
+        RUN_SIZE_NEVER,
+    )
+
     # Listed in `adscan --help` exactly when the release ships a licence trust
     # anchor (scripts/check_pro_license_anchors.py checks both together).
     lic = sub.add_parser(
@@ -60,12 +67,11 @@ def add_license_subparser(sub: Any) -> None:
             "an extension or a change reaches this machine on its own. The check-in sends only the "
             "installation id and public key, the licence id, a request id, a sequence number, the "
             "time and the engine version, and never any scan data. Offline mode (--offline, ADSCAN_OFFLINE=1) "
-            "does not turn off the licence check-in or domain registration: they send only licence "
-            "identifiers, the keyed domain code and its size band, never client data. A partner licence "
-            "also sends, for each run, how many accounts, computers (by server or workstation, and by the "
-            "tier their membership or role gives them), domain controllers and certificate authorities it "
-            "counted, never a name, an address or a finding. An offline engagement "
-            "licence never connects. "
+            "does not turn off the licence check-in or domain registration. They send licence "
+            f"identifiers, the keyed domain code and its size band, never client data. On a {RUN_SIZE_LICENCES} "
+            f"licence each run also sends its size counts, which say {RUN_SIZE_COUNTS_DESCRIPTION}. "
+            f"They are numbers only, {RUN_SIZE_NEVER}. A {BAND_ONLY_LICENCES} licence sends the size band "
+            "only. An offline engagement licence never connects. "
             + _RELAY_HELP
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -330,6 +336,43 @@ def _cmd_activate(ns: argparse.Namespace) -> int:
     return 0 if offer_pro_download(pull=getattr(ns, "pull", None)) else 1
 
 
+def _print_licence_refusal_panel(notice_code: str, server_message: str) -> bool:
+    """Render a refused licence as the panel registered for its notice code.
+
+    False when no presentation is registered, so the caller keeps the plain
+    one-line message it has always printed and adding a notice code to the
+    server is never blocked on adding a panel for it.
+
+    The server's own sentence is the panel's first line, because it carries the
+    facts of THIS grant (the date a window closed) and the engine must not
+    restate them from a constant of its own.
+    """
+    from adscan_core.pro_license.refusal_presentation import refusal_presentation
+    from adscan_core.rich_output import print_panel
+
+    presentation = refusal_presentation(notice_code)
+    if presentation is None:
+        return False
+    lines = ["[bold]What happened[/bold]"]
+    lines.extend(f"  {line}" for line in (server_message, *presentation.what_lines) if line)
+    if presentation.why_lines:
+        lines.extend(["", "[bold]Why[/bold]"])
+        lines.extend(f"  {line}" for line in presentation.why_lines)
+    if presentation.fix_steps:
+        lines.extend(["", "[bold]Fix[/bold]"])
+        lines.extend(f"  [cyan]$[/cyan] {step}" for step in presentation.fix_steps)
+    if presentation.followup:
+        lines.extend(["", f"[dim]{presentation.followup}[/dim]"])
+    lines.extend(["", f"[dim]Reason code: {presentation.reason_code}[/dim]"])
+    print_panel(
+        "\n".join(lines),
+        title=f"{presentation.glyph}  {presentation.title}",
+        border_style=presentation.border_style,
+        title_align="left",
+    )
+    return True
+
+
 def activate_with_key(key: str, *, seat_label: str | None = None, relay_out: str | None = None) -> int:
     """Activate this machine with ``key``; return the exit code (shared by ``install --license``)."""
     from adscan_core.pro_license import client
@@ -350,6 +393,12 @@ def activate_with_key(key: str, *, seat_label: str | None = None, relay_out: str
         return _offline_refusal()
     result = client.activate(store, key, transport=_transport(), seat_label=seat_label)
     if not result.ok:
+        if _print_licence_refusal_panel(result.notice_code, result.message):
+            # A refused licence already exits 78, so a script that activates
+            # and then scans reads one contract rather than two.
+            from adscan_core.enterprise_license import LICENSE_BLOCKED_EXIT_CODE
+
+            return LICENSE_BLOCKED_EXIT_CODE
         (print_warning if result.queued else print_error)(result.message)
         return 1
     from adscan_core.pro_license.evaluation import check_pro_license
@@ -671,7 +720,8 @@ def _cmd_relay(ns: argparse.Namespace) -> int:
     had_licence = check_pro_license(store).licence is not None
     summary = client.import_relay(store, batch)
     for code, message in summary.notices:
-        print_warning(message or code)
+        if not _print_licence_refusal_panel(code, message):
+            print_warning(message or code)
     print_info(f"{summary.applied} answer{'s' if summary.applied != 1 else ''} applied.")
     real_rejections = [r for r in summary.rejected if r[1] != "already_applied"]
     if real_rejections:

@@ -19,7 +19,7 @@ catalog and regenerate.
 
 <!-- BEGIN GENERATED: technique-inventory -->
 
-**108 techniques** across 15 categories · 69 executed end to end · AD CS ESC1–ESC17 (13 classes executed, 4 detected only) · 94 reported finding types.
+**109 techniques** across 15 categories · 70 executed end to end · AD CS ESC1–ESC17 (13 classes executed, 4 detected only) · 99 reported finding types.
 
 ### ACL / ACE Abuse (18)
 
@@ -78,7 +78,7 @@ catalog and regenerate.
 
 | Technique | What ADscan does | Status | MITRE ATT&CK |
 |---|---|---|---|
-| MSSQL OPENROWSET Bulk Read | SQL Server can read the raw content of any file the SQL Server service account can access on its host, without executing a single operating-system command. Any principal holding ADMINISTER BULK OPERATIONS (sysadmin, the bulkadmin fixed server role, an explicit grant, or a linked-server login mapping that lands on the same permission remotely) can pull configuration files, backup files, and scripts off the host and recover any credentials or connection strings stored in them. | Executed | [T1005](https://attack.mitre.org/techniques/T1005/) |
+| MSSQL OPENROWSET Bulk Read | SQL Server can read the raw content of any file the SQL Server service account can access on its host, without executing a single operating-system command. Any principal holding ADMINISTER BULK OPERATIONS (sysadmin, the bulkadmin fixed server role, an explicit grant, or a linked-server login mapping that lands on the same permission remotely) can pull configuration files, backup files, and scripts off the host and recover any credentials or connection strings stored in them. | Detected | [T1005](https://attack.mitre.org/techniques/T1005/) |
 ### Credential Access (16)
 
 | Technique | What ADscan does | Status | MITRE ATT&CK |
@@ -97,7 +97,7 @@ catalog and regenerate.
 | RODC krbtgt Secret Extraction | Extract the per-RODC krbtgt secret from the compromised RODC | Executed | [T1003](https://attack.mitre.org/techniques/T1003/) |
 | Readable Share | Principal has read access to a network SMB share | Executed | [T1039](https://attack.mitre.org/techniques/T1039/) |
 | SAM Database Extraction | Local account hash extraction from the SAM database | Executed | [T1003.002](https://attack.mitre.org/techniques/T1003/002/) |
-| Shadow Credentials Present | Existing shadow credentials allow PKINIT authentication and NT hash retrieval | Executed | [T1556](https://attack.mitre.org/techniques/T1556/) |
+| Shadow Credentials Present | Existing shadow credentials allow PKINIT authentication and NT hash retrieval | Detected | [T1556](https://attack.mitre.org/techniques/T1556/) |
 | Timeroasting | Offline crack MS-SNTP challenge material from machine accounts | Executed | [T1110.002](https://attack.mitre.org/techniques/T1110/002/) |
 ### Delegation Abuse (4)
 
@@ -121,8 +121,8 @@ catalog and regenerate.
 | Credentials in User Description | Credentials recovered from LDAP user description fields | Executed | [T1552](https://attack.mitre.org/techniques/T1552/) |
 | Group Policy Preferences Password | Credentials recovered from Group Policy Preferences artifacts | Executed | [T1552.006](https://attack.mitre.org/techniques/T1552/006/) |
 | Password Spraying | Password spraying entry vector | Executed | [T1110.003](https://attack.mitre.org/techniques/T1110/003/) |
-| Password in File | Credentials discovered in host filesystem artifacts after service access | Detected | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) |
-| Password in Share | Credentials discovered in SMB share content | Detected | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) |
+| Password in File | Credentials discovered in host filesystem artifacts after service access | Executed | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) |
+| Password in Share | Credentials discovered in SMB share content | Executed | [T1552.001](https://attack.mitre.org/techniques/T1552/001/) |
 | Pre-Windows 2000 Computer Account | Pre2k computer-account password entry vector | Executed | [T1110.003](https://attack.mitre.org/techniques/T1110/003/) |
 | Username as Password | Username-as-password entry vector | Executed | [T1110.003](https://attack.mitre.org/techniques/T1110/003/) |
 ### Kerberos Attacks (4)
@@ -141,12 +141,13 @@ catalog and regenerate.
 | PrintNightmare | PrintNightmare privileged code execution path | Detected · not executed (safety) | [T1068](https://attack.mitre.org/techniques/T1068/) |
 | Zerologon (CVE-2020-1472) | Netlogon cryptographic flaw exploitation path | Detected · not executed (safety) | [T1210](https://attack.mitre.org/techniques/T1210/) |
 | noPac (CVE-2021-42278/42287) | NoPac domain takeover path | Detected · not executed (safety) | [T1068](https://attack.mitre.org/techniques/T1068/) |
-### Lateral Movement (11)
+### Lateral Movement (12)
 
 | Technique | What ADscan does | Status | MITRE ATT&CK |
 |---|---|---|---|
 | DCOM Execution | Remote command execution capability over DCOM | Detected | [T1021.003](https://attack.mitre.org/techniques/T1021/003/) |
 | Full Control Share | Principal has full control over a network SMB share | Detected | [T1570](https://attack.mitre.org/techniques/T1570/) |
+| Group Policy Code Execution | Local administrator access on a computer a writable Group Policy object applies to | Executed | [T1484.001](https://attack.mitre.org/techniques/T1484/001/) |
 | Guest Session | Guest SMB session accepted, enabling unauthenticated share access | Detected | [T1135](https://attack.mitre.org/techniques/T1135/) |
 | Local Admin Password Reuse | Credential reuse pivot between hosts sharing local admin credentials | Observed (attack-path pivot) | [T1078.003](https://attack.mitre.org/techniques/T1078/003/) |
 | Local Admin Rights | Administrative access from one principal to a host | Executed | [T1021.002](https://attack.mitre.org/techniques/T1021/002/) |

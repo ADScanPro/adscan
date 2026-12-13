@@ -41,10 +41,14 @@ persisted scan never fills ``<TEMPLATE>`` with an account name.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from adscan_core.reporting.i18n import gettext, gettext_noop, pgettext, pgettext_noop
+
+from adscan_core.reporting.unauthenticated_entry import is_unauthenticated_entry_label
 from adscan_core.reporting.affected_assets_contract import (
     AFFECTED_ASSETS_DISPLAY_ONLY_KEY,
     AFFECTED_ASSETS_STRUCT_KEY,
@@ -70,17 +74,17 @@ GROUP_ORDER: tuple[str, ...] = (GROUP_EXPLOIT, GROUP_EXPOSED, GROUP_WEAK_POINT)
 
 #: Client-facing group headings. Client copy, gated by the writing rules.
 GROUP_LABELS: dict[str, str] = {
-    GROUP_EXPLOIT: "Who can exploit it",
-    GROUP_EXPOSED: "What it exposes",
-    GROUP_WEAK_POINT: "Where the weakness lives",
-    GROUP_AFFECTED: "Affected assets",
+    GROUP_EXPLOIT: gettext_noop("Who can exploit it"),
+    GROUP_EXPOSED: gettext_noop("What it exposes"),
+    GROUP_WEAK_POINT: gettext_noop("Where the weakness lives"),
+    GROUP_AFFECTED: gettext_noop("Affected assets"),
 }
 
 #: One plain sentence under each heading, for surfaces with room for it.
 GROUP_HINTS: dict[str, str] = {
-    GROUP_EXPLOIT: "Accounts and groups that can carry out this attack step today.",
-    GROUP_EXPOSED: "What an attacker controls or impersonates once the step succeeds.",
-    GROUP_WEAK_POINT: "The misconfigured object the fix is applied to.",
+    GROUP_EXPLOIT: gettext_noop("Accounts and groups that can carry out this attack step today."),
+    GROUP_EXPOSED: gettext_noop("What an attacker controls or impersonates once the step succeeds."),
+    GROUP_WEAK_POINT: gettext_noop("The misconfigured object the fix is applied to."),
     GROUP_AFFECTED: "",
 }
 
@@ -89,6 +93,86 @@ _GROUP_BY_ROLE: dict[str, str] = {
     ROLE_TARGET: GROUP_EXPOSED,
     ROLE_AFFECTED: GROUP_WEAK_POINT,
 }
+
+#: The finding-specific role an asset plays, as a reader sees it. The engine
+#: stamps a role TOKEN on each entity (``affected_asset_rules``: ``holder``,
+#: ``roastable-target``, ``vulnerable-host``); a token is a key, never copy, and
+#: every surface that draws the role chip (the SAR, the Playbook, the free report,
+#: the web CTEM) prints the label from here through :func:`role_label_display`.
+#: A token missing here draws no chip rather than itself: locked by
+#: ``tests/unit/core/test_affected_asset_role_labels.py``, which fails when a rule
+#: stamps a token this table does not name.
+ROLE_LABEL_DISPLAY: dict[str, str] = {
+    "asrep-roastable-target": pgettext_noop("asset role", "AS-REP roastable account"),
+    "at-risk": pgettext_noop("asset role", "At risk"),
+    "broadcasting-host": pgettext_noop("asset role", "Broadcasting host"),
+    "ca-host": pgettext_noop("asset role", "CA host"),
+    "captured-account": pgettext_noop("asset role", "Authentication captured"),
+    "certificate-authority": pgettext_noop("asset role", "Certification authority"),
+    "child-domain": pgettext_noop("asset role", "Child domain"),
+    "coercible-host": pgettext_noop("asset role", "Coercible host"),
+    "controlled-object": pgettext_noop("asset role", "Controlled object"),
+    "cracked-machine-account": pgettext_noop("asset role", "Cracked machine account"),
+    "decommissioned-ca": pgettext_noop("asset role", "Decommissioned CA"),
+    "delegating-account": pgettext_noop("asset role", "Delegating account"),
+    "delegating-host": pgettext_noop("asset role", "Delegating host"),
+    "enrollee": pgettext_noop("asset role", "Can enroll"),
+    "forest-root-domain": pgettext_noop("asset role", "Forest root domain"),
+    "grantee": pgettext_noop("asset role", "Allowed to impersonate"),
+    "holder": pgettext_noop("asset role", "Holds the right"),
+    "logged-on-user": pgettext_noop("asset role", "Signed-in account"),
+    "relay-target": pgettext_noop("asset role", "Relay target"),
+    "roastable-target": pgettext_noop("asset role", "Roastable account"),
+    "scope": pgettext_noop("asset role", "Affected domain"),
+    "session-host": pgettext_noop("asset role", "Session host"),
+    "target-service": pgettext_noop("asset role", "Target service"),
+    "vulnerable-host": pgettext_noop("asset role", "Vulnerable host"),
+    "vulnerable-template": pgettext_noop("asset role", "Vulnerable template"),
+}
+
+
+def role_label_display(token: str | None) -> str:
+    """The client label of a stamped role token, in the active report language.
+
+    ``""`` for an empty or unknown token: a surface draws no chip rather than a
+    raw key.
+    """
+    label = ROLE_LABEL_DISPLAY.get(str(token or "").strip().lower())
+    return pgettext("asset role", label) if label else ""
+
+
+#: The per-account outcome badge beside an affected asset, as a reader sees it.
+#: The engine stamps ``crack_status`` (a roasted account: ``cracked`` /
+#: ``attempted`` / ``exposed``) and ``secret_status`` (a directory-attribute
+#: secret: ``authenticated`` / ``unproven``) as TOKENS; the token stays the CSS
+#: hook and the sort key, the badge text comes from here through
+#: :func:`asset_status_display`. Same contract as the role chip: an unknown token
+#: draws no badge rather than itself.
+ASSET_STATUS_DISPLAY: dict[str, str] = {
+    "attempted": pgettext_noop("affected account status", "attempted"),
+    "authenticated": pgettext_noop("affected account status", "authenticated"),
+    "cracked": pgettext_noop("affected account status", "cracked"),
+    "exposed": pgettext_noop("affected account status", "exposed"),
+    # Refined by credential testing (``credential_testing.credential_crack_status``):
+    # the hash held against every pass that ran, or a pass was cut short by
+    # its time budget. Neither is a statement that the password is strong.
+    "held": pgettext_noop("affected account status", "not cracked"),
+    # This kind of hash was never attacked because the password was already
+    # recovered from another route (a different hash, a guess, the environment).
+    "recovered_elsewhere": pgettext_noop("affected account status", "recovered another way"),
+    "time_capped": pgettext_noop("affected account status", "tested in part"),
+    "unproven": pgettext_noop("affected account status", "unproven"),
+}
+
+
+def asset_status_display(token: str | None) -> str:
+    """The badge text of a stamped ``crack_status`` / ``secret_status`` token.
+
+    ``""`` for an empty or unknown token, so no surface prints the key itself.
+    """
+    label = ASSET_STATUS_DISPLAY.get(str(token or "").strip().lower())
+    return pgettext("affected account status", label) if label else ""
+
 
 #: Entity types that name a principal or a host (the "who" and the "what"),
 #: as opposed to a typed resource (template, CA, share, artifact, credential).
@@ -108,13 +192,13 @@ _RID_DOMAIN_COMPUTERS = "515"
 #: Client copy explaining how broad a built-in identity is. Keyed by a stable
 #: identity key; resolved by :func:`broad_scope_note`.
 BROAD_SCOPE_NOTES: dict[str, str] = {
-    "authenticated_users": "Any account that can sign in to the domain",
-    "everyone": "Every identity the domain recognises",
-    "anonymous_logon": "No credential needed",
-    "builtin_users": "Every account in the domain",
-    "domain_users": "Every user account in the domain",
-    "domain_computers": "Every computer account in the domain",
-    "other": "A built-in identity that covers many accounts",
+    "authenticated_users": gettext_noop("Any account that can sign in to the domain"),
+    "everyone": gettext_noop("Every identity the domain recognises"),
+    "anonymous_logon": gettext_noop("No credential needed"),
+    "builtin_users": gettext_noop("Every account in the domain"),
+    "domain_users": gettext_noop("Every user account in the domain"),
+    "domain_computers": gettext_noop("Every computer account in the domain"),
+    "other": gettext_noop("A built-in identity that covers many accounts"),
 }
 
 _BROAD_NAME_KEYS: dict[str, str] = {
@@ -161,10 +245,15 @@ def broad_identity_key(*, sid: str = "", label: str = "") -> str:
     return _BROAD_NAME_KEYS.get(_name_stem(label), "")
 
 
+def _translated(text: str) -> str:
+    """A label of the tables above in the active report language (they keep their English)."""
+    return gettext(text) if text else ""
+
+
 def broad_scope_note(*, sid: str = "", label: str = "") -> str:
     """Return the client note for a broad built-in identity, or ``""``."""
     key = broad_identity_key(sid=sid, label=label)
-    return BROAD_SCOPE_NOTES.get(key, "") if key else ""
+    return _translated(BROAD_SCOPE_NOTES.get(key, "")) if key else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -178,6 +267,19 @@ def _details_scopes(details: Any) -> list[Mapping[str, Any]]:
         return []
     inner = details.get("details")
     return [details, inner] if isinstance(inner, Mapping) else [details]
+
+
+def is_synthetic_entry_entity(entity: Mapping[str, Any]) -> bool:
+    """Whether a stamped entity is the synthetic step-0 node of a no-credential route.
+
+    ``Unauthenticated (network segment)`` names how a route started, not an
+    account or a host of the client. A scan before the fix stamped it as an
+    affected user; every reader drops it, so no surface lists it as an asset.
+    """
+    for key in ("identifier", "display"):
+        if is_unauthenticated_entry_label(str(entity.get(key) or "").strip()):
+            return True
+    return False
 
 
 def stamped_entities(
@@ -197,7 +299,12 @@ def stamped_entities(
         raw = scope.get(AFFECTED_ASSETS_STRUCT_KEY)
         if isinstance(raw, list):
             entities = repair_legacy_adcs_principal_templates(
-                [dict(item) for item in raw if isinstance(item, Mapping)], scope
+                [
+                    dict(item)
+                    for item in raw
+                    if isinstance(item, Mapping) and not is_synthetic_entry_entity(item)
+                ],
+                scope,
             )
             break
     if include_display_only:
@@ -349,8 +456,8 @@ def group_entities_by_role(
         return [
             RoleGroup(
                 key=GROUP_AFFECTED,
-                label=GROUP_LABELS[GROUP_AFFECTED],
-                hint=GROUP_HINTS[GROUP_AFFECTED],
+                label=_translated(GROUP_LABELS[GROUP_AFFECTED]),
+                hint=_translated(GROUP_HINTS[GROUP_AFFECTED]),
                 entities=tuple(_dedupe(items)),
             )
         ]
@@ -360,8 +467,8 @@ def group_entities_by_role(
     return [
         RoleGroup(
             key=key,
-            label=GROUP_LABELS[key],
-            hint=GROUP_HINTS[key],
+            label=_translated(GROUP_LABELS[key]),
+            hint=_translated(GROUP_HINTS[key]),
             entities=tuple(_dedupe(buckets[key])),
         )
         for key in GROUP_ORDER
@@ -385,7 +492,7 @@ def annotate_role_groups(
     for entity in items:
         key = _GROUP_BY_ROLE[entity_role(entity)] if attack_step else GROUP_AFFECTED
         entity["role_group"] = key
-        entity["role_group_label"] = GROUP_LABELS[key]
+        entity["role_group_label"] = _translated(GROUP_LABELS[key])
     return items
 
 
@@ -514,6 +621,17 @@ def _names(entities: Iterable[Mapping[str, Any]], *types: str) -> tuple[str, ...
     return tuple(out)
 
 
+#: The stamped Tier 2 token. Equal to ``privilege_tier_labels.TIER_TOKEN_TIER2``
+#: (a test locks it); not imported, because that module carries client copy and
+#: importing it would put its messages in every document that reads asset roles.
+_TIER2_TOKEN = "tier2"
+
+
+def _is_standard_tier(entity: Mapping[str, Any]) -> bool:
+    """True for an entity graded Tier 2 (the stamped ``tier`` token)."""
+    return str(entity.get("tier") or "").strip().lower() == _TIER2_TOKEN
+
+
 @dataclass(frozen=True)
 class FindingAssetRoles:
     """A finding's affected objects resolved by role, for commands and runbooks.
@@ -584,6 +702,40 @@ class FindingAssetRoles:
         """User accounts the finding is about: the exposed side, else the affected one."""
         return self.exposed_accounts or _names(self.weak_points, "user")
 
+    def _affected_account_entities(self) -> tuple[Mapping[str, Any], ...]:
+        side = self.exposed if _names(self.exposed, "user") else self.weak_points
+        return tuple(e for e in side if str(e.get("type") or "").lower() == "user")
+
+    @property
+    def accounts_tiered(self) -> bool:
+        """Whether any affected account carries a stamped privilege tier."""
+        return any(str(e.get("tier") or "").strip() for e in self._affected_account_entities())
+
+    @property
+    def administrative_accounts(self) -> tuple[str, ...]:
+        """Affected accounts that hold administrative rights (Tier 0 or Tier 1).
+
+        An account without a stamped tier is counted here, never among the
+        standard ones: the administrative action (a reset set by an
+        administrator now) is the safe one for an account nobody graded.
+        Empty when no affected account carries a tier at all
+        (:attr:`accounts_tiered` is then ``False``).
+        """
+        if not self.accounts_tiered:
+            return ()
+        return _names(
+            [e for e in self._affected_account_entities() if not _is_standard_tier(e)], "user"
+        )
+
+    @property
+    def standard_accounts(self) -> tuple[str, ...]:
+        """Affected accounts graded Tier 2 (standard)."""
+        if not self.accounts_tiered:
+            return ()
+        return _names(
+            [e for e in self._affected_account_entities() if _is_standard_tier(e)], "user"
+        )
+
     @property
     def affected_hosts(self) -> tuple[str, ...]:
         """Computers the finding is about: the exposed side, else the affected one."""
@@ -598,6 +750,40 @@ class FindingAssetRoles:
             )
         )
 
+    @property
+    def controlled_object_dns(self) -> tuple[str, ...]:
+        """Distinguished names of the objects the finding exposes (edge targets).
+
+        Whatever their type: a user, a group, a computer, a Group Policy object,
+        an OU or the domain object. A command that reads or changes the ACL of
+        the controlled object names it by this DN, the one identifier every
+        object class has (a Group Policy object has no ``sAMAccountName``).
+        """
+        return tuple(
+            dict.fromkeys(
+                str(e.get("dn") or "").strip()
+                for e in self.exposed
+                if str(e.get("dn") or "").strip()
+            )
+        )
+
+    @property
+    def gpo_guids(self) -> tuple[str, ...]:
+        """GUIDs of the Group Policy objects the finding exposes, from their DN.
+
+        The ``CN`` of a Group Policy object is its GUID in braces; the Group
+        Policy cmdlets take it with ``-Guid``, where the display name a report
+        shows can be ambiguous.
+        """
+        out: list[str] = []
+        for entity in self.exposed:
+            if str(entity.get("type") or "").strip().lower() != "gpo":
+                continue
+            guid = gpo_guid_from_dn(str(entity.get("dn") or ""))
+            if guid and guid.casefold() not in {g.casefold() for g in out}:
+                out.append(guid)
+        return tuple(out)
+
     def distinguished_names(self, side: str) -> dict[str, str]:
         """``{identifier: DN}`` of one side (``exploiters`` / ``exposed`` / ``weak_points``)."""
         entities = getattr(self, side, ())
@@ -611,6 +797,8 @@ class FindingAssetRoles:
         """Serialize the resolved lists (identifiers only) for an API."""
         return {
             "exposed_spns": list(self.exposed_spns),
+            "controlled_object_dns": list(self.controlled_object_dns),
+            "gpo_guids": list(self.gpo_guids),
             "distinguished_names": {
                 side: self.distinguished_names(side)
                 for side in ("exploiters", "exposed", "weak_points")
@@ -623,8 +811,39 @@ class FindingAssetRoles:
             "exposed_accounts": list(self.exposed_accounts),
             "exposed_hosts": list(self.exposed_hosts),
             "affected_accounts": list(self.affected_accounts),
+            "accounts_tiered": self.accounts_tiered,
+            "administrative_accounts": list(self.administrative_accounts),
+            "standard_accounts": list(self.standard_accounts),
             "affected_hosts": list(self.affected_hosts),
         }
+
+
+_GPO_GUID_RE = re.compile(
+    r"^\s*CN=\{([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\}\s*,"
+)
+
+
+#: Directory kind -> the ``-TargetType`` the Group Policy cmdlets take.
+_GP_TARGET_TYPES: dict[str, str] = {"user": "User", "group": "Group", "computer": "Computer"}
+
+
+def gp_target_type_for_kind(kind: Any) -> str:
+    """The Group Policy cmdlets' ``-TargetType`` for a directory kind, or ``""``.
+
+    ``kind`` is the stamped entity ``type`` (the graph node kind). A kind the
+    cmdlets do not take (a GPO, an OU, a well-known identity with no kind) is
+    ``""``, so the command keeps its fill-in instead of naming a wrong type.
+    """
+    return _GP_TARGET_TYPES.get(str(kind or "").strip().lower(), "")
+
+
+def gpo_guid_from_dn(dn: str) -> str:
+    """The GUID of a Group Policy object from its DN (``CN={GUID},CN=Policies,...``).
+
+    Empty when the DN is not a Group Policy object's.
+    """
+    match = _GPO_GUID_RE.match(str(dn or ""))
+    return match.group(1).upper() if match else ""
 
 
 def resolve_finding_asset_roles(details: Any) -> FindingAssetRoles:
@@ -647,6 +866,8 @@ def resolve_finding_asset_roles(details: Any) -> FindingAssetRoles:
 
 __all__ = [
     "BROAD_SCOPE_NOTES",
+    "ASSET_STATUS_DISPLAY",
+    "ROLE_LABEL_DISPLAY",
     "FindingAssetRoles",
     "GROUP_AFFECTED",
     "GROUP_EXPLOIT",
@@ -663,9 +884,13 @@ __all__ = [
     "annotate_role_groups",
     "broad_identity_key",
     "broad_scope_note",
+    "asset_status_display",
+    "role_label_display",
     "command_principal_name",
     "display_only_entities",
     "entity_role",
+    "gpo_guid_from_dn",
+    "gp_target_type_for_kind",
     "group_entities_by_role",
     "is_attack_step",
     "is_counted_object",

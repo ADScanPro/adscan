@@ -18,7 +18,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Collection, Mapping, Optional, Sequence
 
-from adscan_core.engagement.identity import attack_path_id_for_record, normalize_identity_token
+from adscan_core.engagement.identity import (
+    attack_path_id_aliases,
+    attack_path_id_for_record,
+    normalize_identity_token,
+)
 from adscan_core.engagement.recheck import (
     WALK_COMPLETED,
     WALK_NOT_WALKED,
@@ -44,6 +48,9 @@ class ResolvedPath:
     domain: str
     path_id: str
     record: dict[str, Any]
+    #: Ids this route was published under before hops named graph endpoints
+    #: (:func:`adscan_core.engagement.identity.attack_path_id_aliases`).
+    aliases: tuple[str, ...] = ()
 
 
 def path_id_of(record: Mapping[str, Any], domain: str) -> str:
@@ -66,7 +73,14 @@ def canonical_paths(workspace_dir: str, domains: Sequence[str]) -> list[Resolved
     for domain in domains:
         for record in compute_report_attack_paths(workspace_dir, domain) or []:
             if isinstance(record, dict):
-                out.append(ResolvedPath(domain, path_id_of(record, domain), record))
+                out.append(
+                    ResolvedPath(
+                        domain,
+                        path_id_of(record, domain),
+                        record,
+                        attack_path_id_aliases(record, domain),
+                    )
+                )
     return out
 
 
@@ -75,8 +89,10 @@ def find_path(paths: Sequence[ResolvedPath], token: str) -> ResolvedPath:
 
     Accepts the path id (any unambiguous prefix of 8 or more hex characters of
     the route fingerprint the report, the web CTEM and the attack-path snapshot
-    carry) and, for compatibility, the ``P-XXXXXXXX`` label the legacy Word
-    report printed (:func:`adscan_internal.services.path_identity.attack_path_id`).
+    carry), an id a report printed for the same route before 15.0.1 (matched
+    only when no current id matches, see :attr:`ResolvedPath.aliases`) and, for
+    compatibility, the ``P-XXXXXXXX`` label the legacy Word report printed
+    (:func:`adscan_internal.services.path_identity.attack_path_id`).
     """
     token = token.strip().lower()
     if is_legacy_path_label(token):
@@ -85,6 +101,14 @@ def find_path(paths: Sequence[ResolvedPath], token: str) -> ResolvedPath:
         hits = {p.path_id: p for p in paths if attack_path_id(p.record).lower() == token}
     else:
         hits = {p.path_id: p for p in paths if p.path_id.startswith(token)}
+        if not hits:
+            # An id printed before 15.0.1 (an executed route's second id, or a
+            # route keyed through a collector token): resolve it to the route.
+            hits = {
+                p.path_id: p
+                for p in paths
+                if any(alias.startswith(token) for alias in p.aliases)
+            }
     if not hits:
         raise RecheckError(
             f"No attack path with id '{token}' in the current listing of this workspace's "

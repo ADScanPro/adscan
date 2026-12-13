@@ -379,7 +379,61 @@ def _read_scbe_for_dc(
     return Esc14DcReading(host=label, read_succeeded=False)
 
 
+def dc_binding_inputs(verdict: ScbeVerdict) -> Optional[tuple[int, bool]]:
+    """The ESC10 detector inputs a verdict supports, or ``None`` for a data gap.
+
+    ``(CertificateMappingMethods, strong binding enforced on every DC)``. An
+    UNKNOWN verdict (no credential, a DC not read, an absent value) is a gap and
+    returns ``None`` so the collector declares it rather than grading the domain
+    as if it had been read.
+    """
+    if verdict.state is ScbeState.UNKNOWN:
+        return None
+    return int(verdict.cert_mapping_methods or 0), verdict.state is ScbeState.HARDENED
+
+
+def build_dc_binding_probe(
+    shell: Any,
+    *,
+    credential: Any = None,
+    dc_ip: Optional[str] = None,
+    auth_domain: Optional[str] = None,
+    auth_kdc: Optional[str] = None,
+):
+    """Return the collector's ``DCBindingProbe`` (ESC10 input), backed by this SSOT.
+
+    The ADCS collector accepted a DC binding probe from day one, and no
+    production caller ever passed one, so ESC10 could not fire in a real scan.
+    This builds it from :func:`observe_domain_scbe`, the same memoized read the
+    ESC9 and ESC14 confirmations use, so the domain controllers' registry is
+    read once per scan whichever runs first. The read is synchronous and drives
+    its own SMB session, so it runs through the bridge's off-loop seam.
+    """
+    from adscan_core.async_bridge import run_sync_off_loop  # noqa: PLC0415
+
+    async def _probe(domain: str) -> Optional[tuple[int, bool]]:
+        verdict = run_sync_off_loop(
+            observe_domain_scbe,
+            shell,
+            domain,
+            credential=credential,
+            dc_ip=dc_ip,
+            auth_domain=auth_domain,
+            auth_kdc=auth_kdc,
+        )
+        inputs = dc_binding_inputs(verdict)
+        print_info_debug(
+            f"[scbe-observe] ESC10 binding inputs for {mark_sensitive(domain, 'domain')}: "
+            f"state={verdict.state.value} inputs={inputs!r} reason={verdict.reason}"
+        )
+        return inputs
+
+    return _probe
+
+
 __all__ = [
+    "build_dc_binding_probe",
+    "dc_binding_inputs",
     "observe_domain_scbe",
     "read_scbe_across_dcs",
     "resolve_reading_credential",

@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: ADscan documentation
-    url: https://adscanpro.com/docs
+    url: https://adscan.eu/docs
     about: Installation, quickstart, labs, and troubleshooting live in the docs.
   - name: ADscan Discord
     url: https://discord.com/invite/fXBR3P8H74

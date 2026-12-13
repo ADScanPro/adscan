@@ -38,7 +38,10 @@ from adscan_internal.services.cleanup_verification import (
     verify_owner_restored,
     verify_spn_removed,
 )
-from adscan_internal.services.environment_change_ledger import MAX_REVERT_ATTEMPTS
+from adscan_internal.services.environment_change_ledger import (
+    MAX_REVERT_ATTEMPTS,
+    change_is_inherited,
+)
 from adscan_internal.services.exploitation import ExploitationService
 from adscan_internal.services.ldap_transport_service import (
     ADscanLDAPConfig,
@@ -250,6 +253,15 @@ def revert_credentials_for_action(
         creator_domain=domain,
         exclude=exclude,
     )
+    if str(action.get("kind") or "") == _tax.KIND_OWNER_CHANGED:
+        # WriteOwner let the creator make ITSELF the owner; assigning the
+        # original owner back needs SeRestorePrivilege on the domain controllers
+        # (revert right ``restore_object_owner``). The creator cannot do it, so
+        # it is never tried: without an account that can, the change is settled
+        # manual for want of a credential, not as a failed revert.
+        from adscan_internal.services.revert_credentials import ROLE_CREATOR  # noqa: PLC0415
+
+        candidates = [c for c in candidates if c.role != ROLE_CREATOR]
     change_id = str(action.get("_ledger_change_id") or "") or None
     if change_id:
         from adscan_internal.services.ledger_guard import active_ledger  # noqa: PLC0415
@@ -683,22 +695,36 @@ def _build_revert_plan(
         trustee = str(action.get("trustee") or "").strip()
         rights_type = str(action.get("rights_type") or "genericAll").strip()
         trustee_sid = str(action.get("trustee_sid") or "").strip()
+        added_aces = action.get("added_aces")
+        added_aces = list(added_aces) if isinstance(added_aces, (list, tuple)) else None
+        pre_trustee_aces = action.get("pre_trustee_aces")
+        # The recorded DN addresses the object exactly (an OU, the domain head,
+        # a template); the label is only the fallback for an older record.
+        object_ref = str(action.get("target_dn") or "").strip() or target
 
         def _revert_dacl(service: Any, *, pdc_host: str, domain: str, cred: CleanupCredential):
             return service.acl.remove_dacl_ace(
                 pdc_host=pdc_host, domain=domain, username=cred.username,
-                password=cred.secret, target_object=target, trustee=trustee,
+                password=cred.secret, target_object=object_ref, trustee=trustee_sid or trustee,
                 rights_type=rights_type, kerberos=True, timeout=300,
+                added_aces=added_aces,
             )
 
         def _verify(conn: Any) -> bool:
-            # Without the resolved trustee SID we cannot positively confirm the
-            # ACE is gone → fail-closed (manual) rather than claim done.
-            if not trustee_sid:
+            # Without the trustee SID (or recorded entries naming it) we cannot
+            # positively confirm the entry is gone → fail-closed (manual).
+            if not trustee_sid and not added_aces:
                 return False
-            return verify_dacl_ace_removed(conn, target=target, trustee_sid=trustee_sid)
+            return verify_dacl_ace_removed(
+                conn,
+                target=object_ref,
+                trustee_sid=trustee_sid,
+                added_aces=added_aces,
+                pre_trustee_aces=pre_trustee_aces,
+                rights_type=rights_type,
+            )
 
-        rights_label = "DCSync" if rights_type == "dcsync" else "GenericAll"
+        rights_label = {"dcsync": "DCSync", "enroll": "Enroll"}.get(rights_type.lower(), "GenericAll")
         return {
             "revert": _revert_dacl,
             "verify": _verify,
@@ -1238,7 +1264,11 @@ def _manual_instructions(kind: str, action: dict[str, Any]) -> str:
 
 
 def _resolve_cleanup_actions(shell: Any) -> list[dict[str, Any]]:
-    """Return in-memory cleanup actions plus pending actions reconstructed from ledger."""
+    """Return in-memory cleanup actions plus this run's pending ledger records.
+
+    A record an earlier run left (``change_is_inherited``) is never rebuilt: only
+    the operator reverts a leftover change (``revert_interrupted``).
+    """
     actions: list[dict[str, Any]] = []
     raw_actions = getattr(shell, "acl_cleanup_actions", None)
     if isinstance(raw_actions, list):
@@ -1267,6 +1297,9 @@ def _resolve_cleanup_actions(shell: Any) -> list[dict[str, Any]]:
             continue
         change_id = str(entry.get("change_id") or "").strip()
         if change_id and change_id in seen_ids:
+            continue
+        if change_is_inherited(entry):
+            # An earlier run's leftover: only the operator reverts it.
             continue
         status = str(entry.get("revert_status") or "").strip().lower()
         # Re-attempt records that are still pending/in-progress, or that landed in
@@ -1318,7 +1351,11 @@ def _cleanup_action_from_ledger_entry(entry: dict[str, Any]) -> dict[str, Any] |
     }
     for key in (
         "trustee",
+        "trustee_sid",
         "rights_type",
+        "target_dn",
+        "added_aces",
+        "pre_trustee_aces",
         "original_owner_sid",
         "spn",
         "target_user",
@@ -1333,6 +1370,10 @@ def _cleanup_action_from_ledger_entry(entry: dict[str, Any]) -> dict[str, Any] |
             action[key] = detail[key]
     if kind == "password_changed" and detail.get("target_user"):
         action["target"] = str(detail.get("target_user") or "").strip()
+    if kind == "group_membership_changed":
+        membership = _tax.domain_membership_of_entry(entry)
+        if membership is not None:
+            action["target_group"], action["added_user"] = membership
     return action
 
 

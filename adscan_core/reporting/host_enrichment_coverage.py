@@ -40,6 +40,11 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, gettext, gettext_noop, tr
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: Per-domain key this block is stamped under, in ``technical_report.json`` and
 #: in the renderer's ``report_data``. One name, so the writer, the PDF, the LITE
 #: report and the web platform cannot drift apart on where the record lives.
@@ -65,9 +70,22 @@ _REASONS = (REASON_CAP, REASON_SKIP, REASON_EARLY_STOP, REASON_DESELECTED)
 #: The two SMB host-enrichment stages an operator can deselect, in display order.
 PART_SESSIONS_LOCAL_ADMINS = "sessions_local_admins"
 PART_SHARES = "shares"
-_PART_PHRASES = {
-    PART_SESSIONS_LOCAL_ADMINS: "logged-on sessions and local-administrator membership",
-    PART_SHARES: "share exposure",
+_PART_ORDER: tuple[str, ...] = (PART_SESSIONS_LOCAL_ADMINS, PART_SHARES)
+
+#: The sentence naming the deselected stages, per set of stages (one whole
+#: sentence each, so a translation never assembles "were/was" and "them/it").
+_DESELECTED_SENTENCES: dict[tuple[str, ...], str] = {
+    (PART_SESSIONS_LOCAL_ADMINS,): gettext_noop(
+        "Logged-on sessions and local-administrator membership were not collected on any host: "
+        "the operator deselected them for this assessment."
+    ),
+    (PART_SHARES,): gettext_noop(
+        "Share exposure was not collected on any host: the operator deselected it for this assessment."
+    ),
+    _PART_ORDER: gettext_noop(
+        "Logged-on sessions and local-administrator membership and share exposure were not collected "
+        "on any host: the operator deselected them for this assessment."
+    ),
 }
 
 
@@ -88,23 +106,15 @@ def deselected_host_parts(*, collect_smb: bool, collect_shares: bool) -> tuple[s
 def _clean_parts(parts: Any) -> tuple[str, ...]:
     if not isinstance(parts, (list, tuple)):
         return ()
-    return tuple(p for p in _PART_PHRASES if p in {str(x) for x in parts})
+    return tuple(p for p in _PART_ORDER if p in {str(x) for x in parts})
 
 
 def _deselected_sentence(parts: tuple[str, ...]) -> str:
     """One sentence naming the stages that were not collected on any host."""
-    phrases = [_PART_PHRASES[p] for p in parts]
-    if not phrases:
-        return ""
-    what = " and ".join(phrases)
-    plural = len(phrases) > 1 or " and " in phrases[0]
-    verb, pronoun = ("were", "them") if plural else ("was", "it")
-    return (
-        f"{what[:1].upper()}{what[1:]} {verb} not collected on any host: the "
-        f"operator deselected {pronoun} for this assessment."
-    )
+    sentence = _DESELECTED_SENTENCES.get(tuple(p for p in _PART_ORDER if p in parts))
+    return gettext(sentence) if sentence else ""
 
-_COMPLETE_STATEMENT = (
+_COMPLETE_STATEMENT = gettext_noop(
     "SMB host enrichment covered every reachable host: logged-on sessions, "
     "local-administrator membership and share exposure were evaluated across "
     "the full estate."
@@ -120,57 +130,62 @@ def _cap_statement(hosts_swept: int, hosts_total: int) -> str:
     read as an exhaustive one. The identity graph line is always affirmed first
     so the reach story is not undersold.
     """
-    return (
+    return tr(
         "The identity graph is complete: every user, group, computer, ACL and "
         "trust was mapped, and attack paths and reach are computed over the full "
         "directory. SMB host enrichment (logged-on sessions, local-administrator "
-        f"membership and share exposure) covered {hosts_swept:,} of "
-        f"{hosts_total:,} reachable hosts, highest-value first. Session, "
+        "membership and share exposure) covered {swept} of "
+        "{total} reachable hosts, highest-value first. Session, "
         "local-admin and share exposure on the remaining hosts was not "
         "evaluated. Re-running host enrichment across the full estate will "
-        "settle it."
+        "settle it.",
+        swept=format_int(hosts_swept),
+        total=format_int(hosts_total),
     )
 
 
 def _skip_statement(hosts_total: int) -> str:
     """Render the client-facing sentence for a skipped sweep."""
-    return (
+    return tr(
         "The identity graph is complete: every user, group, computer, ACL and "
         "trust was mapped, and attack paths and reach are computed over the full "
         "directory. SMB host enrichment (logged-on sessions, local-administrator "
-        f"membership and share exposure) was not run across the "
-        f"{hosts_total:,} reachable hosts in this assessment, so those exposures "
-        "were not evaluated. Running host enrichment will add them."
+        "membership and share exposure) was not run across the "
+        "{total} reachable hosts in this assessment, so those exposures "
+        "were not evaluated. Running host enrichment will add them.",
+        total=format_int(hosts_total),
     )
 
 
 def _early_stop_statement(hosts_swept: int, hosts_total: int) -> str:
     """Render the client-facing sentence for an operator early stop."""
-    return (
+    return tr(
         "The identity graph is complete: every user, group, computer, ACL and "
         "trust was mapped, and attack paths and reach are computed over the full "
         "directory. SMB host enrichment (logged-on sessions, local-administrator "
-        f"membership and share exposure) was stopped after {hosts_swept:,} of "
-        f"{hosts_total:,} reachable hosts, highest-value first. The remaining "
-        "hosts were not evaluated. Re-running host enrichment will cover them."
+        "membership and share exposure) was stopped after {swept} of "
+        "{total} reachable hosts, highest-value first. The remaining "
+        "hosts were not evaluated. Re-running host enrichment will cover them.",
+        swept=format_int(hosts_swept),
+        total=format_int(hosts_total),
     )
 
 
 def _deselected_statement(parts: tuple[str, ...]) -> str:
     """Render the client-facing sentence when SMB host enrichment was deselected."""
-    lead = (
+    lead = gettext(
         "The identity graph is complete: every user, group, computer, ACL and "
         "trust was mapped, and attack paths and reach are computed over the full "
-        "directory. "
+        "directory."
     )
-    if not parts or set(parts) == set(_PART_PHRASES):
-        return lead + (
+    if not parts or set(parts) == set(_PART_ORDER):
+        return f"{lead} " + gettext(
             "SMB host enrichment (logged-on sessions, local-administrator "
             "membership and share exposure) was not collected on any host: the "
             "operator deselected it for this assessment, so those exposures were "
             "not evaluated."
         )
-    return lead + _deselected_sentence(parts)
+    return join_sentences((lead, _deselected_sentence(parts)))
 
 
 def _statement_for(
@@ -223,11 +238,11 @@ def build_host_enrichment_coverage(
     clean_reason = reason if reason in _REASONS else REASON_CAP
     if not bounded and parts:
         clean_reason = REASON_DESELECTED
-    statement = _COMPLETE_STATEMENT
+    statement = gettext(_COMPLETE_STATEMENT)
     if not complete:
         statement = _statement_for(clean_reason, swept, total, parts)
         if parts and clean_reason != REASON_DESELECTED:
-            statement = f"{statement} {_deselected_sentence(parts)}"
+            statement = join_sentences((statement, _deselected_sentence(parts)))
     block = {
         "complete": complete,
         "reason": "" if complete else clean_reason,
@@ -268,6 +283,8 @@ def host_enrichment_coverage_view(coverage: Any) -> dict[str, Any]:
         }
     complete = bool(coverage.get("complete", True))
     statement = str(coverage.get("statement") or "").strip()
+    if statement and not complete and active_report_language() != SOURCE_LANGUAGE:
+        statement = _statement_in_report_language(coverage) or statement
 
     def _int(key: str) -> int:
         try:
@@ -284,6 +301,29 @@ def host_enrichment_coverage_view(coverage: Any) -> dict[str, Any]:
         "hosts_total": total,
         "hosts_remaining": max(0, total - swept),
     }
+
+
+def _statement_in_report_language(coverage: Mapping[str, Any]) -> str:
+    """Re-derive a recorded gap statement from its recorded fields.
+
+    The recorded ``statement`` is the English the scan wrote, and the English
+    render keeps it verbatim. A render in another language words the same gap
+    from the reason, the host counts and the deselected stages; a block too old
+    to carry them yields ``""`` and the caller keeps the recorded English.
+    """
+    reason = str(coverage.get("reason") or "")
+    if reason not in _REASONS:
+        return ""
+    try:
+        swept = max(0, int(coverage.get("hosts_swept") or 0))
+        total = max(swept, int(coverage.get("hosts_total") or 0))
+    except (TypeError, ValueError):
+        return ""
+    parts = _clean_parts(coverage.get("deselected_parts"))
+    statement = _statement_for(reason, swept, total, parts)
+    if parts and reason != REASON_DESELECTED:
+        statement = join_sentences((statement, _deselected_sentence(parts)))
+    return statement
 
 
 def merge_host_enrichment_coverage(domain_entries: Any) -> dict[str, Any]:

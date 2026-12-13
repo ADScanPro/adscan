@@ -1,4 +1,4 @@
-"""Outbound adscanpro.com links — single source of truth for CLI attribution.
+"""Outbound ADscan website links — single source of truth for CLI attribution.
 
 Every link to the public site that ADscan renders (host launcher **and**
 container runtime) is composed here from a *placement* identifier rather than
@@ -47,9 +47,11 @@ to ``adscan-site/data/go_links.json``, and the site generates its redirects from
 that file (guarded by its ``check-generated-data.mjs`` registry and its own
 test). ``tests/unit/core/test_outbound_links_ssot.py`` checks the CLI side.
 
-* Host is always the apex ``adscanpro.com``. ``www.adscanpro.com`` answers with
-  a 308 to the apex, so a ``www`` link would only split the same click across
-  two hostnames in analytics.
+* A ``/go`` link is always on the apex :data:`ADSCAN_GO_LINK_HOST` (today still
+  ``adscanpro.com``, which every shipped CLI printed); a direct page address
+  is on the website's apex :data:`ADSCAN_SITE_HOST` (``adscan.eu``). Never a
+  ``www`` spelling: the alias only redirects, so it would split the same click
+  across two hostnames in analytics.
 * ``utm_source`` is ``cli`` for the terminal, and ``report`` for a link that
   lives inside a generated document. That distinction is the whole point of
   the field here: the exposure report is routinely forwarded, so a click on
@@ -119,8 +121,16 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ADSCAN_CONTACT_EMAIL",
+    "ADSCAN_FIRST_PARTY_DOMAINS",
+    "ADSCAN_GO_LINK_HOST",
+    "ADSCAN_GO_LINK_URL",
+    "ADSCAN_INFRA_HOSTS",
+    "ADSCAN_LEGACY_SITE_HOST",
+    "ADSCAN_LICENSE_HOST",
+    "ADSCAN_MAIL_DOMAIN",
     "ADSCAN_REGISTRY_BLOB_HOST",
     "ADSCAN_REGISTRY_HOST",
+    "ADSCAN_SESSIONS_HOST",
     "ADSCAN_SITE_HOST",
     "ADSCAN_SITE_URL",
     "GO_LINKS_SCHEMA_VERSION",
@@ -133,6 +143,7 @@ __all__ = [
     "cta_destination_path",
     "cta_destination_url",
     "cta_display",
+    "cta_destination_display",
     "cta_display_url",
     "cta_link_style",
     "cta_markup",
@@ -146,16 +157,69 @@ __all__ = [
     "readme_placements",
 ]
 
-#: Canonical public host. ``www.adscanpro.com`` 308-redirects here, so this is
-#: the only spelling that should ever reach a user or an analytics report.
-ADSCAN_SITE_HOST = "adscanpro.com"
+# --- Hosts: the public WEBSITE and the INFRASTRUCTURE are two separate facts --
+#
+# The public website moved from ``adscanpro.com`` to ``adscan.eu`` (decided
+# 2026-11-28). The infrastructure did NOT move and never will: every CLI,
+# appliance and firewall allowlist already in the field calls the
+# ``*.adscanpro.com`` hosts below, the registry token's issuer is signed as
+# ``license.adscanpro.com``, and the mailboxes stay on ``@adscanpro.com``.
+#
+# So no infrastructure host is ever derived from ``ADSCAN_SITE_HOST``: each one
+# is a complete literal. Changing the website host can then only move what a
+# reader sees, never an endpoint the product calls. Locked by
+# ``tests/unit/core/test_host_split.py``.
 
-#: Canonical public origin.
+#: Canonical public host of the website (pages, docs, report links). The
+#: ``www`` alias redirects here, so this is the only spelling that should ever
+#: reach a user or an analytics report.
+ADSCAN_SITE_HOST = "adscan.eu"
+
+#: Canonical public origin of the website.
 ADSCAN_SITE_URL = f"https://{ADSCAN_SITE_HOST}"
+
+#: The website's former host. It keeps answering forever: it redirects to the
+#: new host with the path intact, and it still serves the ``/go`` short links
+#: every shipped CLI printed. A first-party domain for the telemetry sanitizer.
+ADSCAN_LEGACY_SITE_HOST = "adscanpro.com"
+
+#: Host of the clean ``/go/<slug>`` short links. Deliberately still the legacy
+#: host: links printed by every CLI already installed point there, and it keeps
+#: serving them after the cutover. Moving new links to ``adscan.eu/go`` is a
+#: separate decision, taken once ``adscan.eu/go`` is verified to redirect in a
+#: single hop; it is this one constant.
+ADSCAN_GO_LINK_HOST = "adscanpro.com"
+
+#: Origin of the ``/go`` short links.
+ADSCAN_GO_LINK_URL = f"https://{ADSCAN_GO_LINK_HOST}"
 
 #: The licence-authorised image registry (PRO image, appliance online channel).
 #: Spec docs/superpowers/specs/2026-11-12-licence-authorised-pro-registry.md.
-ADSCAN_REGISTRY_HOST = f"registry.{ADSCAN_SITE_HOST}"
+#: Infrastructure: a literal, never derived from the website host.
+ADSCAN_REGISTRY_HOST = "registry.adscanpro.com"
+
+#: The licence server (activation, licence checks, the registry token issuer).
+#: Infrastructure: a literal, never derived from the website host.
+ADSCAN_LICENSE_HOST = "license.adscanpro.com"
+
+#: The telemetry ingest and session viewer. Infrastructure: a literal.
+ADSCAN_SESSIONS_HOST = "sessions.adscanpro.com"
+
+#: Every infrastructure host the product calls. None of them may ever be
+#: derived from :data:`ADSCAN_SITE_HOST`.
+ADSCAN_INFRA_HOSTS: tuple[str, ...] = (
+    ADSCAN_REGISTRY_HOST,
+    ADSCAN_LICENSE_HOST,
+    ADSCAN_SESSIONS_HOST,
+)
+
+#: Our own public domains (website, legacy website, infrastructure). Links to
+#: any of them carry no customer identity.
+ADSCAN_FIRST_PARTY_DOMAINS: tuple[str, ...] = (ADSCAN_SITE_HOST, ADSCAN_LEGACY_SITE_HOST)
+
+#: Domain of the company mailboxes. They stay on the legacy domain after the
+#: website moved; an address on the new domain only once it receives mail.
+ADSCAN_MAIL_DOMAIN = "adscanpro.com"
 
 #: Where the registry redirects blob downloads: the EU-jurisdiction S3 endpoint
 #: of ADscan's Cloudflare R2 account (``<account id>.eu.r2.cloudflarestorage.com``).
@@ -166,7 +230,7 @@ ADSCAN_REGISTRY_HOST = f"registry.{ADSCAN_SITE_HOST}"
 ADSCAN_REGISTRY_BLOB_HOST = "30a00df227342bc59cd28667cbbef025.eu.r2.cloudflarestorage.com"
 
 #: Where an operator is told to write about a licence.
-ADSCAN_CONTACT_EMAIL = f"hello@{ADSCAN_SITE_HOST}"
+ADSCAN_CONTACT_EMAIL = f"hello@{ADSCAN_MAIL_DOMAIN}"
 
 #: Site path under which every clean CLI link lives. The site redirects
 #: ``/go/<slug>`` to the attributed destination.
@@ -281,6 +345,9 @@ _PLACEMENTS: dict[str, _Placement] = {
     # ── PRO door (/pro): a consultancy or MSSP that audits clients' AD ──────
     # The upsell panel shown when a LITE user reaches for a PRO deliverable.
     "pro_upsell_panel": _Placement("pro-gate", _PATH_PRO, _PRO),
+    # The same gate, for `adscan web` (the PRO console): its own slug, so a click
+    # from a LITE user reaching for the console is told apart from the CLI gate.
+    "pro_console_upsell": _Placement("pro-console", _PATH_PRO, _PRO),
     # "Exposure report ready" panel at the end of a scan — printed at the
     # prompt, so the operator is the one who clicks.
     "report_ready_panel": _Placement("pro-report-ready", _PATH_PRO, _PRO),
@@ -430,12 +497,27 @@ _PLACEMENTS: dict[str, _Placement] = {
     "report_footer": _Placement(
         "credit", "/", _BRAND, source=UTM_SOURCE_REPORT
     ),
-    # ── Enterprise web console ──────────────────────────────────────────────
-    # The console's Documentation links. They used to carry their UTM
-    # parameters in the visible href (utm_source=app&utm_medium=<placement>);
-    # the placement names and source are kept, so each series continues.
-    # The frontend links to these slugs from lib/outbound-links.ts, and
-    # tests/unit/web/test_web_outbound_links.py keeps the two in step.
+    # The Playbook preview's closing page tells the reader where to request the
+    # full PDF. The page prints the bare address (cta_destination_display), so
+    # the reader can type it; the slug is the attributed form for a link.
+    "playbook_preview_samples": _Placement(
+        "playbook-samples", "/samples", "sample_cta", source=UTM_SOURCE_REPORT
+    ),
+    # ── Enterprise web console (retired from the console, kept for old builds)
+    # The console's Documentation links pointed at the public CLI docs. Since
+    # 2026-11-18 the platform carries its own help inside the console (it works
+    # offline and matches the installed version), so no current frontend links
+    # here. The slugs stay registered because appliances already delivered
+    # still print them, and a shipped slug is immutable.
+    # tests/unit/web/test_web_outbound_links.py keeps the console off them.
+    # ── PRO web console: a capability of the Enterprise platform ────────────
+    # The discreet note a PRO console shows instead of an Enterprise-only page,
+    # and its "Enterprise platform" sidebar entry (design 2026-11-20 § 4.7).
+    # Resolved by the BACKEND through the lane table below and served in
+    # ``GET /modules``; the console never builds the URL itself.
+    "web_console_enterprise_feature": _Placement(
+        "partner-console", _PATH_PARTNERS, _PARTNER, source=UTM_SOURCE_APP
+    ),
     "sidebar": _Placement("app-docs", "/docs", _DOCS, source=UTM_SOURCE_APP),
     "mobile_sidebar": _Placement("app-docs-mobile", "/docs", _DOCS, source=UTM_SOURCE_APP),
     "command_palette": _Placement("app-docs-palette", "/docs", _DOCS, source=UTM_SOURCE_APP),
@@ -471,6 +553,9 @@ _PLACEMENTS: dict[str, _Placement] = {
     ),
     "readme_report_image": _readme("gh-report", _PATH_PRO, "report_hero"),
     "readme_report_pro": _readme("gh-pro-report", _PATH_PRO, "pro_cta"),
+    "readme_faq_policies": _readme(
+        "gh-policies", "/docs/guides/scan-policies", "policies_cta"
+    ),
     "readme_footer_site": _readme("gh-site", "/", "site_cta"),
 }
 
@@ -511,7 +596,7 @@ def cta_url(placement: str) -> str:
     Returns:
         e.g. ``https://adscanpro.com/go/pro-demo``
     """
-    return f"{ADSCAN_SITE_URL}{GO_PATH_PREFIX}/{_resolve(placement).slug}"
+    return f"{ADSCAN_GO_LINK_URL}{GO_PATH_PREFIX}/{_resolve(placement).slug}"
 
 
 def is_external(placement: str) -> bool:
@@ -585,7 +670,28 @@ def cta_display(placement: str) -> str:
     Returns:
         Host and ``/go`` path, with no scheme and no tracking parameters.
     """
-    return f"{ADSCAN_SITE_HOST}{GO_PATH_PREFIX}/{_resolve(placement).slug}"
+    return f"{ADSCAN_GO_LINK_HOST}{GO_PATH_PREFIX}/{_resolve(placement).slug}"
+
+
+def cta_destination_display(placement: str) -> str:
+    """Return the bare address the placement lands on: ``adscan.eu/samples``.
+
+    For printed text a reader types by hand (a PDF page), where the ``/go``
+    form would be indirection. No scheme, no query string, no fragment: the
+    tracking lives only in the link's redirect.
+
+    Args:
+        placement: A registered placement name that targets a site page.
+
+    Returns:
+        Host and site path.
+
+    Raises:
+        ValueError: ``placement`` redirects off the site.
+    """
+    if is_external(placement):
+        raise ValueError(f"{placement} redirects off the site; it has no bare address.")
+    return f"{ADSCAN_SITE_HOST}{_resolve(placement).path}"
 
 
 def cta_display_url(placement: str) -> str:
@@ -712,6 +818,12 @@ _LANE_SURFACES: dict[str, dict[str, str | None]] = {
         "partner": "pro_gate_partner",
         "learn": "pro_gate_learn",
     },
+    "pro_console_upsell": {
+        "pro": "pro_console_upsell",
+        "enterprise": "pro_gate_enterprise_demo",
+        "partner": "pro_gate_partner",
+        "learn": "pro_gate_learn",
+    },
     "report_ready_panel": {
         "pro": "report_ready_panel",
         "enterprise": "report_ready_enterprise_demo",
@@ -742,6 +854,14 @@ _LANE_SURFACES: dict[str, dict[str, str | None]] = {
         "partner": "scan_complete_partner",
         "learn": None,
     },
+    # A PRO console's note on an Enterprise-only capability. Every lane that
+    # carries a line goes to the partners page; the learning lane gets none.
+    "web_console_enterprise_feature": {
+        "pro": "web_console_enterprise_feature",
+        "enterprise": "web_console_enterprise_feature",
+        "partner": "web_console_enterprise_feature",
+        "learn": None,
+    },
 }
 
 
@@ -765,7 +885,8 @@ def cta_placement_for_lane(
         surface: The surface, named by its PRO-lane placement
             (``"pro_upsell_panel"``, ``"report_ready_panel"``,
             ``"lite_report"``, ``"victory_da_compromise"``,
-            ``"session_summary"``, ``"scan_complete_paths"``).
+            ``"session_summary"``, ``"scan_complete_paths"``,
+            ``"web_console_enterprise_feature"``).
 
     Returns:
         A placement key present in :data:`_PLACEMENTS`, or ``None`` when this

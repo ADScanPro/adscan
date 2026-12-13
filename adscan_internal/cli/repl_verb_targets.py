@@ -241,6 +241,16 @@ REPL_VERBS_WITHOUT_TARGET: dict[str, str] = {
     "mkdir": _LOCAL,
     "cat": _LOCAL,
     "clear_all": _LOCAL,
+    # Offline: continues cracking hash lists the workspace already holds.
+    "recover_passwords": _LOCAL,
+    "rerun_recovered_routes": (
+        "activates recovered credentials through the scan-end activation seam; "
+        "every route it runs passes the engagement-scope seam and the lockout guard"
+    ),
+    "revert_interrupted": (
+        "undoes changes an earlier run recorded, on the objects and hosts its change "
+        "ledger names; each change passed the scope seam when it was made"
+    ),
     "clear_auths": _LOCAL,
     "add_auths": _LOCAL,
     "clear_creds_and_auths": _LOCAL,

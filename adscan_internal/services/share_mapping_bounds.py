@@ -513,17 +513,35 @@ def run_share_mapping_bounded(
     """
     from adscan_internal.services.resource_coverage_recorder import (  # noqa: PLC0415
         clear_stage_coverage,
+        phase_for_stage,
         record_stage_coverage,
+        stage_stop_recorder,
     )
 
     held: dict[str, Any] = {}
 
-    # The stop is declared in the report and the platform. It is not marked on a
-    # scan phase yet: the share review sits under no assessment-integrity phase,
-    # so ``adscan ci`` does not exit 3 on it (BACKLOG, "R35 class: exit 3 on a
-    # hunting-stage memory stop", the same rule as the database-server review).
+    # A MEMORY stop of the share review is an assessment-integrity gap (R35): its
+    # own scan-phase id makes ``adscan ci`` exit 3 and names the stop in
+    # ``coverage.json``, the same rule as the database-server review. A routine
+    # per-share listing or disk cap carries a different stage id and no phase, so
+    # it stays a declared coverage gap at exit 0.
+    phase_id = phase_for_stage(STAGE_SHARE_MAPPING)
+    mark_stop = (
+        stage_stop_recorder(
+            shell,
+            domain,
+            phase_id=phase_id,
+            detail="The file review of network shares stopped within the available memory.",
+        )
+        if phase_id
+        else None
+    )
+
     def _record(block: dict[str, Any]) -> None:
-        record_stage_coverage(shell, domain, block)
+        if mark_stop is not None:
+            mark_stop(block)
+        else:
+            record_stage_coverage(shell, domain, block)
 
     def _body(stage: Any) -> None:
         mapping = generate(stage)

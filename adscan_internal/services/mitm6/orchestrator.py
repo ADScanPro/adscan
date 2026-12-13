@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_internal.rich_output import print_info_debug
 from adscan_internal.services.mitm6.core import (
     MITM6Callback,
@@ -34,6 +35,11 @@ from adscan_internal.services.mitm6.dhcpv6_poisoner import (
     send_router_advertisement_loop,
 )
 from adscan_internal.services.mitm6.dns_hijacker import DNSHijacker
+
+
+#: Bound on stopping this module's own task at teardown (see
+#: ``adscan_core.async_bridge.cancel_and_settle``).
+_RA_TASK_STOP_GRACE_SECONDS = 5.0
 
 
 class MITM6Suite:
@@ -78,9 +84,9 @@ class MITM6Suite:
             # Rollback in reverse order to avoid orphan sockets.
             if "ra" in started and self._ra_task is not None:
                 self._ra_stop_event.set()
-                self._ra_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await self._ra_task
+                await cancel_and_settle(
+                    self._ra_task, grace=_RA_TASK_STOP_GRACE_SECONDS, label="router advertisement loop"
+                )
             if "dns" in started:
                 with contextlib.suppress(Exception):
                     await self._dns.stop()
@@ -99,9 +105,9 @@ class MITM6Suite:
 
         self._ra_stop_event.set()
         if self._ra_task is not None:
-            self._ra_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._ra_task
+            await cancel_and_settle(
+                self._ra_task, grace=_RA_TASK_STOP_GRACE_SECONDS, label="router advertisement loop"
+            )
             self._ra_task = None
         await asyncio.gather(
             self._safe_stop(self._dns),

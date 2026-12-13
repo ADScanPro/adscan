@@ -1,0 +1,86 @@
+{
+ "cities": [
+  "taipei",
+  "kaohsiung",
+  "taichung",
+  "tainan",
+  "taoyuan",
+  "hsinchu",
+  "keelung",
+  "chiayi",
+  "zhongli",
+  "banqiao"
+ ],
+ "clubs": [
+  "ctbcbrothers",
+  "unilions",
+  "fubonguardians",
+  "rakutenmonkeys",
+  "weichuandragons",
+  "tsghawks",
+  "brothers",
+  "monkeys",
+  "guardians",
+  "dragons"
+ ],
+ "country": "TW",
+ "country_names": [
+  "taiwan",
+  "formosa",
+  "republicofchina",
+  "zhonghua",
+  "taiwanese"
+ ],
+ "districts": [
+  "xinyi",
+  "daan",
+  "zhongshan",
+  "wanhua",
+  "songshan",
+  "shilin",
+  "beitou",
+  "neihu",
+  "datong",
+  "nangang"
+ ],
+ "holidays": [
+  "lunarnewyear",
+  "midautumn",
+  "dragonboat",
+  "tombsweeping",
+  "doubletenth"
+ ],
+ "landmarks": [
+  "taipei101",
+  "sunmoonlake",
+  "taroko",
+  "longshan",
+  "chiangkaishek"
+ ],
+ "license": "CC0-1.0",
+ "players": [
+  "wangchienming",
+  "chenchinfeng",
+  "changtaishan",
+  "pengchengmin",
+  "linchihsheng"
+ ],
+ "qid": "Q865",
+ "regions": [
+  "taipei",
+  "taichung",
+  "kaohsiung",
+  "tainan",
+  "taoyuan",
+  "hsinchu",
+  "keelung",
+  "chiayi",
+  "hualien",
+  "yilan",
+  "nantou",
+  "pingtung"
+ ],
+ "schema": "adscan.culture_snapshot/1",
+ "snapshot_date": "2026-11-18",
+ "source": "Wikidata Query Service (https://query.wikidata.org/sparql)"
+}

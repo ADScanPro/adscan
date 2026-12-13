@@ -87,6 +87,7 @@ from adscan_internal.services.windows_file_review_scope import (
     review_listing_extensions,
 )
 from adscan_internal.services.winrm_psrp_service import (
+    WINRM_ACCESS_DENIED_MARKER,
     WinRMPSRPError,
     WinRMPSRPService,
     is_clock_skew_error,
@@ -199,7 +200,12 @@ def _is_winrm_ctf_auth_invalid_error(message: str) -> bool:
     normalized = str(message or "").strip().casefold()
     if not normalized:
         return False
-    return "failed to authenticate the user" in normalized and "with ntlm" in normalized
+    if "failed to authenticate the user" in normalized and "with ntlm" in normalized:
+        return True
+    return (
+        WINRM_ACCESS_DENIED_MARKER.casefold() in normalized
+        and "refused the ntlm sign-in" in normalized
+    )
 
 
 def _execute_powershell_via_psrp(
@@ -2621,9 +2627,27 @@ def _run_winrm_sensitive_scan_phase(
         )
     )
 
+    # The copies this phase fetches are bounded by the disk budget before the
+    # fetch (reused loot was already fetched under an earlier run's budget), and
+    # the host is read in part when some files do not fit.
+    from adscan_internal.services.share_content_retention import budget_phase_entries
+    from adscan_internal.workspaces import domain_subpath
+
+    # Reused loot was fetched under an earlier run's budget: do not fetch again,
+    # and do not touch that run's recorded gap (content_state_dir stays None), but
+    # still prune the reused copies to evidence.
+    content_state_dir = None
+    deferred_file_count = 0
+    disk_budget_bytes = 0
     if use_cached_loot:
         fetcher = _make_cached_loot_fetcher(loot_dir)
     else:
+        content_state_dir = domain_subpath(
+            shell._get_workspace_cwd(), shell.domains_dir, domain
+        )
+        budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+            loot_dir, selected_entries
+        )
         service = _build_winrm_psrp_service(
             domain=domain,
             host=host,
@@ -2634,7 +2658,7 @@ def _run_winrm_sensitive_scan_phase(
         def fetcher():  # type: ignore[misc]
             result = _fetch_winrm_phase_files(
                 service=service,
-                selected_entries=selected_entries,
+                selected_entries=budgeted_entries,
                 loot_dir=loot_dir,
                 environment=environment or None,
             )
@@ -2665,6 +2689,9 @@ def _run_winrm_sensitive_scan_phase(
             source_share="winrm",
             source_artifact="winrm deterministic file scan",
             transport_label="WinRM",
+            content_state_dir=content_state_dir,
+            deferred_file_count=deferred_file_count,
+            disk_budget_bytes=disk_budget_bytes,
         )
         .to_dict()
     )

@@ -104,6 +104,19 @@ def get_active_run_id(shell: Any) -> str:
     return begin_timeline_run(shell)
 
 
+#: A phase that ran to its end.
+STATUS_OK = "ok"
+#: A phase that raised an error.
+STATUS_ERROR = "error"
+#: A phase cut short: the operator stopped it (Ctrl+C, the platform's controls,
+#: a signal) or a stop unwound through it. Never rendered as complete.
+STATUS_STOPPED = "stopped"
+#: A phase that returned but declared work it did not finish
+#: (``scan_progress.mark_phase_incomplete``: a lost domain controller, a memory
+#: stop, a stopped step).
+STATUS_INCOMPLETE = "incomplete"
+
+
 @contextmanager
 def phase_span(
     shell: Any,
@@ -180,7 +193,7 @@ def phase_span(
             end_metrics = start_metrics
 
         delta = _compute_delta(start_metrics, end_metrics)
-        status = "error" if error is not None else "ok"
+        status = phase_end_status(shell, domain, phase_id=phase_id, error=error)
 
         if abandoned:
             # Discard the GC-time measurement — we only know the span was
@@ -203,13 +216,82 @@ def phase_span(
             abandoned=abandoned,
         )
 
-        if status == "ok" and not abandoned:
+        if status in (STATUS_OK, STATUS_STOPPED, STATUS_INCOMPLETE) and not abandoned:
             _render_phase_footer(
                 phase_title=phase_title,
                 elapsed_seconds=elapsed if elapsed is not None else 0.0,
                 delta=delta,
                 end_metrics=end_metrics,
+                status=status,
             )
+
+
+def phase_end_status(
+    shell: Any,
+    domain: str,
+    *,
+    phase_id: str,
+    error: BaseException | None,
+) -> str:
+    """How a phase ended, from the stop and coverage SSOTs; never guessed upward.
+
+    A phase only reads ``ok`` when nothing says otherwise. A ``BaseException``
+    that is not an ``Exception`` unwinding through the phase (the scan-control
+    ``ScanAbortRequested``, a ``SystemExit`` from a signal, ``KeyboardInterrupt``,
+    a memory stop) means it was cut short. So does the control plane saying the
+    operator stopped this phase, or that a stop of the scan is pending while
+    this is the phase it is in: the scan scope records that stop against this
+    phase when it unwinds, AFTER the span closes, so the span reads it here to
+    say the same thing ``coverage.json`` will. Last, the incomplete-phase
+    record of ``scan_progress`` (the single writer of "ran but incomplete").
+
+    Never raises: an unreadable SSOT leaves the verdict to the other sources.
+    """
+    if error is not None:
+        if isinstance(error, Exception):
+            return STATUS_ERROR
+        return STATUS_STOPPED
+    try:
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+        control = scan_control()
+        if control.phase_was_stopped(phase_id, domain=domain or None):
+            return STATUS_STOPPED
+        if control.abort_requested() and control.phase_id == phase_id:
+            return STATUS_STOPPED
+    except Exception:  # noqa: BLE001 - the verdict falls back to the coverage record
+        pass
+    try:
+        from adscan_internal.services.scan_progress import (  # noqa: PLC0415
+            incomplete_phases,
+        )
+
+        if phase_id in incomplete_phases(shell, domain):
+            return STATUS_INCOMPLETE
+    except Exception:  # noqa: BLE001
+        pass
+    return STATUS_OK
+
+
+def close_phase_span(span: Any, error: BaseException | None = None) -> None:
+    """Close a span opened with ``__enter__``, passing the exception unwinding, if any.
+
+    The scan pipeline opens some spans by hand (the span outlives one block) and
+    closes them in a ``finally``. Closing with ``(None, None, None)`` while a stop
+    was unwinding is what printed "✓ Domain Collection" for a collection the
+    operator had stopped. Call it from ``except BaseException as exc`` with the
+    exception, and with nothing on the normal path. Never raises and never
+    swallows: the caller re-raises the exception it is handling.
+    """
+    if span is None:
+        return
+    try:
+        if error is None:
+            span.__exit__(None, None, None)
+        else:
+            span.__exit__(type(error), error, error.__traceback__)
+    except BaseException:  # noqa: BLE001 - the span re-raises what it was given; the caller owns it
+        pass
 
 
 def capture_phase_metrics(shell: Any, domain: str) -> PhaseMetrics:
@@ -412,14 +494,17 @@ def _render_phase_footer(
     elapsed_seconds: float,
     delta: PhaseDelta,
     end_metrics: PhaseMetrics,
+    status: str = STATUS_OK,
 ) -> None:
     """Render the per-phase delta footer to the console.
 
     Skipped silently when the delta is fully empty (nothing changed) so
     cached/skipped phases don't generate visual noise. Designed to be
-    immediately scannable: one line of high-signal counts.
+    immediately scannable: one line of high-signal counts. A phase that was
+    cut short or left work unfinished is always shown, and never with the
+    completion tick.
     """
-    if delta.is_empty() and elapsed_seconds < 0.5:
+    if status == STATUS_OK and delta.is_empty() and elapsed_seconds < 0.5:
         return
 
     try:
@@ -428,16 +513,27 @@ def _render_phase_footer(
         from adscan_core.rich_output import get_console
 
         line = Text()
-        line.append("  ✓ ", style="bold green")
+        if status == STATUS_STOPPED:
+            line.append("  ■ ", style="bold yellow")
+        elif status == STATUS_INCOMPLETE:
+            line.append("  ! ", style="bold yellow")
+        else:
+            line.append("  ✓ ", style="bold green")
         line.append(phase_title, style="bold")
         line.append("  ·  ", style="dim")
         line.append(f"{elapsed_seconds:.1f}s", style="cyan")
+        if status == STATUS_STOPPED:
+            line.append("   ")
+            line.append("stopped before it finished", style="yellow")
+        elif status == STATUS_INCOMPLETE:
+            line.append("   ")
+            line.append("did not finish all its work", style="yellow")
 
         deltas = _format_delta_chips(delta)
         if deltas:
             line.append("   ")
             line.append_text(deltas)
-        else:
+        elif status == STATUS_OK:
             line.append("   ")
             line.append("no new findings", style="dim")
 

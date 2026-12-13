@@ -56,6 +56,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, gettext, gettext_noop, pgettext, pgettext_noop
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: ``control_evidence`` category stamped on every enumerated-surface entry, so a
 #: renderer can group these readings apart from the configuration positives.
 ENUMERATED_SURFACE_CATEGORY = "Enumerated Attack Surface"
@@ -114,19 +118,19 @@ class SurfaceDefinition:
 _ACL_ACE = SurfaceDefinition(
     surface="acl_ace",
     key="delegated_object_rights_absent",
-    title="Delegated Object Rights Confined to Tier 0",
-    method="security descriptor read on every enumerated directory object",
-    evidence_template=(
+    title=gettext_noop("Delegated Object Rights Confined to Tier 0"),
+    method=gettext_noop("security descriptor read on every enumerated directory object"),
+    evidence_template=gettext_noop(
         "ADscan read the security descriptor of {examined} {examined_unit} and "
         "evaluated {secondary} {secondary_unit}. None grants a write, ownership "
         "or extended right over a directory object to a principal outside the "
         "Tier 0 administrative set, so no object-permission escalation was "
         "available from an ordinary account."
     ),
-    unit_singular="directory object",
-    unit_plural="directory objects",
-    secondary_singular="access control entry",
-    secondary_plural="access control entries",
+    unit_singular=pgettext_noop("surface unit", "directory object"),
+    unit_plural=pgettext_noop("surface unit", "directory objects"),
+    secondary_singular=pgettext_noop("surface unit", "access control entry"),
+    secondary_plural=pgettext_noop("surface unit", "access control entries"),
     covered_techniques=(
         "addkeycredentiallink",
         "addmember",
@@ -149,7 +153,7 @@ _ACL_ACE = SurfaceDefinition(
     # A writable SMB path is a filesystem right, not a directory ACE, so the
     # directory-wide descriptor read says nothing about it.
     deferred_techniques=("writesmbpath",),
-    boundary=(
+    boundary=gettext_noop(
         "This reading covers rights held in the directory. Writable file shares "
         "are assessed separately."
     ),
@@ -163,17 +167,17 @@ _ACL_ACE = SurfaceDefinition(
 _CREDENTIAL_ACCESS = SurfaceDefinition(
     surface="credential_access",
     key="directory_replication_rights_confined",
-    title="Directory Replication Rights Confined to Tier 0",
-    method="replication rights evaluated on the domain object per principal",
-    evidence_template=(
+    title=gettext_noop("Directory Replication Rights Confined to Tier 0"),
+    method=gettext_noop("replication rights evaluated on the domain object per principal"),
+    evidence_template=gettext_noop(
         "ADscan evaluated the directory replication rights of {examined} "
         "{examined_unit} against the domain object, including the rights each "
         "principal carries through its own well-known group membership. Only "
         "Tier 0 administrative principals hold them, so no ordinary account can "
         "replicate the domain's password hashes."
     ),
-    unit_singular="directory principal",
-    unit_plural="directory principals",
+    unit_singular=pgettext_noop("surface unit", "directory principal"),
+    unit_plural=pgettext_noop("surface unit", "directory principals"),
     covered_techniques=(
         "dcsync",
         "getchanges",
@@ -194,7 +198,7 @@ _CREDENTIAL_ACCESS = SurfaceDefinition(
         "readshare",
         "timeroasting",
     ),
-    boundary=(
+    boundary=gettext_noop(
         "This reading covers the directory permission. Credential extraction "
         "from individual hosts is assessed separately."
     ),
@@ -207,24 +211,24 @@ _CREDENTIAL_ACCESS = SurfaceDefinition(
 _KERBEROS = SurfaceDefinition(
     surface="kerberos",
     key="kerberos_roastable_accounts_absent",
-    title="No Accounts Exposed to Offline Kerberos Cracking",
-    method=(
+    title=gettext_noop("No Accounts Exposed to Offline Kerberos Cracking"),
+    method=gettext_noop(
         "service principal name and pre-authentication setting read per enabled "
         "user account"
     ),
-    evidence_template=(
+    evidence_template=gettext_noop(
         "ADscan read the service principal names and the pre-authentication "
         "setting of {examined} enabled {examined_unit}. None publishes a service "
         "principal name and all require Kerberos pre-authentication, so no "
         "account ticket can be requested and cracked offline."
     ),
-    unit_singular="user account",
-    unit_plural="user accounts",
+    unit_singular=pgettext_noop("surface unit", "user account"),
+    unit_plural=pgettext_noop("surface unit", "user accounts"),
     covered_techniques=("asreproasting", "kerberoasting"),
     # Both are post-compromise persistence off a read-only domain controller's
     # own secret, not a property of a user account this walk reads.
     deferred_techniques=("forgerodcgoldenticket", "kerberoskeylist"),
-    boundary=(
+    boundary=gettext_noop(
         "This reading covers the accounts an ordinary user can request tickets "
         "for. Secrets held by a read-only domain controller are assessed "
         "separately."
@@ -332,7 +336,9 @@ class SurfaceEvidence:
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
-    return singular if count == 1 else plural
+    """The unit for ``count``, in the report language (``""`` stays ``""``)."""
+    unit = singular if count == 1 else plural
+    return pgettext("surface unit", unit) if unit else ""
 
 
 def _definition_for(census: Mapping[str, Any]) -> SurfaceDefinition | None:
@@ -350,7 +356,7 @@ def render_surface_sentence(
     definition defers part of its category, so the row cannot be read as
     covering techniques the enumeration never reached.
     """
-    body = definition.evidence_template.format(
+    body = gettext(definition.evidence_template).format(
         examined=examined,
         examined_unit=_plural(
             examined, definition.unit_singular, definition.unit_plural
@@ -361,7 +367,7 @@ def render_surface_sentence(
         ),
     )
     if definition.boundary:
-        return f"{body} {definition.boundary}"
+        return join_sentences((body, gettext(definition.boundary)))
     return body
 
 
@@ -433,6 +439,30 @@ def build_surface_evidence(census: Mapping[str, Any]) -> SurfaceEvidence | None:
     )
 
 
+def _recorded_text(recorded: Any, declared: str) -> str:
+    """A recorded title or method, read in the report language.
+
+    The scan recorded the definition's English. When the recorded text is that
+    English (or absent) the row reads the definition's text in the active
+    language; anything else the scan wrote is kept as written.
+    """
+    text = str(recorded or "")
+    return gettext(declared) if not text or text == declared else text
+
+
+def _recorded_evidence(definition: SurfaceDefinition, details: Mapping[str, Any]) -> str:
+    """The recorded evidence sentence; re-worded from its counts outside English."""
+    recorded = str(details.get("evidence") or "").strip()
+    if not recorded or active_report_language() == SOURCE_LANGUAGE:
+        return recorded
+    try:
+        examined = int(details.get("objects_examined") or 0)
+        secondary = int(details.get("entries_examined") or 0)
+    except (TypeError, ValueError):
+        return recorded
+    return render_surface_sentence(definition, examined, secondary) if examined > 0 else recorded
+
+
 def read_enumerated_surface_coverage(
     domain_blocks: Iterable[tuple[str, Mapping[str, Any]]],
 ) -> dict[str, Any]:
@@ -478,10 +508,10 @@ def read_enumerated_surface_coverage(
                 {
                     "key": key,
                     "surface": definition.surface,
-                    "title": str(entry.get("title") or definition.title),
+                    "title": _recorded_text(entry.get("title"), definition.title),
                     "status": status,
-                    "evidence": str(details.get("evidence") or "").strip(),
-                    "method": str(details.get("method") or definition.method),
+                    "evidence": _recorded_evidence(definition, details),
+                    "method": _recorded_text(details.get("method"), definition.method),
                     "objects_examined": details.get("objects_examined"),
                     "entries_examined": details.get("entries_examined"),
                     "not_assessed_reason": str(
@@ -496,7 +526,7 @@ def read_enumerated_surface_coverage(
             # surface demonstrably was enumerated somewhere.
             if status == STATUS_OBSERVED and row["status"] != STATUS_OBSERVED:
                 row["status"] = STATUS_OBSERVED
-                row["evidence"] = str(details.get("evidence") or "").strip()
+                row["evidence"] = _recorded_evidence(definition, details)
                 row["objects_examined"] = details.get("objects_examined")
                 row["entries_examined"] = details.get("entries_examined")
                 row["not_assessed_reason"] = ""

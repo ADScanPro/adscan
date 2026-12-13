@@ -1598,6 +1598,10 @@ def run_kerberoast(
         icon="🎫",
     )
 
+    from adscan_internal.services.cracking.context_account_crack import (  # noqa: PLC0415
+        make_identifier_sink,
+    )
+
     enum_service = EnumerationService(license_mode=shell._get_license_mode_enum())
     hashes = enum_service.kerberos.kerberoast(
         domain=target_domain,
@@ -1611,6 +1615,7 @@ def run_kerberoast(
         domains_data=shell.domains_data,
         sync_clock=getattr(shell, "sync_clock_with_pdc", None),
         scan_id=None,
+        identifier_sink=make_identifier_sink(shell, target_domain),
     )
     # Ensure usernames are in stable order for downstream UI.
     result_users = [h.username for h in hashes]
@@ -1991,6 +1996,22 @@ def sync_clock_with_pdc(
         print_info_debug(
             f"[kerberos] SSOT clock guard raised; trying legacy paths: {_ssot_exc}"
         )
+
+    # A session that never changes the host clock (the connection check) stops
+    # here: every path below steps it (w32tm, the host helper, sudo). What the
+    # guard measured is already seeded into Kerberos in memory.
+    try:
+        from adscan_internal.services.dc_time import (
+            clock_step_allowed,
+            last_clock_measurement,
+        )
+
+        if not clock_step_allowed(shell):
+            return last_clock_measurement(shell, domain) is not None
+    except Exception as _policy_exc:  # noqa: BLE001
+        telemetry.capture_exception(_policy_exc)
+        print_exception(exception=_policy_exc)
+        return False
 
     # Windows-native: the legacy fallback below is POSIX-only (os.geteuid /
     # sudo / timedatectl / ntpdate), none of which exist on Windows. The
@@ -2629,6 +2650,34 @@ def run_dcsync(
     else:
         domain = resolved_auth
 
+    # Cross-realm: keep the explicit auth domain so the AS-REQ goes to the
+    # credential's KDC, not the target domain's KDC.
+    auth_domain_for_native = (
+        auth_domain_explicit
+        if auth_domain_explicit != domain
+        else str((shell.domains_data.get(domain, {}) or {}).get("auth_domain") or domain)
+    )
+
+    # Engagement scope (contractual): DCSync signs in to the credential's domain
+    # and replicates from the target domain's controller, so both must be in
+    # scope, and under an asset scope that controller must be open to host
+    # work. Asked here, before the clock sync below contacts the controller, for
+    # every caller: the REPL verb, the post-compromise drain, a delegation
+    # follow-up and the attack-path step alike.
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        gate_cross_domain_technique,
+    )
+
+    if not gate_cross_domain_technique(
+        shell,
+        technique="DCSync",
+        source_domain=auth_domain_for_native,
+        target_domain=domain,
+        surface="dcsync",
+        note_edge=False,
+    ):
+        return None
+
     # SSOT physical clock-sync guard before DCSync. DRSUAPI rides Kerberos and
     # a skewed host clock breaks the bind; the per-request kerbad skew is the
     # fallback. Idempotent + best-effort: never blocks the dump on failure.
@@ -2680,18 +2729,42 @@ def run_dcsync(
     try:
         from adscan_internal.cli.secretsdump import execute_dcsync_native
 
-        # Cross-realm: keep the explicit auth domain so the AS-REQ goes to
-        # the credential's KDC, not the target domain's KDC.
-        auth_domain_for_native = (
-            auth_domain_explicit
-            if auth_domain_explicit != domain
-            else str(
-                (shell.domains_data.get(domain, {}) or {}).get("auth_domain") or domain
+        if target_user.casefold() == "all":
+            # The DCSync replication-scope SSOT narrows a full-dump request to what
+            # the policy and the assessment state call for: the full walk, a
+            # targeted set (krbtgt + a usable Domain Admin + a SQL sysadmin, only
+            # the ones not already held), or krbtgt alone when the domain was
+            # already compromised. Per-object DRSUAPI replication already supports
+            # the targeted set. An operator who picked a specific account is
+            # honoured unchanged.
+            from adscan_internal.services.dcsync_replication_scope import (
+                decide_dcsync_replication,
             )
-        )
-        target_users_for_native: list[str] | None = (
-            None if target_user.casefold() == "all" else [target_user]
-        )
+
+            _plan = decide_dcsync_replication(shell, domain=domain)
+            target_users_for_native = _plan.target_users
+            if _plan.target_users is not None:
+                print_info(
+                    f"DCSync replication scope for {mark_sensitive(domain, 'domain')}: "
+                    f"{_plan.reason}"
+                )
+                # Record the reason on the active attack-path step (merged into its
+                # later status write) so the report and telemetry explain the set.
+                try:
+                    from adscan_internal.services.attack_graph_runtime_service import (
+                        update_active_step_status,
+                    )
+
+                    update_active_step_status(
+                        shell,
+                        domain=domain,
+                        status="attempted",
+                        notes={"dcsync_replication_reason": _plan.reason},
+                    )
+                except Exception:  # noqa: BLE001 — the note is best-effort
+                    pass
+        else:
+            target_users_for_native = [target_user]
         result = execute_dcsync_native(
             shell,
             domain=domain,

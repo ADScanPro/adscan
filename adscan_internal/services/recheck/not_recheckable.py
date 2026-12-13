@@ -56,6 +56,10 @@ NOT_RECHECKABLE: Mapping[str, str] = {
     # -- directory reads with no observer wired yet --------------------------
     # Graded from the whole collected graph (attack_graph_findings over the
     # delegation attributes, SPNs and trusts), not by a per-object function.
+    "ldap.gpo_latent_control": (
+        "No read-only observer yet: whether a Group Policy object applies to anyone is graded "
+        "inside the scan's directory collection, from its links and the accounts under them."
+    ),
     "ldap.delegation": (
         "No read-only observer yet: delegation findings and steps are graded from the whole "
         "collected graph, not by a check that re-reads one object."
@@ -95,8 +99,8 @@ NOT_RECHECKABLE: Mapping[str, str] = {
     ),
     # -- certificate services -------------------------------------------------
     "adcs.esc10": (
-        "The scan does not read the domain controllers' certificate binding setting, so there is "
-        "no scan verdict to reproduce."
+        "Decided from the domain controllers' certificate binding setting, a registry read on "
+        "every domain controller that the re-check does not repeat."
     ),
     "adcs.esc12": (
         "Read on the CA host and only with proven CA-host administrator rights; the scan records "
@@ -112,6 +116,10 @@ NOT_RECHECKABLE: Mapping[str, str] = {
     "adcs.ntauth": (
         "No read-only observer yet: the orphaned NTAuth entry is graded inside the scan's AD CS "
         "analysis, not by a check that re-reads the NTAuth store."
+    ),
+    "adcs.unpublished_template_write": (
+        "No read-only observer yet: a writable template that no live authority publishes is "
+        "graded inside the scan's AD CS analysis, from the publication state of every authority."
     ),
     "adcs.role_separation": _POSITIVE_ONLY,
     "adcs.relay_to_web_enrollment": (
@@ -246,6 +254,11 @@ NOT_RECHECKABLE: Mapping[str, str] = {
     "credential.recovered": (
         "A password recovered by capture or cracking; only repeating the capture or the crack "
         "re-observes it, never a read."
+    ),
+    "capture.name_resolution_poisoning": (
+        "Found by answering name-resolution requests broadcast on the network segment and "
+        "capturing the authentication that followed; only a new capture re-observes it, never a "
+        "read."
     ),
     "credential.spray": _EXECUTE_STEP,
     "credential.reuse": _EXECUTE_STEP,

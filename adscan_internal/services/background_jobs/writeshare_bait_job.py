@@ -31,6 +31,7 @@ from adscan_core import telemetry
 from adscan_core.rich_output import background_console_context, print_info_debug
 from adscan_internal.rich_output import mark_sensitive
 from adscan_internal.services.background_jobs.cracking_enqueue import enqueue_cracking_job
+from adscan_internal.services.credential_harvest_record import CAPTURE_SHARE
 from adscan_internal.services.background_jobs.results_bus import JobResult, JobResultSink
 from adscan_internal.services.background_jobs.shared_capture_listener import (
     get_or_create_capture_broker,
@@ -352,6 +353,7 @@ class WriteShareBaitJobRuntime:
                     ntlm_version=version,
                     hash_file=hash_file,
                     effort=resolve_effort_or_default(self.shell),
+                    capture_origin=CAPTURE_SHARE,
                 )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)

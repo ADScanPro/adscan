@@ -41,6 +41,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n.runtime import tr, trn
+
 #: Key the domain-scope route-collapse coverage block is stamped under (one
 #: report-level block per domain-scope attack-path listing), mirroring
 #: :data:`adscan_core.reporting.cracking_coverage.CRACKING_COVERAGE_KEY`.
@@ -66,10 +68,10 @@ def _clean_count(value: Any) -> int:
     return count if count >= 0 else 0
 
 
-def _noun(count: int, singular: str, plural: str) -> str:
-    """Return the grammatically-agreeing noun for a count."""
+def _attack_paths(count: int) -> str:
+    """``"1 attack path"`` / ``"3 attack paths"`` in the report language."""
 
-    return singular if count == 1 else plural
+    return trn("{n} attack path", "{n} attack paths", count)
 
 
 def _render_coverage_line(
@@ -95,34 +97,37 @@ def _render_coverage_line(
     happened) or silently dropping it from the count.
     """
 
-    lead = (
-        f"ADscan evaluated {raw_routes} candidate {_noun(raw_routes, 'route', 'routes')}, "
-        f"which deduplicated into {distinct_findings} attack "
-        f"{_noun(distinct_findings, 'path', 'paths')}."
+    paths = _attack_paths(distinct_findings)
+    lead = trn(
+        "ADscan evaluated {n} candidate route, which deduplicated into {paths}.",
+        "ADscan evaluated {n} candidate routes, which deduplicated into {paths}.",
+        raw_routes,
+        paths=paths,
     )
     if partial_routes <= 0:
-        statement = (
-            f"ADscan executed {executed_routes} of {raw_routes} evaluated candidate "
-            f"{_noun(raw_routes, 'route', 'routes')}, which deduplicated into "
-            f"{distinct_findings} attack "
-            f"{_noun(distinct_findings, 'path', 'paths')}."
+        statement = trn(
+            "ADscan executed {executed} of {n} evaluated candidate route, which deduplicated into {paths}.",
+            "ADscan executed {executed} of {n} evaluated candidate routes, which deduplicated into {paths}.",
+            raw_routes,
+            executed=executed_routes,
+            paths=paths,
         )
     elif executed_routes > 0:
-        statement = (
-            f"{lead} ADscan walked {executed_routes} of them fully to domain "
-            f"compromise and proved the entry step on {partial_routes} more."
+        statement = f"{lead} " + tr(
+            "ADscan walked {executed} of them fully to domain compromise and proved {partial} more in part.",
+            executed=executed_routes,
+            partial=partial_routes,
         )
     else:
-        statement = (
-            f"{lead} ADscan proved the entry step on {partial_routes} of them. "
-            "None were walked to full domain compromise."
+        statement = f"{lead} " + tr(
+            "ADscan proved {partial} of them in part. None were walked to full domain compromise.",
+            partial=partial_routes,
         )
     if not capped:
         return statement
-    return (
-        f"{statement} The report lists the top {rendered} attack "
-        f"{_noun(rendered, 'path', 'paths')} here, with the remainder "
-        "in the appendix."
+    return f"{statement} " + tr(
+        "The report lists the top {paths} here, with the remainder in the appendix.",
+        paths=_attack_paths(rendered),
     )
 
 

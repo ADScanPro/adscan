@@ -93,7 +93,7 @@ def ask_for_enum_trusts(self, domain: str) -> None:
 
 
 def ask_for_enum_domain_auth(self, domain: str) -> None:
-    """Prompt user to perform authenticated domain enumeration with BloodHound."""
+    """Prompt user to perform authenticated domain enumeration (graph collection)."""
     self.do_sync_clock_with_pdc(domain)
     if self.auto:
         self.do_enum_domain_auth(domain)

@@ -63,15 +63,14 @@ from adscan_internal.services.collector.share_collector import (
     shares_acl_fully_read,
 )
 from adscan_internal.services.collector.share_ntfs_verification import (
+    VERIFICATION_FOLDER_ACL_ONLY,
     VERIFICATION_NTFS_COMPUTED,
-    VERIFICATION_SELF_MXAC,
     VERIFICATION_SHARE_ACL_ONLY,
     ClosureBuildStopped,
     build_sid_group_closure,
     compute_effective_file_masks,
     decide_verification_tier,
-    is_broad_auth_sid,
-    is_closure_confident,
+    principal_is_per_principal_evaluable,
 )
 from adscan_internal.services.collector.smb_collector import (
     SMBCollectorConfig,
@@ -1802,10 +1801,20 @@ def _resolve_share_verification(
     Returns ``(verification_tier, effective_mask, share_mask, ntfs_mask)`` where
     any of the masks may be ``None``. ``share_mask`` / ``ntfs_mask`` are the two
     operands the effective access was intersected from (``ntfs_computed`` only,
-    so the view can render the share / NTFS / effective breakdown); ``self_mxac``
-    has only the server-confirmed effective mask (no separate operands).
+    so the view can render the share / NTFS / effective breakdown).
+
+    A BROAD authentication SID (Authenticated Users / Everyone / Users / Domain
+    Users) is graded exactly like any other principal: from its LITERAL ACE in
+    the DACL(s). Its own grant is evaluable without enumerating its (uncountable)
+    membership, so with both SDs readable it reaches ``ntfs_computed`` directly
+    (``principal_is_per_principal_evaluable`` is True for it). The collector
+    NEVER attributes a per-caller MxAc (MAXIMUM_ALLOWED) mask to a broad group:
+    MxAc reports the scanning token's WHOLE-TOKEN maximum, so under a privileged
+    refresh (a Domain Admin) it over-reports Full Control via Domain Admins onto
+    the Authenticated Users ACE — the false "every domain user has Full Control
+    to SYSVOL". See CLAUDE.md "Who can ACCESS a share".
     """
-    eval_possible = bool(share.ntfs_sd_bytes) and is_closure_confident(
+    eval_possible = bool(share.ntfs_sd_bytes) and principal_is_per_principal_evaluable(
         sid_upper, group_closure, principal_kind=principal_kind
     )
     tier = decide_verification_tier(
@@ -1814,14 +1823,15 @@ def _resolve_share_verification(
         per_principal_eval_possible=eval_possible,
     )
     if tier != VERIFICATION_NTFS_COMPUTED:
-        # Couldn't intersect NTFS. For the broad authentication groups the
-        # scanning identity belongs to, prefer the server-confirmed MxAc
-        # self-effective mask (no admin / no NTFS-SD-read needed) over the
-        # over-reported raw share grant — this is what stops NETLOGON/SYSVOL
-        # showing Full Control / Write when the effective access is Read.
-        if share.self_effective_mask is not None and is_broad_auth_sid(sid_upper):
-            return VERIFICATION_SELF_MXAC, int(share.self_effective_mask), None, None
-        return VERIFICATION_SHARE_ACL_ONLY, None, None, None
+        # A single-layer lead (NTFS unreadable, or only one layer read): the
+        # edge kind falls back to the principal's RAW direct ACE from the layer
+        # that WAS read — an honest upper bound, never a per-caller MxAc mask.
+        # ``share_acl_only`` when the share's permissions were read,
+        # ``folder_acl_only`` when only the root folder's NTFS DACL was (level
+        # 502 refused) — the tier names the layer actually read. A later
+        # privileged collection that reads BOTH layers reconciles it up to
+        # ``ntfs_computed`` (graph_build/passes/shares.py).
+        return tier, None, None, None
 
     group_sids = list(group_closure.get(sid_upper, frozenset()))
     masks = compute_effective_file_masks(
@@ -1909,13 +1919,19 @@ def _merge_host_into_graph(
     # intersection drives the edge KIND (a confirmed read-only share never emits
     # a WriteShare — see the emission below):
     #   * ntfs_computed   — both SDs read + per-principal winacl intersection.
-    #                       Effective mask drives the kind + stored in notes.
-    #   * self_mxac       — NTFS SD unreadable but the share grants a broad auth
-    #                       group the scanning identity belongs to: the server's
-    #                       MxAc self-effective mask drives the kind.
+    #                       Effective mask drives the kind + stored in notes. A
+    #                       broad auth SID (Authenticated Users / Everyone / …)
+    #                       reaches this tier too: its ACE is literal in the DACL,
+    #                       so it is intersected directly — never a per-caller
+    #                       MxAc mask projected onto the group (that over-reports
+    #                       under a privileged refresh; CLAUDE.md "Who can ACCESS
+    #                       a share").
     #   * share_acl_only  — NTFS SD unreadable AND not confirmable for this
     #                       principal (e.g. Helpdesk). The RAW share-ACL edge is
     #                       PRESERVED as an unverified write lead (recall).
+    #   * folder_acl_only — share SD not read (level 502 refused), only the root
+    #                       folder's NTFS DACL: its ACE drives the kind and is
+    #                       kept as an unverified lead, worded "folder-level".
     if host_data.shares:
         node.properties["smb_shares"] = [s.name for s in host_data.shares]
         for share in host_data.shares:
@@ -1951,12 +1967,13 @@ def _merge_host_into_graph(
                 )
                 # The CONFIRMED effective access (share ∩ NTFS) drives the edge
                 # KIND when we have it: a share-ACL WRITE that the NTFS folder
-                # (ntfs_computed) or the server's MxAc (self_mxac) denies is
-                # emitted as ReadShare, never a false WriteShare. When the
-                # effective access is NOT confirmable (share_acl_only — NTFS SD
-                # unreadable AND not a current-user broad group, e.g. a Helpdesk
-                # grant we cannot evaluate), the RAW share-ACL mask drives the
-                # kind so the unverified write lead is preserved (recall).
+                # (ntfs_computed) denies is emitted as ReadShare, never a false
+                # WriteShare. When the effective access is NOT confirmable
+                # (share_acl_only / folder_acl_only — only one layer readable, or
+                # a principal whose group closure is not confident, e.g. a
+                # Helpdesk grant we cannot evaluate), the RAW direct-ACE mask
+                # from the layer that WAS read drives the kind so the unverified
+                # lead is preserved (recall).
                 # effective ⊆ raw (it is an intersection), so this only ever
                 # downgrades/drops edges — never invents one.
                 kind_mask = effective_mask if effective_mask is not None else mask
@@ -1970,13 +1987,18 @@ def _merge_host_into_graph(
                         notes["effective_mask"] = effective_mask
                     # Component masks the effective access was intersected from
                     # (ntfs_computed only) so the share-exposure view can render
-                    # the share / NTFS / effective breakdown. When NTFS is not
-                    # verified (share_acl_only) these stay absent and the view
-                    # labels the row "share-level only — NTFS not verified".
+                    # the share / NTFS / effective breakdown. A single-layer lead
+                    # carries only the operand it was read from, and the view
+                    # words it from the tier (share_credential_verification).
                     if share_level_mask is not None:
                         notes["share_mask"] = share_level_mask
                     if ntfs_level_mask is not None:
                         notes["ntfs_mask"] = ntfs_level_mask
+                    elif verification == VERIFICATION_FOLDER_ACL_ONLY:
+                        # The lead came from the folder's own ACE for this
+                        # principal: record it as the NTFS operand (the share
+                        # operand stays absent, it was not read).
+                        notes["ntfs_mask"] = int(mask)
                     result.add_edge(
                         CollectorEdge(
                             source_object_id=sid_upper,

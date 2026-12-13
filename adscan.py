@@ -1,6 +1,30 @@
 #!/usr/bin/env python3
 # pylint: disable=unexpected-keyword-arg
-from adscan_core.async_bridge import run_on_new_loop
+if __name__ == "__main__":
+    # Before anything else reads the command line or the environment: resolve
+    # the ``@adscan-secret:`` references the launcher or the platform put where
+    # a credential would be, and load the secrets handed over as files. A
+    # credential never travels on a command line or as a container variable
+    # (adscan_core/secret_handoff.py).
+    from adscan_core.secret_handoff import install_secret_handoff
+
+    install_secret_handoff()
+    # Enterprise appliance: the workspace key the worker handed over is taken
+    # out of the environment and held in this process (no child tool inherits
+    # it); secrets the workspace stores are sealed with it
+    # (adscan_core/workspace_sealing.py).
+    from adscan_core.workspace_sealing import install_workspace_sealing_key
+
+    install_workspace_sealing_key()
+    from adscan_core.workspace_sealing import missing_key_startup_notice
+
+    _sealing_notice = missing_key_startup_notice()
+    if _sealing_notice:
+        import sys as _sys
+
+        print(_sealing_notice, file=_sys.stderr)
+
+from adscan_core.async_bridge import run_on_new_loop, run_sync_off_loop
 from adscan_core.domain_auth_state import is_authenticated_state
 from adscan_core.ci_exit_codes import exit_code_for_signal
 from adscan_core.scan_control import ScanAbortRequested, scan_control
@@ -9245,6 +9269,65 @@ def _resolve_streamer_metadata_snapshot(shell: Any) -> dict[str, Any]:
     return fields
 
 
+
+def _harvest_entries_for_crack_results(cracking_results, default_domain: str) -> list[dict]:
+    """One harvest entry per principal a drained crack result speaks for.
+
+    A cracked result yields an entry for EVERY recovered account (``users`` and
+    ``secrets``), each with its own secret and the pass that recovered it. Any
+    other terminal status yields one entry for the job's principal. An NT-hash
+    crack yields none: each of its accounts was already held as a usable
+    credential (the hash), its recoveries fold into the password hygiene figures
+    through the local NT coverage, a batch can hold a whole directory's
+    accounts, and the job's scope is not an account name. A result's own domain
+    wins over the session's.
+    """
+    from adscan_internal.services.cracking.crack_outcome import NT_MODE  # noqa: PLC0415
+
+    entries: list[dict] = []
+    for result in cracking_results or ():
+        detail = result.detail if isinstance(getattr(result, "detail", None), dict) else {}
+        status = str(detail.get("status") or "uncracked")
+        mode = str(detail.get("mode") or "")
+        base = {
+            "domain": str(detail.get("domain") or default_domain or ""),
+            "status": status,
+            "mode": mode,
+            "capture_origin": str(detail.get("capture_origin") or ""),
+            "version": str(detail.get("version") or ""),
+            "hash_file": str(detail.get("hash_file") or ""),
+            "max_effort": str(detail.get("max_effort") or ""),
+        }
+        if mode == NT_MODE:
+            continue
+        methods = detail.get("methods") if isinstance(detail.get("methods"), dict) else {}
+        if status == "cracked":
+            secrets = detail.get("secrets") if isinstance(detail.get("secrets"), dict) else {}
+            users = [str(u) for u in (detail.get("users") or []) if str(u or "").strip()]
+            primary = str(detail.get("user") or "")
+            if not users and primary:
+                users = [primary]
+            for user in users:
+                secret = str(secrets.get(user) or "")
+                if not secret and user == primary:
+                    secret = str(detail.get("secret") or "")
+                entries.append(
+                    {
+                        **base,
+                        "user": user,
+                        "secret": secret,
+                        "method": str(methods.get(user) or detail.get("method") or ""),
+                    }
+                )
+            continue
+        user = str(detail.get("user") or "")
+        if not user:
+            continue
+        entries.append(
+            {**base, "user": user, "secret": "", "method": str(detail.get("method") or "")}
+        )
+    return entries
+
 class PentestShell:
     """Interactive ADscan shell.
 
@@ -10300,10 +10383,6 @@ class PentestShell:
             HIGH_IMPACT_PRIVILEGES_FILENAME,
             load_identity_risk_snapshot,
         )
-        from adscan_internal.services.identity_choke_point_service import (
-            load_identity_choke_point_snapshot,
-        )
-
         snapshot = load_identity_risk_snapshot(self, domain)
         if not isinstance(snapshot, dict):
             label_map = {
@@ -10322,31 +10401,6 @@ class PentestShell:
         )
         if not isinstance(users_map, dict):
             users_map = {}
-
-        def _format_choke_point_summary_line(record: dict[str, Any]) -> str:
-            title_text = str(record.get("title") or "Unknown transition").strip()
-            directness = (
-                str(
-                    record.get("choke_point_directness")
-                    or record.get("directness")
-                    or "contextual"
-                )
-                .strip()
-                .lower()
-            )
-            severity = str(record.get("severity") or "medium").strip().upper()
-            blast_radius = int(record.get("blast_radius") or 0)
-            directness_label = (
-                "direct control"
-                if directness == "direct"
-                else "indirect path"
-                if directness == "indirect"
-                else "context-dependent"
-            )
-            line = f"- {title_text} | {directness_label} | {severity}"
-            if blast_radius > 0:
-                line += f" | affects {blast_radius} principal(s)"
-            return line
 
         direct_domain_control = 0
         domain_control_enablers = 0
@@ -10397,15 +10451,6 @@ class PentestShell:
             return
 
         if filename == CONTROL_EXPOSURE_IDENTITIES_FILENAME:
-            choke_snapshot = load_identity_choke_point_snapshot(self, domain)
-            choke_points = (
-                choke_snapshot.get("choke_points")
-                if isinstance(choke_snapshot, dict)
-                else []
-            )
-            if not isinstance(choke_points, list):
-                choke_points = []
-            top_choke_points = choke_points[:3]
             title = "Control-Exposure Identity Inventory"
             summary_lines = [
                 f"Domain: {marked_domain}",
@@ -10419,11 +10464,6 @@ class PentestShell:
             identity_preview_lines = self._build_identity_inventory_preview_lines(users)
             if identity_preview_lines:
                 summary_lines.extend(["", *identity_preview_lines])
-            if top_choke_points:
-                summary_lines.extend(["", "Priority transitions to review first:"])
-                for record in top_choke_points:
-                    if isinstance(record, dict):
-                        summary_lines.append(_format_choke_point_summary_line(record))
             print_panel(
                 "\n".join(summary_lines),
                 title=title,
@@ -10453,19 +10493,6 @@ class PentestShell:
             return
 
         if filename == DOMAIN_COMPROMISE_ENABLERS_FILENAME:
-            choke_snapshot = load_identity_choke_point_snapshot(self, domain)
-            choke_points = (
-                choke_snapshot.get("choke_points")
-                if isinstance(choke_snapshot, dict)
-                else []
-            )
-            if not isinstance(choke_points, list):
-                choke_points = []
-            indirect_choke_points = [
-                record
-                for record in choke_points
-                if str(record.get("directness") or "") == "indirect"
-            ][:3]
             title = "Domain Compromise Enabler Inventory"
             summary_lines = [
                 f"Domain: {marked_domain}",
@@ -10479,11 +10506,6 @@ class PentestShell:
             identity_preview_lines = self._build_identity_inventory_preview_lines(users)
             if identity_preview_lines:
                 summary_lines.extend(["", *identity_preview_lines])
-            if indirect_choke_points:
-                summary_lines.extend(["", "Priority indirect transitions:"])
-                for record in indirect_choke_points:
-                    if isinstance(record, dict):
-                        summary_lines.append(_format_choke_point_summary_line(record))
             print_panel(
                 "\n".join(summary_lines),
                 title=title,
@@ -10493,24 +10515,6 @@ class PentestShell:
             return
 
         if filename == HIGH_IMPACT_PRIVILEGES_FILENAME:
-            choke_snapshot = load_identity_choke_point_snapshot(self, domain)
-            choke_points = (
-                choke_snapshot.get("choke_points")
-                if isinstance(choke_snapshot, dict)
-                else []
-            )
-            if not isinstance(choke_points, list):
-                choke_points = []
-            direct_choke_points = [
-                record
-                for record in choke_points
-                if str(record.get("directness") or "") == "direct"
-            ][:2]
-            indirect_choke_points = [
-                record
-                for record in choke_points
-                if str(record.get("directness") or "") == "indirect"
-            ][:2]
             title = "High-Impact Privilege Inventory"
             summary_lines = [
                 f"Domain: {marked_domain}",
@@ -10524,16 +10528,6 @@ class PentestShell:
             identity_preview_lines = self._build_identity_inventory_preview_lines(users)
             if identity_preview_lines:
                 summary_lines.extend(["", *identity_preview_lines])
-            if direct_choke_points:
-                summary_lines.extend(["", "Direct control transitions:"])
-                for record in direct_choke_points:
-                    if isinstance(record, dict):
-                        summary_lines.append(_format_choke_point_summary_line(record))
-            if indirect_choke_points:
-                summary_lines.extend(["", "Indirect compromise transitions:"])
-                for record in indirect_choke_points:
-                    if isinstance(record, dict):
-                        summary_lines.append(_format_choke_point_summary_line(record))
             print_panel(
                 "\n".join(summary_lines),
                 title=title,
@@ -13775,10 +13769,21 @@ class PentestShell:
             registry = getattr(self, "_background_jobs", None)
             if registry is None:
                 return
-            results = registry.drain_notifications()
+            # One gate (scan_progress.background_results_held): inside a scan,
+            # a result is not acted on before its domain's attack-path discovery
+            # is over; it stays queued, in arrival order, for the first
+            # checkpoint after that phase.
+            from adscan_internal.services.background_jobs.jobs_view import (
+                background_result_due,
+            )
+
+            results = registry.drain_notifications(
+                select=lambda result: background_result_due(self, result)
+            )
             if not results:
                 return
             self._dispatch_background_job_results(results)
+            self._refresh_stale_attack_listings()
         except Exception as exc:  # noqa: BLE001 — notification flush must never break the loop
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -13841,6 +13846,20 @@ class PentestShell:
         other kind is collected and passed together to the one-line fallback so a
         batch of miscellaneous results still yields a single compact notification.
         """
+        from adscan_internal.services.background_jobs.jobs_view import (
+            format_crack_progress_lines,
+            split_crack_progress_results,
+        )
+
+        # A crack's live progress (it paused for the scan's own crack, or
+        # resumed) is one line each, never a harvest result: the harvest
+        # review persists and classifies FINISHED cracks only.
+        progress, results = split_crack_progress_results(results)
+        for line in format_crack_progress_lines(progress):
+            print_info(line)
+        # A capture is its own event: its entry route is recorded now, before any
+        # crack, so a hash that never cracks still reads "captured" in the graph.
+        self._apply_capture_events_at_drain(results)
         renderers = self._background_job_result_renderers()
         by_kind: dict[str, list] = {}
         fallback: list = []
@@ -13868,6 +13887,46 @@ class PentestShell:
         if fallback:
             self._render_background_notification_line(fallback)
 
+    def _record_background_results_at_exit(self) -> None:
+        """Record the crack results still on the bus when the session ends.
+
+        The exit path's version of :meth:`_render_cracking_job_results`: it
+        persists what each finished crack tried (harvest record, pass
+        attribution, per-account credential testing coverage) and renders
+        nothing interactive. A crack stopped by the session's end is recorded
+        with its last pass cut short, which is what makes the account read as
+        tested in part rather than untested or tested in full. Progress reports
+        and other job kinds are dropped: there is no one left to show them to.
+        Best-effort, never raises.
+        """
+        from adscan_internal.services.background_jobs.jobs_view import (
+            split_crack_progress_results,
+        )
+
+        try:
+            registry = getattr(self, "_background_jobs", None)
+            if registry is None:
+                return
+            _progress, results = split_crack_progress_results(registry.drain_notifications())
+            self._apply_capture_events_at_drain(results)
+            cracking = [r for r in results if getattr(r, "kind", "") == "cracking"]
+            if not cracking:
+                return
+            from adscan_internal.services.attack_graph_service import (
+                suppress_dev_engine_picker,
+            )
+
+            print_info_debug(f"crack-drain: recording {len(cracking)} result(s) at exit")
+            with suppress_dev_engine_picker():
+                self._record_crack_passes_at_drain(cracking)
+                self._persist_cracking_job_harvest(cracking)
+                self._record_context_crack_attribution_at_drain(cracking)
+                self._record_credential_testing_at_drain(cracking)
+                self._apply_crack_outcomes_at_drain(cracking)
+        except Exception as exc:  # noqa: BLE001 — exit recording never blocks the exit
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
     def _render_cracking_job_results(self, results) -> None:
         """Persist + render the harvest review for drained ``cracking`` results.
 
@@ -13884,8 +13943,319 @@ class PentestShell:
         )
 
         with suppress_dev_engine_picker():
+            # The pass each account fell to is recorded BEFORE the harvest folds
+            # the recovery into the password-hygiene block, so the fold credits
+            # it to its pass rather than to "unattributed".
+            self._record_crack_passes_at_drain(results)
             newly_cracked = self._persist_cracking_job_harvest(results)
+            self._record_context_crack_attribution_at_drain(results)
+            self._record_credential_testing_at_drain(results)
+            # After the testing record: a held roast reads its reason (tested in
+            # part, or held) from it.
+            self._apply_crack_outcomes_at_drain(results)
             self._render_harvest_review_at_drain(newly_cracked)
+
+    def _record_credential_testing_at_drain(self, results) -> None:
+        """Record what each drained crack job tried, per account (foreground only).
+
+        The job's tiers that ran, which account each recovered, and whether a
+        stop cut the ladder short, then the domain's credential testing block is
+        rebuilt. Names and pass tokens only; the job thread never writes the
+        workspace.
+        """
+        from adscan_internal.cli.cracking import _extract_hash_users
+        from adscan_internal.services.credential_testing_state import (
+            record_crack_ladder_attempts,
+            record_credential_testing_for_domain,
+        )
+
+        domains: set[str] = set()
+        for result in results or ():
+            detail = getattr(result, "detail", None) or {}
+            ran = detail.get("ran_methods") or ()
+            hash_file = str(detail.get("hash_file") or "")
+            if not ran or not hash_file:
+                continue
+            domain = str(detail.get("domain") or getattr(self, "domain", "") or "")
+            methods = detail.get("methods") if isinstance(detail.get("methods"), dict) else {}
+            from adscan_internal.services.background_jobs.cracking_job import _method_label
+            from adscan_internal.services.cracking.local_nt_crack import (
+                group_accounts_by_stages_run,
+            )
+
+            # Each ladder tier is credited only to the accounts of the file it
+            # ran against (a tier the job kept off an account that had already
+            # finished it is not this scan's test of that password).
+            ran_list = [str(m) for m in ran if str(m or "").strip()]
+            tier_accounts = [
+                (
+                    _method_label(str(t[0]), str(t[1]) if t[1] else None),
+                    set(_extract_hash_users(str(t[2]))),
+                )
+                for t in (detail.get("ran_tiers") or ())
+                if isinstance(t, (list, tuple)) and len(t) == 3 and t[0] and t[2]
+                and str(t[2]) != hash_file
+            ]
+            job_accounts = _extract_hash_users(hash_file)
+            groups = group_accounts_by_stages_run(
+                [(a, a) for a in job_accounts], ran_list, tier_accounts
+            ) if tier_accounts else [(ran_list, job_accounts)]
+            for group_methods, group_accounts in groups:
+                record_crack_ladder_attempts(
+                    self,
+                    domain,
+                    accounts=group_accounts,
+                    hash_type=detail.get("mode"),
+                    ran_methods=group_methods,
+                    recovered_method_by_account=methods,
+                    stopped=bool(detail.get("stopped"))
+                    and bool(group_methods)
+                    and bool(ran_list)
+                    and group_methods[-1] == ran_list[-1],
+                    # Every account the job resolved, the ones it read back from
+                    # the potfile included: they are recovered, not tested in part.
+                    recovered_accounts=(
+                        [str(u) for u in detail.get("users") or () if str(u or "").strip()]
+                        if str(detail.get("status") or "") == "cracked"
+                        else ()
+                    ),
+                )
+            # The credential testing ledger keeps each ladder tier per account
+            # and password epoch, so a later scan leaves out what ran in full.
+            # A stop cut the LAST tier short; every earlier one finished.
+            # Each tier is recorded for the accounts it ran against: its own
+            # file (third item) when the job pointed it at the accounts that
+            # still owed it, else the job's file.
+            ran_tiers = [
+                (
+                    str(t[0]),
+                    (str(t[1]) if t[1] else None),
+                    (str(t[2]) if len(t) > 2 and t[2] else hash_file),
+                )
+                for t in (detail.get("ran_tiers") or ())
+                if isinstance(t, (list, tuple)) and len(t) in (2, 3) and t[0]
+            ]
+            if ran_tiers:
+                from adscan_internal.services.credential_ledger_state import (
+                    nt_hash_file_entries,
+                    nt_record_crack_passes,
+                    record_crack_passes,
+                )
+                from adscan_internal.services.cracking.crack_outcome import NT_MODE
+
+                stopped = bool(detail.get("stopped"))
+                # A stop that cut the last tier carries how far it had walked,
+                # so the next run of that pass resumes there.
+                try:
+                    reached = int(detail.get("restore_point") or 0)
+                except (TypeError, ValueError):
+                    reached = 0
+                is_nt = str(detail.get("mode") or "") == NT_MODE
+                for index, (w, r, tier_file) in enumerate(ran_tiers):
+                    cut = stopped and index == len(ran_tiers) - 1
+                    ledger_pass = [(w, r, not cut, reached if cut else None)]
+                    nt_entries = nt_hash_file_entries(tier_file) if is_nt else []
+                    if nt_entries:
+                        # An NT hash file is recorded the way the blocking NT
+                        # lane records it (per account AND hash), so a tier the
+                        # job finished counts when one of its hashes arrives alone.
+                        nt_record_crack_passes(
+                            self,
+                            domain,
+                            entries=nt_entries,
+                            mode=detail.get("mode"),
+                            passes=ledger_pass,
+                            effort=str(detail.get("max_effort") or ""),
+                        )
+                    else:
+                        record_crack_passes(
+                            self,
+                            domain,
+                            accounts=_extract_hash_users(tier_file),
+                            mode=detail.get("mode"),
+                            passes=ledger_pass,
+                            effort=str(detail.get("max_effort") or ""),
+                        )
+            covered = detail.get("covered_candidates")
+            if isinstance(covered, dict) and covered:
+                # The reuse pass ran each of these accounts' own spray guesses
+                # offline in full: the spray queue skips them for that password.
+                from adscan_internal.services.credential_ledger_state import (
+                    record_crack_candidates,
+                )
+
+                record_crack_candidates(self, domain, covered)
+            domains.add(domain)
+        for domain in domains:
+            record_credential_testing_for_domain(self, domain)
+
+    def _apply_capture_events_at_drain(self, results) -> None:
+        """Hand each drained capture to the crack-outcome seam's CAPTURE event.
+
+        One poisoning job result is one new capture (the job emits only when it
+        stores a hash it did not hold), so each reaches the seam exactly once.
+        The seam records the broadcast-poisoning entry route as attempted; every
+        other capture kind has no route before its crack.
+        """
+        from adscan_internal.services.cracking.crack_outcome import apply_capture_event
+        from adscan_internal.services.credential_harvest_record import CAPTURE_POISONING
+
+        for result in results or ():
+            if getattr(result, "kind", "") != "poisoning":
+                continue
+            detail = getattr(result, "detail", None) or {}
+            user = str(detail.get("user") or "")
+            domain = str(detail.get("domain") or "")
+            if not user or not domain:
+                continue
+            if apply_capture_event(
+                self,
+                domain=domain,
+                username=user,
+                version=str(detail.get("version") or "v2"),
+                capture_origin=CAPTURE_POISONING,
+            ):
+                self._note_attack_listing_stale(domain)
+
+    def _apply_crack_outcomes_at_drain(self, results) -> None:
+        """Move each drained crack's attack step through the crack-outcome seam.
+
+        The background job never writes the workspace, so its result reaches
+        the attack graph here, on the foreground thread, through the same seam
+        the foreground crack loop uses
+        (``services/cracking/crack_outcome.apply_crack_outcome``). A recovered
+        account the store already holds gets this acquisition appended to its
+        provenance. The domains whose graph moved are remembered so the next
+        drain outside a scan refreshes their attack-path listing.
+        """
+        import dataclasses as _dataclasses
+
+        from adscan_internal.cli.cracking import _extract_hash_users
+        from adscan_internal.services.cracking.crack_outcome import (
+            apply_crack_outcome,
+            outcome_from_job_detail,
+        )
+
+        for result in results or ():
+            try:
+                detail = getattr(result, "detail", None) or {}
+                hash_file = str(detail.get("hash_file") or "")
+                outcome = outcome_from_job_detail(
+                    detail,
+                    accounts=_extract_hash_users(hash_file) if hash_file else (),
+                )
+                if outcome is None:
+                    continue
+                if not outcome.domain:
+                    outcome = _dataclasses.replace(
+                        outcome, domain=str(getattr(self, "domain", "") or "")
+                    )
+                applied = apply_crack_outcome(self, outcome, append_provenance=True)
+                if applied.graph_changed:
+                    self._note_attack_listing_stale(outcome.domain)
+            except Exception as exc:  # noqa: BLE001 — one result never breaks the drain
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+
+    def _note_attack_listing_stale(self, domain: str) -> None:
+        """Remember that ``domain``'s attack graph moved after its listing was built."""
+        if not domain:
+            return
+        stale = getattr(self, "_attack_listing_stale_domains", None)
+        if not isinstance(stale, set):
+            stale = set()
+            self._attack_listing_stale_domains = stale
+        stale.add(str(domain))
+
+    def _refresh_stale_attack_listings(self) -> None:
+        """Re-materialize the attack-path listing of every domain a drain moved.
+
+        Only outside a scan: inside one, the scan's own end re-materializes it
+        once. This is what keeps a crack (and an activation from its review)
+        that lands after the scan from leaving the web on the scan's listing,
+        or on the principals-scope snapshot an activated execution writes.
+        """
+        stale = getattr(self, "_attack_listing_stale_domains", None)
+        if not isinstance(stale, set) or not stale:
+            return
+        if scan_control().in_scan():
+            return
+        from adscan_internal.cli.attack_path_execution import (
+            rematerialize_attack_path_snapshot,
+        )
+
+        for domain in sorted(stale):
+            try:
+                rematerialize_attack_path_snapshot(self, domain)
+            except Exception as exc:  # noqa: BLE001 — a refresh never breaks the prompt
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        stale.clear()
+
+    def _record_crack_passes_at_drain(self, results) -> None:
+        """Record which pass recovered each drained account (foreground only).
+
+        Names and pass tokens only, read from the job's ``methods`` and
+        ``ran_methods``; the job thread never writes the workspace.
+        """
+        from adscan_internal.services.context_crack_attribution import (
+            record_crack_passes,
+        )
+
+        for result in results or ():
+            detail = getattr(result, "detail", None) or {}
+            methods = detail.get("methods") if isinstance(detail.get("methods"), dict) else {}
+            ran = detail.get("ran_methods") or ()
+            if not methods and not ran:
+                continue
+            record_crack_passes(
+                self,
+                str(detail.get("domain") or getattr(self, "domain", "") or ""),
+                tier_by_account=methods,
+                ran_tiers=ran,
+                secrets=detail.get("secrets") if isinstance(detail.get("secrets"), dict) else None,
+                # The published list each recovery came from (tokens only).
+                sources_by_account=detail.get("sources") if isinstance(detail.get("sources"), dict) else None,
+            )
+
+    def _record_context_crack_attribution_at_drain(self, results) -> None:
+        """Credit the context-tier recoveries of drained crack jobs (foreground only).
+
+        A crack job's thread never writes the workspace; its ``methods`` (the
+        tier that recovered each account) ride on the result, and this drain on
+        the foreground thread records the credit. A job that ran in the
+        foreground carries no secrets: the helper reads the stored credential.
+        """
+        from adscan_internal.services.context_crack_attribution import (
+            record_context_crack_attribution,
+        )
+
+        from adscan_internal.services.corpus_tier_attribution import (
+            record_kaonashi_tier_attribution,
+        )
+
+        for result in results or ():
+            detail = getattr(result, "detail", None) or {}
+            if detail.get("ran_methods") or detail.get("methods"):
+                # The Kaonashi tier's own count (ran, and recovered), for any
+                # outcome: a tier that ran and found nothing is a fact too.
+                record_kaonashi_tier_attribution(
+                    self,
+                    str(detail.get("domain") or getattr(self, "domain", "") or ""),
+                    tier_by_account=detail.get("methods") if isinstance(detail.get("methods"), dict) else {},
+                    ran_tiers=detail.get("ran_methods") or (),
+                )
+            if detail.get("status") != "cracked":
+                continue
+            methods = detail.get("methods")
+            if not isinstance(methods, dict) or not methods:
+                continue
+            record_context_crack_attribution(
+                self,
+                str(detail.get("domain") or getattr(self, "domain", "") or ""),
+                tier_by_account=methods,
+                secrets=detail.get("secrets") if isinstance(detail.get("secrets"), dict) else None,
+            )
 
     def _render_background_notification_line(self, results) -> None:
         """Fallback renderer: one compact line summarizing miscellaneous results."""
@@ -14072,56 +14442,58 @@ class PentestShell:
             except Exception as log_exc:  # noqa: BLE001
                 telemetry.capture_exception(log_exc)
                 print_exception(exception=log_exc)
-            usernames = [
-                str(r.detail.get("user") or "")
-                for r in cracking_results
-                if r.detail.get("user")
-            ]
-            reach_by_user = classify_harvested_principals_reach(
-                self, domain=domain, usernames=usernames
-            )
+            # One entry per PRINCIPAL, not per job: a roast or NT hash file
+            # carries many accounts, and a job that recovered three of them
+            # used to leave two out of the review (only ``user`` was read).
+            entries = _harvest_entries_for_crack_results(cracking_results, domain)
+            usernames_by_domain: dict[str, list[str]] = {}
+            for entry in entries:
+                usernames_by_domain.setdefault(entry["domain"], []).append(entry["user"])
+            reach_by_domain = {
+                entry_domain: classify_harvested_principals_reach(
+                    self, domain=entry_domain, usernames=names
+                )
+                for entry_domain, names in usernames_by_domain.items()
+            }
             records: list[HarvestedPrincipal] = []
             cracked_users: list[str] = []
-            for result in cracking_results:
-                username = str(result.detail.get("user") or "")
-                if not username:
-                    continue
-                status = str(result.detail.get("status") or "uncracked")
+            for entry in entries:
+                username = entry["user"]
+                entry_domain = entry["domain"]
+                status = entry["status"]
                 if status == "cracked":
                     cracked_users.append(username)
-                ntlm_version = str(result.detail.get("version") or "")
-                mode = str(result.detail.get("mode") or "")
-                account_type = classify_principal(username, self.domains_data, domain)
+                mode = entry["mode"]
+                account_type = classify_principal(username, self.domains_data, entry_domain)
                 tier = classify_harvested_principal_tier(
-                    self, domain=domain, username=username, account_type=account_type
+                    self, domain=entry_domain, username=username, account_type=account_type
                 )
-                reach = reach_by_user.get(
+                reach = reach_by_domain.get(entry_domain, {}).get(
                     normalize_samaccountname(username), CompromiseClass.NONE
                 )
                 records.append(
                     HarvestedPrincipal(
-                        domain=domain,
+                        domain=entry_domain,
                         username=username,
-                        # Resolved from the crack's MODE through the shared
-                        # SSOT, not hardcoded: a roast or an offline NT crack
-                        # drained here used to be filed as broadcast poisoning,
-                        # which mislabels the technique in the client-facing
-                        # harvest and hands the wrong provenance to
-                        # ``add_credential`` on activation.
-                        source=harvest_source_for_mode(mode),
+                        # Where the hash came from: the capture origin the job
+                        # declared, else what its mode implies (shared SSOT).
+                        # A NetNTLM response from a share bait is not a
+                        # broadcast-poisoning capture, and the activation hands
+                        # this provenance to ``add_credential``.
+                        source=harvest_source_for_mode(mode, entry["capture_origin"]),
                         account_type=account_type,
-                        ntlm_version=ntlm_version,
+                        ntlm_version=entry["version"],
                         crack_status=status,
                         privilege_tier=tier.value if tier is not None else None,
                         compromise_reach=reach.value if reach is not None else None,
-                        hash_file=str(result.detail.get("hash_file") or ""),
+                        hash_file=entry["hash_file"],
                         captured_at=datetime.now(timezone.utc)
                         .replace(microsecond=0)
                         .isoformat(),
                         mode=mode,
-                        max_effort=str(result.detail.get("max_effort") or ""),
-                        secret=str(result.detail.get("secret") or ""),
-                        method=str(result.detail.get("method") or ""),
+                        max_effort=entry["max_effort"],
+                        secret=entry["secret"],
+                        method=entry["method"],
                     )
                 )
             # A local NT attack that reached the end of its ladder earns the
@@ -14193,6 +14565,19 @@ class PentestShell:
                     job_status=str(detail.get("status") or ""),
                     recovered=len(recovered_accounts),
                     recovered_accounts=recovered_accounts,
+                    secrets=detail.get("secrets") if isinstance(detail.get("secrets"), dict) else None,
+                    # A ladder stopped before its last candidate folds what it
+                    # recovered but never claims the attack ran to the end.
+                    finished=(
+                        detail.get("candidates") != "incomplete"
+                        if "candidates" in detail
+                        else not bool(detail.get("stopped"))
+                    ),
+                    # Which hashes the job speaks for, and which job it was, so
+                    # its result lands in the same record the blocking stages
+                    # write and the domain's figures come from one derivation.
+                    hash_file=str(detail.get("hash_file") or ""),
+                    job_id=str(getattr(result, "job_id", "") or ""),
                 )
         except Exception as exc:  # noqa: BLE001 — a coverage note never breaks the loop
             telemetry.capture_exception(exc)
@@ -14260,6 +14645,7 @@ class PentestShell:
             "password",
             "hash",
             "base_dn",
+            "report_language",
         ]
         # For 'auto', we might want to suggest True/False later if we enhance NestedCompleter capabilities
         # or use a custom completer for 'set auto'. For now, just the variable name.
@@ -14270,6 +14656,11 @@ class PentestShell:
             for var in set_variables  # Default to no specific value completer
         }
         set_args_completers["auto"] = WordCompleter(["True", "False"], ignore_case=True)
+        from adscan_core.report_options import REPORT_LANGUAGES as _REPORT_LANGUAGES
+
+        set_args_completers["report_language"] = WordCompleter(
+            [*_REPORT_LANGUAGES, "default"], ignore_case=True
+        )
         set_args_completers["iface"] = InterfaceCompleter(
             self
         )  # Use our custom completer
@@ -15025,8 +15416,10 @@ class PentestShell:
             f"  ·  [link={raw_dc}]💬 Discord[/link]"
             f"  ·  [link={raw_li}]💼 LinkedIn[/link]"
             f"  ·  [link={raw_x}]𝕏[/link][/dim]"
-            f"  [dim]·  © 2026 Yeray Martín[/dim]"
         )
+        # Copyright on its own line: appended to the links it wrapped at 80
+        # columns and left a stray name fragment on a line of its own.
+        self.console.print("  [dim]© 2026 Yeray Martín[/dim]")
         # ── Tier-aware intro — branched dispatch (LITE vs PRO).
         # Source of truth: adscan_core.welcome_host.render_intro.
         try:
@@ -15060,6 +15453,22 @@ class PentestShell:
         - auto_revert: on, off or default. Whether ADscan undoes the changes it made
           in the directory on its own, for this session (default: the scan policy's
           'auto_revert' setting, on for a real environment and off for a lab).
+        - report_language: the language of the reports of this workspace, en (default)
+          or es, or 'default' to drop your choice. A report command's --lang flag wins.
+          Commands and Active Directory names are never translated.
+        - downloaded_files: all, reviewable, evidence_only, none or default. What the
+          file reviews keep of the copies they made so you can grep them afterwards
+          (default: the scan policy's 'downloaded_files' setting). The findings are the
+          same whichever you choose.
+        - downloaded_file_expiry: days the kept copies stay in the workspace, 0 to keep
+          them until the workspace is deleted, or default (the scan policy's
+          'downloaded_file_expiry' setting).
+        - environment_languages: language codes, comma-separated (es,fr), or default.
+          The languages whose password habits cracking and spraying use besides
+          English, for this session (default: the scan policy's setting; empty there
+          means detected from the directory). Never adds a sign-in attempt.
+        - environment_languages_mode: add (with the detected languages), only (just
+          the chosen ones and English) or default.
 
         Examples:
 
@@ -15204,6 +15613,37 @@ class PentestShell:
 
                 handle_set_pacing(self, variable, value)
 
+            elif variable in ("report_language", "report-language"):
+                from adscan_core.report_options import (
+                    REPORT_LANGUAGES,
+                    resolve_report_language,
+                )
+
+                choice = value.strip()
+                if choice.lower() == "default":
+                    self.report_language = None
+                    print_success(
+                        "Report language: the default (en). A report command's "
+                        "--lang flag still wins."
+                    )
+                else:
+                    try:
+                        self.report_language = resolve_report_language(choice)
+                    except ValueError as exc:
+                        print_error(f"{exc}. Usage: set report_language <{'|'.join(REPORT_LANGUAGES)}>")
+                        return
+                    print_success(
+                        f"Report language of this workspace: {self.report_language}. "
+                        "Reports written from now on use it; a report command's "
+                        "--lang flag wins."
+                    )
+                if getattr(self, "current_workspace_dir", None):
+                    self.save_workspace_data()
+                else:
+                    print_warning(
+                        "No workspace is open: the report language applies to this "
+                        "session only."
+                    )
             elif variable in ("auto_revert", "auto-revert"):
                 from adscan_internal.services.durable_change_policy import (
                     resolve_auto_revert,
@@ -15230,6 +15670,107 @@ class PentestShell:
                         "Changes stay in place and are listed as kept in the report, "
                         "with the command to remove each one."
                     )
+
+            elif variable in ("downloaded_files", "downloaded-files"):
+                from adscan_core.downloaded_file_retention import KEEP_MODES
+                from adscan_internal.services.share_content_retention import (
+                    SHELL_KEEP_ATTR,
+                    retention_plan_for_shell,
+                )
+
+                choice = value.strip().lower()
+                if choice == "default":
+                    setattr(self, SHELL_KEEP_ATTR, None)
+                elif choice in KEEP_MODES:
+                    setattr(self, SHELL_KEEP_ATTR, choice)
+                else:
+                    print_error(
+                        f"Usage: set downloaded_files {'|'.join(KEEP_MODES)}|default"
+                    )
+                    return
+                print_success(
+                    "Downloaded file copies: "
+                    f"{retention_plan_for_shell(self).mode}. The findings are the same "
+                    "whichever you choose; only re-reading the files by hand changes."
+                )
+
+            elif variable in ("environment_languages", "environment-languages"):
+                from adscan_core.scan_policy import settings as _policy_settings
+                from adscan_internal.services.environment_language_profile import (
+                    SHELL_LANGUAGES_ATTR,
+                )
+
+                _setting = _policy_settings.SETTINGS_BY_KEY[
+                    _policy_settings.ENVIRONMENT_LANGUAGES
+                ]
+                choice = value.strip().lower()
+                if choice == "default":
+                    setattr(self, SHELL_LANGUAGES_ATTR, None)
+                    print_success(
+                        "Environment languages: the scan policy decides for this session."
+                    )
+                elif _setting.accepts(choice):
+                    setattr(self, SHELL_LANGUAGES_ATTR, _setting.normalize(choice))
+                    print_success(
+                        "Environment languages for this session: "
+                        f"{_setting.value_label(choice)}. A language never adds a "
+                        "sign-in attempt."
+                    )
+                else:
+                    print_error(
+                        "Usage: set environment_languages <codes, comma-separated>|default "
+                        f"(codes: {', '.join(_setting.values)})"
+                    )
+                    return
+
+            elif variable in ("environment_languages_mode", "environment-languages-mode"):
+                from adscan_internal.services.environment_language_profile import (
+                    SHELL_MODE_ATTR,
+                )
+
+                choice = value.strip().lower()
+                if choice == "default":
+                    setattr(self, SHELL_MODE_ATTR, None)
+                elif choice in ("add", "only"):
+                    setattr(self, SHELL_MODE_ATTR, choice)
+                else:
+                    print_error("Usage: set environment_languages_mode add|only|default")
+                    return
+                print_success(
+                    "Environment languages: "
+                    + {
+                        "add": "used together with the detected ones.",
+                        "only": "only the chosen ones and English; detected ones are reported.",
+                    }.get(choice, "the scan policy decides.")
+                )
+
+            elif variable in ("downloaded_file_expiry", "downloaded-file-expiry"):
+                from adscan_core.downloaded_file_retention import MAX_EXPIRY_DAYS
+                from adscan_internal.services.share_content_retention import (
+                    SHELL_EXPIRY_ATTR,
+                    retention_plan_for_shell,
+                )
+
+                choice = value.strip().lower()
+                if choice == "default":
+                    setattr(self, SHELL_EXPIRY_ATTR, None)
+                elif choice.isdigit() and 0 <= int(choice) <= MAX_EXPIRY_DAYS:
+                    setattr(self, SHELL_EXPIRY_ATTR, int(choice))
+                else:
+                    print_error(
+                        f"Usage: set downloaded_file_expiry <0-{MAX_EXPIRY_DAYS}>|default "
+                        "(0 keeps the copies until the workspace is deleted)"
+                    )
+                    return
+                plan = retention_plan_for_shell(self)
+                print_success(
+                    "Downloaded file copies: "
+                    + (
+                        f"kept {plan.days} day(s)."
+                        if plan.expires
+                        else "kept until the workspace is deleted."
+                    )
+                )
 
             elif variable == "username":
                 if self.domain is None:
@@ -15563,9 +16104,13 @@ class PentestShell:
         handle_cleanup_credential_command(self, args)
 
     def do_scope(self, args):
-        """Show or change the engagement scope: the hosts and accounts ADscan may touch.
+        """Show or change the engagement scope: the domains, hosts and accounts ADscan may touch.
 
         Usage: scope [show]
+            scope domains [show]               Every known domain, in or out of scope, and why.
+            scope domains add <domain>[,...]   Add domains to the engagement domain list.
+            scope domains remove <domain>[,...] Remove domains from the list.
+            scope domains clear                Remove the domain list (widens: asks first).
             scope allow <entry>[,<entry>...]   Add allow entries (only these may be touched).
             scope deny <entry>[,<entry>...]    Add deny entries (never touched; deny wins).
             scope allow-file <path> | deny-file <path>
@@ -15574,8 +16119,15 @@ class PentestShell:
             scope dc-access directory|full     Domain controllers: directory reads only unless allowed, or all assessed as hosts.
             scope check <host or account>      The verdict and the entry that decided it.
             scope verify                       What every entry resolves to, before anything is contacted.
+            scope scopes [show]                The saved, named scopes this workspace keeps.
+            scope scopes save <name> [desc]    Save the current scope under a name for reuse.
+            scope scopes use <name>            Select a saved scope as the active one.
+            scope scopes default [<name>]      Show or set the scope a new scan inherits.
+            scope scopes delete <name>         Delete a saved scope.
 
-        Entries: IP, CIDR, range, FQDN, *.suffix, short host name, SID, DN,
+        A saved scope is a named, reusable engagement scope (e.g. "Full", "No ADCS",
+        "DMZ subnet only"). Several coexist in the workspace; each scan runs under the
+        default unless it selects another. Entries: IP, CIDR, range, FQDN, *.suffix, short host name, SID, DN,
         DOMAIN\\name or UPN. A change applies from the next action. Widening
         the scope asks for confirmation (default No) and every change is recorded
         in the workspace with who and when.
@@ -15588,11 +16140,15 @@ class PentestShell:
         """Measure (or re-measure) the local hashcat hardware benchmark used
         to time-budget cracking effort tiers (fast/balanced/thorough).
 
-        Usage: benchmark [refresh]
-            benchmark          Show the cached benchmark, running it once if
-                                none exists yet.
-            benchmark refresh  Force a fresh measurement even if the cache is
-                                warm.
+        Usage: benchmark [refresh | estimates | calibrate [--if-needed]]
+            benchmark            Show the cached benchmark, running it once if
+                                  none exists yet.
+            benchmark refresh    Force a fresh measurement even if the cache is
+                                  warm.
+            benchmark estimates  How long each cracking effort level takes per
+                                  hash type on this machine.
+            benchmark calibrate  Re-measure this machine for those estimates in
+                                  the background (never blocks the scan).
         """
         from adscan_internal.cli.cracking_benchmark_cli import (
             handle_benchmark_command,
@@ -15792,6 +16348,13 @@ class PentestShell:
                     namespace.domain, namespace.username, namespace.credential, namespace.host
                 )
                 service = namespace.service
+            if bool(host) != bool(service):
+                print_error(
+                    "A host-local credential needs both a host and a service "
+                    "(creds save ... <host> <service>). Omit both to save a "
+                    "domain credential."
+                )
+                return
             is_local_target = bool(host and service)
             if not ensure_domain_ready_for_manual_credential_save(
                 self,
@@ -16254,8 +16817,13 @@ class PentestShell:
         local_account_rid: str | None = None,
         metadata=None,
         force_recheck_user_privs: bool = False,
+        scope: str | None = None,
     ):
         """Add a credential (domain or local) delegating to the CLI helper for reuse.
+
+        ``scope`` is ``"local"`` (host AND service) or ``"domain"`` (``host`` is
+        then only a label); a host without a service and no scope raises
+        ``ValueError`` (see ``services/credential_scope.py``).
 
         Returns the helper's ``CredentialVerdict`` unchanged, so a caller that
         must distinguish a proven credential from a candidate (a report finding,
@@ -16290,6 +16858,7 @@ class PentestShell:
             local_account_rid=local_account_rid,
             metadata=metadata,
             force_recheck_user_privs=force_recheck_user_privs,
+            scope=scope,
         )
 
     def add_credentials_batch(
@@ -16639,7 +17208,7 @@ class PentestShell:
             )
             print_info(
                 "The password contains year "
-                f"{suggestion.original_year}, but BloodHound reports that "
+                f"{suggestion.original_year}, but the directory records that "
                 f"'[bold]{marked_user}[/bold]' last changed their password in "
                 f"{suggestion.pwdlastset_year}."
             )
@@ -16980,18 +17549,20 @@ class PentestShell:
                 f"[ui_silent] Credential verification failed for user {marked_user} on domain {marked_domain_name}{error_suffix}"
             )
 
-        from adscan_core.output._state import is_debug_mode  # noqa: PLC0415
+        from adscan_core.output._state import print_for_level  # noqa: PLC0415
 
-        if result.raw_output and is_debug_mode():
-            self.console.print(
+        if result.raw_output:
+            # On screen under --debug; always in the debug console transcript.
+            print_for_level(
+                "debug",
                 Panel(
                     result.raw_output.strip(),
                     title=f"NXC Output for {user}@{domain_name}",
                     border_style="dim red",
                     expand=False,
-                )
+                ),
             )
-        elif not result.raw_output:
+        else:
             print_info_verbose("NetExec produced no output.")
 
         return False
@@ -17437,27 +18008,28 @@ class PentestShell:
             return re.sub(r"[^a-z0-9]+", "_", str(step_name).lower()).strip("_") or "step"
 
         from adscan_internal.services.scan_timeline import (
+            close_phase_span as _close_phase_span,
             phase_span as _phase_span,
         )
 
         _active_phase_cm: list[Any] = [None]
 
         def _close_active_phase() -> None:
+            # A phase the operator cut short reads as stopped, never complete:
+            # the span asks the scan control plane and the coverage record.
             cm = _active_phase_cm[0]
-            if cm is None:
-                return
             _active_phase_cm[0] = None
-            try:
-                cm.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001 — telemetry must never block
-                pass
+            _close_phase_span(cm)
 
         def _maybe_surface_between_phase_cracks(entering_title: str) -> None:
             """Phase-2d break point: surface a NEW high-value background crack.
 
             Fires at each phase boundary FROM Attack Paths Discovery onward
             (before that there is no attack graph, so tier / path-to-Tier-0
-            classification is impossible). This is the SYNCHRONOUS scan flow —
+            classification is impossible). The drain it routes through holds
+            every result until this domain's attack paths were computed and
+            offered (``scan_progress.background_results_held``), so the first
+            boundary that acts is the one into Quick Credential Wins. This is the SYNCHRONOUS scan flow —
             the previous phase's ``asyncio.run()`` has already returned, so the
             activation action's async stack runs with no loop active; the entry
             point re-checks ``running_event_loop_present()`` and routes through
@@ -17938,6 +18510,14 @@ class PentestShell:
             or _domain_already_pwned
             or _phase_done("attack_paths_discovery")
         )
+        if _skip_phase2:
+            # This run does not compute the domain's attack paths here, so held
+            # background results must not wait for it.
+            from adscan_internal.services.scan_progress import (
+                note_attack_paths_settled,
+            )
+
+            note_attack_paths_settled(self, domain)
         if not _skip_phase2:
             # The ``attack_paths_discovery`` phase lifecycle (compute +
             # checkpoint) is owned by the single seam
@@ -18143,26 +18723,35 @@ class PentestShell:
                 _mark_done("audit_extras")
 
         # In audit post-compromise we want to map as much as possible, then let the
-        # operator decide which remaining paths to validate/exploit.
-        if _is_audit_map_only():
+        # operator decide which remaining paths to validate/exploit. The scan
+        # policy can turn this phase off (Production-sensitive): then the other
+        # accounts' routes stay mapped and reported but are not executed, and the
+        # derived post-compromise record states it (STATE_PHASE_DISABLED).
+        if _is_audit_map_only() and policy_settings.post_compromise_phase_enabled(self):
             try:
                 from adscan_internal.cli.attack_path_execution import (
                     offer_attack_paths_for_execution_summaries,
                 )
                 from adscan_internal.rich_output import print_panel
                 from adscan_internal.services.attack_graph_service import (
-                    get_attack_path_summaries,
-                    ATTACK_PATHS_MAX_DEPTH_DOMAIN,
+                    compute_canonical_domain_listing,
+                )
+                from adscan_internal.services.post_compromise_validation import (
+                    record_post_compromise_phase,
                 )
 
                 # Conditional phase: this re-offer runs ONLY when the domain is
                 # already compromised. It is declared in the scan plan
                 # (scan_phases.post_compromise_validation, conditional=True) but
-                # emits its phase event only here, so the web pipeline advances
-                # past "CVE Verification" to "Exposure Validation" exactly when
-                # this step actually runs — and resolves it to "not applicable"
-                # at terminal status when it never does.
-                emit_phase("post_compromise_validation")
+                # is entered only here, so the web pipeline advances past "CVE
+                # Verification" to "Exposure Validation" exactly when this step
+                # actually runs, and resolves it to "not applicable" at terminal
+                # status when it never does. Entered like every other phase
+                # (chapter, phase event, timeline span AND the scan control
+                # plane), so "Skip phase" acts on it: announcing it with the bare
+                # phase event left the control plane in CVE Verification and a
+                # platform skip had nothing to act on (2026-11-30).
+                _enter_phase("Exposure Validation")
 
                 print_panel(
                     content=(
@@ -18172,26 +18761,32 @@ class PentestShell:
                     title="🧭 Audit Post-Compromise: Remaining Attack Paths",
                 )
 
+                # The SAME listing the report and the web show (the canonical
+                # domain listing), so every route the client reads was a
+                # candidate. Partly proven routes are resumed at their first
+                # never-run step: a step already proven is not re-run, an
+                # attempted one is not retried, and a never-run step the policy,
+                # the scope and a held credential allow is executed.
                 def _compute_summaries() -> list[dict[str, Any]]:
-                    return get_attack_path_summaries(
-                        self,
-                        domain,
-                        scope="domain",
-                        max_depth=ATTACK_PATHS_MAX_DEPTH_DOMAIN,
-                        max_paths=None,
-                        target="highvalue",
-                    )
+                    return compute_canonical_domain_listing(self, domain)
 
+                route_limit = policy_settings.post_compromise_route_limit(self)
+                left_out: list[dict[str, Any]] = []
                 summaries = _compute_summaries()
                 offer_attack_paths_for_execution_summaries(
                     self,
                     domain,
                     summaries=summaries,
                     max_display=20,
-                    execute_only_statuses={"theoretical"},
+                    execute_only_statuses={"theoretical", "partial"},
                     retry_attempted=False,
                     recompute_summaries=_compute_summaries,
                     auto_continue_theoretical_in_non_interactive=True,
+                    max_routes=route_limit,
+                    routes_not_validated_sink=left_out,
+                )
+                record_post_compromise_phase(
+                    self, domain, route_limit=route_limit, limited_routes=left_out
                 )
             except Exception as exc:  # noqa: BLE001
                 telemetry.capture_exception(exc)
@@ -21049,19 +21644,10 @@ class PentestShell:
         do_dcsync(self, args)
 
     def dcsync_zerologon(self, domain):
-        command = (
-            f'"secretsdump.py -no-pass {domain}/{self.pdc_hostname}\\\\$@{self.pdc} '
-            f"-just-dc-user {self.pdc_hostname}\\\\$ -just-dc-ntlm -history"
-        )
-        command_for_log = (
-            '"secretsdump.py -no-pass '
-            f"{mark_sensitive(domain, 'domain')}/{mark_sensitive(self.pdc_hostname, 'host')}\\\\$@"
-            f"{mark_sensitive(self.pdc, 'ip')} -just-dc-user {mark_sensitive(self.pdc_hostname, 'host')}\\\\$ "
-            "-just-dc-ntlm -history"
-        )
-        print_info("Performing DCSync")
-        print_info_debug(f"Command: {command_for_log}")
-        self.execute_dcsync_zerologon(command, domain)
+        """DCSync of the PDC machine account after Zerologon (secretsdump)."""
+        from adscan_internal.cli.exploits import run_dcsync_zerologon
+
+        run_dcsync_zerologon(self, domain=domain)
 
     def ask_for_cracking(self, type, domain, hash, *, confirm: bool = True):
         from adscan_internal.cli.cracking import ask_for_cracking as _ask_for_cracking
@@ -21488,7 +22074,7 @@ class PentestShell:
 
     def do_timeroast(self, target_domain):
         """
-        Executes a Timeroasting attack against BloodHound-selected computer accounts.
+        Executes a Timeroasting attack against computer accounts selected from the attack graph.
 
         Usage:
             timeroast <domain>
@@ -21496,7 +22082,7 @@ class PentestShell:
         Example:
             timeroast example.local
 
-        This command queries BloodHound for enabled computer accounts whose
+        This command queries the attack graph for enabled computer accounts whose
         password lifecycle suggests they may not be using the default monthly
         machine-password rotation, then offers to Timeroast and crack only the
         matching high-value candidates.
@@ -21710,6 +22296,7 @@ class PentestShell:
             shares=shares,
             auth_username=username,
             loot_dir=spider_output_dir,
+            phase=phase,
         )
 
     def manspider_passw(
@@ -22058,7 +22645,7 @@ class PentestShell:
         if not os.path.exists(users_file):
             marked_path = mark_sensitive(users_file, "path")
             print_error(
-                f"The file {marked_path} does not exist. Did you run and import bloodhound data?"
+                f"The file {marked_path} does not exist. Run the domain collection first."
             )
             return
 
@@ -23266,11 +23853,6 @@ class PentestShell:
             unique_passwords.append(normalized)
         if not unique_passwords or domain not in getattr(self, "domains", []):
             return
-        if self._is_ctf_domain_pwned(domain):
-            print_info_debug(
-                "Skipping KeePass spraying prompt because the domain is already compromised."
-            )
-            return
         try:
             from adscan_internal.services.share_credential_provenance_service import (
                 ShareCredentialProvenanceService,
@@ -23288,6 +23870,18 @@ class PentestShell:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
             source_context = None
+        if self._is_ctf_domain_pwned(domain):
+            # No guess is sent on a compromised domain, but the passwords are
+            # still compared offline with the credentials already held.
+            from adscan_internal.cli.spraying import check_candidates_offline
+
+            check_candidates_offline(
+                self, domain, unique_passwords, source_context=source_context
+            )
+            print_info_debug(
+                "Skipping KeePass spraying prompt because the domain is already compromised."
+            )
+            return
         self.spraying_with_passwords(
             domain,
             unique_passwords,
@@ -23394,6 +23988,10 @@ class PentestShell:
                 artifact=source_path,
                 auth_username=auth_username,
                 origin="share_spidering",
+                # The readers of the share the database sits in are the source;
+                # without the workspace the SSOT cannot read that share's read set.
+                shell=self,
+                domain=domain,
             )
             self.add_credential(
                 domain,
@@ -23853,8 +24451,18 @@ class PentestShell:
         question defaults to yes only under a scan policy in force, so an
         unattended run sprays only when the policy turns the check on.
         """
+        from adscan_internal.cli.spraying import check_candidates_offline
         from adscan_internal.services.scan_policy_enforcement import check_consented
 
+        # Sends nothing, so it does not wait for the answer below: the password
+        # is compared offline with the credentials already held.
+        check_candidates_offline(
+            self,
+            domain,
+            [password],
+            source_context=source_context,
+            source_steps=source_steps,
+        )
         if check_consented(
             self,
             "step:passwordspray",
@@ -24431,7 +25039,9 @@ class PentestShell:
                     )
                 elif group_names:
                     raw_text = "\n".join(f"{group}@{domain}" for group in group_names)
-                    privileged_groups = self._parse_privileged_group_output(raw_text)
+                    privileged_groups = self._parse_privileged_group_output(
+                        raw_text, domain
+                    )
                     print_info_debug(
                         "[priv-groups] group name lookup resolved "
                         f"{len(group_names)} group(s) for {marked_username}@{marked_domain} "
@@ -24464,7 +25074,7 @@ class PentestShell:
 
             if privileged_groups is None:
                 print_info_verbose(
-                    "Membership snapshot/LDAP group lookup failed or is unavailable. Falling back to BloodHound."
+                    "Membership snapshot/LDAP group lookup failed or is unavailable. Falling back to the attack graph."
                 )
                 privileged_groups = self._check_privileged_groups_with_graph(
                     domain, username
@@ -24630,6 +25240,9 @@ class PentestShell:
                 f"The user {marked_username} is a member of the Domain Admins group"
             )
             try:
+                from adscan_internal.services.builtin_principal_identity import (
+                    domain_admins_group,
+                )
                 from adscan_internal.services.membership_snapshot import (
                     add_runtime_user_group_membership,
                 )
@@ -24638,7 +25251,8 @@ class PentestShell:
                     self,
                     domain,
                     username=username,
-                    group_name="Domain Admins",
+                    # The directory's own (possibly localized) name for RID 512.
+                    group_name=domain_admins_group(self, domain).name,
                     source="priv_group_enumeration",
                     evidence={
                         "detected_at": datetime.now(timezone.utc).isoformat(),
@@ -24855,12 +25469,12 @@ class PentestShell:
 
             # Fallback: reuse existing name-based parser for backward compatibility.
             raw_text = "\n".join(groups)
-            return self._parse_privileged_group_output(raw_text)
+            return self._parse_privileged_group_output(raw_text, domain)
         except Exception as exc:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
             print_warning(
-                f"BloodHound group lookup raised an exception: {exc}. Falling back."
+                f"The group lookup in the collected directory data failed: {exc}. Falling back."
             )
             return None
 
@@ -24924,7 +25538,7 @@ class PentestShell:
             )
             if groups is not None:
                 raw_text = "\n".join(f"{group}@{domain}" for group in groups)
-                return self._parse_privileged_group_output(raw_text)
+                return self._parse_privileged_group_output(raw_text, domain)
             if consume_exact_ldap_connection_timeout_state(self):
                 mark_exact_ldap_connection_timeout_state(self)
                 marked_user = mark_sensitive(username, "user")
@@ -25023,7 +25637,9 @@ class PentestShell:
             f"sids=[{sid_preview}] groups=[{name_preview}] flags={flags}"
         )
 
-    def _parse_privileged_group_output(self, raw_text: str) -> Dict[str, Any]:
+    def _parse_privileged_group_output(
+        self, raw_text: str, domain: str | None = None
+    ) -> Dict[str, Any]:
         """Parse CLI output and return dict of privileged group memberships.
 
         This function is used for both:
@@ -25040,6 +25656,12 @@ class PentestShell:
         The structured `(group, domain)` pairs are collected in the `groups` field
         of the returned dictionary for future consumers, while the existing
         boolean flags are preserved for backward compatibility.
+
+        Group NAMES are localized on a domain created in another language, so
+        when ``domain`` is given each name is first mapped to its SID through
+        the collected membership snapshot and classified by SID/RID; the English
+        name markers below only ADD to that, they never decide alone when the
+        directory knows the group.
         """
         text = raw_text or ""
         groups: List[Dict[str, str]] = []
@@ -25097,7 +25719,7 @@ class PentestShell:
             or "exchange trusted subsystem" in lowered_text
         )
 
-        return {
+        result: Dict[str, Any] = {
             "domain_admin": domain_admin,
             "Administrators": administrators,
             "backup_operators": backup_operators,
@@ -25105,8 +25727,31 @@ class PentestShell:
             "exchange_trusted_subsystem": exchange_trusted_subsystem,
             "exchange_windows_permissions": exchange_windows_permissions,
             "account_operators": account_operators,
-            "groups": groups,
         }
+        if domain and groups:
+            try:
+                from adscan_internal.services.builtin_principal_identity import (
+                    group_sids_for_names,
+                )
+                from adscan_internal.services.privileged_group_classifier import (
+                    classify_privileged_membership,
+                )
+
+                group_sids = group_sids_for_names(
+                    self, domain, [g["group"] for g in groups]
+                )
+                if group_sids:
+                    by_sid = classify_privileged_membership(
+                        group_sids=group_sids,
+                        group_names=[g["group"] for g in groups],
+                    ).as_dict()
+                    for key, value in by_sid.items():
+                        result[key] = bool(result.get(key)) or bool(value)
+            except Exception as exc:  # noqa: BLE001 - name markers still apply
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        result["groups"] = groups
+        return result
 
     def ask_for_raise_child(self, domain, username, password):
         """Wrapper for ask_for_raise_child operation."""
@@ -25202,6 +25847,18 @@ class PentestShell:
         from adscan_internal.services.privileged_group_classifier import (
             resolve_privileged_followup_decision,
         )
+        from adscan_internal.services.reserved_principals import (
+            is_reserved_cleanup_principal,
+        )
+
+        # The client's cleanup account is reserved for undoing ADscan's changes:
+        # no privilege enumeration, sweep or attack-path search runs as it.
+        if is_reserved_cleanup_principal(self, domain, username):
+            print_info_verbose(
+                f"Skipping user privilege enumeration for {mark_sensitive(username, 'user')}: "
+                "it is the cleanup account, reserved for undoing ADscan's changes."
+            )
+            return
 
         # SSOT gate: once the domain is compromised (flags captured in CTF, domain
         # owned in audit), stop all per-credential privilege enumeration and the
@@ -25665,15 +26322,28 @@ class PentestShell:
                 f"Enabling user {marked_target} via LDAP on {mark_sensitive(pdc_host, 'ip')}"
             )
             service = ExploitationService()
-            change = service.acl.enable_user(
-                pdc_host=pdc_host,
-                username=username,
-                password=password,
+            from adscan_internal.services.write_intent import directory_write_intent
+
+            with directory_write_intent(
+                self,
+                kind="account_enabled",
                 domain=domain,
-                target_username=target_username,
-                kerberos=True,
-                timeout=120,
-            )
+                target_domain=domain,
+                target=target_username,
+                exec_username=username,
+                exec_password=password,
+                method="Enable disabled user account before the attack step",
+                detail={"object_kind": "user"},
+            ) as enable_intent:
+                change = service.acl.enable_user(
+                    pdc_host=pdc_host,
+                    username=username,
+                    password=password,
+                    domain=domain,
+                    target_username=target_username,
+                    kerberos=True,
+                    timeout=120,
+                )
             if change:
                 print_success(f"Successfully enabled user: {marked_target}")
                 # A directory change in its own right: disclosed in the report
@@ -25691,6 +26361,7 @@ class PentestShell:
                     change=change,
                     exec_username=username,
                     exec_password=password,
+                    intent=enable_intent,
                 )
             else:
                 print_error(f"Failed to enable user {marked_target}.")
@@ -25740,17 +26411,30 @@ class PentestShell:
                 f"{mark_sensitive(pdc_host, 'ip')}"
             )
             service = ExploitationService()
-            success, info = service.acl.restore_deleted_object(
-                pdc_host=pdc_host,
-                username=username,
-                password=password,
+            from adscan_internal.services.write_intent import directory_write_intent
+
+            with directory_write_intent(
+                self,
+                kind="object_restored",
                 domain=domain,
-                deleted_dn=deleted_dn,
-                object_sid=object_sid,
-                sam_account_name=sam_account_name,
-                last_known_rdn=last_known_rdn,
-                kerberos=True,
-            )
+                target_domain=domain,
+                target=str(sam_account_name or deleted_dn or object_sid or ""),
+                exec_username=username,
+                exec_password=password,
+                method="Restore deleted object from the AD Recycle Bin before the attack step",
+                queue_cleanup=False,
+            ) as restore_intent:
+                success, info = service.acl.restore_deleted_object(
+                    pdc_host=pdc_host,
+                    username=username,
+                    password=password,
+                    domain=domain,
+                    deleted_dn=deleted_dn,
+                    object_sid=object_sid,
+                    sam_account_name=sam_account_name,
+                    last_known_rdn=last_known_rdn,
+                    kerberos=True,
+                )
             if success:
                 print_success(
                     f"Restored deleted object to {mark_sensitive(str(info), 'path')}"
@@ -25765,6 +26449,7 @@ class PentestShell:
                     restored_dn=str(info or ""),
                     sam_account_name=sam_account_name,
                     exec_username=username,
+                    intent=restore_intent,
                 )
             else:
                 print_error(f"Failed to restore {marked_target}: {info}")
@@ -25792,15 +26477,28 @@ class PentestShell:
                 f"Enabling computer {marked_target} via LDAP on {mark_sensitive(pdc_host, 'ip')}"
             )
             service = ExploitationService()
-            change = service.acl.enable_computer(
-                pdc_host=pdc_host,
-                username=username,
-                password=password,
+            from adscan_internal.services.write_intent import directory_write_intent
+
+            with directory_write_intent(
+                self,
+                kind="account_enabled",
                 domain=domain,
-                target_computer=target_computer,
-                kerberos=True,
-                timeout=120,
-            )
+                target_domain=domain,
+                target=target_computer,
+                exec_username=username,
+                exec_password=password,
+                method="Enable disabled computer account before the attack step",
+                detail={"object_kind": "computer"},
+            ) as enable_intent:
+                change = service.acl.enable_computer(
+                    pdc_host=pdc_host,
+                    username=username,
+                    password=password,
+                    domain=domain,
+                    target_computer=target_computer,
+                    kerberos=True,
+                    timeout=120,
+                )
             if change:
                 print_success(f"Successfully enabled computer account: {marked_target}")
                 from adscan_internal.services.account_lifecycle_ledger import (
@@ -25815,6 +26513,7 @@ class PentestShell:
                     change=change,
                     exec_username=username,
                     exec_password=password,
+                    intent=enable_intent,
                 )
             else:
                 print_error(f"Failed to enable computer account {marked_target}.")
@@ -25958,6 +26657,27 @@ class PentestShell:
             run_exploit_gpo_immediate_task_for_step,
         )
         return run_exploit_gpo_immediate_task_for_step(
+            self,
+            context,
+            target_dn=target_dn,
+            target_object_id=target_object_id,
+        )
+
+    def exploit_gpo_applies_to_step(
+        self, context, *, target_dn=None, target_object_id=None
+    ):
+        """Execute a GPOImmediateTask attack-path step (the writable-GPO technique).
+
+        The GPOImmediateTask edge is where the technique is PROVEN: this delegates to
+        the handler that plants ONE item-targeted local-admin task on the GPO
+        (no auto-rollback), waits for the target's next policy refresh, confirms
+        the administrator, records the runtime membership and credential only on
+        a confirmed account, and reverts through the cleanup account. Returns a
+        ``GpoAppliesToResult`` so the engine settles both this step and the
+        preceding control step onto the GPO from its status mapping.
+        """
+        from adscan_internal.cli.gpo_abuse_handler import run_gpo_applies_to_step
+        return run_gpo_applies_to_step(
             self,
             context,
             target_dn=target_dn,
@@ -26350,7 +27070,7 @@ class PentestShell:
 
         if not resolved_domain:
             print_error(
-                "Could not determine domain for OU lookup; skipping BloodHound query."
+                "Could not determine domain for OU lookup; skipping the directory inventory query."
             )
             return []
 
@@ -26444,6 +27164,7 @@ class PentestShell:
         target_domain,
         *,
         followup_after: bool = True,
+        target_dn: str | None = None,
     ) -> bool:
         """Wrapper for exploit_generic_all_ou operation."""
         from adscan_internal.cli.exploits import run_exploit_generic_all_ou
@@ -26456,6 +27177,7 @@ class PentestShell:
             target_ou=target_ou,
             target_domain=target_domain,
             followup_after=followup_after,
+            target_dn=target_dn,
         )
 
     def exploit_generic_all_user(
@@ -26470,6 +27192,8 @@ class PentestShell:
         prompt_for_user_privs_after: bool = True,
         prompt_for_method_choice: bool = True,
         allow_force_change_password: bool = True,
+        allow_shadow_credentials: bool = True,
+        allow_write_spn: bool = True,
     ) -> bool:
         """Wrapper for exploit_generic_all_user operation."""
         from adscan_internal.cli.exploits import run_exploit_generic_all_user
@@ -26485,6 +27209,8 @@ class PentestShell:
             prompt_for_user_privs_after=prompt_for_user_privs_after,
             prompt_for_method_choice=prompt_for_method_choice,
             allow_force_change_password=allow_force_change_password,
+            allow_shadow_credentials=allow_shadow_credentials,
+            allow_write_spn=allow_write_spn,
         )
 
     def exploit_control_computer_object(
@@ -27933,7 +28659,7 @@ class PentestShell:
         This command reads `domains/<domain>/attack_graph.json`, computes maximal
         paths, and displays a table of the shortest paths. By default, it only
         shows paths whose terminal node is a high-value target, based on
-        BloodHound `highvalue` plus Tier-0 / privileged-group heuristics. Use
+        the graph's `highvalue` flag plus Tier-0 / privileged-group heuristics. Use
         `--tier0-only` to restrict results to Tier-0 targets only. Use `--all`
         to include every path regardless of the target. Use `--lowpriv` to show
         only paths to non-high-value targets (pivot opportunities, lateral movement).
@@ -28613,6 +29339,11 @@ class PentestShell:
         sub_workspace_path = paths.domain_dir
         already_provisioned = os.path.isdir(sub_workspace_path)
         os.makedirs(sub_workspace_path, exist_ok=True)
+        # On the appliance the domain's ticket and password-recovery
+        # directories exist in memory only (workspace sealing); a no-op elsewhere.
+        from adscan_core.workspace_runtime_files import ensure_secret_dirs
+
+        ensure_secret_dirs(self.current_workspace_dir)
 
         marked_domain = mark_sensitive(domain, "domain")
 
@@ -28685,9 +29416,16 @@ class PentestShell:
         }
 
         # Save the sub-workspace variables to a JSON file
+        # Sealed on the Enterprise appliance (it carries the scan account's
+        # password); plain JSON elsewhere.
+        from adscan_internal.workspaces.sealing_io import write_workspace_variables
+
         variables_file = os.path.join(sub_workspace_path, "variables.json")
-        with open(variables_file, "w", encoding="utf-8") as f:
-            json.dump(sub_workspace_variables, f, indent=4)
+        write_workspace_variables(
+            variables_file,
+            sub_workspace_variables,
+            workspace_dir=self.current_workspace_dir,
+        )
 
         self.update_domain_data(
             domain,
@@ -29219,8 +29957,15 @@ class PentestShell:
                 generate_report_with_telemetry,
             )
 
+            from adscan_internal.services.report_language import (
+                language_from_repl_args,
+            )
+
             return generate_report_with_telemetry(
-                self, trigger=TRIGGER_REPL_DELIVER, asked_for_the_kit=True
+                self,
+                trigger=TRIGGER_REPL_DELIVER,
+                asked_for_the_kit=True,
+                language=language_from_repl_args(args),
             )
 
         import argparse as _argparse
@@ -29325,7 +30070,15 @@ class PentestShell:
                 generate_report_with_telemetry,
             )
 
-            return generate_report_with_telemetry(self, trigger=TRIGGER_REPL_REPORT)
+            from adscan_internal.services.report_language import (
+                language_from_repl_args,
+            )
+
+            return generate_report_with_telemetry(
+                self,
+                trigger=TRIGGER_REPL_REPORT,
+                language=language_from_repl_args(args),
+            )
 
         from adscan_internal.cli.ci import run_generate_report
 
@@ -30735,7 +31488,23 @@ class PentestShell:
             # bridge-mode container the only interface is a veth end); the
             # pre-selected default, which is also the unattended pick, is
             # hard-filtered to an interface a target can call back to.
-            options = build_interface_options(annotated)
+            # A hypervisor vmnet/virbr the known domain controllers sit on
+            # (on-link) is a callback interface, whatever the kernel calls it.
+            on_link_counts: dict[str, int] = {}
+            try:
+                from adscan_core.callback_interfaces import on_link_asset_counts
+                from adscan_internal.services.network_segments import (
+                    collect_in_scope_asset_ips,
+                )
+
+                known_assets = collect_in_scope_asset_ips(self)
+                if known_assets:
+                    on_link_counts = on_link_asset_counts(
+                        [str(name) for name, _ in annotated], known_assets
+                    )
+            except Exception:  # noqa: BLE001 - judge by kind only
+                on_link_counts = {}
+            options = build_interface_options(annotated, on_link_counts=on_link_counts)
             interfaces = [option.name for option in options]
             guess_idx = auto_pick_index(options, is_l3_vantage=is_ligolo_interface)
             noninteractive = is_non_interactive(self)
@@ -31648,6 +32417,68 @@ class PentestShell:
         """Autocomplete for the cat command using file paths."""
         return self._complete_file_paths(text)
 
+    def do_revert_interrupted(self, arg):
+        """Review and revert the changes an interrupted run left in this workspace.
+
+        ADscan never reverts leftover changes on its own: the operator decides.
+        No argument reviews interactively (lists them and asks). ``list`` only
+        shows them. ``revert --all`` reverts every leftover change; ``revert
+        <change_id> ...`` reverts the named ones. Each revert probes the target
+        domain's DC for reachability first, bounds each entry, and is audited.
+        The platform worker runs ``adscan execute revert_interrupted -w <ws> --
+        revert --all`` (or ``revert <ids>``) when an operator asks on the
+        pending-changes page.
+        """
+        from adscan_internal.cli.interrupted_changes import run_execute_verb  # noqa: PLC0415
+
+        run_execute_verb(self, arg)
+
+    def do_recover_passwords(self, arg):
+        """Continue password recovery a scan handed over at its end.
+
+        A platform-run scan whose policy continues password recovery after the
+        scan parks the cracks still running; the platform worker runs
+        ``adscan execute recover_passwords -w <ws> -- --continuation <id>`` on
+        its own queue. Run without ``--continuation`` it continues the oldest
+        one the workspace holds. Offline: it never contacts the network.
+        """
+        import shlex  # noqa: PLC0415
+
+        from adscan_internal.services.background_jobs.password_recovery import (  # noqa: PLC0415
+            run_password_recovery,
+        )
+
+        tokens = shlex.split(str(arg or ""))
+        continuation_id = None
+        if "--continuation" in tokens:
+            index = tokens.index("--continuation")
+            if index + 1 < len(tokens):
+                continuation_id = tokens[index + 1]
+        run_password_recovery(self, continuation_id=continuation_id)
+
+    def do_rerun_recovered_routes(self, arg):
+        """Re-run the routes that passwords recovered after the scan moved.
+
+        Activates each recovered account that is Tier 0 or completes a
+        validated path, through the same seam the scan end uses, under the
+        workspace's policy and engagement scope. Contacts the client's
+        directory: the platform runs it only when a person asks
+        (``adscan execute rerun_recovered_routes -w <ws> -- --continuation <id>``).
+        """
+        import shlex  # noqa: PLC0415
+
+        from adscan_internal.services.background_jobs.password_recovery import (  # noqa: PLC0415
+            rerun_recovered_routes,
+        )
+
+        tokens = shlex.split(str(arg or ""))
+        if "--continuation" not in tokens or tokens.index("--continuation") + 1 >= len(tokens):
+            print_warning("Name the password recovery: -- --continuation <id>.")
+            return
+        rerun_recovered_routes(
+            self, continuation_id=tokens[tokens.index("--continuation") + 1]
+        )
+
     def do_clear_all(self, arg):
         """
         Clears the current workspace's scan data: every file and folder except
@@ -31687,6 +32518,16 @@ class PentestShell:
         )
 
         close_graph_stores_under(current_dir)
+        # On the appliance the ticket and password-recovery directories are
+        # links into a memory directory and the workspace keeps sealed copies of
+        # their files. The runtime-files SSOT empties both and keeps the links
+        # (removing a link with a directory delete fails, and would leave the
+        # files in memory and sealed). Elsewhere it keeps nothing.
+        from adscan_core.workspace_runtime_files import (  # noqa: PLC0415
+            empty_secret_files,
+        )
+
+        kept_by_sealing = empty_secret_files(current_dir)
         items = os.listdir(current_dir)
 
         # Filter the files and folders to delete. The scope record is more than
@@ -31698,7 +32539,9 @@ class PentestShell:
         items_to_delete = [
             item
             for item in items
-            if item not in protected_files and not accumulates_across_scans(item)
+            if item not in protected_files
+            and item not in kept_by_sealing
+            and not accumulates_across_scans(item)
         ]
 
         # Delete files and folders. A partial failure — typically root-owned
@@ -31833,7 +32676,23 @@ class PentestShell:
                 signal handler or the abrupt-exit atexit hook. In that case the
                 optional exit survey is skipped — asking during an interrupt is
                 bad timing and would block the abort.
+
+        The shutdown never runs on a thread whose event loop is running. A
+        signal handler executes inside whatever the main thread was doing, and
+        during a scan that is often a coroutine (the CVE verification probes,
+        the collector): the end-of-run revert of durable directory changes and
+        the final cleanup pass then drive their own loops (sync LDAP, SMB) and
+        every one of them raised "Cannot run the event loop while another loop
+        is running", leaving the client's directory changed. Off a running
+        loop this is a direct call; on one, the whole shutdown runs on a worker
+        thread while the interrupted thread waits.
         """
+        return run_sync_off_loop(
+            PentestShell._do_exit_impl, self, exit, from_signal=from_signal
+        )
+
+    def _do_exit_impl(self, exit=True, *, from_signal: bool = False):
+        """The shutdown itself; see :meth:`do_exit` (never call it directly)."""
         global _SESSION_CAPTURE_FINALIZED
         exit_requested = exit if isinstance(exit, bool) else True
         if getattr(self, "_shutdown_in_progress", False):
@@ -31905,6 +32764,18 @@ class PentestShell:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
             print_info_debug(f"[ledger] final revert retry pass failed: {exc}")
+        # Re-derive the persisted cleanup-account verdict counts from the now-final
+        # ledger: the disclosure was stamped during execution, before the reverts
+        # above were confirmed, so its "N changes, 0 reverted" counter is stale.
+        try:
+            from adscan_internal.services.revert_permission import (
+                restamp_persisted_revert_verdicts,
+            )
+
+            restamp_persisted_revert_verdicts(self)
+        except Exception as exc:  # pragma: no cover - best-effort shutdown
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
         # Finalise the ledger FIRST so the session-died reconciliation
         # force-transitions any non-terminal record (pending / revert_in_progress
         # / revert_failed_retrying) to manual_required(session_died) with a native
@@ -31925,13 +32796,47 @@ class PentestShell:
             print_exception(exception=exc)
             print_info_debug(f"[ledger] exit panel failed: {exc}")
 
+        # An operator typing `exit` while password cracks still run is asked,
+        # never stopped silently: wait for them (their results are applied as
+        # they finish) or stop now (what was tested is recorded below). Not on a
+        # signal, and never in a non-interactive run (its scan end already
+        # waited within the policy's budget).
+        if not from_signal and getattr(self, "_background_jobs", None) is not None:
+            try:
+                from adscan_internal.services.background_jobs.scan_seam import (
+                    offer_wait_for_running_cracks_at_exit,
+                )
+
+                offer_wait_for_running_cracks_at_exit(self)
+            except Exception as exc:  # noqa: BLE001 — the exit always proceeds
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+
         # Session-death guarantee for background jobs: force any still-running
         # job to 'stopped' + persist, on graceful OR abrupt (atexit) exit.
         try:
             background_jobs = getattr(self, "_background_jobs", None)
             if background_jobs is not None:
                 background_jobs.finalize()
+                # A crack the finalize stopped reports, while it is being
+                # stopped, which passes it finished and that the last one was
+                # cut short. Nothing drains the bus after this point, so record
+                # those results now: otherwise the account reads as never tested
+                # and the passes it did finish are lost.
+                self._record_background_results_at_exit()
         except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        # Credential recovery telemetry: one secret-free summary per domain of
+        # what this run's cracking and spraying tried and recovered. Here, once
+        # the background cracks are final; a no-op when telemetry is off.
+        try:
+            from adscan_internal.services.credential_recovery_telemetry import (
+                emit_credential_recovery_telemetry,
+            )
+
+            emit_credential_recovery_telemetry(self)
+        except Exception as exc:  # noqa: BLE001 - best-effort shutdown
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
         # Every domain's graph store: export what the session changed since the
@@ -32094,6 +32999,21 @@ class PentestShell:
         except Exception as exc:  # noqa: BLE001 — exit must never fail on this
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
+        # An unattended run IS its scan: the summary's duration is brought up to
+        # the end of the run (the removals owed at exit ran above), so the file
+        # and the platform that ingests it state the whole run. An interactive
+        # session may have idled at the prompt since its scan, so it is left.
+        try:
+            from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+            from adscan_internal.services.scan_outcome_telemetry import (  # noqa: PLC0415
+                restamp_scan_summary_duration,
+            )
+
+            if is_non_interactive(self):
+                restamp_scan_summary_duration(self)
+        except Exception as exc:  # noqa: BLE001 — exit must never fail on this
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
         # Wall clock first (back to pre-scan time + elapsed, never the DC's
         # time), then the time-sync service the way this session found it.
         try:
@@ -32208,7 +33128,7 @@ class PentestShell:
                 "enum_all_user_postauth_access",
                 "user_postauth_access",
             ],
-            "BloodHound": [
+            "Graph": [
                 "graph_collection",
                 "users",
                 "all_users",
@@ -32277,7 +33197,7 @@ class PentestShell:
             "Spraying": "Execution of password spraying.",
             "Cracking": "Tools for hash cracking.",
             "Privileges": "Enumeration and privilege escalation.",
-            "BloodHound": "Using BloodHound for advanced analysis.",
+            "Graph": "Graph collection and queries over the collected directory data.",
             "Configs": "Management and enumeration of configurations.",
             "System": "System commands (ls, rm, etc.).",
             "Sessions": "Network pivots (ligolo).",
@@ -33103,19 +34023,29 @@ def handle_uninstall():
 
 
 def _scan_policy_answers_decision(shell: Any, context: dict[str, object]) -> bool:
-    """True when an unattended scan policy already answered an attack-step decision.
+    """True when the scan policy answers this question, so it is not relayed.
 
-    Such a decision resolves locally to its default (the operator-less ``ci``
-    behaviour) instead of being relayed to the web operator, so an unattended
-    policy runs exactly its enabled steps (execution spec § 4).
+    "Decide during scan" relays only what the policy cannot know in advance
+    (attack-path step decisions and the trust scope), in every edition; an
+    unattended policy answers those too. A question the policy answers resolves
+    locally to its safe default (the operator-less ``ci`` behaviour) and is
+    logged, never asked. SSOT: ``execution.relay_operator_decision``.
     """
+    category = str(context.get("category") or "")
     try:
-        from adscan_core.scan_policy.execution import suppress_remote_decision
+        from adscan_core.scan_policy.execution import relay_operator_decision
 
-        return suppress_remote_decision(shell, str(context.get("category") or ""))
+        answered = not relay_operator_decision(shell, category)
     except Exception as exc:  # noqa: BLE001 - keep relaying when unknown
         telemetry.capture_exception(exc)
+        print_exception(exception=exc)
         return False
+    if answered:
+        print_info_debug(
+            "[prompt] Not relayed to the operator: the scan policy answers it "
+            f"(category={category or 'none'}); taking its default."
+        )
+    return answered
 
 
 def _questionary_select_standalone(title: str, options: list, default_idx: int = 0):
@@ -33240,6 +34170,13 @@ def handle_execute(args):
     return run_execute(config=config_from_args(args), deps=_execute_bootstrap_deps())
 
 
+def handle_remediation(args):
+    """Handle ``adscan remediation simulate|plan`` — project a set, or the full plan (PRO)."""
+    from adscan_internal.pro.cli.remediation_simulate import run_remediation_command
+
+    return run_remediation_command(args, _execute_bootstrap_deps())
+
+
 def handle_recheck(args):
     """Handle ``adscan recheck`` — re-verify ledger items (PRO)."""
     from adscan_internal.cli.recheck import run_recheck_command
@@ -33299,7 +34236,12 @@ def add_ci_subparser(subparsers):
             "ADscan pipeline end-to-end. Intended for CI/CD, automated lab "
             "validation (HTB/GOAD), and unattended engagements.\n\n"
             "Use `adscan start` for interactive scans where operator judgement "
-            "is preferred."
+            "is preferred.\n\n"
+            "Re-running ci on an existing workspace REPLACES its scan and keeps the "
+            "engagement history (earlier runs and the new/fixed/reopened ledger). "
+            "A stopped scan of the same domain and account is resumed instead. To "
+            "check what was fixed without a new scan, use `adscan recheck`, which "
+            "clears nothing."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -33347,13 +34289,19 @@ def add_ci_subparser(subparsers):
         ),
     )
     ci_parser.add_argument("--username", "-u", help="Username for auth mode")
-    ci_parser.add_argument("--password", "-p", help="Password for auth mode")
+    ci_parser.add_argument(
+        "--password",
+        "-p",
+        help="Password for auth mode. `-` reads it from standard input, so it stays off the command line.",
+    )
     ci_parser.add_argument(
         "--workspace",
         "-w",
         help=(
             "Workspace name. Omitted: ci-<domain>-<YYYYMMDD-HHMM>. The workspace "
-            "is kept after the run unless --ephemeral."
+            "is kept after the run unless --ephemeral. An existing workspace has its "
+            "scan replaced and its history kept; use a new name to start fresh, or "
+            "`adscan recheck` to verify fixes without a new scan."
         ),
     )
     ci_parser.add_argument(
@@ -33400,6 +34348,16 @@ def add_ci_subparser(subparsers):
         action="store_true",
         dest="read_only",
         help="Map and report attack paths without executing them (read-only).",
+    )
+    ci_parser.add_argument(
+        "--overwrite-interactive",
+        action="store_true",
+        dest="overwrite_interactive",
+        help=(
+            "Clear a workspace holding hand-built work from `adscan start` and "
+            "scan it fresh. Without this, ci refuses such a workspace so your "
+            "interactive work is never wiped silently."
+        ),
     )
     from adscan_core.scan_pacing import ORDERED_LEVELS as _PACING_LEVELS
 
@@ -33470,6 +34428,58 @@ def add_ci_subparser(subparsers):
             "for a lab). Overrides durable_changes.auto_revert in --scan-config."
         ),
     )
+    from adscan_core.downloaded_file_retention import (
+        KEEP_MODES as _KEEP_MODES,
+        MAX_EXPIRY_DAYS as _MAX_EXPIRY_DAYS,
+    )
+
+    ci_parser.add_argument(
+        "--downloaded-files",
+        dest="downloaded_files",
+        choices=list(_KEEP_MODES),
+        default=None,
+        help=(
+            "What this run keeps of the files it copied from shares and hosts to read "
+            "them: all, reviewable (what a person can open or search, plus anything "
+            "that yielded something), evidence_only, or none (each copy deleted as its "
+            "own analysis ends). Default: the scan policy's downloaded_files setting. "
+            "The findings are the same whichever you choose."
+        ),
+    )
+    ci_parser.add_argument(
+        "--downloaded-files-expiry",
+        dest="downloaded_files_expiry",
+        type=int,
+        default=None,
+        metavar="DAYS",
+        help=(
+            f"Days the kept copies stay in the workspace, 0 to keep them until the "
+            f"workspace is deleted (0-{_MAX_EXPIRY_DAYS}). Default: the scan policy's "
+            "downloaded_file_expiry setting."
+        ),
+    )
+    ci_parser.add_argument(
+        "--environment-languages",
+        dest="environment_languages",
+        default=None,
+        metavar="CODES",
+        help=(
+            "Languages whose password habits this run's cracking and spraying use, "
+            "besides English, comma-separated (es,fr). Default: the scan policy's "
+            "environment_languages setting. A language never adds a sign-in attempt."
+        ),
+    )
+    ci_parser.add_argument(
+        "--environment-languages-mode",
+        dest="environment_languages_mode",
+        choices=["add", "only"],
+        default=None,
+        help=(
+            "add: use those languages together with the ones ADscan detects; only: "
+            "use just those and English, and report what was detected but not used. "
+            "Default: the scan policy's environment_languages_mode setting."
+        ),
+    )
     # The deliverable options (selection, frameworks, theme, branding, client
     # identity, composition seams, outputs) come from the shared model, so
     # `ci --generate-report` accepts exactly what `deliver` accepts. --only
@@ -33531,6 +34541,46 @@ def _install_ci_missing_args_hint(ci_parser):
 
     ci_parser.error = error_with_hint
 
+
+
+def _run_licence_integrity_self_check() -> int:
+    """Run the licence integrity assertions the gates and paid renderers run first. Returns the exit code.
+
+    Called by ``scripts/build_docker_pro_image.sh`` on the BUILT image, before it is
+    saved or pushed (``adscan version --licence-integrity``). In the PRO binary
+    every ``# pyarmor: __assert_armored__(...)`` marker is live, so a closure module
+    that shipped un-obfuscated, or a marker PyArmor rejects, raises here exactly as
+    it would in front of a customer, where it refuses every assessment and every
+    paid document. In source and LITE the markers are comments and this passes.
+    Prints one JSON line, ``{"licence_integrity": {check: result}}``: each
+    check's ``ok``, ``absent`` (LITE has no PRO renderer) or the error.
+    """
+    import importlib
+
+    results: dict[str, str] = {}
+    gates = (
+        ("pro_licence_gate", "adscan_internal.cli.pro_license_gate"),
+        ("enterprise_licence_gate", "adscan_internal.cli.enterprise_license_gate"),
+    )
+    for label, module_name in gates:
+        try:
+            # The exact helper each gate runs first, inside its try.
+            importlib.import_module(module_name)._assert_licence_code_intact()  # noqa: SLF001
+            results[label] = "ok"
+        except Exception as exc:  # noqa: BLE001 - reported, and fails the check
+            results[label] = f"{type(exc).__name__}: {exc}"
+    try:
+        from adscan_internal.pro.licence_integrity import ensure_paid_output_allowed
+    except ImportError:
+        results["paid_output"] = "absent"
+    else:
+        try:
+            ensure_paid_output_allowed(surface="build_smoke")
+            results["paid_output"] = "ok"
+        except Exception as exc:  # noqa: BLE001 - reported, and fails the check
+            results["paid_output"] = f"{type(exc).__name__}: {exc}"
+    print(json.dumps({"licence_integrity": results}, sort_keys=True))
+    return 0 if all(value in ("ok", "absent") for value in results.values()) else 1
 
 if __name__ == "__main__":
     # Required for multiprocessing with spawn context inside a PyInstaller binary.
@@ -33732,6 +34782,15 @@ if __name__ == "__main__":
     )
     _add_pace_subparser(subparsers)
 
+    # ── adscan wordlists (audit cracking wordlist) ────────────────────
+    # status / install [--from PATH]. On the Windows executable the audit
+    # wordlist is a separate, checksum-pinned download; this prepares it ahead
+    # of an offline engagement. On Linux it only reports (the image bakes it).
+    from adscan_internal.cli.wordlists_cmd import (
+        add_wordlists_subparser as _add_wordlists_subparser,
+    )
+    _add_wordlists_subparser(subparsers)
+
     # ── adscan policy (saved scan policies) ───────────────────────────
     # list / show / create / export / import, forwarded verbatim by the
     # launcher (POLICY_PASSTHROUGH in adscan_core/cli_passthrough_spec.py).
@@ -33754,6 +34813,31 @@ if __name__ == "__main__":
         add_recheck_subparser as _add_recheck_subparser,
     )
     _add_recheck_subparser(subparsers)
+
+    # ── adscan remediation simulate (the remediation planner, PRO) ─────
+    # Forwarded verbatim by the launcher (REMEDIATION_PASSTHROUGH). The planner
+    # lives in ``adscan_internal.pro`` (absent from LITE), so LITE registers a
+    # stub that swallows every argument: argparse accepts the verb and the
+    # exit-42 PRO gate below renders the upsell, exactly like ``deliver``. The
+    # edition is asked first, never inferred from an ImportError.
+    from adscan_core.tier import is_pro as _remediation_is_pro
+
+    if _remediation_is_pro():
+        from adscan_internal.pro.cli.remediation_simulate import (
+            add_remediation_subparser as _add_remediation_subparser,
+        )
+        _add_remediation_subparser(subparsers)
+    else:
+        _remediation_stub = subparsers.add_parser(
+            "remediation",
+            help=argparse.SUPPRESS,
+            add_help=False,
+        )
+        _remediation_stub.add_argument(
+            "_remediation_lite_stub_args",
+            nargs=argparse.REMAINDER,
+            help=argparse.SUPPRESS,
+        )
 
     # ── adscan deliver (PRO Client Deliverable Kit) ───────────────────
     # Renders the four PRO PDFs in parallel and packages them into a
@@ -33914,6 +34998,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Machine-readable: version, build commit and the PRO licence keys this build trusts.",
     )
+    version_parser.add_argument(
+        "--licence-integrity",
+        action="store_true",
+        help=argparse.SUPPRESS,  # build smoke check, see _run_licence_integrity_self_check
+    )
 
     welcome_parser = subparsers.add_parser(
         "welcome",
@@ -34024,7 +35113,7 @@ if __name__ == "__main__":
     # `recheck --json` / `engagement --json` promise a script ONE document on
     # stdout. Reserve it now, before the first line anything below prints:
     # human output moves to stderr for the rest of the process.
-    if args.command in ("recheck", "engagement") and getattr(args, "json", False):
+    if args.command in ("recheck", "engagement", "remediation") and getattr(args, "json", False):
         from adscan_core.output.machine_output import reserve_stdout_for_machine_output
 
         reserve_stdout_for_machine_output()
@@ -34245,6 +35334,8 @@ if __name__ == "__main__":
     elif args.command == "uninstall":
         handle_uninstall()
     elif args.command == "version":
+        if getattr(args, "licence_integrity", False):
+            sys.exit(_run_licence_integrity_self_check())
         license_mode = _resolve_license_mode(requested_pro=False)
         if getattr(args, "json", False):
             # Read by scripts/check_pro_license_anchors.py --image: the built
@@ -34403,6 +35494,10 @@ if __name__ == "__main__":
         from adscan_internal.cli.pace_profile_cmd import handle_pace_command
 
         sys.exit(handle_pace_command(args))
+    elif args.command == "wordlists":
+        from adscan_internal.cli.wordlists_cmd import handle_wordlists_command
+
+        sys.exit(handle_wordlists_command(args))
     elif args.command == "engagement":
         from adscan_internal.cli.engagement import handle_engagement_command
 
@@ -34414,6 +35509,17 @@ if __name__ == "__main__":
         finally:
             _capture_command_session(
                 "recheck",
+                success=(exit_code == 0),
+                extra={"mode": "container"},
+            )
+        sys.exit(exit_code)
+    elif args.command == "remediation":
+        exit_code = 1
+        try:
+            exit_code = handle_remediation(args)
+        finally:
+            _capture_command_session(
+                "remediation",
                 success=(exit_code == 0),
                 extra={"mode": "container"},
             )

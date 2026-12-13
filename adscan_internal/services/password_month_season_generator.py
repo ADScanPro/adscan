@@ -7,87 +7,24 @@ safety boundary), and this module only produces the ordered candidate strings.
 
 Why month/season patterns matter: forced-rotation policies push users toward
 predictable "current period + year" passwords (``March2026!``, ``Spring2026``,
-``Verano2026``). Spanish-speaking clients frequently use Spanish month/season
-words, so English AND Spanish forms are generated. The report already promises
-seasonal spray patterns to the client; this module is what actually produces
-them.
+``Verano2026``, ``Herbst2026``).
+
+The words come from the password packs, never from a table here: English is the
+base pack, every other language is the pack its directory locale references
+(``adscan_core.password_locales``), and which languages to use is decided by the
+environment language profile. A language whose pack names no months (Taiwan
+writes months as numbers) contributes nothing, so the account falls back to the
+next language. Seasons depend on the hemisphere (``Otono`` for a March change in
+Buenos Aires) and are left out entirely for a country that does not name them
+(the tropics).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-
-# English month names indexed 1..12 (index 0 unused).
-_MONTHS_EN: tuple[str, ...] = (
-    "",
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-)
-
-# Spanish month names indexed 1..12 (index 0 unused). Rendered capitalized here;
-# Spanish orthography lowercases months in prose, but as a password token users
-# capitalize them exactly like the English form, so the capitalized form is the
-# primary token and a lowercase variant is emitted too.
-_MONTHS_ES: tuple[str, ...] = (
-    "",
-    "Enero",
-    "Febrero",
-    "Marzo",
-    "Abril",
-    "Mayo",
-    "Junio",
-    "Julio",
-    "Agosto",
-    "Septiembre",
-    "Octubre",
-    "Noviembre",
-    "Diciembre",
-)
-
-# Meteorological seasons, Northern hemisphere (Spain + most client geographies).
-# Dec/Jan/Feb -> winter, Mar/Apr/May -> spring, Jun/Jul/Aug -> summer,
-# Sep/Oct/Nov -> autumn. English "autumn" and the American "fall" are BOTH common
-# in passwords, so both are generated.
-_SEASON_EN_BY_MONTH: dict[int, tuple[str, ...]] = {
-    12: ("Winter",),
-    1: ("Winter",),
-    2: ("Winter",),
-    3: ("Spring",),
-    4: ("Spring",),
-    5: ("Spring",),
-    6: ("Summer",),
-    7: ("Summer",),
-    8: ("Summer",),
-    9: ("Autumn", "Fall"),
-    10: ("Autumn", "Fall"),
-    11: ("Autumn", "Fall"),
-}
-
-_SEASON_ES_BY_MONTH: dict[int, tuple[str, ...]] = {
-    12: ("Invierno",),
-    1: ("Invierno",),
-    2: ("Invierno",),
-    3: ("Primavera",),
-    4: ("Primavera",),
-    5: ("Primavera",),
-    6: ("Verano",),
-    7: ("Verano",),
-    8: ("Verano",),
-    9: ("Otono", "Otoño"),
-    10: ("Otono", "Otoño"),
-    11: ("Otono", "Otoño"),
-}
+from adscan_core.password_locales import pack_for_language
+from adscan_core.password_locales.calendar_words import NORTH, month_words, season_words
 
 # Trailing symbols appended to satisfy complexity policies, in priority order.
 _SUFFIX_SYMBOLS: tuple[str, ...] = ("!", "@", "#")
@@ -100,9 +37,9 @@ class MonthSeasonCandidate:
     Attributes:
         password: The candidate string (e.g. ``March2026!``, ``Verano2026``).
         rule: Stable identifier for the transformation (e.g.
-            ``month_en``, ``season_es_bang``). Used in manifests/telemetry;
+            ``month_en``, ``season_es_sym_!``). Used in manifests/telemetry;
             never shown to the operator.
-        language: ``"en"`` or ``"es"`` — the language of the base word.
+        language: The profile language code of the base word (``en``, ``es``).
         kind: ``"month"`` or ``"season"``.
         priority: Stable rank (lower = tried first).
     """
@@ -114,73 +51,83 @@ class MonthSeasonCandidate:
     priority: int
 
 
-def season_names_for_month(month: int, *, language: str) -> tuple[str, ...]:
+def season_names_for_month(
+    month: int, *, language: str, hemisphere: str = NORTH
+) -> tuple[str, ...]:
     """Return the season word(s) for a month in the requested language.
 
     Args:
         month: Calendar month, 1..12.
-        language: ``"en"`` or ``"es"``.
+        language: A profile language code (``en``, ``es``, ``de``...).
+        hemisphere: ``N`` or ``S`` (the seasons shift six months south).
 
     Returns:
-        Tuple of season words (usually one; autumn yields two), empty when the
-        month is out of range.
+        The season words, most common first; empty when the month is out of
+        range or the language names no seasons.
     """
-    table = _SEASON_EN_BY_MONTH if language == "en" else _SEASON_ES_BY_MONTH
-    return table.get(int(month), ())
+    return season_words(pack_for_language(language), month, hemisphere)
 
 
 def month_name(month: int, *, language: str) -> str:
-    """Return the month name for a month in the requested language.
+    """Return the most common written form of ``month`` in ``language``, or ``""``."""
+    words = month_words(pack_for_language(language), month)
+    return words[0] if words else ""
 
-    Args:
-        month: Calendar month, 1..12.
-        language: ``"en"`` or ``"es"``.
 
-    Returns:
-        Month name, or ``""`` when the month is out of range.
-    """
-    table = _MONTHS_EN if language == "en" else _MONTHS_ES
-    if 1 <= int(month) <= 12:
-        return table[int(month)]
-    return ""
+def languages_with_calendar_words(languages: tuple[str, ...]) -> tuple[str, ...]:
+    """The languages of ``languages`` whose pack names months or seasons, in order."""
+    out: list[str] = []
+    for code in languages:
+        pack = pack_for_language(code)
+        if pack is not None and (pack.months or pack.seasons) and code not in out:
+            out.append(code)
+    return tuple(out)
 
 
 def generate_month_season_variations(
     *,
     month: int,
     year: int,
-    languages: tuple[str, ...] = ("en", "es"),
+    languages: tuple[str, ...] = ("en",),
     include_symbols: bool = True,
     kinds: tuple[str, ...] = ("month", "season"),
+    hemisphere: str = NORTH,
+    uses_seasons: bool = True,
 ) -> list[MonthSeasonCandidate]:
     """Return deduplicated month/season + year candidates in stable order.
 
     The ordering front-loads the highest-hit-rate forms: the plain
     ``Word+Year`` token, then the complexity-satisfying ``Word+Year+symbol``
-    forms, then the lowercase base-word variant. English is emitted before
-    Spanish; month before season. The same ``(month, year)`` always produces the
-    same ordered list.
+    forms, then the lowercase base-word variant. Languages are emitted in the
+    order given; month before season. The same inputs always produce the same
+    ordered list.
 
     Args:
         month: Calendar month, 1..12. Out-of-range months yield ``[]``.
         year: Four-digit year to append.
-        languages: Which languages to generate, in order (default English then
-            Spanish).
+        languages: Profile language codes, in order (the profile's order; the
+            default is English alone: a language is never assumed).
         include_symbols: When ``True`` also emit the ``!``/``@``/``#`` suffixed
             forms.
-        kinds: Which candidate kinds to emit, in order — any of ``"month"`` and
+        kinds: Which candidate kinds to emit, in order: any of ``"month"`` and
             ``"season"``. Restricting to a single kind is how the spray coverage
             layer generates the ``month_year`` and ``season_year`` passes
-            separately from ONE generator (they are distinct CI coverage types,
-            each with its own one-combo-per-user boundary).
+            separately from ONE generator.
+        hemisphere: The account's hemisphere, ``N`` or ``S``.
+        uses_seasons: ``False`` for a country that does not name the four
+            seasons: no season candidate is emitted.
 
     Returns:
         Deduplicated list of :class:`MonthSeasonCandidate` in stable order.
     """
-    if not 1 <= int(month) <= 12:
+    try:
+        month_value = int(month)
+    except (TypeError, ValueError):
+        return []
+    if not 1 <= month_value <= 12:
         return []
     want_month = "month" in kinds
-    want_season = "season" in kinds
+    want_season = "season" in kinds and uses_seasons
 
     year_token = str(int(year))
     seen: set[str] = set()
@@ -216,21 +163,28 @@ def generate_month_season_variations(
                         )
                     )
 
+    def _emit(words: tuple[str, ...], kind: str, language: str) -> None:
+        for index, word in enumerate(words):
+            rule = f"{kind}_{language}" if index == 0 else f"{kind}_{language}_v{index}"
+            _add(word, rule, language, kind)
+            if word.lower() != word:
+                _add(word.lower(), f"{rule}_lower", language, kind)
+
+    codes = tuple(
+        dict.fromkeys(str(code or "").strip().lower() for code in languages if code)
+    )
     if want_month:
-        for language in languages:
-            # Months first (more specific than the season), capitalized then lower.
-            word = month_name(month, language=language)
-            _add(word, f"month_{language}", language, "month")
-            if word and word.lower() != word:
-                _add(word.lower(), f"month_{language}_lower", language, "month")
-
+        for language in codes:
+            _emit(
+                month_words(pack_for_language(language), month_value), "month", language
+            )
     if want_season:
-        for language in languages:
-            for word in season_names_for_month(month, language=language):
-                _add(word, f"season_{language}", language, "season")
-                if word.lower() != word:
-                    _add(word.lower(), f"season_{language}_lower", language, "season")
-
+        for language in codes:
+            _emit(
+                season_words(pack_for_language(language), month_value, hemisphere),
+                "season",
+                language,
+            )
     return out
 
 
@@ -238,22 +192,13 @@ def month_season_passwords(
     *,
     month: int,
     year: int,
-    languages: tuple[str, ...] = ("en", "es"),
+    languages: tuple[str, ...] = ("en",),
     include_symbols: bool = True,
     kinds: tuple[str, ...] = ("month", "season"),
+    hemisphere: str = NORTH,
+    uses_seasons: bool = True,
 ) -> list[str]:
-    """Return just the candidate strings, in stable order (convenience wrapper).
-
-    Args:
-        month: Calendar month, 1..12.
-        year: Four-digit year to append.
-        languages: Languages to generate, in order.
-        include_symbols: Whether to include the symbol-suffixed forms.
-        kinds: Which candidate kinds to emit (``"month"`` / ``"season"``).
-
-    Returns:
-        Deduplicated candidate strings in stable order.
-    """
+    """Return just the candidate strings, in stable order (convenience wrapper)."""
     return [
         candidate.password
         for candidate in generate_month_season_variations(
@@ -262,5 +207,7 @@ def month_season_passwords(
             languages=languages,
             include_symbols=include_symbols,
             kinds=kinds,
+            hemisphere=hemisphere,
+            uses_seasons=uses_seasons,
         )
     ]

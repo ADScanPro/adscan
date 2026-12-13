@@ -73,39 +73,44 @@ def _render_header(summary: ScanSummary | None) -> list[str]:
     ]
 
 
-def _render_lite_body(summary: ScanSummary | None) -> str:
-    lines: list[str] = []
-    lines.extend(_render_header(summary))
-    lines.append("")
-    lines.append("  [bold bright_cyan]Next:[/]")
-    verb_width = max(len(inv) for _v, inv, _d in _LITE_NEXT_COMMANDS)
-    for _verb, invocation, desc in _LITE_NEXT_COMMANDS:
-        verb_cell = f"[bright_cyan on grey11]{invocation.ljust(verb_width)}[/]"
-        lines.append(f"    {verb_cell}    [grey70]{desc}[/]")
-    lines.append("")
-    lines.append(
-        "  [grey70]PRO ships a client deliverable kit. "
-        "See [bold bright_cyan]adscan demo[/].[/]"
+def _legacy_body(summary: ScanSummary | None, title: str, rows: list[tuple[str, str]], footer: str = ""):
+    """The legacy panel body: header lines, a titled command grid, an optional footer."""
+    from rich.console import Group
+    from rich.text import Text
+
+    from adscan_internal.cli.widgets.scan_recap import command_description_grid
+
+    parts: list[Any] = [Text.from_markup(line) for line in _render_header(summary)]
+    parts.append(Text(""))
+    parts.append(Text.from_markup(f"  [bold bright_cyan]{title}[/]"))
+    if rows:
+        parts.append(
+            command_description_grid(rows, indent=4, verb_style="bright_cyan on grey11", desc_style="grey70")
+        )
+    if footer:
+        parts.append(Text(""))
+        parts.append(Text.from_markup(footer))
+    return Group(*parts)
+
+
+def _render_lite_body(summary: ScanSummary | None):
+    return _legacy_body(
+        summary,
+        "Next:",
+        [(invocation, desc) for _verb, invocation, desc in _LITE_NEXT_COMMANDS],
+        footer=(
+            "  [grey70]PRO ships a client deliverable kit. "
+            "See [bold bright_cyan]adscan demo[/].[/]"
+        ),
     )
-    return "\n".join(lines)
 
 
 def _render_pro_body(
     summary: ScanSummary | None,
     suggestions: Iterable[ShellCommandSpec],
-) -> str:
-    rows = list(suggestions)
-    lines: list[str] = []
-    lines.extend(_render_header(summary))
-    lines.append("")
-    lines.append("  [bold bright_cyan]Generate the client deliverable:[/]")
-    if not rows:
-        return "\n".join(lines)
-    verb_width = max(len(s.verb) for s in rows)
-    for spec in rows:
-        verb_cell = f"[bright_cyan on grey11]{spec.verb.ljust(verb_width)}[/]"
-        lines.append(f"    {verb_cell}    [grey70]{spec.short_help}[/]")
-    return "\n".join(lines)
+):
+    rows = [(spec.verb, spec.short_help) for spec in suggestions]
+    return _legacy_body(summary, "Generate the client deliverable:", rows)
 
 
 def _resolve_recap_scope(shell: Any) -> "ScanOutcomeScope":
@@ -602,19 +607,10 @@ def _build_pro_cta(suggestions: Iterable[ShellCommandSpec]):
     from rich.console import Group
     from rich.text import Text
 
+    from adscan_internal.cli.widgets.scan_recap import command_description_grid
+
     lines: list[Any] = [Text("Generate the client deliverable:", style="bold")]
-    verb_width = max(len(spec.verb) for spec in rows)
-    for spec in rows:
-        lines.append(
-            Text.assemble(
-                Text(
-                    "  " + spec.verb.ljust(verb_width),
-                    style=f"bold {ADSCAN_PRIMARY_BRIGHT}",
-                ),
-                Text("    "),
-                Text(spec.short_help, style="dim"),
-            )
-        )
+    lines.append(command_description_grid([(spec.verb, spec.short_help) for spec in rows]))
     if any(spec.verb == "deliver" for spec in rows):
         from rich.padding import Padding
 

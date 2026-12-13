@@ -24,6 +24,15 @@ collection result is not changed (so the directory stages are never committed
 again with these relationships in them). A later collection (the privileged
 refresh after a domain compromise) runs this again, which is how a credential
 gained after the collection is picked up; re-reading a CA replaces its unit.
+
+A CA the FIRST pass of a later collection read itself (the run now holds a
+CA-host administrator, so nothing is deferred) is not pending, and its earlier
+``adcs_ca_registry`` unit is then superseded: the directory stage carries the
+reading. That unit is retired here (:func:`_retire_superseded_units`), because a
+unit's object patch is applied over the object on every build, so a stale "not
+read" patch from the standard-account pass would hide the observed values for
+the rest of the run. A late read that fails again stores no setting patch at
+all, for the same reason: it has nothing to add to what the object records.
 """
 
 from __future__ import annotations
@@ -52,6 +61,7 @@ def rerun_pending_ca_registry_probes(
         and exported here; nothing for the caller to persist). Never raises.
     """
     pending = list(getattr(result, "adcs_registry_pending", None) or ())
+    _retire_superseded_units(shell, domain=domain, result=result, pending=pending)
     if not pending:
         return False
     # Consumed here, whatever happens below: a pending CA is recorded once.
@@ -64,6 +74,7 @@ def rerun_pending_ca_registry_probes(
     from adscan_internal.services.collector.adcs_collector import (  # noqa: PLC0415
         observe_ca_registry_checks,
         registry_dependent_edges,
+        stamp_observed_ca_settings,
     )
 
     templates = [n for n in result.nodes.values() if n.kind == "CertTemplate"]
@@ -88,7 +99,18 @@ def rerun_pending_ca_registry_probes(
         )
         view.late_edges.extend(new_edges)
         changed = changed or bool(new_edges)
-        commits.commit(entry, registry, skip_reason, new_edges)
+        # The late reading replaces the two registry-decided settings stored on
+        # the CA object (a reading that failed again leaves them "not read").
+        settings = stamp_observed_ca_settings(ca, registry=registry)
+        commits.commit(
+            entry,
+            registry,
+            skip_reason,
+            new_edges,
+            # Only an actual reading is patched onto the object: a patch outlives
+            # the collection that wrote it, and "not read" is not a reading.
+            settings=settings if registry is not None else None,
+        )
         observe_ca_registry_checks(
             shell,
             domain=domain,
@@ -111,6 +133,67 @@ def rerun_pending_ca_registry_probes(
         )
     commits.finish()
     return changed
+
+
+def _retire_superseded_units(
+    shell: Any, *, domain: str, result: Any, pending: list[Any]
+) -> int:
+    """Empty the earlier late-read unit of every CA this collection read itself.
+
+    A CA is superseded when this collection holds its object, did not defer it,
+    and stamped an observed registry setting on it (the first pass read the
+    registry). A CA the first pass could not read keeps its earlier unit: that
+    reading is still the last one made. Returns the number of units retired;
+    never raises.
+    """
+    try:
+        from adscan_core.graph_store.records import STAGE_ADCS_CA_REGISTRY  # noqa: PLC0415
+        from adscan_core.reporting.adcs_ca_settings import (  # noqa: PLC0415
+            SETTING_NOT_READ,
+            SETTING_REQUEST_SUPPLIED_SAN,
+            SETTING_RPC_REQUEST_ENCRYPTION,
+        )
+        from adscan_internal.services.collector.store_writer import (  # noqa: PLC0415
+            UnitSource,
+            store_writer_for_shell,
+        )
+
+        deferred = {str(entry.ca_object_id or "").upper() for entry in pending}
+        read_now: set[str] = set()
+        for node in (getattr(result, "nodes", None) or {}).values():
+            if str(getattr(node, "kind", "")) != "EnterpriseCA":
+                continue
+            unit = str(getattr(node, "object_id", "") or "").upper()
+            if not unit or unit in deferred:
+                continue
+            properties = getattr(node, "properties", None) or {}
+            if any(
+                str(properties.get(setting) or SETTING_NOT_READ) != SETTING_NOT_READ
+                for setting in (SETTING_REQUEST_SUPPLIED_SAN, SETTING_RPC_REQUEST_ENCRYPTION)
+            ):
+                read_now.add(unit)
+        if not read_now:
+            return 0
+        writer = store_writer_for_shell(shell, domain)
+        stale = sorted(writer.store.done_units(STAGE_ADCS_CA_REGISTRY) & read_now)
+        if not stale:
+            return 0
+        writer.store.begin_stage(STAGE_ADCS_CA_REGISTRY)
+        try:
+            for unit in stale:
+                writer.commit_unit(STAGE_ADCS_CA_REGISTRY, unit, UnitSource(), force=True)
+        except Exception:
+            writer._end_quietly(STAGE_ADCS_CA_REGISTRY, "failed", reason="store_error")  # noqa: SLF001
+            raise
+        writer._end_quietly(STAGE_ADCS_CA_REGISTRY, "complete")  # noqa: SLF001
+        print_info_debug(
+            f"adcs-ca-rerun: {len(stale)} earlier CA registry unit(s) superseded by this collection's own read"
+        )
+        return len(stale)
+    except Exception as exc:  # noqa: BLE001 - the collection never fails on this
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0
 
 
 class _ResultWithLateEdges:
@@ -144,7 +227,15 @@ class _CaRegistryCommits:
         self._begun = False
         self._failed = False
 
-    def commit(self, entry: Any, registry: Any, skip_reason: str, edges: list[Any]) -> None:
+    def commit(
+        self,
+        entry: Any,
+        registry: Any,
+        skip_reason: str,
+        edges: list[Any],
+        *,
+        settings: dict[str, str] | None = None,
+    ) -> None:
         import dataclasses  # noqa: PLC0415
 
         from adscan_core.graph_store import DatumRecord  # noqa: PLC0415
@@ -172,8 +263,14 @@ class _CaRegistryCommits:
                     k: v for k, v in dataclasses.asdict(registry).items() if k != "error_message"
                 }
             datum = DatumRecord(kind="adcs_ca_registry", key=unit, body=body)
+            patches: list[tuple[str, dict[str, Any]]] = []
+            if settings:
+                patches.append((str(entry.ca_object_id), dict(settings)))
             self._writer.commit_unit(
-                STAGE_ADCS_CA_REGISTRY, unit, UnitSource(edges=list(edges), data=[datum]), force=True
+                STAGE_ADCS_CA_REGISTRY,
+                unit,
+                UnitSource(edges=list(edges), data=[datum], patches=patches),
+                force=True,
             )
         except Exception as exc:  # noqa: BLE001 - the observation is still recorded
             self._failed = True

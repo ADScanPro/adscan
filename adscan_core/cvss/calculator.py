@@ -41,14 +41,23 @@ from adscan_core.cvss.contextual_rules import get_vuln_cvss_definition
 from adscan_core.cvss.models import (
     CONDITION_DC_TARGETS,
     CONDITION_EXPLOITATION,
+    CONDITION_ENABLES_PRESENT_FINDING,
     CONDITION_RELAY_CONFIRMED,
     CONDITION_TIER_ZERO,
+    CONDITION_TIER_ZERO_EXPLOITATION,
     CvssContext,
     CvssElevationRule,
+    ENABLES_FINDINGS_DETAIL_KEY,
     FindingType,
 )
+from adscan_core.cvss.roasting import grades_per_account, roasting_account_evidence
 from adscan_core.cvss.severity_mapper import score_to_severity, severity_to_min_score
 from adscan_core.cvss.vector_score import score_from_vector
+from adscan_core.reporting.i18n import gettext
+from adscan_core.reporting.adscan_severity import (
+    VULN_MAP_BASELINE_KEY,
+    VULN_MAP_RATING_KEY,
+)
 from adscan_core.reporting.affected_assets_contract import (
     AFFECTED_ASSETS_STRUCT_KEY,
     LEGACY_AFFECTED_ASSETS_KEY,
@@ -559,6 +568,27 @@ def extract_context_from_details(
             if _boolish(path.get("is_dc")):
                 has_dc = True
 
+    # --- Per-account roasting evidence (authoritative when present) ---
+    # A roasting finding is graded per roastable account: each account's own
+    # tier and its own crack status. When the finding carries that evidence it
+    # REPLACES the finding-wide flags, which cannot say which account was
+    # cracked (a cracked standard account must never make an uncracked Tier 0
+    # account count as cracked) and which an earlier sync may have left set.
+    # Without it (a file written before the evidence existed) the finding-wide
+    # flags are read as legacy, and no Tier 0 account counts as cracked.
+    tier_zero_exploitation_confirmed = False
+    if grades_per_account(vuln_key):
+        evidence = roasting_account_evidence(details)
+        if evidence is not None:
+            exploitation_confirmed = evidence.any_cracked
+            tier_zero_exploitation_confirmed = evidence.tier0_cracked
+            if evidence.tier0_present:
+                has_tier_zero = True
+        # The roasted object is an account, graded by its own tier; a domain
+        # controller is not a roasting input.
+        has_dc = False
+        dc_count = 0
+
     # --- Optional vuln-specific extractor hook ---
     extractor = _CONTEXT_EXTRACTORS.get(vuln_key)
     if extractor:
@@ -584,6 +614,8 @@ def extract_context_from_details(
         dc_count=dc_count,
         total_affected=total_affected,
         exploitation_confirmed=exploitation_confirmed,
+        tier_zero_exploitation_confirmed=tier_zero_exploitation_confirmed,
+        enables_present_finding=bool(details.get(ENABLES_FINDINGS_DETAIL_KEY)),
     )
 
 
@@ -632,6 +664,8 @@ def _matching_conditions(context: CvssContext) -> dict[str, bool]:
         CONDITION_DC_TARGETS: context.has_dc_targets,
         CONDITION_RELAY_CONFIRMED: context.relay_confirmed,
         CONDITION_EXPLOITATION: context.exploitation_confirmed,
+        CONDITION_TIER_ZERO_EXPLOITATION: context.tier_zero_exploitation_confirmed,
+        CONDITION_ENABLES_PRESENT_FINDING: context.enables_present_finding,
     }
 
 
@@ -673,6 +707,26 @@ def _select_best_rule(
     return best_rule, matched_conditions
 
 
+def _intrinsic_floor(vuln_key: str, *, base_score: float) -> tuple[float, str | None]:
+    """Return the score the overlay starts from, and its reason when it is raised.
+
+    Normally the baseline itself. A finding whose definition carries an
+    ``intrinsic_score`` starts there instead, but only when that score sits
+    above the baseline AND inside the baseline's band: an intrinsic score is a
+    within-band refinement (AS-REP roasting above Kerberoasting), never a
+    second way to move a finding into a higher band.
+    """
+    base = float(base_score)
+    definition = get_vuln_cvss_definition(vuln_key)
+    intrinsic = definition.intrinsic_score if definition else None
+    if intrinsic is None:
+        return base, None
+    intrinsic = float(intrinsic)
+    if intrinsic <= base or score_to_severity(intrinsic) != score_to_severity(base):
+        return base, None
+    return intrinsic, definition.intrinsic_reason
+
+
 def compute_adscan_priority_result(
     vuln_key: str,
     context: CvssContext,
@@ -684,25 +738,26 @@ def compute_adscan_priority_result(
     This is intentionally separate from formal CVSS.
     """
     base = compute_base_cvss_result(vuln_key, catalog_base_score=catalog_base_score)
+    floor_score, floor_reason = _intrinsic_floor(vuln_key, base_score=base.score)
     best_rule, matched_conditions = _select_best_rule(
         vuln_key,
         context,
-        base_score=base.score,
+        base_score=floor_score,
     )
 
     if not best_rule:
         return AdscanPriorityResult(
             scheme="ADSCAN",
             version="contextual-v1",
-            score=base.score,
-            severity=base.severity,
-            is_elevated=False,
+            score=floor_score,
+            severity=score_to_severity(floor_score),
+            is_elevated=floor_score > base.score,
             matched_conditions=matched_conditions,
             applied_rule=None,
-            reason=None,
+            reason=gettext(floor_reason) if floor_reason else floor_reason,
         )
 
-    effective_score = max(float(best_rule.elevated_score), float(base.score))
+    effective_score = max(float(best_rule.elevated_score), float(floor_score))
 
     return AdscanPriorityResult(
         scheme="ADSCAN",
@@ -712,7 +767,7 @@ def compute_adscan_priority_result(
         is_elevated=effective_score > base.score,
         matched_conditions=matched_conditions,
         applied_rule=best_rule,
-        reason=best_rule.reason,
+        reason=gettext(best_rule.reason),
     )
 
 
@@ -803,12 +858,12 @@ def finding_severity_for_record(
 
 #: Key under which a report's vulnerability map carries the finding's RECORDED
 #: baseline band (the band the scan's stamp built on).
-RECORDED_BASELINE_BAND_KEY = "_severity"
+RECORDED_BASELINE_BAND_KEY = VULN_MAP_BASELINE_KEY
 #: Key under which a report's vulnerability map carries the ADscan Priority the
 #: scan STAMPED onto the finding (``technical_report.stamp_adscan_severity``).
 AUTHORED_PRIORITY_SCORE_KEY = "_adscan_priority_score"
 #: Key under which it carries the stamped contextual band.
-AUTHORED_SEVERITY_KEY = "_adscan_severity"
+AUTHORED_SEVERITY_KEY = VULN_MAP_RATING_KEY
 
 
 def _with_authored_priority(

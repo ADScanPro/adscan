@@ -25,7 +25,8 @@ from adscan_core.attack_graph_edge_identity import (
     edge_identity_discriminator,
 )
 from adscan_core.engagement.identity import finding_id, object_id_from_node, step_id
-from adscan_core.engagement.model import Observed
+from adscan_core.directory_object_state import is_tombstoned
+from adscan_core.engagement.model import DirectoryPresence, Observed
 from adscan_core.engagement.specs import KIND_STRUCTURAL_STEP
 from adscan_core.engagement.store import LedgerItem
 from adscan_core.reporting.finding_vuln_map import is_catalog_finding_key
@@ -160,12 +161,62 @@ def step_items(graph: Mapping[str, Any], domain: str) -> list[LedgerItem]:
     return [items[k] for k in sorted(items)]
 
 
+def _domain_node_name(node: Mapping[str, Any]) -> str:
+    props = node.get("properties") if isinstance(node.get("properties"), Mapping) else {}
+    for value in (props.get("domain"), props.get("name"), node.get("label"), node.get("name")):
+        text = str(value or "").strip().rstrip(".").lower()
+        if text:
+            return text.split("@", 1)[-1]
+    return ""
+
+
+def directory_presence(graph: Any, domain: str = "") -> DirectoryPresence:
+    """What one run's graph established about the domain's principals.
+
+    Live: collected as existing. Deleted: read in the Recycle Bin (the
+    collector's ``tombstoned`` stamp), the only positive proof of a deletion a
+    graph carries. Anything else of the domain is "not seen".
+
+    The domain's SID comes from its own ``Domain`` node (the one named
+    ``domain``, else the graph's ``domain``; a trusted domain's node in the
+    same graph is never taken for it); without one the rule is off (an empty
+    SID never judges an object). The CLI ledger
+    writer and the web ingestion both build it here, so "the object left the
+    directory" means the same thing on both surfaces.
+    """
+    nodes = graph.get("nodes") if isinstance(graph, Mapping) else None
+    if not isinstance(nodes, Mapping):
+        return DirectoryPresence()
+    wanted = domain_key(domain or str(graph.get("domain") or ""))
+    domain_sid = ""
+    live: set[str] = set()
+    deleted: set[str] = set()
+    for node in nodes.values():
+        if not isinstance(node, Mapping):
+            continue
+        oid = object_id_from_node(node).upper()
+        if (
+            str(node.get("kind") or "") == "Domain"
+            and wanted
+            and _domain_node_name(node) == wanted
+            and oid.startswith("S-1-5-21-")
+        ):
+            domain_sid = oid
+        (deleted if is_tombstoned(node) else live).add(oid)
+    return DirectoryPresence(
+        domain_sid=domain_sid,
+        live_object_ids=frozenset(live),
+        deleted_object_ids=frozenset(deleted),
+    )
+
+
 def observed(items: list[LedgerItem]) -> list[Observed]:
     """The reconciliation view of present items."""
     return [Observed(i.item_id, i.kind, i.key, i.domain_id, i.object_id) for i in items]
 
 
 __all__ = (
+    "directory_presence",
     "domain_key",
     "finding_items",
     "observed",

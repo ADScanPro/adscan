@@ -124,6 +124,14 @@ def emit_phase(phase: str, message: str = "") -> None:
         phase: Key from ``PHASE_CATALOG`` (e.g. ``"bloodhound_collection"``).
         message: Optional override for the display message; defaults to label.
     """
+    # The announced phase IS the controllable phase: enter it in the scan
+    # control plane first, whether or not an event sink is enabled (``adscan
+    # start`` has none and still offers "Skip the rest of this phase"). A
+    # pending stop raises ScanAbortRequested here, the boundary contract.
+    if phase in PHASE_CATALOG and phase != "complete":
+        from adscan_core.scan_control import enter_announced_phase  # noqa: PLC0415
+
+        enter_announced_phase(phase)
     if not _should_emit_events():
         return
     entry = PHASE_CATALOG.get(phase)
@@ -475,6 +483,9 @@ def _open_stream(path: str) -> _EventFileStream:
     from adscan_core.engagement.run_identity import current_run_id
 
     run_id = current_run_id()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)  # the worker creates it; a workspace reset may not keep it
     handle = open(path, "a", encoding="utf-8")  # noqa: SIM115 — kept open for the run
     stream = _EventFileStream(path, run_id, handle)
     header: dict[str, object] = {
@@ -510,24 +521,64 @@ def _write_event_file(event: dict) -> None:
         stream.write(event)
 
 
-def _write_event(event: dict) -> None:
-    """Serialize one event to every enabled sink.
+#: How deep a chain of Rich stream proxies is unwrapped (one per nested Live).
+_MAX_PROXY_DEPTH = 8
 
-    stderr carries the historical shape (no header, no ``seq``) when the
-    ``stderr-json`` sink is on; the versioned file gets the same payload plus
-    its sequence number. A failing sink never raises into the scan.
+
+def _event_stream():
+    """The process's stderr as the orchestrator reads it, never a Rich redirect.
+
+    While a Rich ``Live`` or ``Console.status`` spinner is on screen it swaps
+    ``sys.stderr`` for a ``FileProxy`` that prints into the console, i.e. onto
+    STDOUT (``redirect_stderr`` is Live's default, active whenever the console
+    is a terminal, and ``FORCE_COLOR`` makes it one under the platform worker).
+    An event written there missed the structured channel and landed in the
+    scan's terminal, so the client's Live Console showed raw JSON (an operator
+    question asked under a spinner, found on the hypervisor appliance gate).
+    The proxy keeps the stream it replaced as ``rich_proxied_file``.
+    """
+    stream = sys.stderr
+    for _ in range(_MAX_PROXY_DEPTH):
+        inner = getattr(stream, "rich_proxied_file", None)
+        if inner is None:
+            break
+        stream = inner
+    return stream
+
+
+def _write_event(event: dict) -> None:
+    """THE seam: every structured event leaves the engine here, on ONE channel.
+
+    When the versioned file is set (``ADSCAN_EVENTS_FILE``, which the platform
+    worker sets for every scan) it is the only channel: the event goes to that
+    file and never to stderr. stderr is shared by everything in the process
+    tree (child tools, the container entrypoint's daemons, the launcher and its
+    helper on the host, Rich under a spinner), so an event written there could
+    be split or glued to other text, fail to parse, and be relayed to the scan's
+    terminal as text, where the client's Live Console showed it as raw JSON
+    (hypervisor appliance gate, second candidate). No other writer touches the
+    file.
+
+    Without the file, ``stderr-json`` keeps its historical shape (no header, no
+    ``seq``) for a worker that predates the file channel, written to the stream
+    a Rich proxy replaced (:func:`_event_stream`). A failing sink never raises
+    into the scan. Locked by ``tests/unit/cli/test_structured_event_seam.py``:
+    no other module writes an event line.
     """
     _debug_event("emit", event)
+    if _events_file_path() is not None:
+        try:
+            _write_event_file(event)
+        except Exception as exc:  # noqa: BLE001 — never raise from telemetry-like helper
+            _LOGGER.debug("Event file sink write failed: %s", exc, exc_info=True)
+        return
     if _CI_SESSION and _STRUCTURED_STDERR_ENABLED:
         try:
-            sys.stderr.write(json.dumps(event, ensure_ascii=False) + "\n")
-            sys.stderr.flush()
+            stream = _event_stream()
+            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+            stream.flush()
         except Exception:  # pragma: no cover — never raise from telemetry-like helper
             pass
-    try:
-        _write_event_file(event)
-    except Exception as exc:  # noqa: BLE001 — never raise from telemetry-like helper
-        _LOGGER.debug("Event file sink write failed: %s", exc, exc_info=True)
 
 
 def _should_emit_events() -> bool:

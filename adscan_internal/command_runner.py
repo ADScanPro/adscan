@@ -415,10 +415,25 @@ class CommandRunner:
         # worker even behind a ``shell=True`` shell. Signalling our own group
         # instead would take ADscan down with the child, which is why this is
         # opt-in per launch rather than the default for every streamed command.
+        #
+        # The same launch is what keeps the terminal's Ctrl+C away from the
+        # child: the scan control plane, not the key press, decides whether an
+        # abortable command stops. POSIX gets that from the new process group
+        # (it is not the terminal's foreground group). Windows has no process
+        # groups to signal, so the child goes into a new console process group
+        # (``CREATE_NEW_PROCESS_GROUP``, via the PAL), which disables Ctrl+C for
+        # it; the stop then reaches it through ``terminate_process``.
         own_group = False
-        if spec.abort_check is not None and _is_posix_host():
-            popen_kwargs["process_group"] = 0
-            own_group = True
+        if spec.abort_check is not None:
+            if _is_posix_host():
+                popen_kwargs["process_group"] = 0
+                own_group = True
+            else:
+                from adscan_core.pal.process import (  # noqa: PLC0415
+                    new_session_kwargs,
+                )
+
+                popen_kwargs.update(new_session_kwargs())
 
         on_line = spec.on_line
         collected: list[str] = []

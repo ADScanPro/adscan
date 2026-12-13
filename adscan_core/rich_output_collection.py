@@ -201,7 +201,7 @@ def print_ci_autonomous_callout() -> None:
     body.add_row(
         f"[bold {_STEEL}]What[/]",
         (
-            f"[bold]Autonomous scan[/] — no prompts, defaults applied. "
+            f"[bold]Autonomous scan[/]: no prompts, defaults applied. "
             f"Same engine as [{_STEEL}]adscan start[/], hands-off control flow."
         ),
     )
@@ -225,6 +225,54 @@ def print_ci_autonomous_callout() -> None:
     panel = Panel(
         body,
         title=f"[bold {_AMBER}]⚡ Autonomous Mode[/]",
+        title_align="left",
+        border_style=f"bold {_AMBER}",
+        box=ROUNDED,
+        padding=(1, 2),
+    )
+    _emit(panel)
+    _emit_blank()
+
+
+def print_ci_attended_callout() -> None:
+    """Print the one-shot callout for a ``ci`` run whose policy decides during the scan.
+
+    The run is driven from a console (the platform's, or a relayed terminal):
+    the operator answers two kinds of question there, each attack step before
+    it runs and which trusted domains join the scope
+    (``adscan_core.scan_policy.execution.relay_operator_decision``). Every other
+    choice follows the scan policy without a question. Shown instead of
+    :func:`print_ci_autonomous_callout`, whose "no prompts" would be false here.
+    """
+    body = Table.grid(padding=(0, 2))
+    body.add_column(style=_DIM, justify="right", min_width=10)
+    body.add_column(justify="left")
+
+    body.add_row(
+        f"[bold {_STEEL}]What[/]",
+        (
+            "[bold]Scan with operator decisions[/]: each attack step and the "
+            "trusted domains to include are asked in the console before they run."
+        ),
+    )
+    body.add_row(
+        f"[bold {_AMBER}]Everything else[/]",
+        (
+            f"[bold {_AMBER}]Follows the scan policy[/]  "
+            f"[{_MUTED}]Other choices take the policy's setting without a question.[/]"
+        ),
+    )
+    body.add_row(
+        f"[bold {_STEEL}]No answer[/]",
+        (
+            "A question nobody answers in time takes the safe default: the step "
+            "does not run, and the scope stays on the scanned domain."
+        ),
+    )
+
+    panel = Panel(
+        body,
+        title=f"[bold {_AMBER}]Operator Decisions[/]",
         title_align="left",
         border_style=f"bold {_AMBER}",
         box=ROUNDED,

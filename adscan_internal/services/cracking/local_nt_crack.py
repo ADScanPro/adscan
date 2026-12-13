@@ -10,35 +10,78 @@ though the audit corpus and both cracking backends were sitting on the host.
 This module closes that: it hands the hashes a local wordlist attack, which is
 the stronger method and the one the deliverable's methodology note advertises.
 
-**The attack runs BLOCKING, in the scan flow, and that is what makes the rest of
-the design simple.** It first shipped as a background job, and every awkward
-piece of machinery around it existed to paper over the asynchrony: the
-client-facing hygiene document could only exist once the job happened to finish,
-a fold had to correct the recovery figures after the fact, and ``adscan ci`` has
-no drain between scan end and report generation, so a finished attack could still
-miss the render entirely. Running it inline collapses all three: the figures are
-correct by construction at the moment the block is built, the document exists
-whenever recovery ran, and the fold becomes a backstop rather than the mechanism.
-Two further reasons, both load-bearing:
+**Two lanes, one record.** The ladder is split by what fits the time the scan
+can stand still:
 
-* **The sibling method at this same seam is already blocking.** The breach-corpus
-  lookup returns synchronously. Two recovery methods feeding one client-facing
-  figure have to share a lane, or that figure is assembled from a half-finished
-  picture.
-* **An NT hash is genuinely cheap, and the reason is the cost SHAPE, not the
-  kernel speed.** A cracker tests EVERY loaded hash in one pass over the
-  keyspace, so the cost is keyspace x 1, not keyspace x hashes: a replication
-  returning two thousand accounts costs very nearly what one costs. The only
-  variable is the EFFORT TIER, never the hash count, which is why a time budget
-  is a meaningful bound here and a per-hash budget would not be.
+* **The stages that fit run BLOCKING, in the scan flow.** Their result is in the
+  caller's hands when the call returns, which is what lets a recovered password
+  be chained into the next route and what the panel after a replication reports.
+  The sibling method at this seam (the breach-corpus lookup) is synchronous for
+  the same reason.
+* **The stage that does not fit runs ONCE, in the background job.** It goes
+  through the one launcher (``cracking_enqueue.enqueue_cracking_job``), the same
+  lane Kerberoast and AS-REP use. An unattended scan waits for it at the end, up
+  to the policy's ``background_crack_wait`` minutes, applies its result before
+  the scan-end activation, the route re-materialization and the report
+  (``scan_seam.settle_and_apply_background_cracks``), and under the ``continue``
+  mode hands it to the platform, which issues a new report version. At the
+  ``fast`` level nothing is handed over: that ladder is the cheap one and stays
+  whole in the scan flow.
+
+"Does not fit" is decided before the time is spent, in three steps, each a
+backstop for the one before: the planner's own figure for the stage (benchmark
+or probe rate against keyspace times rules) is compared with what is left of the
+budget BEFORE the stage starts; a stage that starts anyway is stopped at its
+first status tick when the cracker's own projection overruns the budget; and a
+stage the cap still cuts is handed over from where it stopped.
+
+This replaces a design in which the whole ladder blocked. That design was right
+when it was written, because ``adscan ci`` had no drain between the end of the
+scan and the report, so a background result could miss the render. It stopped
+being right when the scan end learned to wait for the jobs and apply them, and
+it had a cost that grew with the directory: the last stage never fitted its
+budget, so it was cut at the cap, and it was started over from its first
+candidate every time the same hash came back (a replication returns the hash in
+a batch, and each certificate step that authenticates as the account returns it
+again). Measured on 2026-11-30: three minutes per repeat, eight repeats in one
+scan, every one of them over the same candidates.
+
+Four rules keep that from coming back:
+
+* **Coverage is read per HASH, never per set.** The credential testing ledger
+  is keyed by account and password; this lane now asks it the same way
+  (``credential_ledger_state.nt_pass_progress``), so what a batch tested counts
+  when one of its hashes arrives alone, and the reverse.
+* **A hash never spends the blocking budget twice in one scan.** A stage this
+  scan already ran for a hash, cut short or not, is not started again for it.
+  A hash that returns with nothing left to run costs no work and no seconds.
+* **A batch is one job.** A cracker tests EVERY loaded hash in one pass over the
+  keyspace, so the cost is keyspace x 1, not keyspace x hashes. A hash already
+  inside a job never starts another; a hash that arrives later gets a job of its
+  own for what it still lacks.
+* **A cut stage resumes.** The ledger keeps, per hash, how far a cut-short pass
+  had walked its wordlist (hashcat's own resume position, from its status
+  stream). When there is new budget (a higher effort, the background job, the
+  continuation on the platform, a later scan of the workspace) the pass goes on
+  from there. John reports no position, so a stage it ran starts from the
+  beginning: declared, not hidden.
+
+**The figures are one derivation whichever lane produced them.** The record of
+what each hash went through lives in :mod:`nt_recovery_lane`; the domain's
+coverage block is recomputed from it after every blocking run AND after every
+job result (:func:`record_local_nt_crack_outcome`), and the job's recoveries are
+folded into the persisted password-hygiene block at that same seam. So "six of
+eleven recovered, then one more by the long stage" and "seven of eleven
+recovered in one go" leave the same block. While the job is running the class
+is ``running``; a stage that never reached its end is ``truncated``. Neither is
+ever reported as a completed test.
 
 Three properties make it safe to call from the credential path:
 
-* **It is time-bounded, and says so.** The lane declares its own wall-clock
-  budget (:data:`NT_BLOCKING_BUDGET_SECONDS`), which the effort resolver caps the
-  rule rung against so the ladder it picks genuinely fits, and which each cracker
-  also receives as its own graceful stop. A run that reaches that budget is a
-  bounded computation and is declared as one.
+* **It is time-bounded, and says so.** The scan-flow half has its own
+  wall-clock budget (:data:`NT_BLOCKING_BUDGET_SECONDS`), which each cracker
+  also receives as its own graceful stop. A stage that budget cuts is a bounded
+  computation and is declared as one until the job that takes it over finishes.
 * **It declares its own coverage class.** A local attack is recorded apart from
   the breach-lookup class in :mod:`adscan_core.reporting.cracking_coverage`, so
   the weaker method can never be reported as the stronger one, and an attack that
@@ -410,10 +453,12 @@ def dispatch_local_nt_crack(
     :mod:`adscan_internal.cli.cracking`, so the single-hash and batch paths can
     never diverge on whether (or how) a local attack runs.
 
-    Blocking by design (see the module docstring): the caller resolves these
-    hashes to plaintexts and then derives client-facing password figures from the
-    result, so the attack has to have finished by the time it returns or those
-    figures describe a test that had not happened yet.
+    The stages that fit the blocking budget run before this returns (see the
+    module docstring), so what they recover is in the caller's hands at once.
+    A stage that does not fit is handed to the background job, once, and its
+    result reaches the same figures through
+    :func:`record_local_nt_crack_outcome`. A hash that already went through
+    this lane in the session costs nothing the second time.
 
     Args:
         shell: The active session.
@@ -473,23 +518,143 @@ def dispatch_local_nt_crack(
             )
             return LocalNtCrackDispatch(entries=tuple(entries))
 
-        hash_file = _hash_file_path(shell, domain, entries)
-        written = _write_hash_file(hash_file, entries)
+        from adscan_internal.services.cracking import nt_recovery_lane as lane  # noqa: PLC0415
+
+        state = lane.lane_state(shell, domain)
+        # A hash this session already resolved is answered at once: it is not
+        # attacked again, and the caller still gets its password.
+        known = {
+            hash_value: state.recovered[hash_value]
+            for _account, hash_value in entries
+            if state.recovered.get(hash_value)
+        }
+        pending = [(account, h) for account, h in entries if h not in known]
+        if not pending:
+            print_info_debug(
+                f"local-nt-crack: {len(entries)} hash(es) already recovered in this "
+                "session; answered without running anything"
+            )
+            return LocalNtCrackDispatch(
+                attacked=len(entries),
+                recovered=dict(known),
+                recovered_accounts=tuple(a for a, h in entries if h in known),
+                entries=tuple(entries),
+            )
+
+        hash_file = _hash_file_path(shell, domain, pending)
+        written = _write_hash_file(hash_file, pending)
         if written <= 0:
             return LocalNtCrackDispatch(entries=tuple(entries))
 
         level = _resolve_blocking_effort(shell, effort, hash_count=written)
-        outcome = _run_blocking_ladder(
+        outcome, already_tested = _run_blocking_ladder(
             shell,
             domain=domain,
             hash_file=hash_file,
-            entries=entries,
+            entries=pending,
             effort=level,
         )
+        run = _take_ladder_run(shell)
+        if already_tested:
+            # Every pass these unchanged hashes have was already run to
+            # completion (an earlier route or scan). This is NOT a coverage gap:
+            # the hashes WERE tested, so no UNAVAILABLE/TRUNCATED status is
+            # recorded and the existing coverage stands. Nothing more to attack.
+            return LocalNtCrackDispatch(
+                attacked=len(entries),
+                recovered=dict(known),
+                recovered_accounts=tuple(a for a, h in entries if h in known),
+                ran=False,
+                hash_file=hash_file,
+                entries=tuple(entries),
+            )
+        # The accounts a stage actually ran against (a hash with nothing left
+        # to run in the scan flow was not attacked again).
+        ran_entries = list(run.active) if run is not None else list(pending)
         recovered_by_hash, recovered_accounts = _attribute_recoveries(
-            outcome.recovered, entries
+            outcome.recovered, pending
         )
-        if not outcome.tier_name and not recovered_by_hash:
+        if outcome.recovered:
+            from adscan_internal.services.context_crack_attribution import (  # noqa: PLC0415
+                record_context_crack_attribution,
+            )
+
+            # Credit what a context tier recovered to the class of context it
+            # came from (counts only reach the report).
+            record_context_crack_attribution(
+                shell,
+                domain,
+                tier_by_account=getattr(outcome, "recovered_tiers", None) or {},
+                secrets=outcome.recovered,
+            )
+        boundary = str(getattr(outcome, "bounded_by", "") or "")
+        declined = str(getattr(outcome, "declined_stage", "") or "")
+        nothing_ran = bool(run is not None and run.nothing_to_run)
+        if not nothing_ran:
+            from adscan_internal.services.corpus_tier_attribution import (  # noqa: PLC0415
+                record_kaonashi_tier_attribution,
+            )
+
+            # The Kaonashi tier's own count: whether it ran and what it recovered.
+            record_kaonashi_tier_attribution(
+                shell,
+                domain,
+                tier_by_account=getattr(outcome, "recovered_tiers", None) or {},
+                ran_tiers=getattr(outcome, "tiers_ran", ()) or (),
+            )
+            from adscan_internal.services.context_crack_attribution import (  # noqa: PLC0415
+                record_crack_passes,
+            )
+
+            # Which client pass recovered each account and which passes ran, for the
+            # hygiene block's by-pass breakdown (names and pass tokens only).
+            record_crack_passes(
+                shell,
+                domain,
+                tier_by_account=getattr(outcome, "recovered_tiers", None) or {},
+                ran_tiers=getattr(outcome, "tiers_ran", ()) or (),
+                secrets=outcome.recovered,
+                sources_by_account=getattr(outcome, "recovered_sources", None) or {},
+            )
+            # Every account a stage ran against, with the tiers that ran against
+            # its hash and whether the time budget ended the last one, for the
+            # per-account credential testing coverage: an account only in a
+            # cut-short batch reads "tested in part", never "held".
+            from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+                record_crack_ladder_attempts,
+                record_credential_testing_for_domain,
+            )
+
+            ran_methods = [str(m) for m in (getattr(outcome, "tiers_ran", ()) or ()) if str(m or "")]
+            groups = group_accounts_by_stages_run(
+                ran_entries, ran_methods, getattr(run, "tier_hashes", None) or []
+            )
+            for methods, accounts in groups:
+                record_crack_ladder_attempts(
+                    shell,
+                    domain,
+                    accounts=accounts,
+                    hash_type="nt",
+                    ran_methods=methods,
+                    recovered_method_by_account=getattr(outcome, "recovered_tiers", None) or {},
+                    # Only the walk's LAST stage can have been cut short.
+                    stopped=bool(outcome.truncated)
+                    and bool(methods)
+                    and bool(ran_methods)
+                    and methods[-1] == ran_methods[-1],
+                    recovered_accounts=list(getattr(outcome, "recovered", None) or {}),
+                )
+            record_credential_testing_for_domain(shell, domain)
+        from adscan_internal.services.cracking.crack_engine import (  # noqa: PLC0415
+            BOUNDED_BY_HANDED_OFF,
+        )
+
+        if (
+            not outcome.tier_name
+            and not recovered_by_hash
+            and not nothing_ran
+            and boundary != BOUNDED_BY_HANDED_OFF
+        ):
             # No tier was runnable at all: no backend resolved, no tier ladder, or
             # every tier's corpus missing from this runtime. The hashes were never
             # tested, and the one thing that must not happen is reporting that as
@@ -509,30 +674,75 @@ def dispatch_local_nt_crack(
             return LocalNtCrackDispatch(
                 unavailable=written, hash_file=hash_file, entries=tuple(entries)
             )
-        status = LOCAL_ATTACK_TRUNCATED if outcome.truncated else LOCAL_ATTACK_COMPLETED
-        boundary = str(getattr(outcome, "bounded_by", "") or "")
-        declined = str(getattr(outcome, "declined_stage", "") or "")
+        # Fold this run into the lane's record: what it recovered, and which
+        # hashes still have a stage that was not walked to the end.
+        open_after = (
+            set(run.open_after)
+            if run is not None
+            else ({h for _a, h in pending} if outcome.truncated else set())
+        )
+        lane.note_blocking_run(
+            state, entries=pending, recovered=recovered_by_hash, open_hashes=open_after
+        )
+        handed = _settle_background_stage(
+            shell,
+            state,
+            domain=domain,
+            pending=pending,
+            effort=level,
+            boundary=boundary,
+            run=run,
+        )
+        status = state.status() or (
+            LOCAL_ATTACK_TRUNCATED if outcome.truncated else LOCAL_ATTACK_COMPLETED
+        )
         print_info_debug(
             f"local-nt-crack: finished mode={NT_HASHCAT_MODE} effort={level} "
-            f"hashes={written} recovered={len(recovered_by_hash)} "
+            f"hashes={written} ran_for={len(ran_entries) if not nothing_ran else 0} "
+            f"recovered={len(recovered_by_hash)} "
             f"status={status} bounded_by={boundary or 'none'} "
-            f"declined_stage={declined or 'none'} domain={domain}"
+            f"declined_stage={declined or 'none'} handed_to_background={handed} "
+            f"domain={domain}"
         )
-        _record_coverage(
+        lane.debug_snapshot(state, domain)
+        wide_cause = str(getattr(outcome, "wide_candidates_untried", "") or "")
+        if wide_cause:
+            from adscan_internal.services.cracking.hashcat_wide_char import (  # noqa: PLC0415
+                wide_untried_operator_line,
+            )
+
+            print_warning(wide_untried_operator_line(wide_cause))
+        _declare_lane_coverage(
+            shell, domain, state, wide_character_untried=bool(wide_cause) or None
+        )
+        _record_device_busy_gap(
             shell,
             domain=domain,
             attacked=written,
             recovered=len(recovered_by_hash),
-            status=status,
+            bounded_by=boundary,
         )
+        if handed and not (run is not None and run.prompt_job_id):
+            # (When the operator moved the stage themselves they were told then.)
+            _announce_background_stage(
+                recovered=len(recovered_by_hash),
+                attempted=0 if nothing_ran else len(ran_entries),
+                handed=handed,
+            )
+        merged_recovered = {**known, **recovered_by_hash}
         return LocalNtCrackDispatch(
-            attacked=written,
-            recovered=recovered_by_hash,
-            recovered_accounts=tuple(recovered_accounts),
-            truncated=outcome.truncated,
+            attacked=len(entries),
+            recovered=merged_recovered,
+            recovered_accounts=tuple(
+                [a for a, h in entries if h in known] + list(recovered_accounts)
+            ),
+            # Part of the keyspace is unproven for these hashes whenever one of
+            # them still has a stage that was not walked to the end, whichever
+            # lane owns that stage now.
+            truncated=any(h in state.open_hashes for _a, h in pending),
             bounded_by=boundary,
             declined_stage=declined,
-            ran=True,
+            ran=not nothing_ran,
             hash_file=hash_file,
             entries=tuple(entries),
         )
@@ -578,7 +788,10 @@ def _resolve_blocking_effort(
 
         selection = choose_cracking_effort(
             shell,
-            hash_type=f"{hash_count:,} recovered NT hash"
+            # The hashes to test. Not "recovered": the selector prints this as
+            # the subject of the test, and a count of recovered hashes reads as
+            # a count of recovered passwords.
+            hash_type=f"{hash_count:,} NT hash"
             + ("es" if hash_count != 1 else ""),
             mode=NT_HASHCAT_MODE,
             wordlists_dir=_wordlists_dir(),
@@ -609,7 +822,7 @@ def _run_blocking_ladder(
     hash_file: str,
     entries: Sequence[tuple[str, str]],
     effort: str,
-) -> Any:
+) -> "tuple[Any, bool]":
     """Walk the effort ladder inline, under the lane's budget, with a live surface.
 
     Every piece of this is the shared machinery: the tier ladder comes from
@@ -619,7 +832,8 @@ def _run_blocking_ladder(
     ``run_effort_ladder`` (which owns the per-tier budget allocation and the
     truncation verdict). Nothing about invoking a cracker is written down here.
 
-    Returns the walker's ``CrackResult``. Never raises.
+    Returns the walker's ``CrackResult`` and whether every ladder tier was
+    already covered by the ledger (nothing ran). Never raises.
     """
     from adscan_internal.services.cracking.crack_engine import CrackResult  # noqa: PLC0415
     from adscan_internal.services.cracking.engine_selection import (  # noqa: PLC0415
@@ -630,13 +844,13 @@ def _run_blocking_ladder(
     empty = CrackResult(recovered={}, engine="", ruleset=None, tier_name="")
     run_command = getattr(shell, "run_command", None)
     if run_command is None:
-        return empty
+        return empty, False
     engine = select_crack_engine(shell, run_command)
     if engine is None:
         # local_cracking_available() already cleared the PAL capability, so this
         # is the narrower "no device / no binary resolved" case. Honest no-op.
         print_info_debug("local-nt-crack: no cracking backend resolved on this host")
-        return empty
+        return empty, False
 
     tiers = _resolve_blocking_tiers(
         shell,
@@ -647,7 +861,89 @@ def _run_blocking_ladder(
     )
     if not tiers:
         print_info_debug(f"local-nt-crack: no crack tier resolved for effort={effort}")
-        return empty
+        return empty, False
+
+    # Cross-scan / cross-route de-duplication: skip the ladder tiers that already
+    # ran to completion against every one of these exact, unchanged hashes. An
+    # NT hash cracked once on one route (e.g. Administrator reached through nine
+    # ADCS templates) must not be cracked again on the next, which is minutes of
+    # wasted keyspace per repeat. The ledger decides by (domain, account,
+    # password epoch), with a keyed hash fingerprint standing in for the epoch
+    # when the directory carries none.
+    pre_remaining, all_covered = _drop_ledger_covered_tiers(
+        shell, domain=domain, entries=entries, effort=effort, tiers=tiers
+    )
+    if all_covered:
+        return empty, True
+    forced_rerun = len(pre_remaining) == len(tiers) and _batch_fully_covered(
+        shell, domain=domain, entries=entries, effort=effort, tiers=tiers
+    )
+
+    from adscan_internal.services.cracking import nt_recovery_lane as lane  # noqa: PLC0415
+
+    state = lane.lane_state(shell, domain)
+    # The same question, asked per HASH. A tier runs here only for a hash that
+    # has not finished it, has not already spent a blocking run on it in this
+    # scan, and has no background job owning the rest of its ladder. So what a
+    # batch tested counts when one of its hashes arrives alone, and a stage a
+    # budget already cut is never started over.
+    if forced_rerun:
+        # The operator (or the policy) asked to re-test unchanged passwords.
+        plan = lane.LadderPlan(
+            tiers=list(pre_remaining),
+            active=list(entries),
+            needs=[{h for _a, h in entries} for _ in pre_remaining],
+            full_tiers=list(pre_remaining),
+            runs_for=[{h for _a, h in entries} for _ in pre_remaining],
+        )
+    else:
+        plan = lane.plan_ladder(
+            shell,
+            state,
+            domain=domain,
+            entries=entries,
+            tiers=pre_remaining,
+            mode=NT_HASHCAT_MODE,
+            effort=effort,
+        )
+    run = _LadderRun(active=list(plan.active), full_tiers=list(plan.full_tiers))
+    _stash_ladder_run(shell, run)
+    if not plan.tiers or not plan.active:
+        run.nothing_to_run = True
+        run.open_after = lane.open_hashes_after(
+            shell,
+            domain=domain,
+            entries=entries,
+            tiers=plan.full_tiers,
+            mode=NT_HASHCAT_MODE,
+            effort=effort,
+        )
+        owned = sum(1 for _a, h in entries if h in state.background)
+        print_info_debug(
+            f"local-nt-crack: nothing left to run in the scan flow for {len(entries)} "
+            f"hash(es): {owned} already in a background job, the rest already spent "
+            "their blocking run in this scan. No stage was started."
+        )
+        return empty, False
+    tiers = plan.tiers
+    run_file = hash_file
+    if len(plan.active) != len(entries):
+        # Only the hashes with something left to run are loaded. The cost of a
+        # pass does not depend on how many, but its record does: a pass is
+        # recorded for the hashes it was actually run against.
+        run_file = _hash_file_path(shell, domain, plan.active)
+        if _write_hash_file(run_file, plan.active) <= 0:
+            run_file = hash_file
+            run.active = list(entries)
+    active_entries = list(run.active)
+    tiers, tier_entries = _tiers_with_their_hashes(
+        shell, domain=domain, tiers=tiers, runs_for=plan.runs_for, active_entries=active_entries
+    )
+    run.tier_hashes = [
+        (str(getattr(tier, "name", "") or ""), {h for _a, h in owed})
+        for tier, owed in zip(tiers, tier_entries)
+        if _tier_wordlist_present(tier)
+    ]
 
     budget = NT_BLOCKING_BUDGET_SECONDS.get(
         effort, NT_BLOCKING_BUDGET_SECONDS[_DEFAULT_BLOCKING_EFFORT]
@@ -657,36 +953,745 @@ def _run_blocking_ladder(
         local_crack_progress,
     )
 
+    from adscan_internal.services.cracking.recovered_tier import (  # noqa: PLC0415
+        RecoveredPassResult,
+        engine_round,
+        merge_recovered_first,
+        recovered_candidates,
+        run_recovered_rounds,
+    )
+
+    # The passwords this engagement already holds run first, ahead of every
+    # wordlist (the reuse pass); the ladder then takes the hashes left. With
+    # the same pending hashes and the same candidates it can only give the same
+    # answer, so it is not run again.
+    reuse_token = ""
+    try:
+        reuse_token = lane.reuse_pass_fingerprint(
+            (h for _a, h in active_entries),
+            recovered_candidates(shell, domain, run_file),
+        )
+    except Exception as exc:  # noqa: BLE001 - an unreadable candidate set runs the pass
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    if reuse_token and reuse_token in state.reuse_seen:
+        print_info_debug(
+            "local-nt-crack: the reuse pass already ran with these hashes and these "
+            "candidates; not repeated"
+        )
+        recovered_first = RecoveredPassResult()
+    else:
+        recovered_first = run_recovered_rounds(
+            shell,
+            domain=domain,
+            hash_file=run_file,
+            effort=effort,
+            crack_round=engine_round(
+                engine, hash_file=run_file, hash_kind=HashKind.NT.value, effort=effort
+            ),
+        )
+        if reuse_token and not recovered_first.recovered:
+            # Only a run that changed nothing is safe to skip next time: a
+            # recovery changes the candidate set, so its token would not match
+            # again anyway.
+            state.reuse_seen.add(reuse_token)
+    background_open = _background_lane_open(shell, effort)
+    restore = _RestorePointTap()
+    prompt_handoff: dict[str, str] = {}
     with local_crack_progress(
-        hash_count=len(entries), effort=effort, budget_seconds=budget
+        hash_count=len(active_entries), effort=effort, budget_seconds=budget
     ) as progress:
-        return run_effort_ladder(
+
+        def _on_tier_start(tier: Any, allotted: Optional[int]) -> None:
+            restore.begin(tier)
+            progress.on_tier_start(tier, allotted)
+
+        def _on_status(status: dict) -> None:
+            restore.on_status(status)
+            progress.on_status(status)
+
+        ladder = run_effort_ladder(
             engine,
             tiers,
-            hash_file,
+            run_file,
             HashKind.NT.value,
             budget_seconds=budget,
-            status_sink=progress.on_status,
-            on_tier_start=progress.on_tier_start,
+            status_sink=_on_status,
+            on_tier_start=_on_tier_start,
             # This lane turns "did a tier run" into a client-facing claim about
             # whether the passwords were tested, so an absent corpus has to read
             # as "never tested" and not as a clean negative.
             skip_absent_corpus=True,
-            # The operator is standing still for this, so a stage the cracker
-            # itself says will not finish in the time it has is theirs to decide
-            # about, not something to discover from the report afterwards. The
-            # decider is ``None`` in a non-interactive run, which leaves the walk
-            # byte-identical to what it was before this existed.
-            on_budget_shortfall=_make_shortfall_decider(
-                shell,
-                progress=progress,
-                domain=domain,
-                hash_file=hash_file,
-                effort=effort,
-                hash_count=len(entries),
+            # A stage that will not finish in the time it has is not left to run
+            # into the cap. With an operator at the terminal it is theirs to
+            # decide about; unattended, it goes to the background job, which
+            # runs it once, off the scan flow (never at the ``fast`` level,
+            # whose ladder stays in the scan flow).
+            on_budget_shortfall=(
+                _make_shortfall_decider(
+                    shell,
+                    progress=progress,
+                    domain=domain,
+                    hash_file=run_file,
+                    effort=effort,
+                    hash_count=len(active_entries),
+                    handoff_box=prompt_handoff,
+                )
+                or (_auto_hand_off_decider() if background_open else None)
             ),
             extend_ceiling_seconds=NT_BLOCKING_EXTENSION_CEILING_SECONDS,
+            # Before a stage starts, unattended: one the planner already says
+            # will not fit is not started here at all.
+            **(
+                {"stage_gate": _stage_gate(shell)}
+                if background_open and _unattended(shell)
+                else {}
+            ),
         )
+        merged = merge_recovered_first(recovered_first, ladder)
+        try:
+            progress.set_outcome(
+                recovered=len(getattr(merged, "recovered", None) or {}),
+                total=len(active_entries),
+                continues_in_background=bool(
+                    background_open
+                    and getattr(ladder, "truncated", False)
+                    and str(getattr(ladder, "bounded_by", "") or "") in _AUTO_HAND_OFF_BOUNDARIES
+                ),
+            )
+        except Exception:  # noqa: BLE001 - a surface never breaks the attack
+            pass
+    _record_ledger_passes(
+        shell,
+        domain=domain,
+        entries=active_entries,
+        effort=effort,
+        tiers=tiers,
+        ladder=ladder,
+        restore_point=restore.reached(),
+        tier_entries=tier_entries,
+    )
+    run.prompt_job_id = str(prompt_handoff.get("job_id") or "")
+    run.open_after = lane.open_hashes_after(
+        shell,
+        domain=domain,
+        entries=entries,
+        tiers=plan.full_tiers,
+        mode=NT_HASHCAT_MODE,
+        effort=effort,
+    )
+    return merged, False
+
+
+#: Session attribute carrying what the last blocking walk did, from
+#: :func:`_run_blocking_ladder` to its caller. A side channel on purpose: the
+#: walk's return value stays the ``(result, already tested)`` pair it always was.
+_LADDER_RUN_ATTR = "_local_nt_ladder_run"
+
+#: The boundaries after which what is left of a ladder goes to the background
+#: job without anyone being asked: the cap fired on its own, or the stage was
+#: kept out of the scan flow because it would not fit. A boundary the operator
+#: CHOSE (accepting a bounded run, declining a stage, stopping the step) is
+#: theirs, and nothing is started behind their back.
+_AUTO_HAND_OFF_BOUNDARIES: frozenset[str] = frozenset({"budget", "handed_to_background"})
+
+
+@dataclass
+class _LadderRun:
+    """What one blocking walk did, beyond its ``CrackResult``.
+
+    Attributes:
+        active: The ``(account, hash)`` entries a stage actually ran against.
+        full_tiers: The ladder the walk was planned from.
+        open_after: The dispatched hashes that still have a stage not walked to
+            the end, read back from the ledger after the walk was recorded.
+        nothing_to_run: No stage was started (every hash already spent its
+            blocking run, or a background job owns what is left).
+        prompt_job_id: The background job the operator started from the
+            shortfall question, when they did.
+    """
+
+    active: list = field(default_factory=list)
+    full_tiers: list = field(default_factory=list)
+    open_after: set = field(default_factory=set)
+    nothing_to_run: bool = False
+    prompt_job_id: str = ""
+    #: ``(tier name, hashes it ran against)`` for each stage of the walk, in
+    #: order. A stage runs only for the hashes that still owe it.
+    tier_hashes: list = field(default_factory=list)
+
+
+def _stash_ladder_run(shell: Any, run: "_LadderRun") -> None:
+    try:
+        setattr(shell, _LADDER_RUN_ATTR, run)
+    except Exception:  # noqa: BLE001 - a read-only session carries nothing over
+        pass
+
+
+def _take_ladder_run(shell: Any) -> "Optional[_LadderRun]":
+    """Read and clear the last walk's record (``None`` when the walk left none)."""
+    run = getattr(shell, _LADDER_RUN_ATTR, None)
+    if run is not None:
+        try:
+            setattr(shell, _LADDER_RUN_ATTR, None)
+        except Exception:  # noqa: BLE001
+            pass
+    return run if isinstance(run, _LadderRun) else None
+
+
+class _RestorePointTap:
+    """Keeps the cracker's last reported resume position for the stage running now.
+
+    hashcat reports, with each status tick, how many words of the base list it
+    has finished with. When a stage is cut, that figure is where the next run of
+    the same pass continues (``--skip``). John reports none, so a stage it ran
+    resumes from the beginning. Only plain attributes: the ticks arrive on
+    whichever thread drains the cracker's output.
+    """
+
+    def __init__(self) -> None:
+        self._reached = 0
+
+    def begin(self, tier: Any) -> None:
+        """A new stage starts: it resumes from its own skip position, if it has one."""
+        try:
+            self._reached = int(getattr(tier, "skip_words", None) or 0)
+        except (TypeError, ValueError):
+            self._reached = 0
+
+    def on_status(self, status: Any) -> None:
+        if not isinstance(status, dict):
+            return
+        reached = status.get("restore_point")
+        if isinstance(reached, int) and not isinstance(reached, bool) and reached > self._reached:
+            self._reached = reached
+
+    def reached(self) -> int:
+        return int(self._reached or 0)
+
+
+def _unattended(shell: Any) -> bool:
+    """Whether nobody is at the terminal to be asked (unknown reads as attended)."""
+    try:
+        from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+
+        return bool(is_non_interactive(shell))
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def _background_lane_open(shell: Any, effort: str) -> bool:
+    """Whether a stage that does not fit may go to the background job.
+
+    Never at the ``fast`` level: its ladder is the cheap one and stays in the
+    scan flow, cut at the budget and declared, exactly as before. And only when
+    the session can carry a job (a workspace to write the crack input into).
+    """
+    from adscan_internal.services.cracking.nt_recovery_lane import (  # noqa: PLC0415
+        BLOCKING_ONLY_EFFORT,
+    )
+
+    if str(effort or "").strip().lower() == BLOCKING_ONLY_EFFORT:
+        return False
+    return bool(str(getattr(shell, "current_workspace_dir", "") or ""))
+
+
+def _auto_hand_off_decider() -> Any:
+    """The unattended answer to a stage that will not finish in time: move it.
+
+    The ladder stops the stage at its first status tick when the cracker's own
+    projection says it will overrun what is left of the budget. With nobody to
+    ask, the stage is not left to run into the cap (which spent the whole budget
+    to be cut, and did so again every time the hash came back): it is handed to
+    the background job, which the caller starts once the walk is recorded.
+    """
+    from adscan_internal.services.cracking.engine_selection import (  # noqa: PLC0415
+        ShortfallChoice,
+        ShortfallDecision,
+    )
+
+    def _decide(_shortfall: Any) -> Any:
+        return ShortfallDecision(choice=ShortfallChoice.HAND_OFF)
+
+    return _decide
+
+
+def _stage_gate(shell: Any) -> Any:  # noqa: ARG001 - kept for a per-session gate later
+    """The pre-stage check: a stage planned not to fit is not started in the scan flow."""
+    from adscan_internal.services.cracking.nt_recovery_lane import tier_fits  # noqa: PLC0415
+
+    def _admit(tier: Any, remaining: Optional[int]) -> bool:
+        fits = tier_fits(tier, remaining, mode=NT_HASHCAT_MODE)
+        if not fits:
+            from adscan_internal.services.cracking.engine_selection import (  # noqa: PLC0415
+                stage_label_for_tier,
+            )
+
+            planned = (getattr(tier, "estimated_seconds_per_mode", None) or {}).get(NT_HASHCAT_MODE)
+            print_info_debug(
+                f"local-nt-crack: stage {stage_label_for_tier(tier)} is planned at "
+                f"{int(planned or 0)}s and {int(remaining or 0)}s are left of the blocking "
+                "budget; not started in the scan flow, handed to the background job"
+            )
+        return fits
+
+    return _admit
+
+
+def _batch_fully_covered(
+    shell: Any,
+    *,
+    domain: str,
+    entries: Sequence[tuple[str, str]],
+    effort: str,
+    tiers: Sequence[Any],
+) -> bool:
+    """Whether every tier is already finished for every hash (a re-test was asked for)."""
+    try:
+        from adscan_internal.services.cracking.nt_recovery_lane import (  # noqa: PLC0415
+            open_hashes_after,
+        )
+        if not tiers:
+            return False
+        return not open_hashes_after(
+            shell, domain=domain, entries=entries, tiers=tiers, mode=NT_HASHCAT_MODE, effort=effort
+        ) and all(os.path.exists(str(getattr(t, "base_path", "") or "")) for t in tiers)
+    except Exception as exc:  # noqa: BLE001 - unknown plans per hash (the safe side)
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def _settle_background_stage(
+    shell: Any,
+    state: Any,
+    *,
+    domain: str,
+    pending: Sequence[tuple[str, str]],
+    effort: str,
+    boundary: str,
+    run: "Optional[_LadderRun]",
+) -> int:
+    """Hand what is left of these hashes' ladders to ONE background job.
+
+    Reached after every blocking walk. A batch is one job: the cost of a pass is
+    its keyspace, whatever the number of hashes. A hash already inside a job is
+    left out (it never gets a second one), and so is one already recovered.
+    The job is started through the one launcher, which leaves out the stages
+    the ledger shows as finished for these hashes and resumes a cut one from
+    where it stopped.
+
+    Returns:
+        How many hashes the job took on (``0`` when nothing was handed over).
+    """
+    from adscan_internal.services.cracking import nt_recovery_lane as lane  # noqa: PLC0415
+
+    try:
+        if run is None:
+            return 0
+        open_now = [
+            (account, h)
+            for account, h in pending
+            if h in run.open_after and h not in state.recovered and h not in state.background
+        ]
+        if not open_now:
+            return 0
+        if run.prompt_job_id:
+            # The operator moved the stage from the shortfall question; the job
+            # is already running with these hashes.
+            lane.note_handed_to_job(state, (h for _a, h in open_now), run.prompt_job_id)
+            return len(open_now)
+        if not _background_lane_open(shell, effort):
+            return 0
+        if run.nothing_to_run:
+            # Nothing ran now: only an unattended scan moves what an earlier
+            # run left unfinished. With an operator, an earlier boundary was
+            # theirs to accept.
+            if not _unattended(shell):
+                return 0
+        elif boundary not in _AUTO_HAND_OFF_BOUNDARIES:
+            return 0
+        job_file = _hash_file_path(shell, domain, open_now)
+        if _write_hash_file(job_file, open_now) <= 0:
+            return 0
+        from adscan_internal.services.background_jobs.cracking_enqueue import (  # noqa: PLC0415
+            enqueue_cracking_job,
+        )
+
+        job_id = enqueue_cracking_job(
+            shell,
+            domain=domain,
+            user=_background_scope(job_file),
+            hash_file=job_file,
+            mode=NT_HASHCAT_MODE,
+            effort=effort,
+        )
+        if not job_id:
+            print_info_debug(
+                "local-nt-crack: the background job for the remaining stage could not "
+                f"be started; {len(open_now)} hash(es) stay tested in part"
+            )
+            return 0
+        lane.note_handed_to_job(state, (h for _a, h in open_now), str(job_id))
+        print_info_debug(
+            f"local-nt-crack: remaining stage(s) for {len(open_now)} hash(es) handed to "
+            f"background job {job_id} (one job for the block)"
+        )
+        return len(open_now)
+    except Exception as exc:  # noqa: BLE001 - a failed hand-over leaves an honest boundary
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0
+
+
+def _background_scope(hash_file: str) -> str:
+    """The job scope of one block of NT hashes: its crack input, named by its hash set."""
+    return f"local-nt-{os.path.basename(hash_file) or 'batch'}"
+
+
+def _announce_background_stage(*, recovered: int, attempted: int, handed: int) -> None:
+    """Tell the operator what the scan-flow stages found and what continues.
+
+    ``attempted`` is ``0`` when no stage ran in the scan flow for this arrival
+    (the hashes had already spent their blocking run), so no figure is quoted
+    for stages that did not run now.
+    """
+    tail = (
+        f"The longest stage continues in a background job for {handed} hash"
+        + ("es" if handed != 1 else "")
+        + "; the scan carries on and the full result is reported at the end of the scan."
+    )
+    if attempted <= 0:
+        print_info(f"Local password recovery: {tail}")
+        return
+    print_info(
+        f"Local password recovery: the quick stages recovered {recovered} of "
+        f"{attempted} password" + ("s" if attempted != 1 else "") + f". {tail}"
+    )
+
+
+def _declare_lane_coverage(
+    shell: Any,
+    domain: str,
+    state: Any,
+    *,
+    wide_character_untried: bool | None = None,
+) -> None:
+    """Write the domain's local-attack coverage from the lane's record.
+
+    The ONE derivation for both lanes: how many hashes the local attack took
+    on, how many it resolved, and whether the test is finished, still running
+    in a background job or cut short. It is recomputed from the whole record,
+    so a later single-hash arrival never overwrites what a batch established,
+    and a recovery the job makes is counted exactly as one a blocking stage
+    made.
+    """
+    status = state.status()
+    if not status:
+        return
+    _record_coverage(
+        shell,
+        domain=domain,
+        attacked=len(state.attacked),
+        recovered=state.recovered_count(),
+        status=status,
+        wide_character_untried=wide_character_untried,
+    )
+
+
+def _drop_ledger_covered_tiers(
+    shell: Any,
+    *,
+    domain: str,
+    entries: Sequence[tuple[str, str]],
+    effort: str,
+    tiers: Sequence[Any],
+) -> "tuple[list[Any], bool]":
+    """Drop the ladder tiers the credential testing ledger already covers.
+
+    Returns the tiers still to run and whether EVERY tier was already covered
+    (nothing to do). On an operator who asks to re-run anyway, or any failure,
+    the whole ladder runs (the safe side). Best-effort.
+    """
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            nt_covered_tier_indexes,
+        )
+
+        pairs = [(str(a), str(h)) for a, h in entries]
+        covered = nt_covered_tier_indexes(
+            shell,
+            domain,
+            entries=pairs,
+            mode=NT_HASHCAT_MODE,
+            tiers=[(str(getattr(t, "base_path", "")), getattr(t, "rule_path", None)) for t in tiers],
+            effort=effort,
+        )
+        if not covered:
+            return list(tiers), False
+        remaining = [t for i, t in enumerate(tiers) if i not in covered]
+        if remaining:
+            print_info_debug(
+                f"local-nt-crack: {len(covered)} ladder tier(s) already tested these "
+                f"unchanged hashes; running {len(remaining)} remaining."
+            )
+            return remaining, False
+        # Everything these hashes have is already tested. When THIS scan did
+        # it, nothing is asked and nothing runs: a scan never repeats its own
+        # work on a hash, whatever the policy says about earlier scans.
+        if _finished_in_this_scan(shell, domain=domain, entries=entries, effort=effort, tiers=tiers):
+            print_info_debug(
+                f"local-nt-crack: every stage already ran to the end for these {len(entries)} "
+                "hash(es) in this scan; nothing run"
+            )
+            return [], True
+        # Unattended skips; an interactive run asks once (default No).
+        if _recrack_already_tested(shell, hash_count=len(entries)):
+            return list(tiers), False
+        return [], True
+    except Exception as exc:  # noqa: BLE001 — the ladder runs whole on any failure
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return list(tiers), False
+
+
+def _finished_in_this_scan(
+    shell: Any,
+    *,
+    domain: str,
+    entries: Sequence[tuple[str, str]],
+    effort: str,
+    tiers: Sequence[Any],
+) -> bool:
+    """Whether THIS scan ran every tier to the end for every one of these hashes."""
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            nt_pass_progress,
+        )
+
+        progress = nt_pass_progress(
+            shell,
+            domain,
+            entries=[(str(a), str(h)) for a, h in entries],
+            mode=NT_HASHCAT_MODE,
+            tiers=[(str(getattr(t, "base_path", "")), getattr(t, "rule_path", None)) for t in tiers],
+            effort=effort,
+        )
+        if not progress:
+            return False
+        for row in progress:
+            for _account, hash_value in entries:
+                seen = row.get(str(hash_value).strip().lower())
+                if seen is None or not (seen.completed and seen.this_scan):
+                    return False
+        return True
+    except Exception as exc:  # noqa: BLE001 - unknown asks, as before
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def _recrack_already_tested(shell: Any, *, hash_count: int) -> bool:
+    """Whether to re-run passes already completed against these unchanged hashes.
+
+    Unattended runs follow the scan policy without a prompt (default: skip, so
+    ``False``); a policy that re-tests unchanged passwords returns ``True``. An
+    interactive run asks once through the central prompt helper (default No).
+    """
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            retest_unchanged_by_policy,
+        )
+
+        if retest_unchanged_by_policy(shell):
+            return True
+        from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
+
+        if is_non_interactive(shell):
+            print_info(
+                f"Local password recovery: {hash_count} recovered hash(es) were already "
+                "tested at full strength and have not changed; skipping the repeat."
+            )
+            return False
+        from adscan_core.rich_output import confirm_ask  # noqa: PLC0415
+
+        return bool(
+            confirm_ask(
+                f"These {hash_count} recovered hash(es) were already tested and have not "
+                "changed. Re-run password recovery anyway?",
+                default=False,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — no answer keeps the skip (safe side)
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def _record_ledger_passes(
+    shell: Any,
+    *,
+    domain: str,
+    entries: Sequence[tuple[str, str]],
+    effort: str,
+    tiers: Sequence[Any],
+    ladder: Any,
+    restore_point: int = 0,
+    tier_entries: Optional[Sequence[Sequence[tuple[str, str]]]] = None,
+) -> None:
+    """Record into the ledger the ladder tiers that ran against these hashes.
+
+    Each tier is recorded for the hashes IT ran against (``tier_entries``,
+    aligned with ``tiers``; ``entries`` when not given): a tier the plan kept
+    off a hash, because an earlier scan already finished it there, is never
+    written as this scan's run for that hash.
+
+    A tier that ran to completion covers the hash; the tier a budget or a stop
+    cut short does not, and carries how far it got (``restore_point``, the
+    cracker's own resume position) so the next run of that pass continues from
+    there instead of starting over.
+
+    The tiers that ran are matched to the ladder BY POSITION: the walker runs
+    the tiers whose wordlist is present, in order, and stops at the first one
+    it does not finish, so the stages that ran are exactly the first ones of
+    that list. Matching them by NAME was wrong: a ladder carries two tiers with
+    the same name (the Kaonashi list runs once per effort level), so the pass
+    that ran was recorded as the one that had not, which both re-ran a finished
+    pass and credited a pass nobody ran. Best-effort.
+    """
+    try:
+        ran = [str(n) for n in (getattr(ladder, "tiers_ran", ()) or ()) if str(n or "").strip()]
+        if not ran:
+            return
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            nt_record_crack_passes,
+        )
+
+        per_tier = list(tier_entries or ())
+        paired = [
+            (t, list(per_tier[i]) if i < len(per_tier) and per_tier[i] else list(entries))
+            for i, t in enumerate(tiers)
+        ]
+        walked_pairs = [(t, e) for t, e in paired if _tier_wordlist_present(t)][: len(ran)]
+        walked = [t for t, _e in walked_pairs]
+        truncated = bool(getattr(ladder, "truncated", False))
+        # A walk that ended because the NEXT stage was kept out of the scan
+        # flow (handed over, or declined) cut none of the stages that ran.
+        boundary = str(getattr(ladder, "bounded_by", "") or "")
+        last_cut = truncated and boundary not in _BOUNDARIES_BEFORE_A_STAGE
+        for index, (tier, ran_against) in enumerate(walked_pairs):
+            base = str(getattr(tier, "base_path", "") or "")
+            if not base:
+                continue
+            rule = getattr(tier, "rule_path", None)
+            # Only the LAST tier that ran can have been cut short.
+            completed = not (last_cut and index == len(walked) - 1)
+            nt_record_crack_passes(
+                shell,
+                domain,
+                entries=[(str(a), str(h)) for a, h in ran_against],
+                mode=NT_HASHCAT_MODE,
+                passes=[(base, rule, completed, None if completed else (int(restore_point) or None))],
+                effort=effort,
+            )
+    except Exception as exc:  # noqa: BLE001 — recording never fails a crack
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def group_accounts_by_stages_run(
+    entries: Sequence[tuple[str, str]],
+    ran_methods: Sequence[str],
+    tier_hashes: Sequence[tuple[str, set]],
+) -> list[tuple[list[str], list[str]]]:
+    """Group accounts by the stages that actually ran against their hash.
+
+    ``ran_methods`` is what the walk ran, in order (the reuse pass included);
+    ``tier_hashes`` the ladder stages with the hashes each one ran for. A stage
+    the plan kept off a hash is not credited to that account, so the coverage
+    never says this scan tested a password with a pass it did not run on it.
+    A name with no stage entry (the reuse pass) ran against every hash. Returns
+    ``[(methods, accounts)]``, at least one group when there is any account.
+    """
+    queue = list(tier_hashes or ())
+    plan: list[tuple[str, Optional[set]]] = []
+    for method in ran_methods:
+        if queue and queue[0][0] == method:
+            plan.append((method, set(queue.pop(0)[1])))
+        else:
+            plan.append((method, None))
+    grouped: dict[tuple[str, ...], list[str]] = {}
+    for account, hash_value in entries:
+        methods = tuple(m for m, owed in plan if owed is None or hash_value in owed)
+        grouped.setdefault(methods, []).append(str(account))
+    if not grouped:
+        return [(list(ran_methods), [])]
+    return [(list(methods), accounts) for methods, accounts in grouped.items()]
+
+
+def _tiers_with_their_hashes(
+    shell: Any,
+    *,
+    domain: str,
+    tiers: Sequence[Any],
+    runs_for: Sequence[set[str]],
+    active_entries: Sequence[tuple[str, str]],
+) -> tuple[list[Any], list[list[tuple[str, str]]]]:
+    """Point each tier at the hashes the plan runs it for.
+
+    The walk loads one file for the dispatch (every hash with something left to
+    run), but the plan decides per hash AND per tier: a hash a later tier still
+    needs must not be run again through an earlier tier that an earlier scan
+    already finished against it, or this scan records that tier as its own run
+    and the report loses who really tested the password. A tier whose hashes
+    are the whole dispatch keeps the walk's file. Returns the tiers (a tier that
+    runs a subset carries its own ``hash_file``) and, aligned with them, the
+    entries each one runs against. Best-effort: on any failure every tier runs
+    the walk's file, which can only cost time.
+    """
+    whole = [(str(a), str(h)) for a, h in active_entries]
+    out_tiers: list[Any] = list(tiers)
+    out_entries: list[list[tuple[str, str]]] = [list(whole) for _ in out_tiers]
+    try:
+        from dataclasses import replace  # noqa: PLC0415
+
+        for index, tier in enumerate(out_tiers):
+            if index >= len(runs_for):
+                break
+            owed = runs_for[index]
+            subset = [(a, h) for a, h in whole if h in owed]
+            if not subset or len(subset) == len(whole):
+                continue
+            path = _hash_file_path(shell, domain, subset)
+            if _write_hash_file(path, subset) <= 0:
+                continue
+            out_tiers[index] = replace(tier, hash_file=path)
+            out_entries[index] = subset
+    except Exception as exc:  # noqa: BLE001 - the tiers run the walk's file
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return list(tiers), [list(whole) for _ in tiers]
+    return out_tiers, out_entries
+
+
+#: Boundaries that end a walk BEFORE a stage starts, so no stage that ran was cut.
+_BOUNDARIES_BEFORE_A_STAGE: frozenset[str] = frozenset(
+    {"handed_to_background", "operator_declined_stage"}
+)
+
+
+def _tier_wordlist_present(tier: Any) -> bool:
+    """Whether the walker ran this tier at all (it skips an absent wordlist)."""
+    try:
+        from adscan_internal.services.cracking.engine_selection import (  # noqa: PLC0415
+            _tier_corpus_present,
+        )
+
+        return bool(_tier_corpus_present(tier))
+    except Exception:  # noqa: BLE001 - unknown reads as present, like the walker
+        return True
 
 
 def _format_wait(seconds: float) -> str:
@@ -758,17 +1763,20 @@ def _make_shortfall_decider(
     hash_file: str,
     effort: str,
     hash_count: int,
+    handoff_box: Optional[dict] = None,
 ) -> Optional[Any]:
     """Build the seam the ladder asks when a stage will not finish in time.
 
-    Returns ``None`` in a non-interactive run, and that is the whole
-    non-interactive story: with no decider the ladder watches nothing, hands the
-    backend no early-stop predicate, and walks exactly as it did before this
-    existed. A stage runs to its cap and the boundary is declared afterwards.
-    There is deliberately no "auto-answer" here, because the auto-answer would be
-    "accept the bounded run", which is what NOT asking already does, and arriving
-    at it through a stopped stage and a restart would cost an unattended run real
-    seconds to reach the same place.
+    Returns ``None`` in a non-interactive run: there is nobody to ask. What an
+    unattended run does about a stage that will not fit is decided by the lane
+    itself (:func:`_auto_hand_off_decider` and :func:`_stage_gate`): outside the
+    ``fast`` level the stage goes to the background job instead of running into
+    the cap. At ``fast``, and wherever a job cannot be started, no decider is
+    installed at all, so the ladder watches nothing, hands the backend no
+    early-stop predicate and walks exactly as it did before any of this existed.
+
+    ``handoff_box``, when given, receives ``job_id`` if the operator moves the
+    stage to a background job, so the lane can record which job owns the hashes.
     """
     try:
         from adscan_internal.interaction import is_non_interactive  # noqa: PLC0415
@@ -835,6 +1843,7 @@ def _make_shortfall_decider(
                     effort=effort,
                     hash_count=hash_count,
                     fallback=accept,
+                    handoff_box=handoff_box,
                 )
             return decision
         except Exception as exc:  # noqa: BLE001 — a question never breaks the attack
@@ -878,6 +1887,7 @@ def _hand_off_to_background(
     effort: str,
     hash_count: int,
     fallback: Any,
+    handoff_box: Optional[dict] = None,
 ) -> Any:
     """Move the remaining work to the background cracking job.
 
@@ -899,7 +1909,7 @@ def _hand_off_to_background(
             ShortfallDecision,
         )
 
-        scope = f"local-nt-{os.path.basename(hash_file) or 'batch'}"
+        scope = _background_scope(hash_file)
         job_id = enqueue_cracking_job(
             shell,
             domain=domain,
@@ -909,6 +1919,9 @@ def _hand_off_to_background(
             effort=effort,
         )
         if job_id:
+            if handoff_box is not None:
+                # The lane's record needs to know which job owns these hashes.
+                handoff_box["job_id"] = str(job_id)
             print_info(
                 f"Password recovery for {hash_count:,} hash"
                 + ("es" if hash_count != 1 else "")
@@ -961,7 +1974,12 @@ def _resolve_blocking_tiers(
             resolve_effort,
             shell_wordlist_profile,
         )
+        from adscan_internal.services.password_locale_selection import (  # noqa: PLC0415
+            ensure_targeted_crack_wordlist,
+        )
 
+        # The ladder runs the domain's targeted list first when it exists.
+        ensure_targeted_crack_wordlist(shell, domain)
         return list(
             resolve_effort(
                 effort,
@@ -977,7 +1995,9 @@ def _resolve_blocking_tiers(
                 # against the rate the crack will actually achieve rather than
                 # the benchmark's optimized-kernel number. One probe per pair,
                 # cached from then on.
-                rate_provider=make_achieved_rate_provider(shell, hash_file=hash_file),
+                rate_provider=make_achieved_rate_provider(
+                    shell, hash_file=hash_file, domain=domain, lane_mode=NT_HASHCAT_MODE
+                ),
             )
         )
     except Exception as exc:  # noqa: BLE001 — tier resolution is best-effort
@@ -1048,7 +2068,13 @@ def _write_hash_file(path: str, entries: Sequence[tuple[str, str]]) -> int:
 
 
 def _record_coverage(
-    shell: Any, *, domain: str, attacked: int, recovered: int, status: str
+    shell: Any,
+    *,
+    domain: str,
+    attacked: int,
+    recovered: int,
+    status: str,
+    wide_character_untried: bool | None = None,
 ) -> None:
     """Persist the local-attack coverage class for ``domain``.
 
@@ -1069,8 +2095,71 @@ def _record_coverage(
             local_attack_hashes=attacked,
             local_attack_recovered=recovered,
             local_attack_status=status,
+            wide_character_untried=wide_character_untried,
         )
     except Exception as exc:  # noqa: BLE001 — a report is never failed over its own note
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _record_device_busy_gap(
+    shell: Any,
+    *,
+    domain: str,
+    attacked: int,
+    recovered: int,
+    bounded_by: str,
+) -> None:
+    """Declare the coverage gap of a recovery the cracking device was not free for.
+
+    The host has ONE cracking device, and this lane is the SCAN FLOW: its wait
+    for it is bounded, so the scan moves on rather than freezing. A step that
+    does not run has to say so, and it says so through the resource-coverage
+    SSOT, which is the one derivation the PDF report, the LITE report and the
+    web platform all render. The client reads how far the recovery got and what
+    that leaves unproven; the real cause (another crack held the device) is an
+    operator diagnosis and stays on the terminal and in the debug log.
+
+    No phase is marked incomplete: a declared gap of this kind keeps the run at
+    exit 0, exactly like a routine file or disk cap, because the assessment
+    itself is whole and only this step is short.
+
+    Called on every finished run and a no-op unless the walk was actually
+    bounded by the device. Never raises.
+    """
+    from adscan_internal.services.cracking.crack_engine import (  # noqa: PLC0415
+        BOUNDED_BY_DEVICE_BUSY,
+    )
+
+    if not domain or str(bounded_by or "") != BOUNDED_BY_DEVICE_BUSY:
+        return
+    try:
+        from adscan_core.reporting.resource_coverage import (  # noqa: PLC0415
+            REASON_DEVICE_BUSY,
+            STAGE_PASSWORD_RECOVERY,
+            build_resource_coverage,
+        )
+        from adscan_internal.services.resource_coverage_recorder import (  # noqa: PLC0415
+            record_stage_coverage,
+        )
+
+        print_info_debug(
+            "local-nt-crack: the cracking device was held by another attempt; "
+            f"declared a coverage gap for {max(attacked - recovered, 0)} of "
+            f"{attacked} account(s) in {domain}"
+        )
+        record_stage_coverage(
+            shell,
+            domain,
+            build_resource_coverage(
+                stage=STAGE_PASSWORD_RECOVERY,
+                unit="accounts",
+                examined=recovered,
+                total=attacked,
+                reason=REASON_DEVICE_BUSY,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 — declaring a gap never fails a scan
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
 
@@ -1105,76 +2194,211 @@ def record_local_nt_crack_outcome(
     recovered: int,
     attacked: Optional[int] = None,
     recovered_accounts: Sequence[str] = (),
+    secrets: Optional[Mapping[str, str]] = None,
+    finished: bool = True,
+    hash_file: str = "",
+    job_id: str = "",
 ) -> None:
-    """BACKSTOP: record that a local NT attack finished out-of-band.
+    """Apply a background NT job's terminal result: figures first, then coverage.
 
-    **Not the primary path.** :func:`dispatch_local_nt_crack` runs the attack
-    BLOCKING and records its own terminal coverage class before it returns, so on
-    the normal path the figures are already correct when the client-facing block
-    is built and nothing has to be reconciled afterwards. This function survives
-    for recoveries that still land LATE and therefore cannot be correct by
-    construction: a background cracking job started from another seam and drained
-    after the figures were derived, or a future asynchronous recovery path.
+    This is the second half of the lane, not an afterthought. The stages that
+    fit the blocking budget answer inside :func:`dispatch_local_nt_crack`; the
+    stage that does not fit runs in the background job and its result arrives
+    here, on the foreground drain, before the scan-end activation and the
+    report. Both halves feed ONE record (:mod:`nt_recovery_lane`), and the
+    domain's coverage is recomputed from it, so the figures cannot depend on
+    which lane a recovery came through.
 
-    Flipping the class to ``completed`` is what turns a declared boundary into a
-    full-strength statement, and it is what lets ``cracking_attempted`` become
-    true for an engagement that declined the external lookup: an attack that ran
-    and recovered nothing is a real, reportable positive about the client's
-    passwords, and it can only be claimed once the attack has actually finished.
-
-    It ALSO folds the recovered accounts into the domain's persisted
-    password-hygiene figures, and that co-location is deliberate. On a late
-    arrival those figures were derived before the attack returned, so promoting
-    the coverage class without folding them would publish two contradictory
-    sentences about one event: a statement that the hashes were tested at full
-    strength, beside a recovery rate measured before the test ran. Understating
-    recovery is the direction that reads as "these passwords held", so the two
-    are updated together or not at all.
+    It also folds the recovered accounts into the domain's persisted
+    password-hygiene figures, and that co-location is deliberate. Those figures
+    were derived when the hashes were extracted, before this result existed, so
+    promoting the coverage class without folding them would publish two
+    contradictory sentences about one event: a statement that the hashes were
+    tested at full strength, beside a recovery rate measured before the test
+    ran. Understating recovery is the direction that reads as "these passwords
+    held", so the two are updated together or not at all.
 
     Args:
         shell: The active session.
         domain: The domain the attack was dispatched for.
         job_status: The drained result's status. Only a real ladder terminal
-            (see :data:`_LADDER_TERMINAL_STATUSES`) promotes the declaration.
-        recovered: How many principals the attack resolved.
-        attacked: How many hashes it attacked. ``None`` reads the count the
-            dispatch already recorded, so the drain does not have to carry it.
+            (see :data:`_LADDER_TERMINAL_STATUSES`) is applied.
+        recovered: How many principals the job resolved.
+        attacked: How many hashes it attacked. ``None`` reads the count already
+            recorded, so the drain does not have to carry it. Only used when
+            this session holds no record for the domain (a continuation that
+            runs in another process).
         recovered_accounts: The ``sAMAccountName`` of each resolved account, for
-            the hygiene fold. Names only, never a secret.
+            the hygiene fold.
+        secrets: ``{account: password}`` the drained result carried, handed to
+            the fold for the predictable-pattern count (read in memory only).
+        finished: Whether the ladder walked its whole candidate set. A ladder
+            that ended its run but was stopped first (an operator or session
+            stop, a tier it kept giving to the scan flow) still folds what it
+            recovered, which is proof on its own, but never earns the
+            full-strength ``completed`` statement.
+        hash_file: The job's crack input, which says which hashes it speaks for.
+        job_id: The job that reported.
     """
     if str(job_status or "").strip().lower() not in _LADDER_TERMINAL_STATUSES:
         return
-    # The fold runs FIRST and independently of the coverage bookkeeping below: a
-    # recovered account is proof on its own, and must not be lost because the
-    # dispatch's attacked-count is unreadable.
-    if recovered_accounts:
+    from adscan_internal.services.cracking import nt_recovery_lane as lane  # noqa: PLC0415
+
+    state = lane.lane_state(shell, domain, create=False)
+    job_entries: list[tuple[str, str]] = []
+    if hash_file:
         try:
+            from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+                nt_hash_file_entries,
+            )
+
+            job_entries = nt_hash_file_entries(hash_file)
+        except Exception as exc:  # noqa: BLE001 - an unreadable input folds by name only
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    tracked = bool(
+        state is not None and job_entries and any(h in state.attacked for _a, h in job_entries)
+    )
+    if tracked:
+        lane.note_job_result(
+            state,
+            job_id=str(job_id or ""),
+            entries=job_entries,
+            accounts=recovered_accounts or (),
+            secrets=secrets,
+            finished=bool(finished),
+        )
+        lane.debug_snapshot(state, domain)
+    lane_complete = bool(tracked and state.status() == LOCAL_ATTACK_COMPLETED)
+    # The figures move FIRST and independently of the coverage bookkeeping
+    # below: a recovered account is proof on its own, and must not be lost
+    # because the attacked-count is unreadable.
+    try:
+        _settle_pending_hygiene(
+            shell,
+            domain,
+            state if tracked else None,
+            recovered_any=bool(recovered_accounts),
+            lane_complete=lane_complete,
+        )
+        if recovered_accounts:
             from adscan_internal.services.password_hygiene_persistence import (  # noqa: PLC0415
                 reconcile_password_hygiene_after_recovery,
             )
 
             reconcile_password_hygiene_after_recovery(
-                shell, domain=domain, recovered_accounts=recovered_accounts
+                shell,
+                domain=domain,
+                recovered_accounts=recovered_accounts,
+                secrets=secrets,
             )
-        except Exception as exc:  # noqa: BLE001 — a drain is never failed over this
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
+        # A pass the job ran and recovered nothing with still RAN: the stored
+        # block's by-pass table says so, exactly as a blocking run's would.
+        from adscan_internal.services.password_hygiene_persistence import (  # noqa: PLC0415
+            refresh_hygiene_executed_passes,
+        )
+
+        refresh_hygiene_executed_passes(shell, domain)
+    except Exception as exc:  # noqa: BLE001 — a drain is never failed over this
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    if tracked:
+        # The one derivation, from the whole record: finished, still running in
+        # another job, or cut short.
+        _declare_lane_coverage(shell, domain, state)
+        return
+    if not finished:
+        return
+    existing = _existing_coverage(shell, domain)
     if attacked is None:
         try:
-            attacked = int(
-                _existing_coverage(shell, domain).get("local_attack_hashes") or 0
-            )
+            attacked = int(existing.get("local_attack_hashes") or 0)
         except (TypeError, ValueError):
             attacked = 0
     if not attacked or attacked <= 0:
         return
+    # No record on this session (the result is applied by another process, a
+    # continuation after the scan): what the blocking stages had recovered is
+    # already in the block, and the job's recoveries are added to it, never
+    # written over it.
+    try:
+        earlier = int(existing.get("local_attack_recovered") or 0)
+    except (TypeError, ValueError):
+        earlier = 0
     _record_coverage(
         shell,
         domain=domain,
         attacked=int(attacked),
-        recovered=max(int(recovered or 0), 0),
+        recovered=min(int(attacked), max(earlier, 0) + max(int(recovered or 0), 0)),
         status=LOCAL_ATTACK_COMPLETED,
     )
+
+
+def _settle_pending_hygiene(
+    shell: Any,
+    domain: str,
+    state: Any,
+    *,
+    recovered_any: bool,
+    lane_complete: bool,
+) -> None:
+    """Bring into existence the hygiene block the blocking lane would have written.
+
+    When the hashes were extracted the local attack was still running and
+    nothing proved an attempt yet, so no block was written (an unfinished test
+    must not assert a recovery rate). The derived block was kept in memory. Now
+    that the job reported, the block exists under exactly the two conditions
+    the extraction-time gate accepts: the local attack ran to COMPLETION, or a
+    password was recovered (which is proof on its own; the fold that follows
+    credits it and raises the attempt). Never from "nothing recovered, so
+    assume we tried".
+    """
+    if state is None or not isinstance(getattr(state, "pending_hygiene", None), dict):
+        return
+    if not (lane_complete or recovered_any):
+        return
+    from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+        read_password_hygiene_details,
+    )
+    from adscan_internal.services.password_hygiene_persistence import (  # noqa: PLC0415
+        persist_completed_attempt_hygiene,
+    )
+
+    pending, state.pending_hygiene = state.pending_hygiene, None
+    stored = read_password_hygiene_details(shell, domain)
+    if isinstance(stored, dict) and stored:
+        return
+    persist_completed_attempt_hygiene(
+        shell, domain, pending, attempt_proven=bool(lane_complete)
+    )
+
+
+def render_recovery_summary_at_scan_end(shell: Any) -> None:
+    """Say, once per domain, where local password recovery ended up.
+
+    Called on the foreground thread at the end of a scan, after the background
+    jobs were waited for and their results applied. Mid-scan the operator was
+    told what the quick stages found and that the longest one continued; this
+    is the whole picture: how many passwords were recovered in all, how many of
+    them by the background stage, and whether every stage ran to the end. A
+    domain where nothing was handed to a job prints nothing (its blocking run
+    already said everything). Never raises.
+    """
+    try:
+        from adscan_internal.services.cracking import nt_recovery_lane as lane  # noqa: PLC0415
+
+        store = getattr(shell, lane._STATE_ATTR, None)  # noqa: SLF001 - same package
+        if not isinstance(store, dict):
+            return
+        for domain, state in sorted(store.items()):
+            line = lane.summary_line(state) if isinstance(state, lane.LaneState) else ""
+            if line:
+                from adscan_core.rich_output import mark_sensitive  # noqa: PLC0415
+
+                print_info(f"{line} ({mark_sensitive(str(domain), 'domain')})")
+    except Exception as exc:  # noqa: BLE001 - a summary never blocks scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def local_nt_crack_completed(shell: Any, domain: str) -> bool:
@@ -1191,8 +2415,10 @@ def local_nt_crack_completed(shell: Any, domain: str) -> bool:
     reaches that document, through the recovered-plaintext term, which is proof
     on its own.
 
-    Now satisfiable in time to matter: the attack is blocking, so by the moment
-    the figures are derived this answers for a test that has already finished.
+    While the longest stage is still running in the background job the class
+    is ``running``, so this answers False until that job has walked its whole
+    candidate set; its result then brings the figures up to date at the seam
+    that applies it.
     """
     try:
         block = _existing_coverage(shell, domain)
@@ -1213,4 +2439,5 @@ __all__ = [
     "local_nt_crack_completed",
     "normalize_nt_entries",
     "record_local_nt_crack_outcome",
+    "render_recovery_summary_at_scan_end",
 ]

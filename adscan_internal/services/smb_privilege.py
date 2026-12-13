@@ -139,6 +139,9 @@ class SMBPrivilegeResult:
     admin_share: str | None = None   # "ADMIN$" or "C$" — which share confirmed admin
     auth_protocol: str | None = None # "NTLM" or "Kerberos"
     error: str | None = None
+    #: The lockout guard withheld the sign-in: nothing was sent, so the result
+    #: says nothing about the account (never read it as a rejected credential).
+    auth_withheld: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -160,19 +163,9 @@ class SMBPrivilegeResult:
 _ADMIN_SHARES = ("ADMIN$", "C$")
 
 
-async def check_smb_privilege(config: SMBPrivilegeConfig) -> SMBPrivilegeResult:
-    """Check if the given credentials have SMB admin access on the target host.
-
-    Probes ADMIN$ first, then C$ as fallback. Any successful tree_connect
-    confirms local administrator privileges.
-
-    Constraints handled transparently:
-    - NTLM disabled  → auto-retried with Kerberos via smb_machine_with_fallback
-    - SMB signing    → negotiated by smb_transport
-    - AES-only KDC   → handled by kerberos_transport ETYPE-INFO2 probe
-    - Cross-domain   → auth_domain / kdc_ip plumbed through SMBConfig
-    """
-    smb_cfg = SMBConfig(
+def _smb_config_for(config: SMBPrivilegeConfig) -> SMBConfig:
+    """The transport config one privilege check signs in with."""
+    return SMBConfig(
         target_ip=config.target_ip,
         target_hostname=config.target_hostname,
         domain=config.domain,
@@ -189,6 +182,47 @@ async def check_smb_privilege(config: SMBPrivilegeConfig) -> SMBPrivilegeResult:
         posture_sink=config.posture_sink,
         posture_snapshot=config.posture_snapshot,
     )
+
+
+def sign_in_guard_key(config: SMBPrivilegeConfig) -> tuple[str, str] | None:
+    """``(realm, principal)`` the lockout guard files this check's sign-in under.
+
+    The domain for a domain account, the host's own realm
+    (``auth_attempt_guard.local_realm``) for a host-local one: the same key the
+    SMB transport uses, so a caller that declares an account to the guard (an
+    account ADscan is creating) names exactly the sign-in this check sends.
+    ``None`` when the check sends no password or hash.
+    """
+    from adscan_internal.services.smb_transport import (  # noqa: PLC0415
+        _ntlm_guard_target,
+    )
+
+    target = _ntlm_guard_target(_smb_config_for(config))
+    if target is None:
+        return None
+    return target[0], target[1]
+
+
+def _refused_by_guard(exc: BaseException) -> bool:
+    """True when the lockout guard withheld the sign-in behind ``exc``."""
+    from adscan_core.auth_attempt_guard import refusal_in_chain  # noqa: PLC0415
+
+    return refusal_in_chain(exc) is not None
+
+
+async def check_smb_privilege(config: SMBPrivilegeConfig) -> SMBPrivilegeResult:
+    """Check if the given credentials have SMB admin access on the target host.
+
+    Probes ADMIN$ first, then C$ as fallback. Any successful tree_connect
+    confirms local administrator privileges.
+
+    Constraints handled transparently:
+    - NTLM disabled  → auto-retried with Kerberos via smb_machine_with_fallback
+    - SMB signing    → negotiated by smb_transport
+    - AES-only KDC   → handled by kerberos_transport ETYPE-INFO2 probe
+    - Cross-domain   → auth_domain / kdc_ip plumbed through SMBConfig
+    """
+    smb_cfg = _smb_config_for(config)
 
     host_label = config.target_hostname or config.target_ip
 
@@ -247,6 +281,7 @@ async def check_smb_privilege(config: SMBPrivilegeConfig) -> SMBPrivilegeResult:
             domain=config.domain,
             status=SMBPrivilegeStatus.AUTH_FAILED,
             error=str(exc),
+            auth_withheld=_refused_by_guard(exc),
         )
 
     except (SMBConnectionError, OSError, TimeoutError, asyncio.TimeoutError) as exc:

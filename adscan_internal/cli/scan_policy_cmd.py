@@ -216,7 +216,9 @@ def _family_table(resolved: ResolvedScanPolicy) -> Table:
     table.add_column("Detections", justify="right")
     for family in FAMILIES:
         checks = reg.checks_in_family(family.family_id)
-        techniques = [c for c in checks if c.kind == KIND_TECHNIQUE]
+        techniques = [
+            c for c in checks if c.kind == KIND_TECHNIQUE and not c.is_derived_right
+        ]
         detections = [c for c in checks if c.kind == KIND_DETECTION]
         on_t = sum(1 for c in techniques if c.check_id in resolved.effective_ids)
         on_d = sum(1 for c in detections if c.check_id in resolved.effective_ids)
@@ -367,6 +369,14 @@ def resolve_selector(token: str) -> str:
         check = matches[0]
     if check.locked_state == LOCKED_ALWAYS_RUNS:
         raise _SelectorError(f"{check.check_id} always runs; a policy cannot change it.")
+    if check.is_derived_right:
+        techniques = ", ".join(
+            f"{reg.get(t).title} ({t})" for t in check.techniques_for(None) if reg.get(t)
+        )
+        raise _SelectorError(
+            f"{check.check_id} is an access right, not a switch. A step over it runs "
+            f"through the techniques it can use, each switched on its own: {techniques}."
+        )
     if check.locked_state:
         raise _SelectorError(f"{check.check_id} is never executed by ADscan; a policy cannot change it.")
     if check.is_paired_detection:
@@ -400,19 +410,34 @@ def _selector_checks(selector: str) -> list[Any]:
     return [check] if check is not None else []
 
 
+def _legacy_right_ids(definition: ScanPolicyDefinition) -> list[str]:
+    """Access-right ids a policy saved before techniques were the switches names."""
+    reg = load_registry()
+    return [
+        token
+        for token in (*definition.enabled, *definition.disabled)
+        if (check := reg.get(token)) is not None and check.is_derived_right
+    ]
+
+
 def _with_selector(
     definition: ScanPolicyDefinition, selector: str, *, include: bool
 ) -> ScanPolicyDefinition:
-    enabled = [s for s in definition.enabled if s != selector]
-    disabled = [s for s in definition.disabled if s != selector]
-    if include:
-        enabled.append(selector)
-    else:
-        disabled.append(selector)
-    identity = definition.identity
-    if identity.name and not identity.modified_for_this_scan:
-        identity = replace(identity, modified_for_this_scan=True)
-    return replace(definition, enabled=tuple(enabled), disabled=tuple(disabled), identity=identity)
+    # Editing the policy retires its legacy access-right rules: from then on the
+    # techniques decide those steps (the caller says so).
+    from adscan_core.scan_policy.live_enable import definition_with_switches
+
+    legacy = set(_legacy_right_ids(definition))
+    stripped = replace(
+        definition,
+        enabled=tuple(s for s in definition.enabled if s not in legacy),
+        disabled=tuple(s for s in definition.disabled if s not in legacy),
+    )
+    return definition_with_switches(
+        stripped,
+        include=(selector,) if include else (),
+        exclude=() if include else (selector,),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +541,7 @@ def _include_or_exclude(shell: Any, token: str, *, include: bool) -> None:
     base_definition = (
         current.definition if current is not None else ScanPolicyDefinition(base=BASE_FULL_VALIDATION)
     )
+    legacy = _legacy_right_ids(base_definition)
     try:
         resolved = _apply(shell, _with_selector(base_definition, selector, include=include))
     except ScanControlsError as exc:
@@ -523,6 +549,13 @@ def _include_or_exclude(shell: Any, token: str, *, include: bool) -> None:
         return
     if resolved is None:
         return
+    if legacy:
+        print_info(
+            "Removed the legacy rules on access rights ("
+            + escape(", ".join(sorted(set(legacy))))
+            + "). A step over an access right now runs through the techniques this "
+            "policy switches on."
+        )
     verb = "Included" if include else "Excluded"
     print_success(f"{verb} {escape(_selector_label(selector))}. Policy now allows {_counts_line(resolved)}.")
     if started_new:

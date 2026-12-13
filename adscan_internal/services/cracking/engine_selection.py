@@ -30,6 +30,8 @@ from adscan_internal.services.cracking.crack_engine import (
     BOUNDED_BY_BUDGET,
     BOUNDED_BY_DECLINED_STAGE,
     BOUNDED_BY_HANDED_OFF,
+    BOUNDED_BY_OPERATOR_STOP,
+    AbortCheck,
     CrackResult,
     StatusSink,
 )
@@ -376,13 +378,19 @@ def run_effort_ladder(
     skip_absent_corpus: bool = False,
     on_budget_shortfall: Optional[ShortfallDecider] = None,
     extend_ceiling_seconds: float = 0.0,
+    stop_check: Optional[AbortCheck] = None,
+    stage_gate: Optional[Callable[["EffortTier", Optional[int]], bool]] = None,
 ) -> CrackResult:
-    """Walk ``tiers`` in order through ``engine``, stopping at the first recovery.
+    """Walk ``tiers`` in order through ``engine`` until every hash is recovered.
 
-    Runs each tier sequentially (never in parallel — one crack in flight) and
-    returns the first :class:`CrackResult` whose ``recovered`` mapping is
-    non-empty. When no tier recovers, returns the LAST result; when ``tiers`` is
-    empty, returns an empty :class:`CrackResult`.
+    Runs each tier sequentially (never in parallel — one crack in flight). A
+    recovery settles only the hashes it recovered, so the walk goes on to the
+    stronger stages for the rest, within the same budget, and stops once every
+    hash in ``hash_file`` is recovered, the budget runs out, or the operator
+    stops it. The returned :class:`CrackResult` carries every recovery of the
+    walk and, in ``recovered_tiers``, the stage that made each one. When no tier
+    recovers, it is the LAST stage's result; when ``tiers`` is empty, an empty
+    :class:`CrackResult`.
 
     ``budget_seconds`` makes the whole ladder a TIME-BOUNDED walk, for a caller
     that is spending the operator's own wall clock: each tier is allotted
@@ -425,6 +433,24 @@ def run_effort_ladder(
             grant. Only used to decide whether to OFFER the "let it finish"
             outcome for a given projection: the ceiling is a property of the
             lane, so the caller owns it.
+        stop_check: An external cooperative stop, normally the
+            ``should_stop`` of the caller's scan-control step. Polled before
+            each stage and handed to the backend (alongside any shortfall
+            watch) while a stage runs, so a stop ends the attempt in flight
+            through the cracker's own graceful stop and no further stage
+            starts. What was recovered before the stop is returned; the result
+            is ``truncated`` with ``bounded_by`` set to
+            :data:`BOUNDED_BY_OPERATOR_STOP`. ``None`` (the default) leaves the
+            walk byte-identical.
+        stage_gate: Asked as ``(tier, seconds left)`` BEFORE a stage starts
+            (``seconds left`` is ``None`` when the walk is uncapped). ``False``
+            means the caller has moved this stage, and every stage after it, to
+            another lane: the walk ends there without starting it, the result
+            is ``truncated`` and ``bounded_by`` is
+            :data:`BOUNDED_BY_HANDED_OFF`. It is how a blocking caller keeps a
+            stage it already knows will not fit from spending the budget only
+            to be cut. A gate that raises lets the stage run. ``None`` (the
+            default) leaves the walk byte-identical.
 
     Returns:
         The first recovering :class:`CrackResult`, else the last STAGE THAT RAN
@@ -445,8 +471,18 @@ def run_effort_ladder(
     truncated = False
     bounded_by = ""
     declined_stage = ""
+    wide_untried = ""
     stages_run = 0
     watching = capped and on_budget_shortfall is not None
+    #: Every recovery across the stages, and the stage that made it. A later
+    #: stage's potfile read may repeat an earlier recovery; the first stage to
+    #: recover a hash keeps the credit.
+    recovered: dict[str, str] = {}
+    recovered_tiers: dict[str, str] = {}
+    recovered_sources: dict[str, dict] = {}
+    tiers_ran: list[str] = []
+    first_recovering_tier = ""
+    total_hashes = _distinct_hash_lines(hash_file)
     for tier in tiers:
         if skip_absent_corpus and not _tier_corpus_present(tier):
             # A tier whose wordlist is not on this runtime cannot recover
@@ -462,6 +498,14 @@ def run_effort_ladder(
             # operator's path may resolve differently) and warns rather than
             # skipping, so the default keeps that behaviour untouched.
             continue
+        if stage_gate is not None and not _stage_admitted(
+            stage_gate, tier, budget - (time.monotonic() - started) if capped else None
+        ):
+            # The caller keeps this stage and the ones after it for another
+            # lane. None of them was walked here, and the result says so.
+            truncated = True
+            bounded_by = BOUNDED_BY_HANDED_OFF
+            break
         outcome = _walk_one_stage(
             engine,
             tier,
@@ -476,6 +520,7 @@ def run_effort_ladder(
             on_budget_shortfall=on_budget_shortfall,
             extend_ceiling_seconds=extend_ceiling_seconds,
             cheaper_stage_ran=stages_run > 0,
+            stop_check=stop_check,
         )
         budget = outcome.budget
         if outcome.truncated:
@@ -487,17 +532,48 @@ def run_effort_ladder(
         if outcome.result is not None:
             last = outcome.result
             stages_run += 1
+            tiers_ran.append(str(getattr(tier, "name", "") or ""))
+            wide_untried = wide_untried or str(
+                getattr(outcome.result, "wide_candidates_untried", "") or ""
+            )
+            stage_credits = getattr(outcome.result, "credits", None)
+            for key, secret in (outcome.result.recovered or {}).items():
+                if key not in recovered:
+                    recovered[key] = secret
+                    if callable(stage_credits) and not stage_credits(key):
+                        # Already in the pot when this stage began: harvested,
+                        # credited to no stage (the probe or an earlier run that
+                        # put it there credits itself).
+                        continue
+                    recovered_tiers[key] = outcome.result.tier_name
+                    traced = (getattr(outcome.result, "recovered_sources", None) or {}).get(key)
+                    if traced:
+                        recovered_sources[key] = traced
+                    first_recovering_tier = first_recovering_tier or outcome.result.tier_name
         if outcome.stop:
+            break
+        if total_hashes and len(recovered) >= total_hashes:
+            # Every hash is recovered: no stronger stage has anything to do.
             break
     if last is not None:
         return CrackResult(
-            recovered=dict(last.recovered),
+            recovered=dict(recovered),
             engine=last.engine,
+            # The deepest stage walked: the strength of the attempt as a whole.
             ruleset=last.ruleset,
-            tier_name=last.tier_name,
+            # The stage that recovered first, so a caller naming "the tier that
+            # recovered" still gets one; ``recovered_tiers`` has every stage.
+            tier_name=first_recovering_tier or last.tier_name,
             truncated=bool(last.truncated or truncated),
             bounded_by=bounded_by if (last.truncated or truncated) else "",
             declined_stage=declined_stage,
+            wide_candidates_untried=wide_untried,
+            recovered_tiers=dict(recovered_tiers),
+            tiers_ran=tuple(tiers_ran),
+            recovered_sources=dict(recovered_sources),
+            carried_over=frozenset(
+                str(k).strip().casefold() for k in recovered if k not in recovered_tiers
+            ),
         )
     return CrackResult(
         recovered={},
@@ -508,6 +584,32 @@ def run_effort_ladder(
         bounded_by=bounded_by if truncated else "",
         declined_stage=declined_stage,
     )
+
+
+def _stage_admitted(
+    gate: Callable[["EffortTier", Optional[int]], bool],
+    tier: "EffortTier",
+    remaining: Optional[float],
+) -> bool:
+    """Ask ``gate`` whether ``tier`` runs in this walk; a gate that raises says yes."""
+    try:
+        left = None if remaining is None else max(0, int(remaining))
+        return bool(gate(tier, left))
+    except Exception:  # noqa: BLE001 - a broken gate never drops a stage
+        return True
+
+
+def _distinct_hash_lines(hash_file: str) -> int:
+    """How many distinct hashes ``hash_file`` holds (``0`` when unreadable).
+
+    ``0`` means "unknown", and the walk then runs every stage: an unknown count
+    can only cost time, never coverage.
+    """
+    try:
+        with open(hash_file, encoding="utf-8", errors="ignore") as handle:
+            return len({line.strip() for line in handle if line.strip()})
+    except (OSError, TypeError):
+        return 0
 
 
 @dataclass(frozen=True)
@@ -533,6 +635,25 @@ class _StageOutcome:
     stop: bool
 
 
+def _stop_requested(stop_check: Optional[AbortCheck]) -> bool:
+    """Poll ``stop_check``; a predicate that raises never stops the walk."""
+    if stop_check is None:
+        return False
+    try:
+        return bool(stop_check())
+    except Exception:  # noqa: BLE001 - a broken predicate must not stop a crack
+        return False
+
+
+def _any_abort(first: Optional[AbortCheck], second: AbortCheck) -> AbortCheck:
+    """One backend abort predicate that fires when either input does."""
+
+    def _check() -> bool:
+        return _stop_requested(first) or _stop_requested(second)
+
+    return _check
+
+
 def _walk_one_stage(
     engine: CrackEngine,
     tier: "EffortTier",
@@ -548,6 +669,7 @@ def _walk_one_stage(
     on_budget_shortfall: Optional[ShortfallDecider],
     extend_ceiling_seconds: float,
     cheaper_stage_ran: bool,
+    stop_check: Optional[AbortCheck] = None,
 ) -> _StageOutcome:
     """Run ONE stage, asking the operator about a shortfall when one is measured.
 
@@ -561,6 +683,16 @@ def _walk_one_stage(
     """
     decided = False
     while True:
+        if _stop_requested(stop_check):
+            # Stopped before this stage started: it was never walked.
+            return _StageOutcome(
+                result=None,
+                budget=budget,
+                truncated=True,
+                bounded_by=BOUNDED_BY_OPERATOR_STOP,
+                declined_stage="",
+                stop=True,
+            )
         allotted: Optional[int] = None
         if capped:
             remaining = budget - (time.monotonic() - started)
@@ -592,10 +724,32 @@ def _walk_one_stage(
             # seam hands the backend exactly the arguments it always did.
             run_kwargs["status_sink"] = watch.on_status
             run_kwargs["abort_check"] = watch.abort_requested
+        if stop_check is not None:
+            # The external stop rides the same backend seam as the shortfall
+            # watch; either one ends the attempt in flight.
+            run_kwargs["abort_check"] = _any_abort(
+                run_kwargs.get("abort_check"), stop_check
+            )
         stage_started = time.monotonic()
         result = engine.run(
-            tier, hash_file, hash_kind=hash_kind, runtime_seconds=allotted, **run_kwargs
+            tier,
+            str(getattr(tier, "hash_file", None) or hash_file),
+            hash_kind=hash_kind,
+            runtime_seconds=allotted,
+            **run_kwargs,
         )
+        if _stop_requested(stop_check):
+            # Stopped while this stage ran. Keep what it recovered (the cracker
+            # stopped gracefully, so its recoveries were written), declare the
+            # boundary and walk no further stage.
+            return _StageOutcome(
+                result=result,
+                budget=budget,
+                truncated=True,
+                bounded_by=BOUNDED_BY_OPERATOR_STOP,
+                declined_stage="",
+                stop=True,
+            )
         hit_cap = allotted is not None and _cap_fired(
             allotted, time.monotonic() - stage_started
         )
@@ -638,29 +792,17 @@ def _walk_one_stage(
             bounded_by = (
                 BOUNDED_BY_ACCEPTED_BUDGET if decided else BOUNDED_BY_BUDGET
             )
-        if result.recovered:
-            # A recovery stops the walk: the stages above are not worth the
-            # operator's remaining wait once something has come out.
-            #
-            # It does NOT mean the answer is complete. This used to return
-            # before the cap was even evaluated, on the reasoning that "a
-            # recovery settles the question for this hash set". That holds for a
-            # set of one. For a set of many it conflates two different things:
-            # the recovery settles the hashes it recovered, and says nothing
-            # about the rest, which the cap left untested. Measured on a real
-            # engagement: 5 of 178 recovered on a rung cut off at 4.9% of its
-            # candidate set, reported as a completed test, so the client
-            # deliverable presented a 2.7% crack rate as the measured strength
-            # of those passwords. That understates exposure in the direction
-            # that reassures, which the Exposure-Validation doctrine forbids.
-            return _StageOutcome(
-                result=result,
-                budget=budget,
-                truncated=bool(result.truncated or hit_cap),
-                bounded_by=bounded_by,
-                declined_stage="",
-                stop=True,
-            )
+        elif result.truncated and result.bounded_by:
+            # The backend declared its own boundary (a cracker that ended in an
+            # error): carry its reason so the declaration names it.
+            bounded_by = result.bounded_by
+        # A recovery does NOT end the walk. It settles the hashes it recovered
+        # and says nothing about the rest: ending here left every other hash of
+        # a multi-hash set (49 of 50 Kerberoast tickets once the targeted tier
+        # cracked one) untested by every stronger stage, while the deliverable
+        # read as a completed test. The ladder loop stops once every hash is
+        # recovered; the cracker's potfile keeps a recovered hash out of the
+        # stages that follow, so each later stage works only on what is left.
         return _StageOutcome(
             result=result,
             budget=budget,

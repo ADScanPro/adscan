@@ -56,6 +56,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, gettext, gettext_noop, tr
+from adscan_core.reporting.i18n.formatting import join_sentences
+
 #: Per-domain key this block is stamped under, in ``technical_report.json`` and
 #: in the renderer's ``report_data``. One name, so the writer, the PDF and the
 #: web platform cannot drift apart on where the record lives.
@@ -71,6 +75,28 @@ _DOMAIN_DN_TOKEN = "<DOMAIN-DN>"
 _HOLDER_TOKEN = "<ACCOUNT>"
 _DC_TOKEN = "<DOMAIN-CONTROLLER>"
 
+#: What a record with no target names, in English as recorded; read through
+#: :func:`_target_label` so a translated render words it too.
+_THE_DOMAIN = gettext_noop("the domain")
+
+#: The commands the client runs to settle a directory-replication declaration.
+#: Commands are pasted and run, so they are never translated.
+_DRSUAPI_VERIFY_COMMANDS: dict[str, str] = {
+    "replication_acl": (
+        "(Get-Acl \"AD:{domain_dn}\").Access | "
+        "Where-Object { $_.ObjectType -in "
+        "'1131f6ad-9c07-11d1-f79f-00c04fd3d2d9',"
+        "'1131f6aa-9c07-11d1-f79f-00c04fd3d2d9' } | "
+        "Format-Table IdentityReference, ActiveDirectoryRights, AccessControlType"
+    ),
+    "dynamic_ports": "netsh int ipv4 show dynamicport tcp",
+    "firewall_rules": (
+        "Get-NetFirewallRule -Enabled True -Direction Inbound | "
+        "Where-Object { $_.DisplayName -like '*RPC*' } | "
+        "Select-Object DisplayName, Profile, Action"
+    ),
+}
+
 #: One protocol whose reach the assessment can observe but not control.
 #:
 #: ``privilege_label`` names the permission in the client's own vocabulary.
@@ -85,16 +111,16 @@ _DC_TOKEN = "<DOMAIN-CONTROLLER>"
 #: and the client is the one running these.
 VANTAGE_PROTOCOLS: dict[str, dict[str, Any]] = {
     PROTOCOL_DRSUAPI: {
-        "privilege_label": (
+        "privilege_label": gettext_noop(
             "directory replication rights (Replicating Directory Changes and "
             "Replicating Directory Changes All)"
         ),
-        "protocol_label": "the directory replication protocol (MS-DRSR)",
-        "port_requirement": (
+        "protocol_label": gettext_noop("the directory replication protocol (MS-DRSR)"),
+        "port_requirement": gettext_noop(
             "it runs over TCP only, on a port assigned on request out of the "
             "dynamic range 49152-65535 by the endpoint mapper on port 135"
         ),
-        "consequence": (
+        "consequence": gettext_noop(
             "From any position where that port range is open, the same "
             "permission allows an attacker to read the password material of "
             "every account in the domain, including the account that signs "
@@ -102,22 +128,16 @@ VANTAGE_PROTOCOLS: dict[str, dict[str, Any]] = {
         ),
         "verify": (
             (
-                "Confirm the replication rights on the domain object",
-                "(Get-Acl \"AD:{domain_dn}\").Access | "
-                "Where-Object { $_.ObjectType -in "
-                "'1131f6ad-9c07-11d1-f79f-00c04fd3d2d9',"
-                "'1131f6aa-9c07-11d1-f79f-00c04fd3d2d9' } | "
-                "Format-Table IdentityReference, ActiveDirectoryRights, AccessControlType",
+                gettext_noop("Confirm the replication rights on the domain object"),
+                _DRSUAPI_VERIFY_COMMANDS["replication_acl"],
             ),
             (
-                "Read the dynamic port range in force on the domain controller",
-                "netsh int ipv4 show dynamicport tcp",
+                gettext_noop("Read the dynamic port range in force on the domain controller"),
+                _DRSUAPI_VERIFY_COMMANDS["dynamic_ports"],
             ),
             (
-                "Read the inbound rules that admit replication traffic to it",
-                "Get-NetFirewallRule -Enabled True -Direction Inbound | "
-                "Where-Object { $_.DisplayName -like '*RPC*' } | "
-                "Select-Object DisplayName, Profile, Action",
+                gettext_noop("Read the inbound rules that admit replication traffic to it"),
+                _DRSUAPI_VERIFY_COMMANDS["firewall_rules"],
             ),
         ),
     },
@@ -127,6 +147,12 @@ VANTAGE_PROTOCOLS: dict[str, dict[str, Any]] = {
 def _text(value: Any) -> str:
     """Return *value* as a stripped string, or ``""``."""
     return str(value or "").strip()
+
+
+def _target_label(value: Any) -> str:
+    """The recorded target, or "the domain" in the report language."""
+    target = _text(value)
+    return gettext(_THE_DOMAIN) if not target or target == _THE_DOMAIN else target
 
 
 def _render_verify(
@@ -148,7 +174,7 @@ def _render_verify(
         filled = str(command).replace(
             "{domain_dn}", domain_dn or _DOMAIN_DN_TOKEN
         )
-        rendered.append({"caption": str(caption), "command": filled})
+        rendered.append({"caption": gettext(str(caption)), "command": filled})
     return rendered
 
 
@@ -164,41 +190,50 @@ def _statement_for_entry(entry: Mapping[str, Any]) -> str:
     if not protocol:
         return ""
     holder = _text(entry.get("holder")) or _HOLDER_TOKEN
-    target = _text(entry.get("target")) or "the domain"
+    target = _target_label(entry.get("target"))
     answered = _text(entry.get("reachable_ports"))
     silent = _text(entry.get("unreachable_ports"))
 
-    present = (
-        f"{holder} holds, directly or through its group membership, "
-        f"{protocol['privilege_label']} on {target}. That permission was read "
+    present = tr(
+        "{holder} holds, directly or through its group membership, "
+        "{privilege} on {target}. That permission was read "
         "from the directory, so this finding does not rest on the attempt "
-        "described next."
+        "described next.",
+        holder=holder,
+        privilege=gettext(protocol["privilege_label"]),
+        target=target,
     )
 
-    not_exercised = (
+    not_exercised = tr(
         "The assessment could not exercise it from the network position it ran "
-        f"from. The privilege is exercised over {protocol['protocol_label']}, and "
-        f"{protocol['port_requirement']}."
+        "from. The privilege is exercised over {protocol}, and "
+        "{requirement}.",
+        protocol=gettext(protocol["protocol_label"]),
+        requirement=gettext(protocol["port_requirement"]),
     )
     if answered and silent:
-        not_exercised += (
-            f" Port {answered} answered from the assessment host; no port in the "
-            f"{silent} range answered within the time allowed."
+        not_exercised += " " + tr(
+            "Port {answered} answered from the assessment host; no port in the "
+            "{silent} range answered within the time allowed.",
+            answered=answered,
+            silent=silent,
         )
     elif silent:
-        not_exercised += (
-            f" No port in the {silent} range answered from the assessment host "
-            "within the time allowed."
+        not_exercised += " " + tr(
+            "No port in the {silent} range answered from the assessment host "
+            "within the time allowed.",
+            silent=silent,
         )
 
-    meaning = (
+    meaning = tr(
         "This describes the route between the assessment host and the domain "
         "controller, and it is not evidence that the domain controller refuses "
         "replication: what was measured is the assessment's own reach, not a "
-        f"filtering decision on your side. {protocol['consequence']} "
-        "The checks below settle both halves from inside your own network."
+        "filtering decision on your side. {consequence} "
+        "The checks below settle both halves from inside your own network.",
+        consequence=gettext(protocol["consequence"]),
     )
-    return f"{present} {not_exercised} {meaning}"
+    return join_sentences((present, not_exercised, meaning))
 
 
 def _clean_entry(entry: Any) -> dict[str, Any] | None:
@@ -216,10 +251,10 @@ def _clean_entry(entry: Any) -> dict[str, Any] | None:
     domain_dn = _text(entry.get("domain_dn"))
     cleaned: dict[str, Any] = {
         "protocol": protocol_key,
-        "privilege_label": str(protocol["privilege_label"]),
-        "protocol_label": str(protocol["protocol_label"]),
+        "privilege_label": gettext(str(protocol["privilege_label"])),
+        "protocol_label": gettext(str(protocol["protocol_label"])),
         "holder": _text(entry.get("holder")) or _HOLDER_TOKEN,
-        "target": _text(entry.get("target")) or "the domain",
+        "target": _target_label(entry.get("target")),
         "host": _text(entry.get("host")) or _DC_TOKEN,
         "domain_dn": domain_dn,
         "reachable_ports": _text(entry.get("reachable_ports")),
@@ -272,7 +307,7 @@ def build_vantage_coverage(*, entries: Iterable[Any] = ()) -> dict[str, Any]:
         "complete": not cleaned,
         "entries": cleaned,
         "protocols": sorted({e["protocol"] for e in cleaned}),
-        "statement": " ".join(statements),
+        "statement": join_sentences(statements),
     }
 
 
@@ -306,10 +341,12 @@ def vantage_coverage_view(coverage: Any) -> dict[str, Any]:
     # Honour the statement that was RECORDED: the wording persisted at scan time
     # is what that assessment reported, and re-deriving it would let a later
     # change to this module silently rewrite an already-delivered finding. Only
-    # a block with no recorded statement falls back to the derivation.
-    statement = _text(coverage.get("statement")) or " ".join(
-        e["statement"] for e in entries if e["statement"]
-    )
+    # a block with no recorded statement falls back to the derivation. The
+    # recorded wording is English: a render in another language re-derives it
+    # from the recorded entries, which is the same derivation in that language.
+    derived = join_sentences(e["statement"] for e in entries if e["statement"])
+    recorded = _text(coverage.get("statement"))
+    statement = (recorded or derived) if active_report_language() == SOURCE_LANGUAGE else (derived or recorded)
     complete = bool(coverage.get("complete", not entries))
     has_gap = bool(not complete and entries and statement)
     return {

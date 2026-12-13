@@ -36,6 +36,9 @@ KIND_BAND_REPORT = "band_report"
 #: inside the window are never sent.
 KIND_ENGAGEMENT_REPORT = "engagement_report"
 KIND_DEACTIVATION = "deactivation_request"
+#: Registration field (trial only): the code of a forest this licence already
+#: registered from which the new forest was reached through an observed trust.
+TRUST_ORIGIN_KEY = "trust_origin_code"
 REQUEST_KINDS = frozenset(
     {
         KIND_ACTIVATION,
@@ -72,7 +75,16 @@ NOTICE_REVOKED = "revoked"
 NOTICE_INVALID_KEY = "invalid_key"
 NOTICE_SEATS_EXHAUSTED = "seats_exhausted"
 NOTICE_GRANT_EXPIRED = "grant_expired"
+#: The key had a last day to be activated on and was never used by it. Distinct
+#: from ``grant_expired``, which ends a licence that WAS activated: this one
+#: refuses a licence that was never taken up, and only that. An engine from
+#: before this code still prints the server's sentence, which carries the date.
+NOTICE_ACTIVATION_EXPIRED = "activation_expired"
 NOTICE_NO_CREDITS = "no_credits"
+#: The grant already holds as many identified forests as it may register (a
+#: trial: one). Refuses that one registration; every forest already registered
+#: keeps working. An engine from before this code prints the server's sentence.
+NOTICE_DOMAIN_LIMIT = "domain_limit"
 NOTICE_REPLAYED = "replayed"
 NOTICE_STALE = "stale_request"
 NOTICE_BAD_SIGNATURE = "bad_signature"

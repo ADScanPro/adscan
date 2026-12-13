@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 from adscan_core.kerberos_roasting import (
     AccountSignals,
@@ -19,6 +19,7 @@ from adscan_internal.services.graph_queries.filters import (
     is_active,
     is_stale,
     is_tombstoned,
+    resolve_properties,
 )
 from adscan_internal.services.graph_queries.tier_classification import (
     is_tier0_or_high_value,
@@ -92,6 +93,137 @@ def is_machine_or_trust_user(props: dict[str, Any]) -> bool:
     population of 10.
     """
     return _is_machine_or_trust_user(props)
+
+
+def _population_props(subject: Any) -> dict[str, Any]:
+    """Flat properties of a user subject, with its account name and DN filled in.
+
+    A ``CollectorNode`` carries ``samaccountname`` and ``distinguished_name`` as
+    attributes rather than inside ``properties``, and both predicates below read
+    them from the flat mapping, so they are merged in when the mapping lacks them.
+    """
+    props = dict(resolve_properties(subject) or {})
+    if not isinstance(subject, dict):
+        sam = getattr(subject, "samaccountname", "")
+        if sam and not props.get("samaccountname"):
+            props["samaccountname"] = sam
+        dn = getattr(subject, "distinguished_name", "")
+        if dn and not props.get("distinguishedname"):
+            props["distinguishedname"] = dn
+    return props
+
+
+def _subject_kind(subject: Any) -> str | None:
+    """The node kind when the subject carries one; ``None`` for a bare mapping."""
+    if isinstance(subject, dict):
+        if isinstance(subject.get("properties"), dict):
+            kind = subject.get("kind")
+            return str(kind) if kind is not None else None
+        return None
+    kind = getattr(subject, "kind", None)
+    return str(kind) if kind is not None else None
+
+
+def is_account_population_member(subject: Any) -> bool:
+    """Return whether a user object counts toward the domain's enabled-account population.
+
+    The ONE definition behind every figure that says "N enabled users", "X of N
+    accounts" or uses that population as a denominator: the exposure KPIs
+    (``services/account_population``), the hygiene audit's per-category counts
+    and their denominator, the password-policy compliance snapshot, and the
+    recovered-password ratio built from it. It is the user inventory
+    (:func:`get_enabled_users`: live, enabled, not an inter-domain trust
+    account) minus the managed service accounts, whose password the directory
+    generates and rotates, so no hygiene or exposure figure about people's
+    passwords can describe them.
+
+    Two counts that disagreed is what this replaces: the hygiene panel divided
+    a numerator drawn from every active User object (trust accounts included)
+    by a denominator drawn from raw ``enabled`` (tombstones included) and read
+    "13/12 enabled users".
+
+    Accepts a graph node dict, a bare properties mapping or a ``CollectorNode``.
+    A subject that names a kind other than ``User`` is never a member.
+    """
+    kind = _subject_kind(subject)
+    if kind is not None and kind != "User":
+        return False
+    if not is_active(subject):
+        return False
+    props = _population_props(subject)
+    if _is_well_known_principal(subject, props):
+        return False
+    return not _is_machine_or_trust_user(props) and not is_managed_service_account(props)
+
+
+def _is_well_known_principal(subject: Any, props: dict[str, Any]) -> bool:
+    """Return whether a user-kind subject is a well-known identity, not an account.
+
+    The graph carries SYSTEM, Anonymous Logon, Network Service and their kin as
+    ``User`` nodes of the synthetic ``WELLKNOWN`` realm. They carry no enabled
+    flag, so ``is_active`` (fail-open on an unknown state) admits them, and a
+    count of collected User objects with no domain filter read "20/28 enabled
+    users" beside a population of 22. A directory account's SID is always a
+    domain SID (``S-1-5-21-...``); any other SID names an identity, never an
+    account a person or a service signs in as.
+    """
+    realm = str(props.get("domain") or getattr(subject, "domain", "") or "").strip().upper()
+    if realm == "WELLKNOWN":
+        return True
+    sid = str(
+        props.get("objectid") or props.get("objectId") or getattr(subject, "object_id", "") or ""
+    ).strip().upper()
+    return sid.startswith("S-1-") and not sid.startswith("S-1-5-21-")
+
+
+def count_account_population(subjects: Iterable[Any], domain: str) -> int:
+    """How many of ``subjects`` are in ``domain``'s enabled-account population.
+
+    The size of :func:`get_account_population` for a caller that holds nodes
+    rather than a graph (the collector's ``CollectorNode`` objects, graph node
+    dicts): :func:`is_account_population_member` AND the object's own domain is
+    ``domain``. A denominator is a property of one domain, so an object of a
+    trusted domain the collection also saw never counts in it.
+    """
+    wanted = str(domain or "").strip().upper()
+    total = 0
+    for subject in subjects:
+        if not is_account_population_member(subject):
+            continue
+        props = resolve_properties(subject) or {}
+        realm = str(props.get("domain") or getattr(subject, "domain", "") or "").strip().upper()
+        if realm == wanted:
+            total += 1
+    return total
+
+
+def get_account_population_nodes(
+    graph: dict[str, Any], domain: str
+) -> list[dict[str, Any]]:
+    """Return the graph NODES of the domain's enabled-account population.
+
+    Same population as :func:`get_account_population`, as whole nodes rather than
+    their properties, for a caller that keys accounts by node label (the
+    attack-path affected-account annotation keys them by membership label).
+    """
+    nodes = graph.get("nodes") or {}
+    values = nodes.values() if isinstance(nodes, dict) else nodes
+    return [
+        node
+        for node in values
+        if isinstance(node, dict)
+        and node.get("kind") == "User"
+        and domain_matches(node, domain)
+        and is_account_population_member(node.get("properties") or {})
+    ]
+
+
+def get_account_population(graph: dict[str, Any], domain: str) -> list[dict[str, Any]]:
+    """Return the domain's enabled-account population (see :func:`is_account_population_member`)."""
+    return [
+        node.get("properties") or {}
+        for node in get_account_population_nodes(graph, domain)
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 """Which findings rest on an INFERENCE rather than an observation.
 
-Import-safe SSOT (stdlib + typing only) so every tier reads one declaration: the
+Import-safe SSOT (stdlib, typing and the i18n marker only) so every tier reads one declaration: the
 PRO report, the LITE report, the compliance annex and the paid web CTEM.
 
 Most findings are observations. ADscan asked the directory a question and the
@@ -38,6 +38,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+
+from adscan_core.reporting.i18n import gettext_noop
 
 #: Findings whose condition ADscan cannot distinguish from a benign one, where no
 #: workspace discriminator settles it and the deciding fact is the client's.
@@ -109,6 +111,76 @@ CONFIRMATION_PENDING_FINDING_KEYS: frozenset[str] = frozenset(
 #: labelled so the client sees an action rather than a silence.
 PENDING_CLIENT_EVIDENCE_STATUS = "pending_client_evidence"
 
+#: The grade each confirmation-pending finding carries while it awaits the
+#: client's fact, and the grade it takes once that fact confirms it:
+#: ``key -> (evidence_band, confirmed_band)``.
+#:
+#: Per CLAUDE.md § "Grading a condition that is indistinguishable from benign":
+#: report the grade the EVIDENCE supports and name what it becomes once
+#: confirmed. Reporting the confirmed grade on an inference asserts as fact what
+#: only the client can settle; reporting the hedged grade silently understates a
+#: real compromise. The stamper (``technical_report.stamp_adscan_severity``)
+#: caps the recorded band at the evidence grade while the instance is pending,
+#: restores the confirmed grade once ``confirmation_resolved`` lands, and records
+#: the confirmed grade beside it so every surface states the escalation without
+#: re-deriving it.
+#:
+#: Only keys whose CATALOG band is the confirmed grade need an entry. The CVE
+#: inferences (noPac, PrintNightmare, Certighost) and the tenant / key-credential
+#: findings are authored High in the catalog and state the escalation in their
+#: own prose already.
+CONFIRMATION_PENDING_GRADES: dict[str, tuple[str, str]] = {
+    "adcs_esc14": ("high", "critical"),
+    "adcs_esc15": ("high", "critical"),
+}
+
+#: The finding-record field carrying the grade a pending finding takes once
+#: confirmed. Absent on every finding that is not pending.
+SEVERITY_ONCE_CONFIRMED_FIELD = "severity_once_confirmed"
+
+#: The fact the client checks to settle each graded pending finding, worded for
+#: the finding card. Marked for translation; a surface renders it through its
+#: own translation call.
+CONFIRMATION_CHECKS: dict[str, str] = {
+    "adcs_esc14": gettext_noop(
+        "ADscan could not read the certificate binding enforcement mode of the domain "
+        "controllers, which decides whether a weak mapping is accepted. To confirm it, read "
+        "StrongCertificateBindingEnforcement under HKLM\\SYSTEM\\CurrentControlSet\\Services\\Kdc "
+        "on every domain controller. A value of 2 refuses the weak mapping, 0 or 1 accepts it, and no "
+        "value leaves the default of the installed updates in force."
+    ),
+    "adcs_esc15": gettext_noop(
+        "ADscan could not observe the patch level of the issuing certification authority. "
+        "To confirm it, check that the authority has the November 2024 security update for "
+        "CVE-2024-49019 installed."
+    ),
+}
+
+
+def confirmation_pending_grade(key: Any, details: Any = None) -> tuple[str, str] | None:
+    """Return ``(evidence_band, confirmed_band)`` for a PENDING finding, else ``None``.
+
+    ``None`` when the finding is not awaiting a client fact this run (resolved,
+    or never an inference), or when its key declares no grade in
+    :data:`CONFIRMATION_PENDING_GRADES`.
+
+    Args:
+        key: Finding key.
+        details: The finding's details mapping (carries the per-instance
+            ``confirmation_resolved`` / ``confirmation_pending`` markers).
+
+    Returns:
+        The declared band pair, or ``None``.
+    """
+    if not isinstance(key, str):
+        return None
+    grade = CONFIRMATION_PENDING_GRADES.get(key.strip())
+    if grade is None:
+        return None
+    if not finding_requires_client_confirmation(key, details):
+        return None
+    return grade
+
 
 def finding_requires_client_confirmation(key: Any, details: Any = None) -> bool:
     """Return whether *key* names a finding awaiting a client-held fact.
@@ -152,6 +224,9 @@ def _is_truthy(value: Any) -> bool:
 
 __all__ = [
     "CONFIRMATION_PENDING_FINDING_KEYS",
+    "CONFIRMATION_PENDING_GRADES",
+    "SEVERITY_ONCE_CONFIRMED_FIELD",
+    "confirmation_pending_grade",
     "PENDING_CLIENT_EVIDENCE_STATUS",
     "finding_requires_client_confirmation",
 ]

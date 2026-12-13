@@ -64,6 +64,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n import _, format_int, gettext, gettext_noop, pgettext, pgettext_noop, tr, trn
+
 # ── Mirrored tokens (locked by test against endpoint_defense) ──────────────
 _POSTURE_ACTIVE = "active"
 _POSTURE_INSTALLED_INACTIVE = "installed_inactive"
@@ -102,43 +104,43 @@ CAPABILITY_CLASSES = (
 #: Client-facing names. Deliberately the product TYPE and nothing more: no word
 #: here may grade the protection (a test greps for the grading vocabulary).
 CAPABILITY_LABELS: dict[str, str] = {
-    CAPABILITY_NONE_DETECTED: "No active product",
-    CAPABILITY_AV_ONLY: "Antivirus only",
-    CAPABILITY_EDR: "EDR",
-    CAPABILITY_AV_AND_EDR: "Antivirus and EDR",
-    CAPABILITY_UNCLASSIFIED: "Active product, type not identified",
+    CAPABILITY_NONE_DETECTED: pgettext_noop("endpoint protection", "No active product"),
+    CAPABILITY_AV_ONLY: pgettext_noop("endpoint protection", "Antivirus only"),
+    CAPABILITY_EDR: pgettext_noop("endpoint protection", "EDR"),
+    CAPABILITY_AV_AND_EDR: pgettext_noop("endpoint protection", "Antivirus and EDR"),
+    CAPABILITY_UNCLASSIFIED: pgettext_noop("endpoint protection", "Active product, type not identified"),
 }
 
 #: What each class means, stated as what was observed and nothing more.
 CAPABILITY_MEANINGS: dict[str, str] = {
-    CAPABILITY_AV_AND_EDR: (
+    CAPABILITY_AV_AND_EDR: gettext_noop(
         "An antivirus and an endpoint detection and response product were both running."
     ),
-    CAPABILITY_EDR: (
+    CAPABILITY_EDR: gettext_noop(
         "An endpoint detection and response product was running, with no "
         "separate antivirus observed active."
     ),
-    CAPABILITY_AV_ONLY: (
+    CAPABILITY_AV_ONLY: gettext_noop(
         "An antivirus was running and no endpoint detection and response "
         "product was observed active."
     ),
-    CAPABILITY_NONE_DETECTED: (
+    CAPABILITY_NONE_DETECTED: gettext_noop(
         "No product was observed active. A product installed there but idle is "
         "counted on its own row."
     ),
-    CAPABILITY_UNCLASSIFIED: (
+    CAPABILITY_UNCLASSIFIED: gettext_noop(
         "A product was running whose type this assessment does not identify."
     ),
 }
 
 #: The limit of the class, said wherever the class is shown.
-CAPABILITY_SCOPE_NOTE = (
+CAPABILITY_SCOPE_NOTE = gettext_noop(
     "This names the type of product observed and nothing more. It is not a "
     "measure of how well a host is protected, which only a test can show."
 )
 
 #: Why an idle product is its own row and never part of the class.
-INACTIVE_PROTECTION_MEANING = (
+INACTIVE_PROTECTION_MEANING = gettext_noop(
     "Installed on the host but not running, or running with real-time "
     "protection off. Worth treating as a finding, because it is protection the "
     "host appears to have and does not."
@@ -150,7 +152,7 @@ INACTIVE_PROTECTION_MEANING = (
 #: class cannot tell the two apart, and a recommendation to "deploy EDR" on a
 #: host already running it would be wrong in a way a sysadmin disproves in a
 #: minute.
-EDR_MODULE_UNCONFIRMED_NOTE = (
+EDR_MODULE_UNCONFIRMED_NOTE = gettext_noop(
     "This product can include an endpoint detection and response component "
     "that this check cannot tell apart from the antivirus, so whether one is "
     "enabled was not confirmed."
@@ -261,7 +263,7 @@ def classify_host_capability(products: Any, posture: Any) -> str:
 
 def capability_label(token: Any) -> str:
     """The client-facing name for a capability token, ``""`` for none."""
-    return CAPABILITY_LABELS.get(str(token or ""), "")
+    return _label(CAPABILITY_LABELS.get(str(token or ""), ""))
 
 
 def edr_module_unconfirmed(products: Any, capability: Any) -> bool:
@@ -278,16 +280,33 @@ def edr_module_unconfirmed(products: Any, capability: Any) -> bool:
     return bool(avs) and all(bool(p.get("edr_module_indistinguishable")) for p in avs)
 
 
-def _class_phrase(categories: set[str]) -> str:
+def _translated(text: str) -> str:
+    """A label of the tables above in the active report language (they keep their English)."""
+    return gettext(text) if text else ""
+
+
+def _label(text: str) -> str:
+    """A short label of the tables above (context ``endpoint protection``) in the report language."""
+    return pgettext("endpoint protection", text) if text else ""
+
+
+def _inactive_label(categories: set[str]) -> str:
+    """``"EDR installed, not active"``: what sits installed but idle, by class."""
     has_av = CATEGORY_AV in categories
     has_edr = CATEGORY_EDR in categories
     if has_av and has_edr:
-        return "Antivirus and EDR"
+        return _("Antivirus and EDR installed, not active")
     if has_edr:
-        return "EDR"
+        return _("EDR installed, not active")
     if has_av:
-        return "Antivirus"
-    return "Product"
+        return _("Antivirus installed, not active")
+    return _("Product installed, not active")
+
+
+def inactive_classes_label(classes: Any) -> str:
+    """The idle-product label for the catalog categories :func:`inactive_classes` returned."""
+    found = {str(c) for c in (classes or ()) if str(c or "")}
+    return _inactive_label(found) if found else ""
 
 
 def inactive_protection_label(products: Any) -> str:
@@ -300,7 +319,7 @@ def inactive_protection_label(products: Any) -> str:
     idle = inactive_products(products)
     if not idle:
         return ""
-    return f"{_class_phrase({_category(p) for p in idle})} installed, not active"
+    return _inactive_label({_category(p) for p in idle})
 
 
 def inactive_classes(products: Any) -> list[str]:
@@ -322,7 +341,7 @@ def capability_rows(counts: Mapping[str, int]) -> list[dict[str, Any]]:
         {
             "capability_class": token,
             "label": capability_label(token),
-            "meaning": CAPABILITY_MEANINGS.get(token, ""),
+            "meaning": _translated(CAPABILITY_MEANINGS.get(token, "")),
             "hosts": int(counts[token]),
         }
         for token in CAPABILITY_CLASSES
@@ -335,8 +354,8 @@ def inactive_rows(counts: Mapping[str, int]) -> list[dict[str, Any]]:
     return [
         {
             "category": category,
-            "label": f"{_class_phrase({category})} installed, not active",
-            "meaning": INACTIVE_PROTECTION_MEANING,
+            "label": _inactive_label({category}),
+            "meaning": gettext(INACTIVE_PROTECTION_MEANING),
             "hosts": int(counts[category]),
         }
         for category in (CATEGORY_EDR, CATEGORY_AV)
@@ -368,19 +387,19 @@ CREDENTIAL_GUARD_STATES = (
 )
 
 LSA_PROTECTION_LABELS: dict[str, str] = {
-    LSA_PROTECTION_ENABLED: "Enabled",
-    LSA_PROTECTION_NOT_ENABLED: "Not enabled",
-    HARDENING_NOT_CHECKED: "Not checked",
+    LSA_PROTECTION_ENABLED: pgettext_noop("endpoint protection", "Enabled"),
+    LSA_PROTECTION_NOT_ENABLED: pgettext_noop("endpoint protection", "Not enabled"),
+    HARDENING_NOT_CHECKED: pgettext_noop("endpoint protection", "Not checked"),
 }
 CREDENTIAL_GUARD_LABELS: dict[str, str] = {
-    CREDENTIAL_GUARD_CONFIGURED: "Configured",
-    CREDENTIAL_GUARD_NOT_CONFIGURED: "Not configured",
-    HARDENING_NOT_CHECKED: "Not checked",
+    CREDENTIAL_GUARD_CONFIGURED: pgettext_noop("endpoint protection", "Configured"),
+    CREDENTIAL_GUARD_NOT_CONFIGURED: pgettext_noop("endpoint protection", "Not configured"),
+    HARDENING_NOT_CHECKED: pgettext_noop("endpoint protection", "Not checked"),
 }
 
 #: The limit of the Credential Guard reading, carried WITH the data so no
 #: surface can show the state without it. Authored once, read verbatim.
-CREDENTIAL_GUARD_SCOPE_NOTE = (
+CREDENTIAL_GUARD_SCOPE_NOTE = gettext_noop(
     "Credential Guard is read from its registry configuration. Configured "
     "means a setting turns it on. Whether it was running on the host was not "
     "checked, and recent Windows editions can turn it on by default on "
@@ -389,7 +408,7 @@ CREDENTIAL_GUARD_SCOPE_NOTE = (
 )
 
 #: Why the hardening states sit beside the outcome and never change it.
-HARDENING_SCOPE_NOTE = (
+HARDENING_SCOPE_NOTE = gettext_noop(
     "LSA protection and Credential Guard guard the credentials held in memory. "
     "Neither protects the SAM or the LSA secrets stored in the registry, so "
     "they are context for a memory read and say nothing about a registry read."
@@ -397,6 +416,16 @@ HARDENING_SCOPE_NOTE = (
 
 _STATE_PRESENT = "present"
 _STATE_ABSENT = "absent"
+
+
+def lsa_protection_label(state: Any) -> str:
+    """The client label of an LSA protection state, in the active report language."""
+    return _label(LSA_PROTECTION_LABELS.get(str(state or ""), ""))
+
+
+def credential_guard_label(state: Any) -> str:
+    """The client label of a Credential Guard state, in the active report language."""
+    return _label(CREDENTIAL_GUARD_LABELS.get(str(state or ""), ""))
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -481,6 +510,11 @@ def normalize_credential_guard(value: Any) -> str:
 
 # ── Axis 2: validated outcome ──────────────────────────────────────────────
 VALIDATED_GAP_PROVEN = "gap_proven"
+#: Credential material WAS extracted, but no product was confirmed active on
+#: the host, so no product was put to the test. Kept apart from
+#: ``not_tested``, which says no extraction ran: a completed read must never
+#: render as untouched.
+VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT = "extracted_no_active_product"
 VALIDATED_HELD_UNDER_TEST = "held_under_test"
 VALIDATED_INCONCLUSIVE = "inconclusive"
 VALIDATED_NOT_TESTED = "not_tested"
@@ -488,33 +522,41 @@ VALIDATED_NOT_TESTED = "not_tested"
 #: Worst reading first: the order a host list is read in.
 VALIDATED_OUTCOMES = (
     VALIDATED_GAP_PROVEN,
+    VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT,
     VALIDATED_INCONCLUSIVE,
     VALIDATED_HELD_UNDER_TEST,
     VALIDATED_NOT_TESTED,
 )
 
 VALIDATED_OUTCOME_LABELS: dict[str, str] = {
-    VALIDATED_GAP_PROVEN: "Gap proven",
-    VALIDATED_HELD_UNDER_TEST: "Held under test",
-    VALIDATED_INCONCLUSIVE: "Interrupted, not every method tried",
-    VALIDATED_NOT_TESTED: "Not tested",
+    VALIDATED_GAP_PROVEN: pgettext_noop("endpoint protection", "Gap proven"),
+    VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT: pgettext_noop(
+        "endpoint protection", "Extracted, no protection confirmed active"
+    ),
+    VALIDATED_HELD_UNDER_TEST: pgettext_noop("endpoint protection", "Held under test"),
+    VALIDATED_INCONCLUSIVE: pgettext_noop("endpoint protection", "Interrupted, not every method tried"),
+    VALIDATED_NOT_TESTED: pgettext_noop("endpoint protection", "Not tested"),
 }
 
 VALIDATED_OUTCOME_MEANINGS: dict[str, str] = {
-    VALIDATED_GAP_PROVEN: (
+    VALIDATED_GAP_PROVEN: gettext_noop(
         "Credential material was extracted from this host while an endpoint "
         "product was confirmed active."
     ),
-    VALIDATED_HELD_UNDER_TEST: (
+    VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT: gettext_noop(
+        "Credential material was extracted from this host with no endpoint "
+        "protection product confirmed active, so no product was tested."
+    ),
+    VALIDATED_HELD_UNDER_TEST: gettext_noop(
         "Every realistic low-footprint way of reading credential material was "
         "attempted on this host, and every one was interrupted."
     ),
-    VALIDATED_INCONCLUSIVE: (
+    VALIDATED_INCONCLUSIVE: gettext_noop(
         "Extraction was attempted with a product active and did not complete, "
         "but not every realistic method was tried, so this is not a verdict "
         "that the host held."
     ),
-    VALIDATED_NOT_TESTED: (
+    VALIDATED_NOT_TESTED: gettext_noop(
         "No credential extraction ran on this host while a product was active, "
         "so its protection was observed but not tested."
     ),
@@ -559,15 +601,17 @@ def derive_validated_outcome(pairs: Iterable[Any], host_posture: Any = None) -> 
             A host whose inventory says no product was active cannot have a
             product test, whatever the attempts recorded.
     """
+    rows = [p for p in (pairs or ()) if isinstance(p, Mapping)]
+    untested = (
+        VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT
+        if any(_pair_completed(p) for p in rows)
+        else VALIDATED_NOT_TESTED
+    )
     if host_posture is not None and str(host_posture) != _POSTURE_ACTIVE:
-        return VALIDATED_NOT_TESTED
-    tested = [
-        p
-        for p in (pairs or ())
-        if isinstance(p, Mapping) and str(p.get("posture") or "") == _POSTURE_ACTIVE
-    ]
+        return untested
+    tested = [p for p in rows if str(p.get("posture") or "") == _POSTURE_ACTIVE]
     if not tested:
-        return VALIDATED_NOT_TESTED
+        return untested
     if any(_pair_completed(p) for p in tested):
         return VALIDATED_GAP_PROVEN
     stopped: set[str] = set()
@@ -582,7 +626,12 @@ def derive_validated_outcome(pairs: Iterable[Any], host_posture: Any = None) -> 
 
 
 def validated_outcome_label(token: Any) -> str:
-    return VALIDATED_OUTCOME_LABELS.get(str(token or ""), "")
+    return _label(VALIDATED_OUTCOME_LABELS.get(str(token or ""), ""))
+
+
+def validated_outcome_meaning(token: Any) -> str:
+    """What a validated outcome means, in the active report language."""
+    return _translated(VALIDATED_OUTCOME_MEANINGS.get(str(token or ""), ""))
 
 
 def validated_outcome_rank(token: Any) -> int:
@@ -604,27 +653,22 @@ _RECOMMEND_CLASSES = frozenset({CAPABILITY_AV_ONLY, CAPABILITY_NONE_DETECTED})
 
 def _host_action(row: Mapping[str, Any]) -> str:
     if CATEGORY_EDR in (row.get("inactive_classes") or ()):
-        return (
-            "An endpoint detection and response product is installed on this "
-            "host but not active. Restore it."
-        )
+        return _("An endpoint detection and response product is installed on this host but not active. Restore it.")
     if row.get("edr_module_unconfirmed"):
         products = ", ".join(str(n) for n in (row.get("active_products") or ()))
-        subject = (
-            f"the endpoint detection and response component of {products}"
-            if products
-            else "the suite's endpoint detection and response component"
-        )
-        return (
-            f"Confirm that {subject} is licensed and enabled on this host. If it "
-            "is not, deploy one."
+        if products:
+            return tr(
+                "Confirm that the endpoint detection and response component of {products} is licensed and enabled "
+                "on this host. If it is not, deploy one.",
+                products=products,
+            )
+        return _(
+            "Confirm that the suite's endpoint detection and response component is licensed and enabled on this "
+            "host. If it is not, deploy one."
         )
     if str(row.get("capability_class") or "") == CAPABILITY_AV_ONLY:
-        return (
-            "Deploy an endpoint detection and response product on this host, "
-            "alongside the antivirus."
-        )
-    return "Deploy an endpoint detection and response product on this host."
+        return _("Deploy an endpoint detection and response product on this host, alongside the antivirus.")
+    return _("Deploy an endpoint detection and response product on this host.")
 
 
 def recommendation_text(count: int, tier0_examined: int) -> str:
@@ -632,14 +676,22 @@ def recommendation_text(count: int, tier0_examined: int) -> str:
     if count <= 0:
         return ""
     if tier0_examined == 1:
-        lead = "The one Tier 0 host examined showed"
-    else:
-        lead = f"{count:,} of the {tier0_examined:,} Tier 0 hosts examined showed"
-    return (
-        "We recommend running endpoint detection and response on every Tier 0 "
-        "host, because those hosts control the domain's identity. "
-        f"{lead} no active EDR product. This is a recommendation about the type of "
-        "product observed, not a measure of how well those hosts are protected."
+        return _(
+            "We recommend running endpoint detection and response on every Tier 0 host, because those hosts "
+            "control the domain's identity. The one Tier 0 host examined showed no active EDR product. This is a "
+            "recommendation about the type of product observed, not a measure of how well those hosts are "
+            "protected."
+        )
+    return trn(
+        "We recommend running endpoint detection and response on every Tier 0 host, because those hosts control "
+        "the domain's identity. {n} of the {examined} Tier 0 hosts examined showed no active EDR product. This is "
+        "a recommendation about the type of product observed, not a measure of how well those hosts are protected.",
+        "We recommend running endpoint detection and response on every Tier 0 host, because those hosts control "
+        "the domain's identity. {n} of the {examined} Tier 0 hosts examined showed no active EDR product. This is "
+        "a recommendation about the type of product observed, not a measure of how well those hosts are protected.",
+        count,
+        n=format_int(count),
+        examined=format_int(tier0_examined),
     )
 
 
@@ -716,6 +768,7 @@ __all__ = [
     "LSA_PROTECTION_STATES",
     "REQUIRED_CREDENTIAL_SOURCES",
     "TECHNIQUE_CREDENTIAL_SOURCES",
+    "VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT",
     "VALIDATED_GAP_PROVEN",
     "VALIDATED_HELD_UNDER_TEST",
     "VALIDATED_INCONCLUSIVE",
@@ -727,21 +780,25 @@ __all__ = [
     "build_tier0_edr_recommendation",
     "capability_label",
     "capability_rows",
+    "credential_guard_label",
     "classify_host_capability",
     "credential_guard_from_registry",
     "derive_validated_outcome",
     "edr_module_unconfirmed",
     "empty_recommendation",
     "inactive_classes",
+    "inactive_classes_label",
     "inactive_products",
     "inactive_protection_label",
     "inactive_rows",
     "lsa_protection_from_registry",
+    "lsa_protection_label",
     "normalize_credential_guard",
     "normalize_lsa_protection",
     "product_is_active",
     "product_names",
     "recommendation_text",
     "validated_outcome_label",
+    "validated_outcome_meaning",
     "validated_outcome_rank",
 ]

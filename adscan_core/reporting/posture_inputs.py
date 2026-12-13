@@ -27,8 +27,9 @@ NOT_VULNERABLE_STATUS: str = "not_vulnerable"
 #:   configuration already closed this avenue and ADscan observed it with
 #:   certainty ("Attack Surface Reduced — Hardening Observed"). Billing them to
 #:   fix hardening they already did inverts what the report is for.
-#: * ``unsupported`` / ``unavailable`` — an ADscan data gap: no reachable surface
-#:   to walk, so the absence of a result says nothing about the client.
+#: * ``unsupported`` (detected, not exercised) / ``unavailable`` (no reachable
+#:   surface): an ADscan coverage gap, so the absence of a result says nothing
+#:   about the client.
 #: * ``coverage_sample`` — a synthetic coverage-declaration record from the
 #:   bounded fallback (a reachable target represented without its route). It
 #:   states coverage, not exposure, so it is excluded exactly like a data gap.
@@ -66,8 +67,8 @@ def carries_client_exposure(raw: object) -> bool:
     * ``closed_by_configuration`` — their own configuration already closed this
       avenue and ADscan observed it. It is the report's POSITIVE bucket, and
       counting it as exposure bills them for hardening they already did.
-    * ``unsupported`` / ``unavailable`` — ADscan had no reachable surface to
-      walk. That is a gap in our coverage, not an exposure in their directory.
+    * ``unsupported`` (detected, not exercised) / ``unavailable`` (no reachable
+      surface). That is a gap in our coverage, not an exposure in their directory.
 
     Everything else counts, including ``attempted`` and ``blocked``: ADscan
     failing to land a technique, or withholding a destructive one, says nothing

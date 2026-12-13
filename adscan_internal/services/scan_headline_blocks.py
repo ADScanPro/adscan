@@ -5,8 +5,8 @@ Three blocks the deliverable AND the paid web CTEM read straight out of
 
 * ``exposure_score`` (the AD Exposure Score),
 * ``exposure_kpis`` (the path-axis + user-axis blast radius, the headline KPI),
-* ``chokepoint_cardinality`` (choke points, the "Start Here" remediation lead and
-  "Most Exposed Accounts").
+* ``chokepoint_cardinality`` (choke points, the attack-path overview and "Most
+  Exposed Accounts").
 
 A scan that finished without rendering a report therefore carried none of them,
 and every SSOT-first web route silently degraded to a weaker legacy derivation.
@@ -120,6 +120,129 @@ def stamp_headline_blocks_for_domain(
             value_terminal_ids=value_terminal_ids,
             engine_marker_bounded=engine_marker_bounded,
         )
+
+    _stamp_remediation_plan(shell, domain, records)
+
+
+#: Minimum seconds between two provisional ``exposure_kpis`` stamps of one
+#: domain while a scan runs (each re-reads the graph for the reach summary).
+PROVISIONAL_KPI_INTERVAL_SECONDS = 60.0
+
+#: (workspace, domain) -> monotonic time of the last provisional stamp. Plain
+#: floats: nothing here is bound to an event loop.
+_LAST_PROVISIONAL_KPI_STAMP: dict[tuple[str, str], float] = {}
+
+
+def stamp_provisional_exposure_kpis(
+    workspace_dir: str,
+    domain: str,
+    *,
+    summaries: Sequence[Mapping[str, Any]],
+    force: bool = False,
+) -> bool:
+    """Stamp ``exposure_kpis`` from the domain listing a running scan just persisted.
+
+    The scan page's "Routes to domain compromise" reads the stamped KPI block
+    (the report's figure), and the scan used to stamp it only at its end: a scan
+    on a new workspace showed "—" for its whole run (2026-11-30, 19 minutes).
+    While routes are validated the scan persists the canonical domain listing
+    after every route, so the block is stamped from it, through the SAME shared
+    seam as the scan-end stamp (:func:`stamp_headline_blocks_for_domain` and the
+    report), at most once a minute per domain. The page marks it "So far"; the
+    scan end overwrites it with the final figure.
+
+    Only the KPI block: the score, the choke points and the remediation
+    inventory stay scan-end figures. Returns whether a
+    stamp ran. Best-effort: never raises into the scan.
+    """
+    import time  # noqa: PLC0415
+
+    key = (str(workspace_dir), str(domain or "").strip().lower())
+    if not key[0] or not key[1]:
+        return False
+    now = time.monotonic()
+    last = _LAST_PROVISIONAL_KPI_STAMP.get(key)
+    if not force and last is not None and now - last < PROVISIONAL_KPI_INTERVAL_SECONDS:
+        return False
+    _LAST_PROVISIONAL_KPI_STAMP[key] = now
+    shell = SimpleNamespace(
+        current_workspace_dir=str(workspace_dir), domains_dir="domains"
+    )
+    try:
+        if _graph_unavailable(shell, domain):
+            return False
+        records = [copy.deepcopy(dict(r)) for r in summaries if isinstance(r, Mapping)]
+        from adscan_internal.services.report_attack_paths import (  # noqa: PLC0415
+            annotate_report_policy_exclusions,
+        )
+
+        annotate_report_policy_exclusions(str(workspace_dir), domain, records)
+        reachability, _norm_graph, _ids = _resolve_reachability(shell, domain)
+        from adscan_internal.services.exposure_score_service import (  # noqa: PLC0415
+            stamp_exposure_kpis_for_domain,
+        )
+
+        stamp_exposure_kpis_for_domain(
+            shell,
+            domain,
+            summaries=records,
+            domain_data={},
+            reachability=reachability,
+            no_cache=True,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - a provisional figure never breaks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def _stamp_remediation_plan(
+    shell: SimpleNamespace, domain: str, records: list[dict[str, Any]]
+) -> None:
+    """Persist the ``remediation_plan`` INVENTORY block and its configure view.
+
+    Inventory only (decision 2026-11-28, addendum 2): the candidate changes with
+    their static metadata and the finding-first configure view the platform's
+    Remediation page opens on. Nothing is measured at scan end and no coverage
+    gap is declared: what a change closes comes only from a plan the client
+    generates on demand. Best-effort: one block never breaks the others, and a
+    domain with no graph simply has no block.
+
+    PRO and Enterprise only: the planner lives in ``adscan_internal.pro`` and
+    LITE (Community) carries no part of it, so a LITE scan writes no block,
+    runs no step and imports nothing from the planner. The edition is asked
+    BEFORE any import, never inferred from an ImportError.
+    """
+    from adscan_core.tier import is_pro  # noqa: PLC0415
+
+    if not is_pro():
+        return
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            record_remediation_plan,
+        )
+        from adscan_internal.pro.services.remediation_plan import (  # noqa: PLC0415
+            build_remediation_plan_block,
+        )
+
+        # Inventory only: no minimum-set solve runs at scan end (founder decision
+        # 2026-12-04). The configure view offers the steps of these routes.
+        block = build_remediation_plan_block(shell, domain, baseline=records)
+        if block is not None:
+            # Enrich with the finding-first configure view the CONFIGURE screen
+            # reads (static decision-support only, no simulation): instances per
+            # finding, the radio/checkbox method block, the affects-N counts, the
+            # already-in-effect state and the domain-wide band. Best-effort.
+            from adscan_internal.pro.services.remediation_configure import (  # noqa: PLC0415
+                stamp_configure_view,
+            )
+
+            stamp_configure_view(shell, domain, block, records)
+            record_remediation_plan(shell, domain, block=block)
+    except Exception as exc:  # noqa: BLE001 - one block never breaks the others
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _graph_unavailable(shell: SimpleNamespace, domain: str) -> bool:
@@ -470,21 +593,17 @@ def stamp_workspace_remediation(
     workspace_dir: str,
     listings: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> None:
-    """Stamp the workspace-wide "Start here" and "Most exposed accounts" blocks.
+    """Stamp the workspace-wide "Most exposed accounts" block.
 
-    The Security Assessment Report ranks the remediation ONCE for the whole
-    workspace: every assessed domain's listing, concatenated and domain-tagged,
-    through ``build_start_here_for_domains`` (the composition the SAR calls), and
-    the per-user ranking over the same concatenation. The web CTEM has no paths
-    to do that with, so the scan does it here, from the canonical listings it has
-    just recomputed and stamped each domain from, and persists the result at the
-    top-level ``workspace_remediation`` key for the web to serve verbatim.
+    The per-user ranking over every assessed domain's canonical listing,
+    concatenated and domain-tagged, persisted at the top-level
+    ``workspace_remediation`` key for the web to serve verbatim. No fix ranking
+    is stamped: no scan-time surface ranks fixes by the routes they close (a
+    "closes N routes" figure comes only from a generated remediation plan).
 
-    Domains are iterated in the technical report's own order (the order the SAR
-    iterates), and the structural-choke badge map and ``bounded`` caveat are
-    merged from the per-domain choke blocks exactly as the SAR merges them. Must
-    run AFTER every domain's headline blocks are stamped. Always overwrites, an
-    empty workspace included. Best-effort: never raises into the scan.
+    Domains are iterated in the technical report's own order. Must run AFTER
+    every domain's headline blocks are stamped. Always overwrites, an empty
+    workspace included. Best-effort: never raises into the scan.
 
     Args:
         workspace_dir: The workspace root the scan writes to.
@@ -502,12 +621,6 @@ def stamp_workspace_remediation(
         from adscan_core.reporting.user_exposure_ranking import (  # noqa: PLC0415
             build_user_exposure_ranking,
         )
-        from adscan_internal.services.chokepoint_cardinality import (  # noqa: PLC0415
-            _node_cardinality_map_from_summary,
-        )
-        from adscan_internal.services.remediation_start_here import (  # noqa: PLC0415
-            build_start_here_for_domains,
-        )
         from adscan_internal.services.technique_priority import (  # noqa: PLC0415
             iter_domain_tagged_paths,
         )
@@ -521,23 +634,15 @@ def stamp_workspace_remediation(
 
         ordered = [d for d in report_domains if d in listings]
         ordered += [d for d in listings if d not in report_domains]
-
-        domains_data: list[dict[str, Any]] = []
-        node_cardinality: dict[str, int] = {}
-        bounded = False
-        for domain in ordered:
-            records = [dict(r) for r in listings.get(domain) or () if isinstance(r, Mapping)]
-            domains_data.append({"name": domain, "attack_paths": records})
-            entry = report_domains.get(domain)
-            block = entry.get("chokepoint_cardinality") if isinstance(entry, dict) else None
-            if isinstance(block, dict):
-                bounded = bounded or bool(block.get("bounded"))
-                for node, card in _node_cardinality_map_from_summary(block).items():
-                    node_cardinality[node] = max(node_cardinality.get(node, 0), card)
-
-        start_here = build_start_here_for_domains(
-            domains_data, node_cardinality=node_cardinality, bounded=bounded
-        )
+        domains_data = [
+            {
+                "name": domain,
+                "attack_paths": [
+                    dict(r) for r in listings.get(domain) or () if isinstance(r, Mapping)
+                ],
+            }
+            for domain in ordered
+        ]
         exposure = build_user_exposure_ranking(iter_domain_tagged_paths(domains_data))
         record_workspace_remediation(
             shell,
@@ -547,7 +652,6 @@ def stamp_workspace_remediation(
                 "attack_paths_considered": sum(
                     len(d["attack_paths"]) for d in domains_data
                 ),
-                "remediation_start_here": start_here,
                 "user_exposure": exposure if exposure.get("top_users") else None,
             },
         )
@@ -556,7 +660,61 @@ def stamp_workspace_remediation(
         print_exception(exception=exc)
 
 
+def _resolve_scan_origin() -> str:
+    """``"platform"`` or ``"cli"`` for the running scan.
+
+    TODO(WP-F): delegate to ``adscan_core.reporting.scan_origin.resolve_scan_origin``
+    once it lands. Until then the same rule is applied to the same signal: the
+    platform runner sets ``ADSCAN_SCAN_ID`` for every platform scan.
+    """
+    try:
+        from adscan_core.reporting.scan_origin import (  # type: ignore[import-not-found]  # noqa: PLC0415
+            resolve_scan_origin,
+        )
+
+        return str(resolve_scan_origin())
+    except ImportError:
+        import os  # noqa: PLC0415
+
+        from adscan_core.output._transcript import SCAN_ID_ENV  # noqa: PLC0415
+
+        return "platform" if str(os.environ.get(SCAN_ID_ENV) or "").strip() else "cli"
+
+
+def remediation_plan_hint_text(*, origin: str, pro: bool) -> str:
+    """The end-of-scan remediation hint, or ``""`` when none is shown.
+
+    Only a CLI scan prints it: a platform scan's console is read on the platform,
+    which has its own Remediation page. PRO points at the command and the
+    platform; LITE says the verified plan is a PRO capability.
+    """
+    if str(origin or "").strip().lower() == "platform":
+        return ""
+    if pro:
+        return (
+            "The diagnosis is ready. Generate your verified remediation plan with the "
+            "adscan remediation command, or on the Remediation page in the ADscan platform."
+        )
+    return "The diagnosis is ready. The verified remediation plan is a PRO capability."
+
+
+def print_remediation_plan_hint() -> None:
+    """Print the end-of-scan remediation hint for a CLI scan (spec § 5.3)."""
+    from adscan_core.rich_output import print_info  # noqa: PLC0415
+    from adscan_core.tier import is_pro  # noqa: PLC0415
+
+    text = remediation_plan_hint_text(origin=_resolve_scan_origin(), pro=is_pro())
+    if text:
+        print_info(text)
+
+
 __all__ = [
+    "PROVISIONAL_KPI_INTERVAL_SECONDS",
+    "stamp_provisional_exposure_kpis",
+    "print_remediation_plan_hint",
+    "remediation_plan_hint_text",
     "stamp_attack_fanout_rollup",
     "stamp_headline_blocks_for_domain",
-    "stamp_scan_end_report_blocks", "stamp_workspace_remediation"]
+    "stamp_scan_end_report_blocks",
+    "stamp_workspace_remediation",
+]

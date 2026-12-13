@@ -46,7 +46,7 @@ has no rule here, or when a rule names a key that exists nowhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Mapping
 
@@ -125,6 +125,11 @@ class Extra(str, Enum):
     # + ``reached_via`` (never from a broad SID alone — the Everyone != Anonymous
     # guard). Reuses the existing null-session-asset concept at the finding level.
     NULL_SESSION_VECTOR = "null_session_vector"
+    # The hosts that broadcast the name lookups broadcast poisoning answered,
+    # read from the domain's ``poisoning_coverage`` block (never a second
+    # persisted copy) and resolved through the asset index, so each carries its
+    # stamped tier. They are where the fix lands: turn the fallback off there.
+    BROADCASTING_HOSTS = "broadcasting_hosts"
 
 
 class RecordEntityType(str, Enum):
@@ -448,7 +453,13 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
     # Certighost (CVE-2026-54121): the affected asset is the certificate
     # authority itself (a CA-level EditFlags + patch weakness), so TARGET_ONLY,
     # mirroring the ESC6/8/11/16 CA-flag findings.
-    "certighost": _adcs_rule(representation=Representation.TARGET_ONLY),
+    # The edge target IS the certification authority, so the rule asks for the
+    # CA alone: with the template extra a CA was filed as a certificate template.
+    "certighost": replace(
+        _adcs_rule(representation=Representation.TARGET_ONLY),
+        extras=(Extra.CA,),
+        role_labels=(("ca", "certificate-authority"),),
+    ),
     # ESC12: the CA host (its administrators can use the CA key held in the
     # YubiHSM, the KSP password being stored in its registry) plus the
     # certificate authority itself.
@@ -459,6 +470,37 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
     # (no live computer object), so it is surfaced as the record itself rather than
     # resolved against the graph — the trust anchor to withdraw, not an enrolling
     # principal. HOST_SCOPED so iter_account_records reads the record container.
+    # --- Write access to a template no live authority publishes (latent) ---
+    # Not an edge: the records are the (principal, template) grants the
+    # collection recorded, so the principal is the asset and the template
+    # qualifies which object it can rewrite.
+    "adcs_unpublished_template_write_acl": AssetRule(
+        source=SourceMode.NONE,
+        target=TargetMode.NONE,
+        scope=Scope.HOST_SCOPED,
+        record_containers=("grants",),
+        record_name_field="principal",
+        record_qualifier="template",
+        role_labels=(("affected", "holder"),),
+    ),
+    # --- Control over a GPO that applies to nobody (latent) -----------------
+    "gpo_latent_control": AssetRule(
+        source=SourceMode.NONE,
+        target=TargetMode.NONE,
+        scope=Scope.HOST_SCOPED,
+        record_containers=("grants",),
+        record_name_field="principal",
+        record_qualifier="gpo",
+        role_labels=(("affected", "holder"),),
+    ),
+    "adcs_orphaned_ca": AssetRule(
+        source=SourceMode.NONE,
+        target=TargetMode.NONE,
+        scope=Scope.HOST_SCOPED,
+        record_containers=("certificate_authorities",),
+        record_name_field="ca_host",
+        role_labels=(("affected", "decommissioned-ca"),),
+    ),
     "adcs_orphaned_ca_ntauth": AssetRule(
         source=SourceMode.NONE,
         target=TargetMode.NONE,
@@ -497,6 +539,19 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         scope=Scope.PER_PRINCIPAL,
         representation=Representation.TARGET_ONLY,
         role_labels=(("target", "cracked-machine-account"),),
+    ),
+    # Broadcast name-resolution poisoning: the affected assets are the accounts
+    # whose authentication was captured, each with its own crack status, and the
+    # hosts that broadcast the name lookups ADscan answered (where the fallback
+    # is turned off). The source is the network position, never an account,
+    # hence TARGET_ONLY.
+    "llmnr_nbtns_poisoning": AssetRule(
+        source=SourceMode.PRINCIPALS,
+        target=TargetMode.KEEP,
+        extras=(Extra.WORDLIST, Extra.BROADCASTING_HOSTS),
+        scope=Scope.PER_PRINCIPAL,
+        representation=Representation.TARGET_ONLY,
+        role_labels=(("target", "captured-account"), ("affected", "broadcasting-host")),
     ),
     # --- Delegation: principals + the delegation target (kept, not a breaker) -
     # Constrained delegation: the delegating account (what you re-scope) and the
@@ -643,6 +698,15 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         target=TargetMode.NONE,
         scope=Scope.PER_PRINCIPAL,
     ),
+    # --- Accounts whose password an earlier scan recovered, still unchanged ----
+    # The affected objects are the ACCOUNTS, each with the date its password was
+    # first recovered (``known_since``), oldest first: the date is the finding.
+    "password_known_not_rotated": AssetRule(
+        source=SourceMode.NONE,
+        target=TargetMode.NONE,
+        scope=Scope.PER_PRINCIPAL,
+        record_qualifier="known_since",
+    ),
     # --- Directory replication to a tenant that is not the organization's -----
     # The affected object is the SYNC ACCOUNT, not the domain: what the client
     # confirms or revokes is that one account's replication grant. The engine
@@ -746,16 +810,19 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         record_containers=("dc_hosts", "tier_zero_accounts"),
         role_labels=(("target", "at-risk"),),
     ),
-    # ntlmv1relay{rbcd,shadowcreds}: PAIRING — the coercible source host whose
-    # NetNTLMv1 is relayed -> the relay-target it is relayed to. Remediate by
-    # disabling NTLMv1 and enforcing SMB/LDAP signing + EPA.
+    # ntlmv1relay{rbcd,shadowcreds}: PAIRING. The edge runs from the population
+    # that can force the sign-in (any domain account) to the host that answers
+    # with an NTLMv1 response, so the coercible host is the edge TARGET. The
+    # domain controller the response is relayed to is not an endpoint of the
+    # edge (it travels in the step's notes), so no entity is labelled as it.
+    # Remediate on the coercible host: send NTLMv2 responses only.
     "ntlmv1_relay_rbcd": AssetRule(
         source=SourceMode.NONE,
         target=TargetMode.KEEP,
         scope=Scope.PER_PRINCIPAL,
         record_containers=("dc_hosts", "tier_zero_accounts"),
         representation=Representation.PAIRING,
-        role_labels=(("source", "coercible-host"), ("target", "relay-target")),
+        role_labels=(("target", "coercible-host"),),
     ),
     "ntlmv1_relay_shadowcreds": AssetRule(
         source=SourceMode.NONE,
@@ -763,7 +830,7 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         scope=Scope.PER_PRINCIPAL,
         record_containers=("dc_hosts", "tier_zero_accounts"),
         representation=Representation.PAIRING,
-        role_labels=(("source", "coercible-host"), ("target", "relay-target")),
+        role_labels=(("target", "coercible-host"),),
     ),
     # --- Remotely exploitable CVEs -------------------------------------------
     # The affected asset is the vulnerable host on the edge TARGET. The edge
@@ -1126,6 +1193,8 @@ def extract_adcs_ca_names(details: Mapping[str, Any] | None) -> list[str]:
       under ``kind == "CertTemplate"``). The SSOT
       ``adcs_path_display.extract_adcs_template_names`` deliberately does NOT
       separate these by kind, so the CA must be pulled out here.
+    * ``details.ca_name`` — the escalation-dependency CA an edge's notes record by
+      name, when it carries no ``EnterpriseCA`` vulnerable_resource.
 
     The SSOT template extractor stays the source of truth for TEMPLATE names;
     this is its sibling for CA names, kept in the rules module because
@@ -1152,6 +1221,18 @@ def extract_adcs_ca_names(details: Mapping[str, Any] | None) -> list[str]:
 
     _append(details.get("enterpriseca_name"))
     _append(details.get("enterpriseca"))
+    # The escalation-dependency CA recorded on an edge's notes, by name. Read here
+    # too so the flat ``CA: ...`` asset surfaces for an edge (or edge-notes mapping)
+    # that names its authority only through ``ca_name`` and not a vulnerable_resource.
+    _append(details.get("ca_name"))
+
+    # A template-based escalation names its authority only as the CA that
+    # PUBLISHES the template (``publishing_cas`` on the edge's notes).
+    raw_publishing = details.get("publishing_cas")
+    if isinstance(raw_publishing, list):
+        for entry in raw_publishing:
+            if isinstance(entry, Mapping):
+                _append(entry.get("name"))
 
     raw_resources = details.get("vulnerable_resources")
     if isinstance(raw_resources, list):
@@ -1163,3 +1244,19 @@ def extract_adcs_ca_names(details: Mapping[str, Any] | None) -> list[str]:
                 _append(entry.get("name"))
 
     return names
+
+
+def is_ca_setting_finding(finding_key: str) -> bool:
+    """Whether the finding's weakness is a setting of the certification authority.
+
+    ESC6, ESC8 and ESC11 exist because of one setting of the CA itself
+    (``adscan_core.reporting.adcs_ca_settings``). Their fix is made on the CA, so
+    no certificate template is "where the weakness lives": the templates such a
+    step names are the ones a request can be made through, and the one the
+    assessment enrolled from to prove it. Derived from the CA-setting SSOT, so a
+    new CA-setting step is covered without a second list.
+    """
+    from adscan_core.reporting.adcs_ca_settings import CA_SETTING_BY_RELATION  # noqa: PLC0415
+
+    key = str(finding_key or "").strip().lower().replace("_", "")
+    return key in {str(relation).strip().lower() for relation in CA_SETTING_BY_RELATION}

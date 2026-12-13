@@ -24,6 +24,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from adscan_internal import print_info_debug, print_info_verbose
+from adscan_internal.services.builtin_principal_identity import (
+    BUILTIN_REMOTE_DESKTOP_USERS_SID,
+    BUILTIN_REMOTE_MANAGEMENT_USERS_SID,
+    normalize_sid,
+)
 from adscan_internal.services.collector.models import (
     CollectionResult,
     CollectorEdge,
@@ -99,8 +104,23 @@ def _dn_builtin_name(distinguished_name: str) -> str | None:
     return first[3:].strip()
 
 
-def _relation_for_builtin_group(dn: str) -> str | None:
-    """Return the relation to infer for a CN=Builtin group, or None."""
+# The BUILTIN aliases decided by SID: their names are localized on a domain
+# created in another language, their SIDs never are.
+_BUILTIN_INFERENCE_SIDS: dict[str, str] = {
+    BUILTIN_REMOTE_DESKTOP_USERS_SID: "CanRDP",
+    BUILTIN_REMOTE_MANAGEMENT_USERS_SID: "CanPSRemote",
+}
+
+
+def _relation_for_builtin_group(dn: str, object_id: str = "") -> str | None:
+    """Return the relation to infer for a CN=Builtin group, or None.
+
+    The alias SID decides first. The English CN and the keyword heuristic stay
+    as additions for a node that carries no SID.
+    """
+    relation = _BUILTIN_INFERENCE_SIDS.get(normalize_sid(object_id))
+    if relation is not None:
+        return relation
     cn_name = _dn_builtin_name(dn)
     if cn_name is None:
         return None
@@ -156,9 +176,11 @@ def analyze_group_inferences(result: CollectionResult) -> int:
         if node.kind != "Group":
             continue
         dn = str(node.distinguished_name or "")
+        # A directory object only: a host-local alias (no DN) carries the same
+        # BUILTIN SID but grants nothing beyond its own host.
         if not dn:
             continue
-        relation = _relation_for_builtin_group(dn)
+        relation = _relation_for_builtin_group(dn, str(node.object_id or ""))
         if relation is None:
             continue
 

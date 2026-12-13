@@ -142,6 +142,7 @@ _EDGE_CATALOG_NAMES: Final[frozenset[str]] = frozenset(
         "CanPSRemote",
         "CanRDP",
         "AdminTo",
+        "GPOImmediateTask",
         "ExecuteDCOM",
         "HasSession",
         "SQLAdmin",

@@ -7,8 +7,16 @@ import os
 import time
 from typing import Any, Callable
 
-from adscan_internal import print_info, print_warning
+from adscan_core import telemetry
+from adscan_internal import print_exception, print_info, print_warning
 from adscan_internal.rich_output import mark_sensitive
+from adscan_internal.services.share_content_retention import (
+    ContentReviewKind,
+    announce_budget_reached,
+    content_review_kind_for_transport,
+    record_share_content_outcome,
+    retain_reviewed_content,
+)
 from adscan_internal.services.smb_sensitive_file_policy import (
     SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
     SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
@@ -97,8 +105,21 @@ class WindowsSensitivePhaseExecutionService:
         source_share: str,
         source_artifact: str,
         transport_label: str,
+        content_state_dir: str | None = None,
+        deferred_file_count: int = 0,
+        disk_budget_bytes: int = 0,
     ) -> WindowsSensitivePhaseExecutionResult:
-        """Fetch and analyze one local loot phase."""
+        """Fetch and analyze one local loot phase.
+
+        Once a phase is analyzed, the copies it fetched are pruned to the files
+        that yielded evidence (the disk twin of the share review): everything a
+        finding does not name is deleted, and a host read only in part because
+        the byte budget deferred some files (``deferred_file_count`` > 0), or a
+        file flagged for a manual look that the cap left out, is a declared gap
+        under the transport's content-review stage. ``content_state_dir`` is the
+        domain directory the per-review state file lives in; retention and the
+        gap declaration are skipped when it is absent (a lab call with no shell).
+        """
         from adscan_internal import print_info_debug
 
         print_info_debug(
@@ -200,6 +221,21 @@ class WindowsSensitivePhaseExecutionService:
                 f"loot={mark_sensitive(credential_summary.loot_rel, 'path')} "
                 f"fetch_report={mark_sensitive(os.path.relpath(fetch_report_path, shell._get_workspace_cwd()), 'path')}"
             )
+            self._retain_phase_content(
+                shell,
+                domain=domain,
+                host=host,
+                phase=phase,
+                phase_label=phase_label,
+                loot_dir=loot_dir,
+                phase_root_abs=phase_root_abs,
+                source_share=source_share,
+                evidence_sources=credential_summary.evidence_sources,
+                review_sources=credential_summary.review_sources,
+                content_state_dir=content_state_dir,
+                deferred_file_count=deferred_file_count,
+                disk_budget_bytes=disk_budget_bytes,
+            )
             return WindowsSensitivePhaseExecutionResult(
                 completed=True,
                 phase=phase,
@@ -255,6 +291,21 @@ class WindowsSensitivePhaseExecutionService:
             f"loot={mark_sensitive(str(artifact_summary.loot_rel or ''), 'path')} "
             f"fetch_report={mark_sensitive(os.path.relpath(fetch_report_path, shell._get_workspace_cwd()), 'path')}"
         )
+        self._retain_phase_content(
+            shell,
+            domain=domain,
+            host=host,
+            phase=phase,
+            phase_label=phase_label,
+            loot_dir=loot_dir,
+            phase_root_abs=phase_root_abs,
+            source_share=source_share,
+            evidence_sources=artifact_summary.evidence_sources,
+            review_sources=artifact_summary.review_sources,
+            content_state_dir=content_state_dir,
+            deferred_file_count=deferred_file_count,
+            disk_budget_bytes=disk_budget_bytes,
+        )
         return WindowsSensitivePhaseExecutionResult(
             completed=True,
             phase=phase,
@@ -267,6 +318,70 @@ class WindowsSensitivePhaseExecutionService:
             fetch_report_path=fetch_report_path,
             artifact_hits=artifact_summary.artifact_hits,
         )
+
+    def _retain_phase_content(
+        self,
+        shell: Any,
+        *,
+        domain: str,
+        host: str,
+        phase: str,
+        phase_label: str,
+        loot_dir: str,
+        phase_root_abs: str,
+        source_share: str,
+        evidence_sources: tuple[Any, ...],
+        review_sources: tuple[Any, ...],
+        content_state_dir: str | None,
+        deferred_file_count: int,
+        disk_budget_bytes: int,
+    ) -> None:
+        """Prune the fetched copies to what the policy keeps, and declare gaps.
+
+        The one seam a reviewed WinRM / database-server phase ends through, once
+        its findings are reported: prune and record the copies for expiry through
+        the retention SSOT
+        (:func:`~adscan_internal.services.share_content_retention.retain_reviewed_content`),
+        and record the host as read only in part when the byte budget deferred
+        files or the manual-look cap left files out. Never raises: retention must
+        not break a review that already produced its findings.
+        """
+        kind: ContentReviewKind = content_review_kind_for_transport(source_share)
+        try:
+            result = retain_reviewed_content(
+                shell,
+                domain=domain,
+                loot_dir=loot_dir,
+                phase_label=phase_label,
+                evidence_sources=evidence_sources,
+                review_sources=review_sources,
+            )
+            announce_budget_reached(
+                phase_label=phase_label,
+                partial=1 if deferred_file_count > 0 else 0,
+                budget_bytes=int(disk_budget_bytes or 0),
+            )
+            if content_state_dir is not None:
+                record_share_content_outcome(
+                    shell,
+                    domain=domain,
+                    state_dir=content_state_dir,
+                    phase=f"{host}|{phase}",
+                    shares=[(host, source_share)],
+                    partial_shares=(
+                        [(host, source_share)] if deferred_file_count > 0 else []
+                    ),
+                    review_not_kept=result.review_not_kept,
+                    kind=kind,
+                )
+        except Exception as exc:  # noqa: BLE001 - retention never breaks a finished review
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_warning(
+                f"Could not prune the reviewed copies of "
+                f"{mark_sensitive(phase_label, 'text')}; they stay in the workspace "
+                "until it is deleted."
+            )
 
 
 __all__ = [

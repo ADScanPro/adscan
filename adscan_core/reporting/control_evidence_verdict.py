@@ -45,6 +45,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n import _, format_int, tr, trn
 from adscan_core.reporting.endpoint_defense import (
     ENDPOINT_DEFENSE_KEY,
     POSTURE_ACTIVE,
@@ -52,6 +53,8 @@ from adscan_core.reporting.endpoint_defense import (
     POSTURE_NONE_DETECTED,
     POSTURE_UNDETERMINED,
 )
+from adscan_core.reporting.i18n.formatting import join_sentences
+from adscan_core.reporting.i18n.formatting import join_clauses
 
 VERDICT_OBSERVED_GOOD = "observed_good"
 VERDICT_CONTRADICTED = "contradicted"
@@ -106,7 +109,7 @@ def _name_hosts(hosts: list[str]) -> str:
     rest = max(0, len([h for h in hosts if h]) - len(named))
     text = ", ".join(named)
     if rest:
-        text += f" and {rest:,} more"
+        text = tr("{hosts} and {n} more", hosts=text, n=format_int(rest))
     return text
 
 
@@ -130,9 +133,6 @@ def _record_hosts(control: Mapping[str, Any]) -> list[str]:
                 hosts.append(host)
     return hosts
 
-
-def _plural(count: int, singular: str, plural: str | None = None) -> str:
-    return singular if count == 1 else (plural or f"{singular}s")
 
 
 def anti_malware_verdict_from_block(block: Mapping[str, Any]) -> ControlVerdict | None:
@@ -175,20 +175,27 @@ def anti_malware_verdict_from_block(block: Mapping[str, Any]) -> ControlVerdict 
     if inactive:
         clauses = []
         for name, products in inactive[:_HOSTS_NAMED]:
-            product_text = " and ".join(products) if products else "an antivirus product"
-            clauses.append(f"{product_text} is installed and not running on {name}")
+            product_text = _(" and ").join(products) if products else _("an antivirus product")
+            clauses.append(tr("{products} is installed and not running on {host}", products=product_text, host=name))
         rest = len(inactive) - len(clauses)
-        sentence = "; ".join(clauses)
+        sentence = join_clauses(clauses)
         if rest:
-            sentence += f"; the same holds on {rest:,} more {_plural(rest, 'host')}"
-        statement = (
-            f"{sentence[:1].upper()}{sentence[1:]}, and no other active protection "
-            f"product was detected on {_plural(len(inactive), 'that host', 'those hosts')}."
+            sentence += trn(
+                "; the same holds on {n} more host",
+                "; the same holds on {n} more hosts",
+                rest,
+                n=format_int(rest),
+            )
+        statement = trn(
+            "{clauses}, and no other active protection product was detected on that host.",
+            "{clauses}, and no other active protection product was detected on those hosts.",
+            len(inactive),
+            clauses=f"{sentence[:1].upper()}{sentence[1:]}",
         )
         if active:
-            statement += f" Protection was observed active on {_name_hosts(active)}."
+            statement += tr(" Protection was observed active on {hosts}.", hosts=_name_hosts(active))
         if unconfirmed:
-            statement += f" It could not be confirmed on {_name_hosts(unconfirmed)}."
+            statement += tr(" It could not be confirmed on {hosts}.", hosts=_name_hosts(unconfirmed))
         return ControlVerdict(
             verdict=VERDICT_CONTRADICTED,
             statement=statement,
@@ -199,44 +206,72 @@ def anti_malware_verdict_from_block(block: Mapping[str, Any]) -> ControlVerdict 
         parts = []
         if active:
             parts.append(
-                f"observed active on {len(active):,} of {examined:,} examined "
-                f"{_plural(examined, 'host')} ({_name_hosts(active)})"
+                trn(
+                    "observed active on {active} of {n} examined host ({hosts})",
+                    "observed active on {active} of {n} examined hosts ({hosts})",
+                    examined,
+                    active=format_int(len(active)),
+                    n=format_int(examined),
+                    hosts=_name_hosts(active),
+                )
             )
         else:
-            parts.append("observed active on no examined host")
+            parts.append(_("observed active on no examined host"))
         if unconfirmed:
             parts.append(
-                f"not confirmed on {_name_hosts(unconfirmed)}, where no product "
-                "was detected or its protection state could not be read"
+                tr(
+                    "not confirmed on {hosts}, where no product was detected or its protection state could not be read",
+                    hosts=_name_hosts(unconfirmed),
+                )
             )
         if not_examined:
             parts.append(
-                f"{not_examined:,} {_plural(not_examined, 'computer')} in the "
-                f"directory {_plural(not_examined, 'was', 'were')} not examined"
+                trn(
+                    "{n} computer in the directory was not examined",
+                    "{n} computers in the directory were not examined",
+                    not_examined,
+                    n=format_int(not_examined),
+                )
             )
-        statement = (
-            "Anti-malware protection was "
-            + ", ".join(parts)
-            + ". A control is credited only when every host it covers was observed "
-            "protected, so this one carries no verdict from this evidence."
+        statement = tr(
+            "Anti-malware protection was {readings}. Not every host covered by the control was "
+            "observed protected, so this evidence gives no verdict.",
+            readings=", ".join(parts),
         )
         return ControlVerdict(verdict=VERDICT_INCOMPLETE, statement=statement)
 
     return ControlVerdict(
         verdict=VERDICT_OBSERVED_GOOD,
-        statement=(
-            f"Anti-malware protection was observed active on every computer in "
-            f"the directory ({examined:,}): {_name_hosts(active)}."
+        statement=tr(
+            "Anti-malware protection was observed active on every computer in the directory ({n}): {hosts}.",
+            n=format_int(examined),
+            hosts=_name_hosts(active),
         ),
         observed_hosts=tuple(active),
     )
+
+
+def _recorded_statement(details: Mapping[str, Any]) -> str:
+    """A record's evidence sentence, in the report language where it can be rebuilt.
+
+    The scan records the sentence in English. Records whose sentence can be
+    rebuilt from their own details (AD CS role separation) are re-worded, so a
+    Spanish or Chinese report never prints the English sentence; any other
+    record keeps what the scan wrote.
+    """
+    recorded = str(details.get("evidence") or "").strip()
+    if details.get("source") == "adcs_ca_role_separation":
+        from adscan_core.reporting.ca_role_separation import reword_recorded_statement  # noqa: PLC0415
+
+        return reword_recorded_statement(details) or recorded
+    return recorded
 
 
 def _record_verdict(control: Mapping[str, Any]) -> ControlVerdict:
     """Decide a record's verdict from the record alone."""
     status = str(control.get("status") or "").strip().lower()
     details = control.get("details") if isinstance(control.get("details"), Mapping) else {}
-    evidence_text = str(details.get("evidence") or "").strip()
+    evidence_text = _recorded_statement(details)
     hosts = _record_hosts(control)
 
     if status == STATUS_CONTRADICTED:
@@ -261,16 +296,20 @@ def _record_verdict(control: Mapping[str, Any]) -> ControlVerdict:
         named = f" ({_name_hosts(hosts)})" if hosts else ""
         return ControlVerdict(
             verdict=VERDICT_INCOMPLETE,
-            statement=(
-                f"Observed on {conformant:,} of {assessed:,} assessed "
-                f"{_plural(assessed, 'host')}{named}. A control is credited only "
-                "when every host it covers was observed in the hardened state, so "
-                "this one carries no verdict from this evidence."
+            statement=trn(
+                "Observed on {conformant} of {n} assessed host{named}. The hardened state was not "
+                "confirmed on the other hosts this control covers. This evidence gives no verdict.",
+                "Observed on {conformant} of {n} assessed hosts{named}. The hardened state was not "
+                "confirmed on the other hosts this control covers. This evidence gives no verdict.",
+                assessed,
+                conformant=format_int(conformant),
+                n=format_int(assessed),
+                named=named,
             ),
         )
     statement = evidence_text
     if hosts:
-        statement = (statement + " " if statement else "") + f"Hosts: {_name_hosts(hosts)}."
+        statement = (statement + " " if statement else "") + tr("Hosts: {hosts}.", hosts=_name_hosts(hosts))
     return ControlVerdict(
         verdict=VERDICT_OBSERVED_GOOD, statement=statement, observed_hosts=tuple(hosts)
     )
@@ -299,22 +338,23 @@ def positive_evidence_basis(
         if not title:
             continue
         hosts = [display_host(h) for h in (item.get("observed_hosts") or ()) if str(h).strip()]
-        entry = f"{title} on {_name_hosts(hosts)}" if hosts else title
+        entry = tr("{title} on {hosts}", title=title, hosts=_name_hosts(hosts)) if hosts else title
         if entry not in parts:
             parts.append(entry)
     text = ""
     if parts:
         shown = parts[:controls_named]
         rest = len(parts) - len(shown)
-        text = "Observed: " + "; ".join(shown)
+        text = tr("Observed: {readings}", readings=join_clauses(shown))
         if rest:
-            text += (
-                f"; and {rest} more {_plural(rest, 'reading')} listed in the AD "
-                "Control Coverage Report"
+            text += trn(
+                "; and {n} more reading listed in the AD Control Coverage Report",
+                "; and {n} more readings listed in the AD Control Coverage Report",
+                rest,
             )
         text += "."
     if extra:
-        text = f"{text} {extra}".strip()
+        text = join_sentences((text, extra)).strip()
     return text
 
 
@@ -379,10 +419,9 @@ def _drop_excluded_hosts(
         return verdict
     return ControlVerdict(
         verdict=VERDICT_INCOMPLETE,
-        statement=(
-            "The only hosts this control was observed on were excluded from the "
-            "engagement scope at your request, so it was not assessed. A control "
-            "is credited only on a host the assessment reached."
+        statement=_(
+            "This control was seen only on hosts you asked to exclude from scope. It was not "
+            "assessed. Evidence counts only from hosts the check reached."
         ),
     )
 

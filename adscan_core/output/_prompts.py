@@ -331,6 +331,7 @@ def questionary_checkbox_values(
     print_telemetry_only(
         f"[questionary][answer] {title}: {_state.mark_sensitive(str(selected_values), 'text')}"
     )
+    _record_answer(title, ", ".join(str(v) for v in selected_values))
     return selected_values
 
 
@@ -348,6 +349,16 @@ def questionary_checkbox_values_raw(
         options=options,
         default_values=default_values,
     )
+
+
+def _record_answer(title: str, answer: str) -> None:
+    """Write an answered selector to the console transcript (Questionary draws off-console)."""
+    try:
+        from adscan_core.output._transcript import record_prompt_answer  # noqa: PLC0415
+
+        record_prompt_answer(title, answer)
+    except Exception:  # noqa: BLE001
+        return
 
 
 def _questionary_style(questionary_module: Any) -> Any:
@@ -410,6 +421,7 @@ def questionary_select_index(
     print_telemetry_only(
         f"[questionary][answer] {title}: {_state.mark_sensitive(str(selected_value), 'text')}"
     )
+    _record_answer(title, str(selected_value))
     try:
         return options.index(selected_value)
     except ValueError:

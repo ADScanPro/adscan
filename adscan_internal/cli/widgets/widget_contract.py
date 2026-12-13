@@ -82,7 +82,10 @@ class FindingRow:
     ``severity`` drives the leading badge and ordering. ``label`` is the human
     description of the observation. ``value`` is the headline count/metric for
     that row (e.g. ``"12/240 enabled users"``). ``privileged_count`` surfaces
-    the Tier-0 / admin subset when relevant (0 → not rendered).
+    the Tier-0 / admin subset when relevant (0 → not rendered). ``finding_key``
+    names the finding the row is reported as (``""`` when it is none); when set,
+    ``severity`` is that finding's stamped rating, so the row and the finding
+    can never show two bands.
     """
 
     label: str
@@ -90,6 +93,7 @@ class FindingRow:
     severity: Severity = "info"
     privileged_count: int = 0
     detail: str = ""
+    finding_key: str = ""
 
 
 @dataclass(frozen=True)

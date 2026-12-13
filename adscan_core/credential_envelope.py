@@ -49,6 +49,9 @@ __all__ = [
     "RETIRED_KEYS_ENV",
     "SECRET_KEY_ENV",
     "CredentialKeyUnavailable",
+    "derive_keyring",
+    "parse_keyring",
+    "serialize_keyring",
     "EnvelopeError",
     "EnvelopeInvalid",
     "EnvelopeKeyUnavailable",
@@ -206,6 +209,76 @@ def keyring_from_settings(
             "or a generated SECRET_KEY, in the platform environment)."
         )
     return Keyring(primary_kid=primary, _keys=keys)
+
+
+_DERIVE_SALT = b"adscan-derived-keyring/v1"
+_SERIALIZED_KEYRING_PREFIX = "v1:"
+
+
+def _derive_key(key: bytes, purpose: str) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=_KEY_BYTES,
+        salt=_DERIVE_SALT,
+        info=f"adscan/{purpose}/v1".encode("utf-8"),
+    ).derive(key)
+
+
+def derive_keyring(keyring: Keyring, *, purpose: str) -> Keyring:
+    """A keyring for one purpose, derived from every key of ``keyring`` (HKDF-SHA256).
+
+    Domain separation: a process that holds the derived ring (the scan engine,
+    for workspace sealing) cannot open what the platform ring sealed, while the
+    platform can always re-derive it, so the platform key stays the one root and
+    its retired keys keep opening what their derived keys sealed.
+    """
+    if not purpose:
+        raise ValueError("purpose is required")
+    keys: dict[str, bytes] = {}
+    primary: Optional[str] = None
+    for kid in [keyring.primary_kid, *sorted(keyring.kids - {keyring.primary_kid})]:
+        source = keyring.key_for(kid)
+        if source is None:
+            continue
+        derived = _derive_key(source, purpose)
+        derived_kid = key_id(derived)
+        keys.setdefault(derived_kid, derived)
+        primary = primary or derived_kid
+    if primary is None:
+        raise CredentialKeyUnavailable("The keyring holds no key to derive from.")
+    return Keyring(primary_kid=primary, _keys=keys)
+
+
+def serialize_keyring(keyring: Keyring) -> str:
+    """``v1:<primary hex>[,<hex>...]``: the form a keyring travels in to another process."""
+    others = sorted(keyring.kids - {keyring.primary_kid})
+    hexes = [keyring.primary_key.hex()] + [keyring.key_for(kid).hex() for kid in others]  # type: ignore[union-attr]
+    return _SERIALIZED_KEYRING_PREFIX + ",".join(hexes)
+
+
+def parse_keyring(text: str) -> Keyring:
+    """Inverse of :func:`serialize_keyring`; the first key is the primary.
+
+    Raises:
+        CredentialKeyUnavailable: the value is malformed.
+    """
+    raw = str(text or "").strip()
+    if not raw.startswith(_SERIALIZED_KEYRING_PREFIX):
+        raise CredentialKeyUnavailable("The handed-over keyring has an unknown format.")
+    parts = [part for part in raw[len(_SERIALIZED_KEYRING_PREFIX):].split(",") if part.strip()]
+    if not parts:
+        raise CredentialKeyUnavailable("The handed-over keyring is empty.")
+    keys: dict[str, bytes] = {}
+    primary: Optional[str] = None
+    for part in parts:
+        key = _parse_hex_key(part, "handed-over keyring")
+        kid = key_id(key)
+        keys.setdefault(kid, key)
+        primary = primary or kid
+    return Keyring(primary_kid=primary, _keys=keys)  # type: ignore[arg-type]
 
 
 def keyring_from_environment(environ: Optional[Mapping[str, str]] = None) -> Keyring:

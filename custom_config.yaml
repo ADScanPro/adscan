@@ -71,12 +71,15 @@
   confidence: moderate
   type: pattern
   values:
-    # Word-boundary anchors prevent matches inside academic prose like
-    # "Internet use", "Cabinet use", "magnetic use" — observed flooding
-    # the document phase with thousands of FPs from research PDFs.
-    # Real shell invocations (net use Z: \\srv\share /user:DOM\u pass)
-    # always have whitespace before "net" and after "use", so \b suffices.
-    - (?i)\bnet\s+use\b(?:\s+\S+){2,}\s+(?P<value>[^\s"'{}\[\]<>]{4,80})(?:\s*$)
+    # Capture the PASSWORD, which in "net use [dev] \\srv\share <pass> [/switches]"
+    # is the first token after the share that is not a /switch. The earlier
+    # pattern anchored the value to end-of-line and so returned the trailing
+    # token, which on "... <pass> /user:DOM\u" is the /user switch, not the
+    # password (it was then sprayed as a candidate). Requiring a \\share before
+    # the value keeps the word-boundary anchor's prose protection ("Internet
+    # use", "Cabinet use" carry no share), and the /switch run before the value
+    # handles "/user:DOM\u <pass>" (switch first) as well as "<pass> /user".
+    - (?i)\bnet\s+use\b(?:\s+(?:[A-Za-z]:|\*))?\s+\\\\[^\s"'{}\[\]<>]+(?:\s+[/-]\S+)*\s+(?P<value>(?![/\\-])[^\s"'{}\[\]<>]{4,80})
   filter_type: GeneralKeyword
   use_ml: true
   required_substrings:
@@ -477,17 +480,17 @@
     - code
     - doc
 
-- name: DE/FR/PT Password Changed Narrative
+# One rule per language. A CredSweeper "pattern" rule with several values
+# requires EVERY value to match the same line (the extra values are secondary
+# patterns, see credsweeper_candidates.py), so a single rule carrying the German,
+# French and Portuguese patterns never matched anything.
+- name: DE Password Changed Narrative
   severity: medium
   confidence: moderate
   type: pattern
   values:
-    # German:    "Passwort geändert zu X", "Kennwort geändert zu X"
-    # French:    "mot de passe changé en X"
-    # Portuguese: "senha alterada para X"
+    # German: "Passwort geändert zu X", "Kennwort geändert zu X"
     - (?i:(?:kennwort|passwort)\b(?:\s+\S+){0,3}\s+ge[äa]ndert\s+(?:zu\s+)?)(?P<value>(?=\S*[A-Z0-9_!@#$%^&*-])[^\s"'{}\[\]<>]{7,80})
-    - (?i:mot\s+de\s+passe\b(?:\s+\S+){0,3}\s+chang[eé]\s+(?:en\s+)?)(?P<value>(?=\S*[A-Z0-9_!@#$%^&*-])[^\s"'{}\[\]<>]{7,80})
-    - (?i:senha\b(?:\s+\S+){0,3}\s+alterada\s+(?:para\s+)?)(?P<value>(?=\S*[A-Z0-9_!@#$%^&*-])[^\s"'{}\[\]<>]{7,80})
   filter_type:
     - ValueAllowlistCheck
     - ValuePatternCheck(4)
@@ -499,7 +502,49 @@
   required_substrings:
     - kennwort
     - passwort
+  min_line_len: 16
+  target:
+    - code
+    - doc
+
+- name: FR Password Changed Narrative
+  severity: medium
+  confidence: moderate
+  type: pattern
+  values:
+    # French: "mot de passe changé en X"
+    - (?i:mot\s+de\s+passe\b(?:\s+\S+){0,3}\s+chang[eé]\s+(?:en\s+)?)(?P<value>(?=\S*[A-Z0-9_!@#$%^&*-])[^\s"'{}\[\]<>]{7,80})
+  filter_type:
+    - ValueAllowlistCheck
+    - ValuePatternCheck(4)
+    - ValueDictionaryKeywordCheck
+    - LineGitBinaryCheck
+    - LineUUEPartCheck
+    - ValueFilePathCheck
+  use_ml: false
+  required_substrings:
     - mot de passe
+  min_line_len: 16
+  target:
+    - code
+    - doc
+
+- name: PT Password Changed Narrative
+  severity: medium
+  confidence: moderate
+  type: pattern
+  values:
+    # Portuguese: "senha alterada para X"
+    - (?i:senha\b(?:\s+\S+){0,3}\s+alterada\s+(?:para\s+)?)(?P<value>(?=\S*[A-Z0-9_!@#$%^&*-])[^\s"'{}\[\]<>]{7,80})
+  filter_type:
+    - ValueAllowlistCheck
+    - ValuePatternCheck(4)
+    - ValueDictionaryKeywordCheck
+    - LineGitBinaryCheck
+    - LineUUEPartCheck
+    - ValueFilePathCheck
+  use_ml: false
+  required_substrings:
     - senha
   min_line_len: 16
   target:

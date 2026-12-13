@@ -16,7 +16,8 @@ from adscan_internal.rich_output import (
     print_success,
     print_warning,
 )
-from adscan_internal.workspaces.io import write_json_file
+from adscan_core.workspace_sealing import SealingKeyUnavailable
+from adscan_internal.workspaces.sealing_io import write_workspace_variables
 from adscan_internal.workspaces.state import (
     WRITE_ONLY_WORKSPACE_KEYS,
     collect_domain_variables_from_shell,
@@ -86,8 +87,17 @@ def save_workspace_data(shell: WorkspaceSaverShell) -> bool:
 
     variables_file = os.path.join(shell.current_workspace_dir, "variables.json")
     try:
-        write_json_file(variables_file, {**shell.variables, **write_only})
+        # Sealed on the Enterprise appliance (adscan_core.workspace_sealing);
+        # the plain writer everywhere else.
+        write_workspace_variables(
+            variables_file,
+            {**shell.variables, **write_only},
+            workspace_dir=shell.current_workspace_dir,
+        )
         # print_info(f"Variables saved to {variables_file}")
+    except SealingKeyUnavailable:
+        # Never caught into a clear-text write or a silent False: the run must stop.
+        raise
     except TypeError as e:
         telemetry.capture_exception(e)
         print_error("TypeError: Could not serialize variables to JSON.")
@@ -159,8 +169,12 @@ def save_domain_data(shell: WorkspaceSaverShell) -> bool:
 
     variables_file = os.path.join(shell.current_domain_dir, "variables.json")
     try:
-        write_json_file(variables_file, domain_variables)
+        write_workspace_variables(
+            variables_file, domain_variables, workspace_dir=shell.current_workspace_dir
+        )
         print_info(f"Domain variables saved to {variables_file}")
+    except SealingKeyUnavailable:
+        raise
     except TypeError as e:
         telemetry.capture_exception(e)
         print_error("TypeError: Could not serialize domain variables to JSON.")

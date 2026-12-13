@@ -33,6 +33,12 @@ from adscan_core.scan_policy.coverage import (
     OUTCOME_MAPPED_NOT_EXECUTED,
     outcome_for,
 )
+from adscan_core.scan_policy.cleanup_dependent import (
+    cleanup_dependent_check,
+    cleanup_enable_lead,
+    cleanup_next_step,
+    cleanup_skip_reason,
+)
 from adscan_core.scan_policy.execution import MAP_ONLY_STEP_LABEL
 from adscan_core.scan_policy.model import CheckDefinition
 from adscan_core.scan_policy.policy import policy_display_name
@@ -89,10 +95,14 @@ class SkipNotice:
     report_status: str = UNKNOWN_REPORT_STATUS
     still_mapped: bool = False
     awaiting_approval: bool = False
-    #: The policy enables the step but leaves it out because undoing its change
-    #: needs a cleanup account and none is supplied. The fix is the account, not
-    #: a policy change.
+    #: The policy leaves the step out at its default state because undoing its
+    #: change needs a cleanup account the run does not have (or has not confirmed).
+    #: The fix is the account, or listing such changes for manual cleanup, never
+    #: "include it in the policy". Worded by ``cleanup_dependent``.
     needs_cleanup_account: bool = False
+    #: ``cleanup_dependent`` cause token, and its sentence for this check.
+    cleanup_cause: str = ""
+    cleanup_reason: str = ""
 
 
 # ── selector resolution ──────────────────────────────────────────────────────
@@ -214,14 +224,17 @@ def build_skip_notice(
             blocker = root_check.title if root_check is not None else root
     report_status, still_mapped = _report_status(checks)
     if ids and all(i in resolved.revert_excluded_ids for i in ids):
+        entry = cleanup_dependent_check(resolved, ids[0], reg)
         return SkipNotice(
             key=key or ids[0],
             subject=title,
             policy_name=policy_display_name(resolved.definition),
             commands=(CLEANUP_ACCOUNT_COMMAND,),
-            report_status=report_status,
+            report_status=entry.step_label if entry is not None else report_status,
             still_mapped=still_mapped,
             needs_cleanup_account=True,
+            cleanup_cause=entry.cause if entry is not None else "",
+            cleanup_reason=entry.reason if entry is not None else "",
         )
     if awaiting_approval:
         return SkipNotice(
@@ -261,10 +274,7 @@ def reason_sentence(notice: SkipNotice) -> str:
             "each attack step, and none was present to decide."
         )
     if notice.needs_cleanup_account:
-        return (
-            "Undoing its change needs a cleanup account, and none is supplied for this "
-            f"scan, so the scan policy '{notice.policy_name}' leaves it out."
-        )
+        return cleanup_skip_reason(notice.cleanup_reason, notice.policy_name)
     if notice.blocker:
         return f"It needs {notice.blocker}, which the scan policy '{notice.policy_name}' turns off."
     return f"The scan policy '{notice.policy_name}' turns it off."
@@ -279,7 +289,7 @@ def enable_lead(notice: SkipNotice) -> str:
     if not notice.commands:
         return f"Run {_quoted(SHOW_COMMAND)} to review the policy."
     if notice.needs_cleanup_account:
-        return "Supply one with "
+        return cleanup_enable_lead(notice.cleanup_cause)
     return "Turn that on with " if notice.blocker else "Turn it on with "
 
 
@@ -317,9 +327,14 @@ def notice_groups(notice: SkipNotice, *, target: str = "") -> list[list[Part]]:
 def repeat_groups(notice: SkipNotice, *, target: str = "") -> list[list[Part]]:
     """The short notice for a repeat the operator asked for directly."""
     subject = f"{notice.subject} on {target}" if target else notice.subject
+    reason = (
+        reason_sentence(notice)
+        if notice.needs_cleanup_account
+        else f"The scan policy '{notice.policy_name}' turns it off."
+    )
     return [
         [(subject, "subject"), (" skipped.", "body")],
-        [(f"The scan policy '{notice.policy_name}' turns it off.", "body")],
+        [(reason, "body")],
     ]
 
 
@@ -359,6 +374,14 @@ def explanation_fields(notice: SkipNotice, *, shell_command: bool = True) -> dic
     ``shell_command`` False words the way back without the REPL command, for a
     run started from ``adscan ci`` or the web, where nobody types it.
     """
+    if notice.needs_cleanup_account:
+        return {
+            "code": "",
+            "reason_code": EXPLANATION_REASON_CODE,
+            "headline": cleanup_skip_reason(notice.cleanup_reason, notice.policy_name),
+            "detail": STILL_MAPPED_SENTENCE if notice.still_mapped else "",
+            "next_step": cleanup_next_step(notice.cleanup_cause, shell_command=shell_command),
+        }
     if notice.blocker:
         headline = (
             f"This step needs {notice.blocker}, which the scan policy "

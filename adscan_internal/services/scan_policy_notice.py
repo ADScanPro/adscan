@@ -120,6 +120,21 @@ def skip_ledger(shell: Any) -> list[dict[str, Any]]:
     return list(_ledger(shell).values())
 
 
+def forget_policy_skip(shell: Any, check_ids: Iterable[str]) -> None:
+    """Drop the recorded skips of checks the operator turned on during the run.
+
+    A check switched on from a route's question ran (or will), so the
+    end-of-scan recap must not list it as skipped by the policy.
+    """
+    wanted = {str(c) for c in check_ids if str(c or "").strip()}
+    if not wanted:
+        return
+    ledger = _ledger(shell)
+    for key in list(ledger):
+        if wanted & set(str(key).split("+")):
+            ledger.pop(key, None)
+
+
 # ── rendering ────────────────────────────────────────────────────────────────
 _ROLE_STYLES = {"subject": _STYLE_SUBJECT, "body": _STYLE_BODY, "command": _STYLE_COMMAND}
 
@@ -452,6 +467,7 @@ __all__ = (
     "policy_skip_cause",
     "policy_skip_explanation",
     "print_policy_skip_recap",
+    "forget_policy_skip",
     "skip_ledger",
     "step_detail",
 )

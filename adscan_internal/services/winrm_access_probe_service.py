@@ -27,6 +27,7 @@ from adscan_internal.services.service_access_results import (
     ServiceAccessFinding,
 )
 from adscan_internal.services.winrm_psrp_service import (
+    WinRMPSRPAccessDenied,
     WinRMPSRPError,
     WinRMPSRPService,
     is_clock_skew_error,
@@ -332,6 +333,14 @@ def _classify_probe_exception(exc: BaseException) -> tuple[ServiceAccessCategory
         if refusal.outside_scope:
             return "ambiguous", f"sign-in withheld by the engagement scope: {refusal.reason}"
         return "ambiguous", f"sign-in withheld by lockout protection: {refusal.reason}"
+    # HTTP 401 from the WinRM service: it answered and refused this principal.
+    current: BaseException | None = exc
+    for _depth in range(8):
+        if current is None:
+            break
+        if isinstance(current, WinRMPSRPAccessDenied):
+            return "denied", str(current) or "authentication_denied"
+        current = current.__cause__ or current.__context__
     message = str(exc or "").strip()
     lowered = message.lower()
     if any(

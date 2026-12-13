@@ -37,9 +37,15 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from adscan_core.compliance_frameworks import FRAMEWORK_KEYS
+from adscan_core.reporting.i18n.languages import (
+    LANGUAGES,
+    SOURCE_LANGUAGE,
+    language_aliases,
+    resolve_language_code,
+)
 
 # ---------------------------------------------------------------------------
 # Value vocabularies (bound to the engine SSOTs by the contract test)
@@ -174,6 +180,52 @@ def report_theme_telemetry_value(theme: str | None) -> str:
         return "custom"
     return choice.theme or "default"
 
+
+#: The languages a deliverable can be requested in, read from the language
+#: registry (``adscan_core.reporting.i18n.languages``), the one place a language
+#: is declared. What each document can actually render is the document
+#: registry's job (``adscan_core.reporting.report_documents``): a document not
+#: yet translated renders in English with one notice line.
+REPORT_LANGUAGES: tuple[str, ...] = tuple(LANGUAGES)
+
+#: What a deliverable renders in when no language is chosen.
+REPORT_DEFAULT_LANGUAGE: str = SOURCE_LANGUAGE
+
+#: Every accepted spelling (``spanish``, ``español``, ``es-es``, …) to its code.
+REPORT_LANGUAGE_ALIASES: Mapping[str, str] = language_aliases()
+
+#: The closed vocabulary a language choice is reported in (telemetry, logs).
+REPORT_LANGUAGE_TELEMETRY_VALUES: tuple[str, ...] = (*REPORT_LANGUAGES, "default")
+
+
+def resolve_report_language(raw: str | None) -> str:
+    """Resolve a requested report language to its code.
+
+    Empty or ``None`` is the default language. Unlike a theme, an unknown
+    language is an error: someone who asked for French must not silently get
+    English.
+
+    Raises:
+        ValueError: The language is not registered; the message names the
+            accepted codes.
+    """
+    return resolve_language_code(raw)
+
+
+def report_language_argument(raw: str) -> str:
+    """The argparse ``type=`` of the language option: a code, name or alias, as the code.
+
+    An unknown language is a usage error that names the accepted codes, on every
+    surface that registers the option (container, launcher, REPL).
+    """
+    try:
+        return resolve_report_language(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+_LANGUAGE_METAVAR = "{" + ",".join(REPORT_LANGUAGES) + "}"
+
 _THEME_METAVAR = "{" + ",".join(REPORT_ADVERTISED_THEMES) + "}"
 
 #: What ``--emit`` produces when omitted: the PDF and its HTML twin.
@@ -252,6 +304,8 @@ class ReportOption:
         metavar: Value placeholder for a value-taking option.
         choices: Allowed values, or ``None`` when free-form.
         switch: ``True`` for a boolean flag that takes no value.
+        converter: argparse ``type=`` that validates and normalises the value
+            (the language option accepts aliases, so it cannot use ``choices``).
     """
 
     flags: tuple[str, ...]
@@ -260,6 +314,7 @@ class ReportOption:
     metavar: str | None = None
     choices: tuple[str, ...] | None = None
     switch: bool = False
+    converter: Callable[[str], str] | None = None
 
     @property
     def primary(self) -> str:
@@ -300,6 +355,14 @@ REPORT_OPTIONS: tuple[ReportOption, ...] = (
         "report_theme",
         "Earlier name for --theme, still accepted.",
         metavar=_THEME_METAVAR,
+    ),
+    ReportOption(
+        ("--lang", "--language"),
+        "language",
+        "Report language: en (default) or es. Commands and Active Directory names "
+        "are never translated.",
+        metavar=_LANGUAGE_METAVAR,
+        converter=report_language_argument,
     ),
     ReportOption(
         ("--branding",),
@@ -384,6 +447,8 @@ def add_report_arguments(parser: argparse.ArgumentParser, *, dest_prefix: str = 
             kwargs["default"] = None
             if option.choices:
                 kwargs["choices"] = option.choices
+            if option.converter is not None:
+                kwargs["type"] = option.converter
             if option.metavar:
                 kwargs["metavar"] = option.metavar
         parser.add_argument(*option.flags, **kwargs)
@@ -565,7 +630,11 @@ __all__ = (
     "CI_RETIRED_REPORT_FLAGS",
     "REPORT_ADVERTISED_THEMES",
     "REPORT_DEFAULT_EMIT",
+    "REPORT_DEFAULT_LANGUAGE",
     "REPORT_DEFAULT_THEME",
+    "REPORT_LANGUAGES",
+    "REPORT_LANGUAGE_ALIASES",
+    "REPORT_LANGUAGE_TELEMETRY_VALUES",
     "REPORT_THEMES",
     "REPORT_THEME_ALIASES",
     "REPORT_THEME_TELEMETRY_VALUES",
@@ -576,6 +645,8 @@ __all__ = (
     "ReportThemeChoice",
     "resolve_report_theme",
     "report_theme_telemetry_value",
+    "report_language_argument",
+    "resolve_report_language",
     "REPORT_DELIVERABLE_SLUGS",
     "REPORT_EMIT_VALUES",
     "REPORT_FRAMEWORK_KEYS",

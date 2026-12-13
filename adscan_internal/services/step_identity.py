@@ -125,4 +125,33 @@ def stamp_step_identity(
     stamp_gpo_guid(details, src, tgt)
 
 
-__all__ = ("node_identity_from_node", "stamp_gpo_guid", "stamp_step_identity")
+def edge_endpoint_identity(
+    source_node: Any,
+    target_node: Any,
+    *,
+    source_label: str = "",
+    target_label: str = "",
+) -> dict[str, Any]:
+    """The typed identity of an edge's two endpoints, as a step carries it.
+
+    The same stamp :func:`stamp_step_identity` writes on a report step, plus the
+    ``from`` / ``to`` labels, so a surface holding only the edge (the web) asks
+    "is this step one of the instances that finding lists"
+    (``asset_finding_exposure.step_is_finding_instance``) with exactly what the
+    report asks it with.
+    """
+    identity: dict[str, Any] = {}
+    stamp_step_identity(identity, source_node, target_node)
+    if source_label:
+        identity["from"] = source_label
+    if target_label:
+        identity["to"] = target_label
+    return {key: value for key, value in identity.items() if value not in (None, "")}
+
+
+__all__ = (
+    "edge_endpoint_identity",
+    "node_identity_from_node",
+    "stamp_gpo_guid",
+    "stamp_step_identity",
+)

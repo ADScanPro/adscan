@@ -82,6 +82,29 @@ READ_PROPERTY_GUID_TO_RELATION: dict[str, str] = {
 # reads the same set to keep them readable. Imported at the top of this module
 # under their historical names.
 
+#: Relations never derived onto a domain controller's computer account (see
+#: ``AclParser.parse_sd``).
+_RELATIONS_NOT_ON_DOMAIN_CONTROLLERS: frozenset[str] = frozenset({"ReadLAPSPassword"})
+
+
+def collector_node_is_domain_controller(kind: object, properties: object) -> bool:
+    """Whether a collected Computer is a domain controller (writable or read-only).
+
+    Decided by the domain-controller classifier from the object's own
+    attributes (``primaryGroupID``, the RODC markers), never from its name.
+    """
+    if str(kind or "") != "Computer" or not isinstance(properties, dict):
+        return False
+    from adscan_internal.services.computer_node_role import (  # noqa: PLC0415
+        classify_computer_node_role,
+    )
+
+    return classify_computer_node_role({"kind": "Computer", "properties": properties}) in {
+        "writable_dc",
+        "rodc",
+    }
+
+
 PROPERTY_GUID_TO_RELATION: dict[str, str] = {
     **WRITE_PROPERTY_GUID_TO_RELATION,
     **READ_PROPERTY_GUID_TO_RELATION,
@@ -113,6 +136,7 @@ _RELATION_VALID_TARGET_KINDS: dict[str, frozenset[str]] = {
     "GetChanges": frozenset({"Domain"}),
     "GetChangesAll": frozenset({"Domain"}),
     "GetChangesInFilteredSet": frozenset({"Domain"}),
+    "ReanimateTombstones": frozenset({"Domain"}),
 }
 
 
@@ -221,7 +245,20 @@ class ACLParser:
         sd_bytes: bytes,
         target_object_id: str,
         target_kind: NodeKind,
+        *,
+        target_is_domain_controller: bool = False,
     ) -> list[CollectorEdge]:
+        """Parse one security descriptor into the edges its ACEs grant.
+
+        ``target_is_domain_controller``: the object is a domain controller's
+        computer account (writable or read-only). No ``ReadLAPSPassword`` edge is
+        derived for it: legacy LAPS does not manage domain controllers, and
+        Windows LAPS on one backs up the DSRM password in another attribute,
+        which gives no network logon by default. A read grant on the LAPS
+        attributes there (typically inherited from the domain root) recovers
+        nothing a route can use, so drawing it claimed domain compromise that
+        does not exist.
+        """
         if not sd_bytes:
             return []
         try:
@@ -310,6 +347,11 @@ class ACLParser:
                         read_property_guid_map=read_property_guid_map,
                         self_write_guid_map=self_write_guid_map,
                     )
+                    if (
+                        property_relation in _RELATIONS_NOT_ON_DOMAIN_CONTROLLERS
+                        and target_is_domain_controller
+                    ):
+                        continue
                     if property_relation and _relation_valid_for_target(
                         property_relation, str(target_kind)
                     ):

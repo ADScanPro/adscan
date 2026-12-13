@@ -23,20 +23,36 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n import (
+    _,
+    format_int,
+    format_list,
+    gettext,
+    gettext_noop,
+    npgettext,
+    pgettext,
+    pgettext_noop,
+    tr,
+    trn,
+)
+from adscan_core.reporting.i18n.stored import localized_stored_text
+from adscan_core.reporting.i18n.formatting import join_sentences
+from adscan_core.reporting.i18n.formatting import join_clauses
+
 #: Step-note reason token of a step outside the engagement scope. Written by the
 #: engine on the attack-graph edge (``not_executed_reason``) and read by
 #: ``adscan_core.scan_policy.annotate`` and ``compromise_verdict``.
 NOT_EXECUTED_OUTSIDE_SCOPE = "outside_engagement_scope"
 
 #: The label every surface prints beside such a step.
-OUTSIDE_SCOPE_STEP_LABEL = "Not executed: outside the engagement scope."
+OUTSIDE_SCOPE_STEP_LABEL = gettext_noop("Not executed: outside the engagement scope.")
 
 #: Variant of the same reason for a step that is itself inside the scope but
 #: comes AFTER a step outside it on the same route (a route that leaves the
 #: scope and comes back): it could not run because what it depends on was never
 #: executed. An in-scope step is never labelled "outside the scope".
 NOT_EXECUTED_DEPENDS_ON_OUTSIDE_SCOPE = "depends_on_outside_engagement_scope"
-DEPENDS_ON_OUTSIDE_SCOPE_STEP_LABEL = (
+DEPENDS_ON_OUTSIDE_SCOPE_STEP_LABEL = gettext_noop(
     "Not executed: depends on a step outside the engagement scope."
 )
 #: Both tokens of the fourth reason.
@@ -67,18 +83,28 @@ DECIDED_BY_OPERATOR = "operator"
 DECIDED_BY_DEFAULT = "default"
 
 _DECIDED_BY_PHRASE: dict[str, str] = {
-    DECIDED_BY_CONFIGURATION: "as set in the scan request",
-    DECIDED_BY_POLICY: "as set by the scan policy",
-    DECIDED_BY_OPERATOR: "as confirmed by the operator before collection",
-    DECIDED_BY_DEFAULT: "by default",
+    DECIDED_BY_CONFIGURATION: gettext_noop("as set in the scan request"),
+    DECIDED_BY_POLICY: gettext_noop("as set by the scan policy"),
+    DECIDED_BY_OPERATOR: gettext_noop("as confirmed by the operator before collection"),
+    DECIDED_BY_DEFAULT: gettext_noop("by default"),
+}
+
+#: Client names of the surfaces a withheld step would have crossed, read when
+#: the technique itself has no client name. A surface that is not a trust is
+#: never worded as one: a linked server crosses into another domain without
+#: any trust being involved.
+_SURFACE_PHRASE: dict[str, str] = {
+    "mssql_linked_server": gettext_noop("an SQL Server linked server"),
+    "mssqllinkedserver": gettext_noop("an SQL Server linked server"),
 }
 
 #: Client names of the cross-domain techniques a withheld route would have used.
 _TECHNIQUE_PHRASE: dict[str, str] = {
-    "raisechild": "a child-to-parent escalation over the forest trust",
-    "raise_child": "a child-to-parent escalation over the forest trust",
-    "crossorgtgtdelegation": "a cross-forest ticket delegation over the trust",
-    "cross_org_tgt_delegation": "a cross-forest ticket delegation over the trust",
+    "raisechild": gettext_noop("a child-to-parent escalation over the forest trust"),
+    "raise_child": gettext_noop("a child-to-parent escalation over the forest trust"),
+    "crossorgtgtdelegation": gettext_noop("a cross-forest ticket delegation over the trust"),
+    "cross_org_tgt_delegation": gettext_noop("a cross-forest ticket delegation over the trust"),
+    "dcsync": gettext_noop("directory replication of its credentials (DCSync)"),
 }
 
 
@@ -87,9 +113,25 @@ def _clean(value: Any) -> str:
 
 
 def _join(names: list[str]) -> str:
-    if len(names) <= 1:
-        return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
+    return format_list(names)
+
+
+def _translated(text: str) -> str:
+    """A phrase of the tables above in the active report language (they keep their English)."""
+    return gettext(text) if text else ""
+
+
+def _technique_phrase(token: str, surface: str = "", host: str = "") -> str:
+    """The client name of a withheld step's technique, or ``""`` when it has none.
+
+    Never a guess: an unnamed technique leaves the sentence without a "through"
+    clause rather than calling it a route over a trust it may not have used.
+    """
+    text = _TECHNIQUE_PHRASE.get(token) or _SURFACE_PHRASE.get(surface)
+    if not text:
+        return ""
+    phrase = gettext(text)
+    return tr("{technique} to {host}", technique=phrase, host=host) if host else phrase
 
 
 def excluded_domains(payload: Mapping[str, Any] | None) -> list[str]:
@@ -103,6 +145,24 @@ def excluded_domains(payload: Mapping[str, Any] | None) -> list[str]:
             continue
         name = _clean(entry.get("domain"))
         if name and name not in origins and name not in names:
+            names.append(name)
+    return names
+
+
+def scope_domains(payload: Mapping[str, Any] | None) -> list[str]:
+    """The engagement domain list a ``scope.json`` payload records (empty: none).
+
+    The declarative allow-list of in-scope domains (``asset_scope.domains``), in
+    the order recorded.
+    """
+    if not isinstance(payload, Mapping):
+        return []
+    block = payload.get("asset_scope")
+    raw = block.get("domains") if isinstance(block, Mapping) else None
+    names: list[str] = []
+    for value in raw or ():
+        name = _clean(value)
+        if name and name not in names:
             names.append(name)
     return names
 
@@ -121,11 +181,19 @@ def withheld_steps(payload: Mapping[str, Any] | None) -> list[dict[str, str]]:
         if not target or (target, technique) in seen:
             continue
         seen.add((target, technique))
+        source = _clean(item.get("source_domain"))
+        host = _clean(item.get("to"))
         out.append(
             {
-                "source_domain": _clean(item.get("source_domain")),
+                # A technique that acted on the domain it started from (a
+                # DCSync with that domain's own credential) has no "from".
+                "source_domain": "" if source == target else source,
                 "target_domain": target,
                 "technique": technique,
+                "surface": _clean(item.get("surface")),
+                # The host the step would have reached, when it is not the
+                # domain itself (a linked server's remote instance).
+                "host": "" if host == target else host,
             }
         )
     return out
@@ -140,29 +208,72 @@ def format_engagement_scope_note(payload: Mapping[str, Any] | None) -> str:
     """
     excluded = excluded_domains(payload)
     withheld = withheld_steps(payload)
-    if not excluded and not withheld:
+    domains = scope_domains(payload)
+    if not excluded and not withheld and not domains:
         return ""
     decided_by = _clean((payload or {}).get("decided_by")) if payload else ""
-    how = _DECIDED_BY_PHRASE.get(decided_by, "")
+    how = _translated(_DECIDED_BY_PHRASE.get(decided_by, ""))
+    tail = tr(", {how}", how=how) if how else ""
     sentences: list[str] = []
-    if excluded:
-        noun = "a trusted domain" if len(excluded) == 1 else "trusted domains"
-        tail = f", {how}" if how else ""
+    if domains:
+        # A recorded domain list is the positive, authoritative statement of
+        # scope: name the authorised domains and say nothing else was acted on.
         sentences.append(
-            f"The engagement scope was limited to the assessed domains{tail}. "
-            f"ADscan took no action against {_join(excluded)}, {noun} outside "
-            "that scope."
+            trn(
+                "The engagement scope was limited to the domain {domains}{tail}. ADscan took no action against any "
+                "other domain it reached.",
+                "The engagement scope was limited to the domains {domains}{tail}. ADscan took no action against any "
+                "other domain it reached.",
+                len(domains),
+                domains=_join(domains),
+                tail=tail,
+            )
+        )
+    elif excluded:
+        sentences.append(
+            trn(
+                "The engagement scope was limited to the assessed domains{tail}. ADscan took no action against "
+                "{domains}, a trusted domain outside that scope.",
+                "The engagement scope was limited to the assessed domains{tail}. ADscan took no action against "
+                "{domains}, trusted domains outside that scope.",
+                len(excluded),
+                domains=_join(excluded),
+                tail=tail,
+            )
         )
     for item in withheld:
-        technique = _TECHNIQUE_PHRASE.get(item["technique"], "a route over the trust")
+        technique = _technique_phrase(item["technique"], item["surface"], item["host"])
         source = item["source_domain"]
-        origin = f" from {source}" if source else ""
+        target = item["target_domain"]
+        if source and technique:
+            mapped = tr(
+                "The assessment mapped an attack path from {source} into {target} through {technique}.",
+                source=source,
+                target=target,
+                technique=technique,
+            )
+        elif source:
+            mapped = tr(
+                "The assessment mapped an attack path from {source} into {target}.",
+                source=source,
+                target=target,
+            )
+        elif technique:
+            mapped = tr(
+                "The assessment mapped an attack path into {target} through {technique}.",
+                target=target,
+                technique=technique,
+            )
+        else:
+            mapped = tr("The assessment mapped an attack path into {target}.", target=target)
+        sentences.append(mapped)
         sentences.append(
-            f"A route{origin} into {item['target_domain']} through {technique} was "
-            "mapped and not executed, because that domain is outside the "
-            "engagement scope."
+            tr(
+                "It was not executed, because {target} is outside the engagement scope.",
+                target=target,
+            )
         )
-    return " ".join(sentences)
+    return join_sentences(sentences)
 
 
 def is_outside_scope_note(notes: Any) -> bool:
@@ -205,7 +316,7 @@ NOTE_SCOPE_ENTRY_KEY = "engagement_scope_entry"
 #: The label of a step left alone because its target could not be confirmed as
 #: within the scope. Same fourth reason token as an excluded step (it is mapped,
 #: never attempted), worded for what actually happened.
-UNCONFIRMED_SCOPE_STEP_LABEL = (
+UNCONFIRMED_SCOPE_STEP_LABEL = gettext_noop(
     "Not executed: the target could not be confirmed as within the engagement scope."
 )
 
@@ -219,36 +330,38 @@ CAUSE_AFFECTED_HOSTS_UNKNOWN = "affected_hosts_unknown"
 CAUSE_RECORD_UNREADABLE = "scope_record_unreadable"
 CAUSE_UNKNOWN = "unknown"
 _CAUSE_LABEL: dict[str, str] = {
-    CAUSE_NAME_NOT_RESOLVED: "known only by name, and the name did not resolve to an address",
-    CAUSE_ADDRESS_NOT_ATTRIBUTED: "known only by address, and the address is not attributed to a known host",
-    CAUSE_ENTRY_NOT_MATCHED: "a scope entry that could apply had not been matched to a directory object",
-    CAUSE_AFFECTED_HOSTS_UNKNOWN: "the change would reach hosts that could not be enumerated",
-    CAUSE_RECORD_UNREADABLE: "the recorded scope could not be read",
-    CAUSE_UNKNOWN: "its place in the scope could not be established",
+    CAUSE_NAME_NOT_RESOLVED: gettext_noop("known only by name, and the name did not resolve to an address"),
+    CAUSE_ADDRESS_NOT_ATTRIBUTED: gettext_noop(
+        "known only by address, and the address is not attributed to a known host"
+    ),
+    CAUSE_ENTRY_NOT_MATCHED: gettext_noop("a scope entry that could apply had not been matched to a directory object"),
+    CAUSE_AFFECTED_HOSTS_UNKNOWN: gettext_noop("the change would reach hosts that could not be enumerated"),
+    CAUSE_RECORD_UNREADABLE: gettext_noop("the recorded scope could not be read"),
+    CAUSE_UNKNOWN: gettext_noop("its place in the scope could not be established"),
 }
 _CAUSE_REMEDY: dict[str, str] = {
-    CAUSE_NAME_NOT_RESOLVED: "Listing the host by name in the scope would settle it.",
-    CAUSE_ADDRESS_NOT_ATTRIBUTED: "Listing the address itself in the scope would settle it.",
-    CAUSE_ENTRY_NOT_MATCHED: (
+    CAUSE_NAME_NOT_RESOLVED: gettext_noop("Listing the host by name in the scope would settle it."),
+    CAUSE_ADDRESS_NOT_ATTRIBUTED: gettext_noop("Listing the address itself in the scope would settle it."),
+    CAUSE_ENTRY_NOT_MATCHED: gettext_noop(
         "Correcting that entry, or listing the host by address, would settle it."
     ),
-    CAUSE_AFFECTED_HOSTS_UNKNOWN: (
+    CAUSE_AFFECTED_HOSTS_UNKNOWN: gettext_noop(
         "Listing the hosts the change reaches, or confirming they are in scope, "
         "would settle it."
     ),
-    CAUSE_RECORD_UNREADABLE: "Recording the scope again before the next run would settle it.",
-    CAUSE_UNKNOWN: "Listing the object in the scope explicitly would settle it.",
+    CAUSE_RECORD_UNREADABLE: gettext_noop("Recording the scope again before the next run would settle it."),
+    CAUSE_UNKNOWN: gettext_noop("Listing the object in the scope explicitly would settle it."),
 }
 
 
 def scope_cause_label(cause: Any) -> str:
     """Client wording of why an object could not be confirmed as in scope."""
-    return _CAUSE_LABEL.get(str(cause or ""), _CAUSE_LABEL[CAUSE_UNKNOWN])
+    return gettext(_CAUSE_LABEL.get(str(cause or ""), _CAUSE_LABEL[CAUSE_UNKNOWN]))
 
 
 def scope_cause_remedy(cause: Any) -> str:
     """The sentence saying what would confirm an unconfirmed object."""
-    return _CAUSE_REMEDY.get(str(cause or ""), _CAUSE_REMEDY[CAUSE_UNKNOWN])
+    return gettext(_CAUSE_REMEDY.get(str(cause or ""), _CAUSE_REMEDY[CAUSE_UNKNOWN]))
 
 
 def asset_scope_note(
@@ -299,7 +412,7 @@ def is_unconfirmed_scope_note(notes: Any) -> bool:
 
 def outside_scope_step_label(notes: Any) -> str:
     """The step label for a note carrying the fourth reason (either outcome)."""
-    return UNCONFIRMED_SCOPE_STEP_LABEL if is_unconfirmed_scope_note(notes) else OUTSIDE_SCOPE_STEP_LABEL
+    return gettext(UNCONFIRMED_SCOPE_STEP_LABEL if is_unconfirmed_scope_note(notes) else OUTSIDE_SCOPE_STEP_LABEL)
 
 
 def is_asset_scope_note(notes: Any) -> bool:
@@ -462,6 +575,75 @@ def split_route_at_scope(steps: Iterable[Any]) -> RouteScopeSplit:
     )
 
 
+class RouteScopeCut:
+    """Where ONE route is split in two at the engagement scope.
+
+    ``cut`` is the index of the first step of the continuation (the in-scope
+    segment is ``steps[:cut]``). ``from_domain`` is the in-scope domain the
+    segment lands in, ``to_domain`` the out-of-scope domain the continuation
+    reaches, ``technique`` the relation of the step that crosses.
+    """
+
+    __slots__ = ("cut", "from_domain", "to_domain", "technique")
+
+    def __init__(self, cut: int, from_domain: str, to_domain: str, technique: str) -> None:
+        self.cut = cut
+        self.from_domain = from_domain
+        self.to_domain = to_domain
+        self.technique = technique
+
+
+def route_scope_cut(
+    steps: Iterable[Any],
+    *,
+    context_relations: Iterable[str] = _STRUCTURAL_RELATIONS,
+) -> RouteScopeCut | None:
+    """The ONE decision of whether, and where, a route is split at the scope.
+
+    A route that leaves the scope's domains and never comes back
+    (:attr:`RouteScopeSplit.prefix_only`) is cut where it leaves them, unless
+    its in-scope segment holds no real step (it leaves at its very first step,
+    so there is nothing in the scope to count): that route stays whole.
+    ``None`` means "do not split". The engine's domain listing
+    (``attack_paths_core.split_routes_at_engagement_scope``) and the platform's
+    scan comparison both ask this, so the two surfaces split the same routes at
+    the same step.
+
+    Args:
+        steps: The route's steps, in order.
+        context_relations: Lower-cased relations that are graph glue, never a
+            step a reader counts (the engine passes its catalog-derived set).
+    """
+    ordered = list(steps or ())
+    split = split_route_at_scope(ordered)
+    if not split.prefix_only:
+        return None
+    context = {str(r).strip().lower() for r in context_relations}
+    cut = int(split.domain_boundary or 0)
+    segment = ordered[:cut]
+    real = [
+        step
+        for step in segment
+        if isinstance(step, Mapping)
+        and str(step.get("action") or "").strip().lower() not in context
+    ]
+    if not real:
+        return None
+    boundary = ordered[cut] if cut < len(ordered) else None
+    boundary_details = (
+        boundary.get("details") if isinstance(boundary, Mapping) else None
+    ) or {}
+    from_domain = step_target_domain(real[-1]) or str(
+        (boundary_details or {}).get("from") or ""
+    )
+    return RouteScopeCut(
+        cut,
+        from_domain,
+        split.out_domains[0] if split.out_domains else "",
+        str(boundary.get("action") or "") if isinstance(boundary, Mapping) else "",
+    )
+
+
 def crossing_sentence(
     domains: Iterable[str], objects: Iterable[str] = (), unconfirmed: Iterable[str] = ()
 ) -> str:
@@ -478,24 +660,38 @@ def crossing_sentence(
     if not names and (excluded or unsure):
         parts: list[str] = []
         if excluded:
-            verb = "is" if len(excluded) == 1 else "are"
-            parts.append(f"{_join(excluded)}, which {verb} excluded from the engagement scope")
-        if unsure:
-            verb = "was" if len(unsure) == 1 else "were"
             parts.append(
-                f"{_join(unsure)}, which {verb} not confirmed as within the engagement scope"
+                trn(
+                    "{names}, which is excluded from the engagement scope",
+                    "{names}, which are excluded from the engagement scope",
+                    len(excluded),
+                    names=_join(excluded),
+                )
             )
-        return (
-            f"This route passes through {', and '.join(parts)}, so it was not executed "
-            "from that point on."
+        if unsure:
+            parts.append(
+                trn(
+                    "{names}, which was not confirmed as within the engagement scope",
+                    "{names}, which were not confirmed as within the engagement scope",
+                    len(unsure),
+                    names=_join(unsure),
+                )
+            )
+        where = (
+            pgettext("scope objects", "{excluded}, and {unconfirmed}").format(excluded=parts[0], unconfirmed=parts[1])
+            if len(parts) == 2
+            else parts[0]
         )
-    where = _join(names) if names else "a domain outside the engagement scope"
-    verb = "is" if len(names) <= 1 else "are"
-    return (
-        f"This route passes through {where}, which {verb} outside the engagement "
-        "scope, so it was not executed from that point on."
+        return tr("This route passes through {where}, so it was not executed from that point on.", where=where)
+    where = _join(names) if names else _("a domain outside the engagement scope")
+    return trn(
+        "This route passes through {where}, which is outside the engagement scope, so it was not executed from "
+        "that point on.",
+        "This route passes through {where}, which are outside the engagement scope, so it was not executed from "
+        "that point on.",
+        max(len(names), 1),
+        where=where,
     )
-
 
 def continuation_domain(details: Mapping[str, Any] | None, to_label: Any = "") -> str:
     """The out-of-scope domain a continuation step reaches, for its sentence.
@@ -521,13 +717,12 @@ def continuation_sentence(domain: str) -> str:
     """The sentence every surface prints beside a route's out-of-scope continuation."""
     name = _clean(domain)
     if not name:
-        return (
+        return _(
             "From here, the route continues into another domain. It was not "
             "tested because it is outside the engagement scope."
         )
-    return (
-        f"From here, {name} is reachable. It was not tested because it is "
-        "outside the engagement scope."
+    return tr(
+        "From here, {domain} is reachable. It was not tested because it is outside the engagement scope.", domain=name
     )
 
 
@@ -548,7 +743,7 @@ META_BEYOND_SCOPE_KEY = "beyond_scope_reach"
 #: ``exposure_kpis`` key: the aggregated reach beyond the scope for one domain.
 BEYOND_SCOPE_KPI_KEY = "beyond_scope_reach"
 #: The block title every surface prints.
-BEYOND_SCOPE_TITLE = "Reach beyond your scope"
+BEYOND_SCOPE_TITLE = gettext_noop("Reach beyond your scope")
 
 
 def beyond_scope_continuation(
@@ -610,18 +805,23 @@ def beyond_scope_sentence(from_domain: Any, to_domain: Any, *, from_compromised:
     if not target:
         return ""
     if not source:
-        return (
-            f"{target} is reachable from inside the agreed scope. It was not tested "
-            "because it is outside the agreed scope."
+        return tr(
+            "{target} is reachable from inside the agreed scope. It was not tested because it is outside the "
+            "agreed scope.",
+            target=target,
         )
     if from_compromised:
-        return (
-            f"From {source} (compromised), {target} is reachable. It was not tested "
-            "because it is outside the agreed scope."
+        return tr(
+            "From {source} (compromised), {target} is reachable. It was not tested because it is outside the "
+            "agreed scope.",
+            source=source,
+            target=target,
         )
-    return (
-        f"From {source}, {target} is reachable once {source} is compromised. It was "
-        "not tested because it is outside the agreed scope."
+    return tr(
+        "From {source}, {target} is reachable once {source} is compromised. It was not tested because it is "
+        "outside the agreed scope.",
+        source=source,
+        target=target,
     )
 
 
@@ -632,19 +832,23 @@ def beyond_scope_gravity(from_domain: Any, to_domain: Any) -> str:
     if not source or not target:
         return ""
     if source.endswith("." + target):
-        return (
-            f"A forest is one security boundary. Whoever controls {source} can take "
-            f"over {target}, the forest root, and with it every domain in the forest, "
-            f"so this reach is as serious as the compromise of {source} itself."
+        return tr(
+            "A forest is one security boundary. Whoever controls {source} can take over {target}, the forest root, "
+            "and with it every domain in the forest, so this reach is as serious as the compromise of {source} "
+            "itself.",
+            source=source,
+            target=target,
         )
     if target.endswith("." + source):
-        return (
-            f"{target} sits in the same forest as {source}, so whoever controls "
-            f"{source} controls {target} as well."
+        return tr(
+            "{target} sits in the same forest as {source}, so whoever controls {source} controls {target} as well.",
+            source=source,
+            target=target,
         )
-    return (
-        f"The trust between the two domains carries this reach, so control of "
-        f"{source} also exposes {target}."
+    return tr(
+        "The trust between the two domains carries this reach, so control of {source} also exposes {target}.",
+        source=source,
+        target=target,
     )
 
 
@@ -683,9 +887,7 @@ def aggregate_beyond_scope_reach(records: Iterable[Any]) -> list[dict[str, Any]]
     out: list[dict[str, Any]] = []
     for pair in sorted(by_pair):
         entry = by_pair[pair]
-        entry["technique_phrases"] = [
-            _TECHNIQUE_PHRASE.get(t, "a route over the trust") for t in entry["techniques"]
-        ]
+        entry["technique_phrases"] = [_technique_phrase(t) for t in entry["techniques"]]
         entry["sentence"] = beyond_scope_sentence(
             entry["from_domain"], entry["to_domain"], from_compromised=entry["from_compromised"]
         )
@@ -764,15 +966,13 @@ def beyond_scope_reach_view(block: Any) -> dict[str, Any] | None:
                 "techniques": [str(t) for t in item.get("techniques") or ()],
                 "sentence": beyond_scope_sentence(source, target, from_compromised=compromised),
                 "gravity": beyond_scope_gravity(source, target),
-                "routes_label": (
-                    f"{routes} mapped {'route' if routes == 1 else 'routes'}, not executed"
-                ),
+                "routes_label": trn("{n} mapped route, not executed", "{n} mapped routes, not executed", routes),
             }
         )
     if not entries:
         return None
     return {
-        "title": BEYOND_SCOPE_TITLE,
+        "title": gettext(BEYOND_SCOPE_TITLE),
         "entries": entries,
         "routes": sum(e["routes"] for e in entries),
         "domains": sorted({e["to_domain"] for e in entries}),
@@ -802,12 +1002,12 @@ ASSET_SCOPE_SUMMARY_KEY = "asset_scope"
 #: Version of the block's own shape (independent of the file's marker).
 ASSET_SCOPE_COVERAGE_FORMAT = 1
 #: Label every surface prints beside an excluded object.
-NOT_ASSESSED_EXCLUDED_LABEL = "Not assessed: excluded by the engagement scope"
+NOT_ASSESSED_EXCLUDED_LABEL = gettext_noop("Not assessed: excluded by the engagement scope")
 #: Label every surface prints beside an object left alone because it could not
 #: be confirmed as within the scope.
-NOT_ASSESSED_UNCONFIRMED_LABEL = "Not assessed: not confirmed as within the engagement scope"
+NOT_ASSESSED_UNCONFIRMED_LABEL = gettext_noop("Not assessed: not confirmed as within the engagement scope")
 #: Title of the block on every surface.
-ASSET_SCOPE_TITLE = "Engagement scope"
+ASSET_SCOPE_TITLE = gettext_noop("Engagement scope")
 
 #: Asset verdict reasons (``adscan_internal.services.engagement_scope``).
 #: ``dc_directory_only`` is in neither population: such a domain controller was
@@ -855,10 +1055,10 @@ _ADDRESS_ENTRY_TYPES = frozenset({"ip", "cidr", "range"})
 _SUBTREE_ENTRY_TYPES = frozenset({"dn", "dns_suffix"})
 
 _DECIDED_PHRASE_ASSET: dict[str, str] = {
-    DECIDED_BY_CONFIGURATION: "set in the scan request",
-    DECIDED_BY_POLICY: "set by the scan policy",
-    DECIDED_BY_OPERATOR: "confirmed by the operator",
-    "web_user": "set on the platform",
+    DECIDED_BY_CONFIGURATION: gettext_noop("set in the scan request"),
+    DECIDED_BY_POLICY: gettext_noop("set by the scan policy"),
+    DECIDED_BY_OPERATOR: gettext_noop("confirmed by the operator"),
+    "web_user": gettext_noop("set on the platform"),
 }
 
 
@@ -867,10 +1067,6 @@ def _int0(value: Any) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
-
-
-def _count(n: int, singular: str, plural: str) -> str:
-    return f"{n:,} {singular if n == 1 else plural}"
 
 
 def _looks_like_ip(value: str) -> bool:
@@ -964,25 +1160,24 @@ def _entries_by_id(asset_block: Mapping[str, Any]) -> dict[str, tuple[str, Mappi
 def _how_identified(reason: str, entry: tuple[str, Mapping[str, Any]] | None) -> str:
     """Short phrase saying how the scope caught one object."""
     if reason == REASON_NOT_IN_ALLOW:
-        return "not on the allow list"
+        return _("not on the allow list")
     if reason == REASON_UNDETERMINED:
-        return "could not be confirmed inside the scope"
+        return _("could not be confirmed inside the scope")
     if reason == REASON_RECORD_UNREADABLE:
-        return "the scope record could not be read"
+        return _("the scope record could not be read")
     if entry is None:
-        return "on the deny list"
+        return _("on the deny list")
     list_name, row = entry
     etype = str(row.get("type") or "")
     value = str(row.get("value") or "").strip()
-    where = f"the {list_name} list"
+    where = _("the deny list") if list_name == "deny" else _("the allow list")
     if etype == "ip" and value:
-        return f"address {value} on {where}"
+        return tr("address {value} on {where}", value=value, where=where)
     if etype in ("cidr", "range") and value:
-        return f"inside {value} on {where}"
+        return tr("inside {value} on {where}", value=value, where=where)
     if etype in _SUBTREE_ENTRY_TYPES and value:
-        return f"under {value} on {where}"
-    return f"named on {where}"
-
+        return tr("under {value} on {where}", value=value, where=where)
+    return tr("named on {where}", where=where)
 
 def _object_kind(kind: Any) -> str:
     text = str(kind or "").strip().lower()
@@ -992,11 +1187,13 @@ def _object_kind(kind: Any) -> str:
 
 
 def _kind_label(kind: str) -> str:
-    return {
-        _KIND_COMPUTER: "Computer",
-        "user": "User account",
-        "group": "Group",
-    }.get(kind, "Directory object")
+    if kind == _KIND_COMPUTER:
+        return pgettext("scope object kind", "Computer")
+    if kind == "user":
+        return pgettext("scope object kind", "User account")
+    if kind == "group":
+        return pgettext("scope object kind", "Group")
+    return pgettext("scope object kind", "Directory object")
 
 
 def identity_observed(identity: Any) -> bool:
@@ -1089,9 +1286,13 @@ def _correlation(item: Mapping[str, Any]) -> str:
         # already states): nothing to reconcile for the reader.
         return ""
     entry_id = str(item.get("entry") or "")
-    which = "deny" if entry_id.startswith("d") else "allow" if entry_id.startswith("a") else ""
-    listed = f"the {which} list entry" if which else "the scope entry"
-    return f"Matched by {listed} {written}."
+    if entry_id.startswith("d"):
+        listed = _("the deny list entry")
+    elif entry_id.startswith("a"):
+        listed = _("the allow list entry")
+    else:
+        listed = _("the scope entry")
+    return tr("Matched by {listed} {written}.", listed=listed, written=written)
 
 
 def build_asset_scope_coverage(
@@ -1305,12 +1506,12 @@ def _scope_mode(allow: int, deny: int) -> str:
 
 def _decided_clause(block: Mapping[str, Any]) -> str:
     decided_by = _clean(block.get("decided_by"))
-    phrase = _DECIDED_PHRASE_ASSET.get(decided_by, "")
+    phrase = _translated(_DECIDED_PHRASE_ASSET.get(decided_by, ""))
     label = str(block.get("decided_by_label") or "").strip()
     if phrase and label and decided_by == "web_user":
-        phrase = f"{phrase} by {label}"
+        phrase = tr("{decided} by {who}", decided=phrase, who=label)
     revision = _int0(block.get("revision"))
-    parts = [f"scope revision {revision}"] if revision else []
+    parts = [tr("scope revision {revision}", revision=revision)] if revision else []
     if phrase:
         parts.append(phrase)
     return f" ({', '.join(parts)})" if parts else ""
@@ -1319,17 +1520,26 @@ def _decided_clause(block: Mapping[str, Any]) -> str:
 def _objects_phrase(computers: int, accounts: int, others: int) -> str:
     parts = []
     if computers:
-        parts.append(_count(computers, "computer", "computers"))
+        parts.append(trn("{n} computer", "{n} computers", computers, n=format_int(computers)))
     if accounts:
-        parts.append(_count(accounts, "account", "accounts"))
+        parts.append(trn("{n} account", "{n} accounts", accounts, n=format_int(accounts)))
     if others:
-        parts.append(_count(others, "other directory object", "other directory objects"))
+        parts.append(
+            trn("{n} other directory object", "{n} other directory objects", others, n=format_int(others))
+        )
     return _join(parts)
+
+
+def _entries_phrase(n: int) -> str:
+    return npgettext("scope entries", "{n} entry", "{n} entries", n).format(n=format_int(n))
 
 
 def _sentence_start(text: str) -> str:
     """Spell a leading ``1`` out so a sentence never opens on a lone digit."""
-    return f"One {text[2:]}" if text.startswith("1 ") else text
+    if not text.startswith("1 "):
+        return text
+    # The spelling is the language's own (a message), never a rule in code.
+    return pgettext("sentence start", "One {rest}").format(rest=text[2:])
 
 
 def _disclosure(block: Mapping[str, Any], *, where: str, counted: bool = True) -> str:
@@ -1348,58 +1558,79 @@ def _disclosure(block: Mapping[str, Any], *, where: str, counted: bool = True) -
     decided = _decided_clause(block)
     sentences: list[str] = []
     if allow:
-        lead = (
-            "At your request, the assessment was limited to the computers and accounts "
-            f"on an allow list of {_count(allow, 'entry', 'entries')}"
-        )
         if deny:
-            lead += f", minus a deny list of {_count(deny, 'entry', 'entries')}"
-        sentences.append(f"{lead}{decided}.")
-        if total:
-            verb = "was" if total == 1 else "were"
             sentences.append(
-                _sentence_start(
-                    f"{_objects_phrase(computers, accounts, others)} {verb} outside that scope."
+                tr(
+                    "At your request, the assessment was limited to the computers and accounts on an allow list of "
+                    "{allow}, minus a deny list of {deny}{decided}.",
+                    allow=_entries_phrase(allow),
+                    deny=_entries_phrase(deny),
+                    decided=decided,
+                )
+            )
+        else:
+            sentences.append(
+                tr(
+                    "At your request, the assessment was limited to the computers and accounts on an allow list of "
+                    "{allow}{decided}.",
+                    allow=_entries_phrase(allow),
+                    decided=decided,
+                )
+            )
+        if total:
+            sentences.append(
+                trn(
+                    "{objects} was outside that scope.",
+                    "{objects} were outside that scope.",
+                    total,
+                    objects=_sentence_start(_objects_phrase(computers, accounts, others)),
                 )
             )
     elif total:
         sentences.append(
-            "At your request, the engagement scope excluded "
-            f"{_objects_phrase(computers, accounts, others)}{decided}."
+            tr(
+                "At your request, the engagement scope excluded {objects}{decided}.",
+                objects=_objects_phrase(computers, accounts, others),
+                decided=decided,
+            )
         )
     else:
         sentences.append(
-            f"At your request, the assessment ran under an engagement scope with a deny "
-            f"list of {_count(deny, 'entry', 'entries')}{decided}."
+            tr(
+                "At your request, the assessment ran under an engagement scope with a deny list of {deny}{decided}.",
+                deny=_entries_phrase(deny),
+                decided=decided,
+            )
         )
     if not total:
         if counted:
-            sentences.append(f"No computer or account in {where} was excluded by it.")
-        return " ".join(sentences)
+            sentences.append(tr("No computer or account in {where} was excluded by it.", where=where))
+        return join_sentences(sentences)
     actions = []
     if computers:
         actions.append(
-            "sent no network traffic to the excluded "
-            + ("computer" if computers == 1 else "computers")
+            trn(
+                "sent no network traffic to the excluded computer",
+                "sent no network traffic to the excluded computers",
+                computers,
+            )
         )
-    if accounts or others:
-        if accounts and others:
-            noun = "accounts and objects"
-        elif accounts:
-            noun = "account" if accounts == 1 else "accounts"
-        else:
-            noun = "object" if others == 1 else "objects"
-        actions.append(f"took no action on the excluded {noun}")
-    sentences.append(f"ADscan {_join(actions)}.")
+    if accounts and others:
+        actions.append(_("took no action on the excluded accounts and objects"))
+    elif accounts:
+        actions.append(
+            trn("took no action on the excluded account", "took no action on the excluded accounts", accounts)
+        )
+    elif others:
+        actions.append(
+            trn("took no action on the excluded object", "took no action on the excluded objects", others)
+        )
+    sentences.append(tr("ADscan {actions}.", actions=_join(actions)))
     if total == 1:
-        sentences.append(
-            "It appears in this report from directory data only and was not assessed."
-        )
+        sentences.append(_("It appears in this report from directory data only and was not assessed."))
     else:
-        sentences.append(
-            "They appear in this report from directory data only and were not assessed."
-        )
-    return " ".join(sentences)
+        sentences.append(_("They appear in this report from directory data only and were not assessed."))
+    return join_sentences(sentences)
 
 
 def _dc_sentence(by_domain: list[tuple[str, list[str]]]) -> str:
@@ -1407,18 +1638,34 @@ def _dc_sentence(by_domain: list[tuple[str, list[str]]]) -> str:
     for domain, dcs in by_domain:
         if not dcs:
             continue
-        where = f" of {domain}" if domain else ""
-        if len(dcs) == 1:
+        if domain:
             sentences.append(
-                f"The domain controller{where} ({dcs[0]}) was used for directory reads only "
-                "(LDAP, Kerberos, DNS and time). It was not assessed as a host."
+                trn(
+                    "The domain controller of {domain} ({dcs}) was used for directory operations only (directory "
+                    "reads, directory replication and the directory changes an attack step makes, each recorded "
+                    "and undone). It was not assessed or run on as a host.",
+                    "The domain controllers of {domain} ({dcs}) were used for directory operations only (directory "
+                    "reads, directory replication and the directory changes an attack step makes, each recorded "
+                    "and undone). They were not assessed or run on as hosts.",
+                    len(dcs),
+                    domain=domain,
+                    dcs=_join(dcs),
+                )
             )
         else:
             sentences.append(
-                f"The domain controllers{where} ({_join(dcs)}) were used for directory reads "
-                "only (LDAP, Kerberos, DNS and time). They were not assessed as hosts."
+                trn(
+                    "The domain controller ({dcs}) was used for directory operations only (directory reads, directory "
+                    "replication and the directory changes an attack step makes, each recorded and undone). It "
+                    "was not assessed or run on as a host.",
+                    "The domain controllers ({dcs}) were used for directory operations only (directory reads, directory "
+                    "replication and the directory changes an attack step makes, each recorded and undone). They "
+                    "were not assessed or run on as hosts.",
+                    len(dcs),
+                    dcs=_join(dcs),
+                )
             )
-    return " ".join(sentences)
+    return join_sentences(sentences)
 
 
 def _unresolved_sentence(rows: list[Mapping[str, Any]], omitted: int) -> str:
@@ -1429,78 +1676,98 @@ def _unresolved_sentence(rows: list[Mapping[str, Any]], omitted: int) -> str:
     sentences = []
     for (status, list_name), values in sorted(groups.items()):
         n = len(values)
-        named = _join([v for v in values[:5] if v]) + (
-            f" and {n - 5:,} more" if n > 5 else ""
-        )
-        noun = _count(n, f"entry on the {list_name} list", f"entries on the {list_name} list")
-        if status == "unresolvable":
-            effect = (
-                "so nothing was excluded because of " + ("it" if n == 1 else "them")
-                if list_name == "deny"
-                else "so " + ("it" if n == 1 else "they") + " added nothing to the assessment"
-            )
+        named = _join([v for v in values[:5] if v])
+        if n > 5:
+            named = tr("{names} and {more} more", names=named, more=format_int(n - 5))
+        if list_name == "deny":
+            entries = trn("{n} entry on the deny list", "{n} entries on the deny list", n, n=format_int(n))
+        else:
+            entries = trn("{n} entry on the allow list", "{n} entries on the allow list", n, n=format_int(n))
+        figures = {"entries": _sentence_start(entries), "named": named}
+        if status == "unresolvable" and list_name == "deny":
             sentences.append(
-                f"{_sentence_start(noun)} ({named}) matched no computer or account in "
-                f"the directory, {effect}."
+                trn(
+                    "{entries} ({named}) matched no computer or account in the directory, so nothing was excluded "
+                    "because of it.",
+                    "{entries} ({named}) matched no computer or account in the directory, so nothing was excluded "
+                    "because of them.",
+                    n,
+                    **figures,
+                )
+            )
+        elif status == "unresolvable":
+            sentences.append(
+                trn(
+                    "{entries} ({named}) matched no computer or account in the directory, so it added nothing to "
+                    "the assessment.",
+                    "{entries} ({named}) matched no computer or account in the directory, so they added nothing to "
+                    "the assessment.",
+                    n,
+                    **figures,
+                )
+            )
+        elif status == "ambiguous" and list_name == "deny":
+            sentences.append(
+                tr("{entries} ({named}) matched more than one computer, so every match was excluded.", **figures)
             )
         elif status == "ambiguous":
-            effect = (
-                "every match was excluded"
-                if list_name == "deny"
-                else "none of the matches was added to the assessment"
-            )
             sentences.append(
-                f"{_sentence_start(noun)} ({named}) matched more than one computer, so "
-                f"{effect}."
+                tr(
+                    "{entries} ({named}) matched more than one computer, so none of the matches was added to the "
+                    "assessment.",
+                    **figures,
+                )
             )
         else:
-            verb = "was" if n == 1 else "were"
             sentences.append(
-                f"{_sentence_start(noun)} ({named}) {verb} not yet matched to a "
-                "directory object when the assessment ended."
+                trn(
+                    "{entries} ({named}) was not yet matched to a directory object when the assessment ended.",
+                    "{entries} ({named}) were not yet matched to a directory object when the assessment ended.",
+                    n,
+                    **figures,
+                )
             )
     if omitted:
         sentences.append(
-            f"{omitted:,} further {'entry' if omitted == 1 else 'entries'} did not match "
-            "and are not listed here."
+            trn(
+                "{n} further entry did not match and are not listed here.",
+                "{n} further entries did not match and are not listed here.",
+                omitted,
+                n=format_int(omitted),
+            )
         )
-    return " ".join(sentences)
+    return join_sentences(sentences)
 
 
 def _routes_sentence(routes: int, *, unconfirmed: bool = False) -> str:
     if routes <= 0:
         return ""
     what = (
-        "a computer or account that could not be confirmed as within the engagement scope"
+        _("a computer or account that could not be confirmed as within the engagement scope")
         if unconfirmed
-        else "an excluded computer or account"
+        else _("an excluded computer or account")
     )
-    if routes == 1:
-        return (
-            f"One attack route passes through {what}. It was mapped and not executed "
-            "from that point on."
-        )
-    return (
-        f"{routes:,} attack routes pass through {what}. They were mapped and not "
-        "executed from that point on."
+    return trn(
+        "One attack route passes through {what}. It was mapped and not executed from that point on.",
+        "{n} attack routes pass through {what}. They were mapped and not executed from that point on.",
+        routes,
+        n=format_int(routes),
+        what=what,
     )
-
 
 def _unconfirmed_sentence(computers: int, accounts: int, others: int) -> str:
     """The statement of the second population: left alone as a precaution."""
     total = computers + accounts + others
     if total <= 0:
         return ""
-    subject = _sentence_start(_objects_phrase(computers, accounts, others))
-    verb = "was" if total == 1 else "were"
-    pronoun = "It is" if total == 1 else "Each is"
-    return (
-        f"{subject} {verb} not assessed because ADscan could not confirm "
-        f"{'it was' if total == 1 else 'they were'} within the engagement scope, so "
-        f"{'it was' if total == 1 else 'they were'} left alone as a precaution. "
-        f"{pronoun} listed with what was missing and what would settle it."
+    return trn(
+        "{objects} was not assessed because ADscan could not confirm it was within the engagement scope, so it "
+        "was left alone as a precaution. It is listed with what was missing and what would settle it.",
+        "{objects} were not assessed because ADscan could not confirm they were within the engagement scope, so "
+        "they were left alone as a precaution. Each is listed with what was missing and what would settle it.",
+        total,
+        objects=_sentence_start(_objects_phrase(computers, accounts, others)),
     )
-
 
 def _rows_for(
     blocks: list[tuple[str, Mapping[str, Any]]], key: str, *, unconfirmed: bool
@@ -1518,11 +1785,13 @@ def _rows_for(
                 "kind": kind,
                 "kind_label": _kind_label(kind),
                 "domain": domain,
-                "how": str(item.get("how") or ""),
+                # Worded when the block was stamped (English, scan artifacts carry
+                # no language); a phrase this module wrote reads in the report's.
+                "how": localized_stored_text(item.get("how")),
                 "correlation": _correlation(item),
                 "entry_written_as": str(item.get("entry_written_as") or ""),
                 "known_as": str(item.get("known_as") or ""),
-                "status_label": (
+                "status_label": gettext(
                     NOT_ASSESSED_UNCONFIRMED_LABEL if unconfirmed else NOT_ASSESSED_EXCLUDED_LABEL
                 ),
             }
@@ -1545,13 +1814,17 @@ def _recap_lines(
     lines = []
     if sum(excluded):
         lines.append(
-            f"{_sentence_start(_objects_phrase(*excluded))} excluded by the engagement "
-            "scope, not assessed"
+            tr(
+                "{objects} excluded by the engagement scope, not assessed",
+                objects=_sentence_start(_objects_phrase(*excluded)),
+            )
         )
     if sum(unconfirmed):
         lines.append(
-            f"{_sentence_start(_objects_phrase(*unconfirmed))} not confirmed as within "
-            "the engagement scope, left alone"
+            tr(
+                "{objects} not confirmed as within the engagement scope, left alone",
+                objects=_sentence_start(_objects_phrase(*unconfirmed)),
+            )
         )
     return lines
 
@@ -1577,7 +1850,7 @@ def _view_from_blocks(pairs: list[tuple[str, Mapping[str, Any]]]) -> dict[str, A
         excluded_computers=computers, excluded_accounts=accounts, excluded_other=others
     )
     domains = [d for d, _b in blocks if d]
-    where = _join(domains) if domains else "the assessed domains"
+    where = _join(domains) if domains else _("the assessed domains")
     rows, omitted = _rows_for(blocks, "excluded", unconfirmed=False)
     unconfirmed_rows, unconfirmed_omitted = _rows_for(blocks, "unconfirmed", unconfirmed=True)
     entry_rows: list[Mapping[str, Any]] = []
@@ -1606,13 +1879,13 @@ def _view_from_blocks(pairs: list[tuple[str, Mapping[str, Any]]]) -> dict[str, A
     entries = lead.get("entries") if isinstance(lead.get("entries"), Mapping) else {}
     return {
         "present": True,
-        "title": ASSET_SCOPE_TITLE,
+        "title": gettext(ASSET_SCOPE_TITLE),
         # Population 1: excluded by the client's scope (the engine's REFUSED).
         "statement": _disclosure(merged, where=where),
         "routes_statement": _routes_sentence(routes),
         "rows": rows,
         "rows_omitted": omitted,
-        "status_label": NOT_ASSESSED_EXCLUDED_LABEL,
+        "status_label": gettext(NOT_ASSESSED_EXCLUDED_LABEL),
         "excluded_computers": computers,
         "excluded_accounts": accounts,
         "excluded_other": others,
@@ -1623,7 +1896,7 @@ def _view_from_blocks(pairs: list[tuple[str, Mapping[str, Any]]]) -> dict[str, A
         "unconfirmed_routes_statement": _routes_sentence(routes_unconfirmed, unconfirmed=True),
         "unconfirmed_rows": unconfirmed_rows,
         "unconfirmed_rows_omitted": unconfirmed_omitted,
-        "unconfirmed_status_label": NOT_ASSESSED_UNCONFIRMED_LABEL,
+        "unconfirmed_status_label": gettext(NOT_ASSESSED_UNCONFIRMED_LABEL),
         "unconfirmed_computers": u_computers,
         "unconfirmed_accounts": u_accounts,
         "unconfirmed_other": u_others,
@@ -1635,7 +1908,7 @@ def _view_from_blocks(pairs: list[tuple[str, Mapping[str, Any]]]) -> dict[str, A
         ),
         # An exclusion that matched nothing leads: a typo there leaves the
         # host the client wanted excluded inside the scope under its real name.
-        "unresolved_statement": " ".join(
+        "unresolved_statement": join_sentences(
             part
             for part in (
                 _deny_nothing_sentence(entry_rows),
@@ -1671,10 +1944,15 @@ def _deny_nothing_sentence(entry_rows: Iterable[Mapping[str, Any]]) -> str:
     ]
     if not values:
         return ""
-    shown = ", ".join(values[:5]) + (f" and {len(values) - 5} more" if len(values) > 5 else "")
-    if len(values) == 1:
-        return f"The exclusion {shown} matched nothing; check the name."
-    return f"{len(values)} exclusions matched nothing; check the names: {shown}."
+    shown = ", ".join(values[:5])
+    if len(values) > 5:
+        shown = tr("{names} and {more} more", names=shown, more=len(values) - 5)
+    return trn(
+        "The exclusion {names} matched nothing; check the name.",
+        "{n} exclusions matched nothing; check the names: {names}.",
+        len(values),
+        names=shown,
+    )
 
 
 def asset_scope_coverage_view(block: Any, *, domain: str = "") -> dict[str, Any] | None:
@@ -1725,7 +2003,7 @@ def format_asset_scope_note(payload: Mapping[str, Any] | None) -> str:
         return ""
     entries = coverage.get("entries") or {}
     return _disclosure(
-        coverage, where="the assessed domains", counted=not _int0(entries.get("allow"))
+        coverage, where=_("the assessed domains"), counted=not _int0(entries.get("allow"))
     )
 
 
@@ -2037,6 +2315,7 @@ __all__ = (
     "excluded_domains",
     "format_engagement_scope_note",
     "is_outside_scope_note",
+    "scope_domains",
     "scope_note",
     "withheld_steps",
 )
@@ -2070,11 +2349,11 @@ ENTRY_OUTCOMES = (
 CAUSE_DIRECTORY_NOT_READ = "directory_not_read"
 CAUSE_AMBIGUOUS_ENTRY = "ambiguous_entry"
 _ENTRY_CAUSE_LABEL: dict[str, str] = {
-    CAUSE_DIRECTORY_NOT_READ: "the directory has not been read yet",
-    CAUSE_AMBIGUOUS_ENTRY: "it matches several objects",
-    CAUSE_NAME_NOT_RESOLVED: "the name did not resolve to an address",
-    CAUSE_ADDRESS_NOT_ATTRIBUTED: "its address is not attributed to a known host",
-    CAUSE_ENTRY_NOT_MATCHED: "it has not been matched to a directory object yet",
+    CAUSE_DIRECTORY_NOT_READ: gettext_noop("the directory has not been read yet"),
+    CAUSE_AMBIGUOUS_ENTRY: gettext_noop("it matches several objects"),
+    CAUSE_NAME_NOT_RESOLVED: gettext_noop("the name did not resolve to an address"),
+    CAUSE_ADDRESS_NOT_ATTRIBUTED: gettext_noop("its address is not attributed to a known host"),
+    CAUSE_ENTRY_NOT_MATCHED: gettext_noop("it has not been matched to a directory object yet"),
 }
 
 #: Verification levels: what the answer was built from.
@@ -2105,16 +2384,17 @@ MAX_ENTRY_LABELS = 5
 #: Entry rows named in one persisted block.
 MAX_ENTRY_ROWS = 200
 
-_NO_OBJECT_SENTENCE = (
+_NO_OBJECT_SENTENCE = gettext_noop(
     "No computer in this directory corresponds to this entry. ADscan assesses the "
     "systems joined to the directory, so nothing was contacted there."
 )
-_DENY_NOTHING_SENTENCE = "This exclusion matched nothing; check the name."
+_DENY_NOTHING_SENTENCE = gettext_noop("This exclusion matched nothing; check the name.")
 
 
 def entry_cause_label(cause: Any) -> str:
     """Client wording of why an ENTRY could not be confirmed."""
-    return _ENTRY_CAUSE_LABEL.get(str(cause or ""), scope_cause_label(cause))
+    label = _ENTRY_CAUSE_LABEL.get(str(cause or ""))
+    return gettext(label) if label else scope_cause_label(cause)
 
 
 def _matched_phrase(matched: Mapping[str, Any]) -> str:
@@ -2133,52 +2413,53 @@ def entry_outcome_note(row: Mapping[str, Any]) -> str:
     outcome = str(row.get("outcome") or "")
     side = str(row.get("side") or "")
     matched = row.get("matched") if isinstance(row.get("matched"), Mapping) else {}
-    what = _matched_phrase(matched) or "nothing"
+    phrase = _matched_phrase(matched)
+    what = phrase or _("nothing")
     if outcome == ENTRY_MATCHED_NOTHING:
         if side == "deny":
-            return _DENY_NOTHING_SENTENCE
+            return gettext(_DENY_NOTHING_SENTENCE)
         if row.get("addresses"):
-            return "It resolves to an address. " + _NO_OBJECT_SENTENCE
-        return _NO_OBJECT_SENTENCE
+            return tr("It resolves to an address. {sentence}", sentence=gettext(_NO_OBJECT_SENTENCE))
+        return gettext(_NO_OBJECT_SENTENCE)
     if outcome == ENTRY_MATCHED_NOT_CONFIRMED:
         cause = entry_cause_label(row.get("cause"))
         if _int0(matched.get("computers")) or _int0(matched.get("accounts")) or _int0(matched.get("other")):
-            return f"Matched {what}, not confirmed as within the scope: {cause}."
-        return f"Not confirmed: {cause}."
+            return tr("Matched {what}, not confirmed as within the scope: {cause}.", what=what, cause=cause)
+        return tr("Not confirmed: {cause}.", cause=cause)
     if outcome == ENTRY_MATCHED_EXCLUDED:
-        if what == "nothing":
-            return (
+        if not phrase:
+            return _(
                 "Resolves to an address that no computer of this directory holds: the "
                 "address is excluded, and nothing was sent there."
             )
-        return f"Matched {what}: excluded, nothing was sent there."
+        return tr("Matched {what}: excluded, nothing was sent there.", what=what)
     if outcome == ENTRY_MATCHED_NOT_REACHED:
         states = row.get("states") if isinstance(row.get("states"), Mapping) else {}
         silent = _int0(states.get("not_reached"))
-        return (
-            f"Matched {what}; {_count(silent, 'computer', 'computers')} resolved and "
-            "answered on no service, so it was not assessed."
-            if silent == 1
-            else f"Matched {what}; {_count(silent, 'computer', 'computers')} resolved and "
-            "answered on no service, so they were not assessed."
+        return trn(
+            "Matched {what}; {silent} resolved and answered on no service, so it was not assessed.",
+            "Matched {what}; {silent} resolved and answered on no service, so they were not assessed.",
+            silent,
+            what=what,
+            silent=trn("{n} computer", "{n} computers", silent, n=format_int(silent)),
         )
     if outcome == ENTRY_MATCHED_ASSESSED:
-        return f"Matched {what}: assessed."
+        return tr("Matched {what}: assessed.", what=what)
     if outcome == ENTRY_MATCHED:
-        return f"Matches {what}." if side == "allow" else f"Matches {what}: excluded."
+        return tr("Matches {what}.", what=what) if side == "allow" else tr("Matches {what}: excluded.", what=what)
     return ""
 
 
 #: Short outcome labels of an entry row (the table's last column).
 _ENTRY_OUTCOME_LABEL: dict[str, str] = {
-    ENTRY_MATCHED: "Matched",
-    ENTRY_MATCHED_ASSESSED: "Assessed",
-    ENTRY_MATCHED_EXCLUDED: "Excluded",
-    ENTRY_MATCHED_NOT_REACHED: "Not reached",
-    ENTRY_MATCHED_NOT_CONFIRMED: "Not confirmed",
-    ENTRY_MATCHED_NOTHING: "Matched nothing",
+    ENTRY_MATCHED: pgettext_noop("scope entry outcome", "Matched"),
+    ENTRY_MATCHED_ASSESSED: pgettext_noop("scope entry outcome", "Assessed"),
+    ENTRY_MATCHED_EXCLUDED: pgettext_noop("scope entry outcome", "Excluded"),
+    ENTRY_MATCHED_NOT_REACHED: pgettext_noop("scope entry outcome", "Not reached"),
+    ENTRY_MATCHED_NOT_CONFIRMED: pgettext_noop("scope entry outcome", "Not confirmed"),
+    ENTRY_MATCHED_NOTHING: pgettext_noop("scope entry outcome", "Matched nothing"),
 }
-_ENTRY_SIDE_LABEL: dict[str, str] = {"allow": "Allow list", "deny": "Deny list"}
+_ENTRY_SIDE_LABEL: dict[str, str] = {"allow": gettext_noop("Allow list"), "deny": gettext_noop("Deny list")}
 
 
 def entry_row_display(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -2192,19 +2473,30 @@ def entry_row_display(row: Mapping[str, Any]) -> dict[str, Any]:
     matched = row.get("matched") if isinstance(row.get("matched"), Mapping) else {}
     labels = [str(x) for x in (row.get("labels") or ()) if str(x)]
     more = _int0(row.get("labels_omitted"))
-    named = _join(labels) + (f" and {more:,} more" if labels and more else "")
+    named = _join(labels)
+    if labels and more:
+        named = tr("{names} and {more} more", names=named, more=format_int(more))
     phrase = _matched_phrase(matched)
     side = str(row.get("side") or "")
     outcome = str(row.get("outcome") or "")
+    if phrase and named:
+        matched_text = pgettext("matched entry", "{matched}: {names}").format(matched=phrase, names=named)
+    else:
+        matched_text = phrase or pgettext("matched entry", "Nothing")
+    outcome_label = _ENTRY_OUTCOME_LABEL.get(outcome, "")
+    side_label = _ENTRY_SIDE_LABEL.get(side, "")
     return {
         "id": str(row.get("id") or ""),
         "value": str(row.get("value") or ""),
         "side": side,
-        "list_label": _ENTRY_SIDE_LABEL.get(side, ""),
-        "matched_text": (f"{phrase}: {named}" if phrase and named else phrase) or "Nothing",
+        "list_label": gettext(side_label) if side_label else "",
+        "matched_text": matched_text,
         "outcome": outcome,
-        "outcome_label": _ENTRY_OUTCOME_LABEL.get(outcome, ""),
-        "statement": str(row.get("statement") or "") or entry_outcome_note(row),
+        "outcome_label": pgettext("scope entry outcome", outcome_label) if outcome_label else "",
+        # A sentence stored with the entry is the scan's English; one this
+        # module wrote is rebuilt in the report's language.
+        "statement": localized_stored_text(row.get("statement"), lambda: entry_outcome_note(row))
+        or entry_outcome_note(row),
         "is_error": side == "deny" and outcome == ENTRY_MATCHED_NOTHING,
     }
 
@@ -2218,22 +2510,21 @@ def entry_rows_display(rows: Iterable[Any]) -> list[dict[str, Any]]:
 def scope_verification_level_statement(level: Any) -> str:
     """What a verification at this level can and cannot say."""
     if str(level or "") == VERIFY_LEVEL_DIRECTORY:
-        return (
+        return _(
             "Checked against the directory ADscan has read: every entry is matched to "
             "the computers and accounts it names."
         )
     if str(level or "") == VERIFY_LEVEL_MIXED:
-        return (
+        return _(
             "Checked against the directory for the domains ADscan has read, and by name "
             "resolution only for the others: entries of a domain not read yet stay "
             "not confirmed."
         )
-    return (
+    return _(
         "No directory has been read yet, so this check uses name resolution only: it "
         "shows where each name points, not which computers an address, an account or "
         "a unit covers. Run it again after the collection for the complete answer."
     )
-
 
 def scope_verification_summary(result: Mapping[str, Any] | None) -> str:
     """The one line an unattended run prints at its start (and ``scope verify`` leads with)."""
@@ -2242,36 +2533,56 @@ def scope_verification_summary(result: Mapping[str, Any] | None) -> str:
     counts = result.get("counts") if isinstance(result.get("counts"), Mapping) else {}
     entries = result.get("entry_counts") if isinstance(result.get("entry_counts"), Mapping) else {}
     known = _int0(counts.get("known_computers"))
+    allow = _int0(entries.get("allow"))
+    deny = _int0(entries.get("deny"))
     parts = [
-        f"{_count(_int0(entries.get('allow')), 'allow entry', 'allow entries')} and "
-        f"{_count(_int0(entries.get('deny')), 'deny entry', 'deny entries')}"
+        tr(
+            "{allow} and {deny}",
+            allow=trn("{n} allow entry", "{n} allow entries", allow, n=format_int(allow)),
+            deny=trn("{n} deny entry", "{n} deny entries", deny, n=format_int(deny)),
+        )
     ]
     if known:
-        figures = (
-            f"of {_count(known, 'known computer', 'known computers')}, "
-            f"{_int0(counts.get('inside'))} inside, {_int0(counts.get('excluded'))} excluded, "
-            f"{_int0(counts.get('not_confirmed'))} not confirmed"
+        figures = tr(
+            "of {known}, {inside} inside, {excluded} excluded, {not_confirmed} not confirmed",
+            known=trn("{n} known computer", "{n} known computers", known, n=format_int(known)),
+            inside=_int0(counts.get("inside")),
+            excluded=_int0(counts.get("excluded")),
+            not_confirmed=_int0(counts.get("not_confirmed")),
         )
-        if _int0(counts.get("directory_only")):
-            figures += (
-                f", {_count(_int0(counts.get('directory_only')), 'domain controller', 'domain controllers')} "
-                "used for directory reads only"
+        directory_only = _int0(counts.get("directory_only"))
+        if directory_only:
+            figures = tr(
+                "{figures}, {controllers} used for directory operations only",
+                figures=figures,
+                controllers=trn(
+                    "{n} domain controller", "{n} domain controllers", directory_only, n=format_int(directory_only)
+                ),
             )
         parts.append(figures)
     else:
-        parts.append("no directory read yet (name resolution only)")
+        parts.append(_("no directory read yet (name resolution only)"))
     nothing = _int0(entries.get("matched_nothing"))
     deny_nothing = _int0(entries.get("deny_matched_nothing"))
     if deny_nothing:
         parts.append(
-            f"{_count(deny_nothing, 'exclusion', 'exclusions')} matched nothing (check the name)"
+            tr(
+                "{exclusions} matched nothing (check the name)",
+                exclusions=trn("{n} exclusion", "{n} exclusions", deny_nothing, n=format_int(deny_nothing)),
+            )
         )
     if nothing - deny_nothing > 0:
-        parts.append(f"{_count(nothing - deny_nothing, 'allow entry', 'allow entries')} matched nothing")
+        rest = nothing - deny_nothing
+        parts.append(
+            tr(
+                "{entries} matched nothing",
+                entries=trn("{n} allow entry", "{n} allow entries", rest, n=format_int(rest)),
+            )
+        )
     waiting = _int0(entries.get("not_confirmed"))
     if waiting:
-        parts.append(f"{_count(waiting, 'entry', 'entries')} not confirmed")
-    return "Scope check: " + "; ".join(parts) + "."
+        parts.append(tr("{entries} not confirmed", entries=_entries_phrase(waiting)))
+    return tr("Scope check: {parts}.", parts=join_clauses(parts))
 
 
 def build_entry_outcomes(
@@ -2329,8 +2640,23 @@ def build_entry_outcomes(
             else:
                 tally["not_measured"] += 1
         cause = str(raw.get("cause") or "")
+        # An allow entry's computers the scope excluded anyway (a deny entry, or
+        # a domain kept out) were never assessed: they read as excluded on the
+        # row that excluded them, never here as "Assessed" (release gate 15.1.0: "2 computers: winterfell and
+        # castelblack, Assessed" with castelblack denied).
+        denied = (
+            [name for name in names if states.get(name, "") == "excluded"] if side == "allow" else []
+        )
+        matched_counts = {
+            key: _int0((raw.get("matched") or {}).get(key)) for key in ("computers", "accounts", "other")
+        }
+        labels = [str(x) for x in (raw.get("labels") or ())]
+        if denied and len(denied) < len(names):
+            denied_set = set(denied)
+            matched_counts["computers"] = max(0, matched_counts["computers"] - len(denied))
+            labels = [label for label in labels if label not in denied_set]
         if outcome in (ENTRY_MATCHED, ENTRY_MATCHED_EXCLUDED) and names:
-            if side == "deny":
+            if side == "deny" or len(denied) == len(names):
                 outcome = ENTRY_MATCHED_EXCLUDED
             elif tally["not_confirmed"]:
                 outcome, cause = ENTRY_MATCHED_NOT_CONFIRMED, cause or CAUSE_ENTRY_NOT_MATCHED
@@ -2344,11 +2670,8 @@ def build_entry_outcomes(
             "type": str(raw.get("type") or ""),
             "value": str(raw.get("value") or ""),
             "outcome": outcome,
-            "matched": {
-                key: _int0((raw.get("matched") or {}).get(key))
-                for key in ("computers", "accounts", "other")
-            },
-            "labels": [str(x) for x in (raw.get("labels") or ())][:MAX_ENTRY_LABELS],
+            "matched": matched_counts,
+            "labels": labels[:MAX_ENTRY_LABELS],
         }
         row["labels_omitted"] = max(
             0,

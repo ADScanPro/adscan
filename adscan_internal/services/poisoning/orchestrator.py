@@ -72,7 +72,7 @@ class PoisoningSuite:
                     await poisoner.stop()
             raise
         print_info_debug(
-            "[poisoning-suite] started "
+            "poisoning suite: started "
             f"({', '.join(p.protocol for p in self._poisoners)})"
         )
 
@@ -82,7 +82,7 @@ class PoisoningSuite:
         await asyncio.gather(
             *(self._stop_one(p) for p in self._poisoners), return_exceptions=True
         )
-        print_info_debug("[poisoning-suite] stopped")
+        print_info_debug("poisoning suite: stopped")
 
     @staticmethod
     async def _stop_one(poisoner: LLMNRPoisoner | MDNSPoisoner | NBTNSPoisoner) -> None:

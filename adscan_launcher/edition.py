@@ -30,11 +30,11 @@ from pathlib import Path
 from typing import Any
 
 from adscan_core.outbound_links import ADSCAN_REGISTRY_HOST
+from adscan_core.pro_release_set import PRO_CHANNEL_TAG, PRO_ENGINE_REPOSITORY
 
 #: The licence-authorised registry and its PRO repository.
 PRO_REGISTRY_HOST = ADSCAN_REGISTRY_HOST
-PRO_REPOSITORY = "adscan/pro"
-PRO_CHANNEL_TAG = "stable"
+PRO_REPOSITORY = PRO_ENGINE_REPOSITORY
 PRO_IMAGE = f"{PRO_REGISTRY_HOST}/{PRO_REPOSITORY}:{PRO_CHANNEL_TAG}"
 
 #: Where PRO was published before the licence-authorised registry. During the
@@ -52,6 +52,14 @@ LEGACY_PRO_IMAGES: tuple[tuple[str, str], ...] = (
     ("https://index.docker.io/v1/", "adscan/adscan-pro:latest"),
 )
 LEGACY_FALLBACK_ENV = "ADSCAN_PRO_LEGACY_REGISTRY_FALLBACK"
+
+#: The PRO engine a launcher runs when the edition is PRO, pinned by digest:
+#: set by the PRO web console for its worker from the release set it resolved
+#: (adscan_core.pro_release_set), so a console-launched assessment runs the
+#: engine of the console's own release, never another one. Only a reference on
+#: the licence-authorised registry is honoured; the edition is still decided by
+#: the licence. Launcher-only (never forwarded to a scan container).
+PRO_ENGINE_IMAGE_ENV = "ADSCAN_PRO_ENGINE_IMAGE"
 
 #: ``--lite`` sets this for the launcher process (launcher-only, never forwarded).
 #: Not ``ADSCAN_EDITION``: that one is the engine's tier variable (adscan_core.tier).
@@ -321,7 +329,15 @@ def _logged_in_registries() -> set[str]:
 
 
 def pro_image_candidates() -> list[str]:
-    """PRO images in pull order: the licence-authorised registry, then legacy ones the host is logged in to."""
+    """PRO images in pull order: the licence-authorised registry, then legacy ones the host is logged in to.
+
+    A console worker's pinned engine (:data:`PRO_ENGINE_IMAGE_ENV`) is the only
+    candidate when set: falling back to another engine would break the pairing
+    the release set guarantees.
+    """
+    pinned = os.getenv(PRO_ENGINE_IMAGE_ENV, "").strip()
+    if pinned and is_pro_registry_image(pinned):
+        return [pinned]
     candidates = [PRO_IMAGE]
     if _legacy_fallback_enabled():
         logged_in = _logged_in_registries()
@@ -342,6 +358,7 @@ __all__ = [
     "EDITION_LITE",
     "EDITION_PRO",
     "LEGACY_PRO_IMAGES",
+    "PRO_ENGINE_IMAGE_ENV",
     "LEGACY_PRO_SUNSET",
     "PRO_IMAGE",
     "PRO_REGISTRY_HOST",

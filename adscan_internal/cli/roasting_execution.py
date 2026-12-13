@@ -33,7 +33,8 @@ from adscan_internal.services.attack_graph_service import (
     upsert_roast_entry_edge,
 )
 from adscan_internal.workspaces import domain_relpath, domain_subpath
-from adscan_core.reporting.attack_step_reason_codes import ReasonCode
+from adscan_internal.services.credential_testing_state import roast_reason_code
+from adscan_internal.services.step_credential_products import step_products_scope
 from adscan_core.rich_output import print_exception
 
 
@@ -164,46 +165,19 @@ def _resolve_roast_auth_credential(
     )
 
 
-def _has_domain_credential(shell: Any, domain: str, username: str) -> bool:
-    domains_data = getattr(shell, "domains_data", None)
-    if not isinstance(domains_data, dict):
-        return False
-    domain_data = domains_data.get(domain)
-    if not isinstance(domain_data, dict):
-        return False
-    creds = domain_data.get("credentials")
-    if not isinstance(creds, dict):
-        return False
-    for user, secret in creds.items():
-        if (
-            str(user or "").strip().lower() == (username or "").strip().lower()
-            and isinstance(secret, str)
-            and secret
-        ):
-            return True
-    return False
+def _crack_recovered_secret(products: Any, domain: str, username: str) -> str:
+    """The password THIS roast's crack recovered for ``username`` (``""`` if none).
 
+    Read from the step window the crack-outcome seam writes into
+    (``services/step_credential_products``), never from the credential store:
+    after a replication the store holds every account's hash, so "a credential
+    is stored" says nothing about whether this crack recovered the password.
+    """
+    from adscan_internal.services.step_credential_products import (  # noqa: PLC0415
+        SOURCE_CRACK,
+    )
 
-def _get_domain_credential(shell: Any, domain: str, username: str) -> str | None:
-    """Return a stored credential for a domain user using case-insensitive matching."""
-    domains_data = getattr(shell, "domains_data", None)
-    if not isinstance(domains_data, dict):
-        return None
-    domain_data = domains_data.get(domain)
-    if not isinstance(domain_data, dict):
-        return None
-    creds = domain_data.get("credentials")
-    if not isinstance(creds, dict):
-        return None
-    target_normalized = str(username or "").strip().lower()
-    if not target_normalized:
-        return None
-    for stored_user, stored_credential in creds.items():
-        if str(stored_user or "").strip().lower() != target_normalized:
-            continue
-        candidate = str(stored_credential or "").strip()
-        return candidate or None
-    return None
+    return products.secret(domain, username, source=SOURCE_CRACK)
 
 
 def _record_user_credential_outcome(
@@ -211,24 +185,13 @@ def _record_user_credential_outcome(
     *,
     domain: str,
     target_user: str,
+    credential: str,
 ) -> None:
-    """Store a runtime outcome when roasting recovers a usable credential."""
-    credential = _get_domain_credential(shell, domain, target_user)
+    """Hand the password this roast's crack recovered to the follow-up."""
     marked_user = mark_sensitive(target_user, "user")
     marked_domain = mark_sensitive(domain, "domain")
     if not credential:
-        print_info_debug(
-            "[roasting-exec] no stored credential available for post-roast follow-up: "
-            f"user={marked_user} domain={marked_domain}"
-        )
         return
-
-    credential_type = (
-        "hash"
-        if len(credential) == 32
-        and all(char in "0123456789abcdef" for char in credential.lower())
-        else "password"
-    )
     set_last_execution_outcome(
         shell,
         {
@@ -237,12 +200,13 @@ def _record_user_credential_outcome(
             "target_domain": domain,
             "compromised_user": target_user,
             "credential": credential,
-            "credential_type": credential_type,
+            # A cracked roast hash is always a cleartext password.
+            "credential_type": "password",
         },
     )
     print_info_debug(
         "[roasting-exec] recorded credential outcome after roasting: "
-        f"user={marked_user} domain={marked_domain} type={credential_type}"
+        f"user={marked_user} domain={marked_domain} type=password"
     )
 
 
@@ -266,6 +230,24 @@ def _stamp_roast_crack_outcome(
     """
     if recovered:
         return
+    from adscan_internal.services.cracking.crack_outcome import (  # noqa: PLC0415
+        background_crack_pending,
+    )
+
+    if background_crack_pending(shell, target_user):
+        # The crack was handed to a background job: the edge already reads
+        # ``attempted`` (we executed the roast, we hold the hash), and the job's
+        # result settles it through the crack-outcome seam when it finishes.
+        # Stamping ``crack_failed`` now would say the password held before the
+        # crack has run.
+        update_roast_entry_edge_status(
+            shell,
+            domain,
+            roast_type=roast_type,
+            username=target_user,
+            status="attempted",
+        )
+        return
     try:
         update_roast_entry_edge_status(
             shell,
@@ -273,7 +255,8 @@ def _stamp_roast_crack_outcome(
             roast_type=roast_type,
             username=target_user,
             status="attempted",
-            reason_code=ReasonCode.CRACK_FAILED.value,
+            # A pass cut at its time budget is "tested in part", never "held".
+            reason_code=roast_reason_code(shell, domain, target_user),
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -442,7 +425,8 @@ def run_kerberoast_for_user(
             from the credential store otherwise.
 
     Returns:
-        True if the target credential was recovered (stored), False otherwise.
+        True if THIS attempt's crack recovered the target's password, False
+        otherwise (a credential already stored for the account does not count).
     """
     target_user = str(target_user or "").strip()
     if not target_user:
@@ -508,6 +492,10 @@ def run_kerberoast_for_user(
         print_error(f"Failed to write users file for Kerberoast: {marked_path}")
         return False
 
+    from adscan_internal.services.cracking.context_account_crack import (  # noqa: PLC0415
+        make_identifier_sink,
+    )
+
     enum_service = EnumerationService(license_mode=shell._get_license_mode_enum())
 
     try:
@@ -524,6 +512,7 @@ def run_kerberoast_for_user(
             domains_data=getattr(shell, "domains_data", {}),
             sync_clock=getattr(shell, "sync_clock_with_pdc", None),
             scan_id=None,
+            identifier_sink=make_identifier_sink(shell, roast_domain),
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -559,18 +548,22 @@ def run_kerberoast_for_user(
     print_info(
         f"Attempting to crack Kerberoast hash for {mark_sensitive(target_user, 'user')}..."
     )
-    cracking_cli.run_cracking(
-        shell,
-        hash_type="kerberoast",
-        domain=roast_domain,
-        hash_file=hashes_file_for_cracking,
-        wordlists_dir=wordlists_dir,
-        failed=False,
-    )
-    recovered = _has_domain_credential(shell, roast_domain, target_user)
+    # The step's status is whether THIS crack recovered the password, never
+    # whether a credential for the account is already stored.
+    with step_products_scope(shell) as products:
+        cracking_cli.run_cracking(
+            shell,
+            hash_type="kerberoast",
+            domain=roast_domain,
+            hash_file=hashes_file_for_cracking,
+            wordlists_dir=wordlists_dir,
+            failed=False,
+        )
+    cracked = _crack_recovered_secret(products, roast_domain, target_user)
+    recovered = bool(cracked)
     if recovered:
         _record_user_credential_outcome(
-            shell, domain=roast_domain, target_user=target_user
+            shell, domain=roast_domain, target_user=target_user, credential=cracked
         )
     _stamp_roast_crack_outcome(
         shell,
@@ -604,7 +597,8 @@ def run_asreproast_for_user(
             is issued against the target realm's DC.
 
     Returns:
-        True if the target credential was recovered (stored), False otherwise.
+        True if THIS attempt's crack recovered the target's password, False
+        otherwise (a credential already stored for the account does not count).
     """
     target_user = str(target_user or "").strip()
     if not target_user:
@@ -706,18 +700,22 @@ def run_asreproast_for_user(
     print_info(
         f"Attempting to crack ASREPRoast hash for {mark_sensitive(target_user, 'user')}..."
     )
-    cracking_cli.run_cracking(
-        shell,
-        hash_type="asreproast",
-        domain=roast_domain,
-        hash_file=hashes_file_for_cracking,
-        wordlists_dir=wordlists_dir,
-        failed=False,
-    )
-    recovered = _has_domain_credential(shell, roast_domain, target_user)
+    # The step's status is whether THIS crack recovered the password, never
+    # whether a credential for the account is already stored.
+    with step_products_scope(shell) as products:
+        cracking_cli.run_cracking(
+            shell,
+            hash_type="asreproast",
+            domain=roast_domain,
+            hash_file=hashes_file_for_cracking,
+            wordlists_dir=wordlists_dir,
+            failed=False,
+        )
+    cracked = _crack_recovered_secret(products, roast_domain, target_user)
+    recovered = bool(cracked)
     if recovered:
         _record_user_credential_outcome(
-            shell, domain=roast_domain, target_user=target_user
+            shell, domain=roast_domain, target_user=target_user, credential=cracked
         )
     _stamp_roast_crack_outcome(
         shell,

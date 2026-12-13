@@ -9,7 +9,6 @@ by verbose/debug flags.
 import collections
 import copy
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import sys
 import threading
@@ -143,25 +142,135 @@ class _VisibleRichHandler(MarkupSafeRichHandler):
     """
 
     def emit(self, record: logging.LogRecord) -> None:
-        with _get_explicit_telemetry_mirror()():
+        # The console transcript gets this record from ``TranscriptLogHandler``
+        # (every level, whatever the screen shows), so the visible render is
+        # suppressed there too: one transcript copy per record.
+        from adscan_core.output._transcript import suppressed  # noqa: PLC0415
+
+        with _get_explicit_telemetry_mirror()(), suppressed():
             super().emit(record)
+
+
+class TranscriptLogHandler(MarkupSafeRichHandler):
+    """Write every ``adscan`` record into the console transcript, as the screen shows it.
+
+    The visible handler shows a record only when the operator's level admits it
+    (ERROR in a default run, INFO under ``--verbose``, DEBUG under ``--debug``).
+    The transcript files carry all three levels on every run, so this handler
+    takes every record and renders it the way the visible handler would at the
+    level that shows it: no path column for the normal and verbose files, the
+    ``file.py:line`` column for the debug file (``--debug`` shows it). It never
+    prints anywhere else.
+    """
+
+    def __init__(self) -> None:
+        from rich._log_render import LogRender  # noqa: PLC0415
+
+        from adscan_core.output._transcript import render_console  # noqa: PLC0415
+
+        super().__init__(
+            rich_tracebacks=True,
+            show_path=False,
+            console=render_console(),
+            show_time=False,
+            markup=True,
+            # No OSC 8 hyperlinks: ``less -R`` would show them as raw escapes.
+            enable_link_path=False,
+        )
+        self.setLevel(logging.DEBUG)
+        self._render_plain = self._log_render
+        self._render_with_path = LogRender(
+            show_time=False,
+            show_level=True,
+            show_path=True,
+            time_format=self._render_plain.time_format,
+            omit_repeated_times=self._render_plain.omit_repeated_times,
+            level_width=self._render_plain.level_width,
+        )
+
+    @staticmethod
+    def tiers_for_level(levelno: int) -> frozenset:
+        """The transcript levels whose terminal would show a record of ``levelno``."""
+        from adscan_core.output import _transcript  # noqa: PLC0415
+
+        if levelno >= logging.ERROR:
+            return _transcript.ALL_TIERS
+        if levelno >= logging.INFO:
+            return _transcript.VERBOSE_TIERS
+        return _transcript.DEBUG_TIERS
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            from adscan_core.output import _transcript  # noqa: PLC0415
+            from adscan_core.output._state import get_console  # noqa: PLC0415
+
+            tiers = self.tiers_for_level(record.levelno)
+            message = self.format(record)
+            traceback = None
+            if self.rich_tracebacks and record.exc_info and record.exc_info != (None, None, None):
+                from rich.traceback import Traceback  # noqa: PLC0415
+
+                exc_type, exc_value, exc_tb = record.exc_info
+                traceback = Traceback.from_exception(exc_type, exc_value, exc_tb)
+                message = record.getMessage()
+            message_renderable = self.render_message(record, message)
+            width = getattr(get_console(), "width", None)
+            # The trace gets the record as one plain line (the path as a suffix,
+            # the traceback as plain text), not the padded log table.
+            trace_text = message_renderable.plain
+            if record.pathname and record.lineno:
+                trace_text += f"  ({os.path.basename(record.pathname)}:{record.lineno})"
+            if record.exc_info and record.exc_info != (None, None, None):
+                trace_text += "\n" + logging.Formatter().formatException(record.exc_info)
+            trace_text += "\n"
+            groups = (
+                (tiers - _transcript.DEBUG_TIERS, self._render_plain),
+                (tiers & _transcript.DEBUG_TIERS, self._render_with_path),
+            )
+            live_groups = [(t, r) for t, r in groups if t]
+            for position, (group_tiers, log_render) in enumerate(live_groups):
+                if position < len(live_groups) - 1:
+                    # One trace line per record: written with the last group.
+                    group_tiers = group_tiers | _transcript.NO_TRACE_TIERS
+                self._log_render = log_render
+                renderable = self.render(
+                    record=record, traceback=traceback, message_renderable=message_renderable
+                )
+                _transcript.capture_print(
+                    (renderable,),
+                    {},
+                    tiers=group_tiers,
+                    width=width,
+                    label=record.levelname,
+                    trace_text=trace_text,
+                    display_tiers=tiers,
+                )
+            self._log_render = self._render_plain
+        except Exception:  # noqa: BLE001 — logging must never raise
+            pass
 
 
 # Global logger instance (initialized by init_logging)
 _logger: Optional[logging.Logger] = None
 _console_handler: Optional[RichHandler] = None
-_file_handler: Optional[RotatingFileHandler] = None
-_debug_file_handler: Optional[RotatingFileHandler] = None
-_workspace_file_handler: Optional[RotatingFileHandler] = None
-_workspace_debug_file_handler: Optional[RotatingFileHandler] = None
+# ``_file_handler`` / ``_workspace_file_handler``: the trace sink
+# (``TraceRecordSink``, ``adscan.trace.log``) of the global dir / the active workspace.
+_file_handler: Optional[logging.Handler] = None
+_workspace_file_handler: Optional[logging.Handler] = None
+# Retired slots (always None): the structured DEBUG file they held was replaced
+# by the console transcript and its agent trace.
+# Kept so code and tests that save/restore the pair keep working.
+_debug_file_handler: Optional[logging.Handler] = None
+_workspace_debug_file_handler: Optional[logging.Handler] = None
 _telemetry_console_handler: Optional[RichHandler] = None
+_transcript_handler: Optional[logging.Handler] = None
 # Last workspace directory that workspace logging was (re)configured for.
 # The process re-executes ``adscan.py`` in-process mid-run (a spawn context
 # re-imports ``__main__`` at the preflight->scan boundary), and that re-import
 # calls ``init_logging()`` WITHOUT a ``workspace_dir``. Remembering the active
 # workspace dir here lets such a re-init re-attach the workspace file handlers
-# instead of silently dropping them (which froze ``<workspace>/logs/
-# adscan.debug.log`` after preflight). Cleared only on an intentional detach
+# instead of silently dropping them (which froze the workspace logs after
+# preflight). Cleared only on an intentional detach
 # (``update_workspace_logging(None)``).
 _active_workspace_dir: Optional[Path] = None
 
@@ -188,9 +297,14 @@ _PRE_WORKSPACE_BUFFER_CAPACITY = 20000
 _global_log_dir: Optional[Path] = None
 _global_log_enabled: bool = False
 _global_log_command: Optional[str] = None
-# File level of the INFO sinks (adscan.log): INFO by default, DEBUG under --debug.
-# The ``*.debug.log`` sinks are always DEBUG.
-_file_level: int = logging.INFO
+# Level of the trace sinks: always DEBUG.
+_file_level: int = logging.DEBUG
+
+#: The agent trace: the debug transcript's stream, plain, every line prefixed
+#: with wall time, monotonic seconds since start and level. Written by
+#: :mod:`adscan_core.output._transcript` beside the three human files
+#: (``adscan.log`` / ``adscan.verbose.log`` / ``adscan.debug.log``).
+TRACE_LOG_NAME = "adscan.trace.log"
 
 _LOG_LINE_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -287,11 +401,16 @@ class _PreWorkspaceBufferHandler(logging.Handler):
         except Exception:  # noqa: BLE001 — logging must never raise
             pass
 
-    def drain_into(self, handlers: list[logging.Handler]) -> None:
-        """Replay the held records into ``handlers`` (level-filtered) and clear."""
+    def drain_into(self, handlers: list[logging.Handler], *, file_only: bool = False) -> None:
+        """Replay the held records into ``handlers`` (level-filtered) and clear.
+
+        With ``file_only``, only records emitted to the files alone are replayed.
+        """
         pending = list(self.records)
         self.records.clear()
         for record in pending:
+            if file_only and not record.__dict__.get("_adscan_file_only"):
+                continue
             for handler in handlers:
                 if record.levelno >= handler.level:
                     try:
@@ -306,29 +425,44 @@ class _PreWorkspaceBufferHandler(logging.Handler):
 _pre_workspace_buffer = _PreWorkspaceBufferHandler()
 
 
-def _make_file_handler(path: Path, *, max_bytes: int, level: int) -> RotatingFileHandler:
-    handler = RotatingFileHandler(
-        path, maxBytes=max_bytes, backupCount=5, encoding="utf-8"
-    )
-    handler.setLevel(level)
-    handler.setFormatter(SecretMaskingFileFormatter())
-    return handler
+class TraceRecordSink(logging.Handler):
+    """The agent trace (``adscan.trace.log``) as a destination for file-only records.
+
+    The trace is written by the console transcript
+    (:mod:`adscan_core.output._transcript`): everything a ``--debug`` terminal
+    shows, every ``logger`` record among it, plain and prefixed with time and
+    level. A record emitted to the log files ONLY (no terminal shows it, e.g.
+    the ``Exception rendered via print_exception`` marker with its traceback)
+    reaches the trace through this sink. It is never attached to the logger
+    (every attached record already reaches the trace), and it opens no file
+    itself: it also anchors where the logs of this process go
+    (:attr:`baseFilename`).
+    """
+
+    def __init__(self, log_dir: Path) -> None:
+        super().__init__(logging.DEBUG)
+        self.baseFilename = str(Path(log_dir) / TRACE_LOG_NAME)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            from adscan_core.output import _transcript  # noqa: PLC0415
+
+            text = record.getMessage()
+            if record.exc_info and record.exc_info != (None, None, None):
+                text += "\n" + logging.Formatter().formatException(record.exc_info)
+            elif record.exc_text:
+                text += "\n" + record.exc_text
+            _transcript.capture_text(
+                text + "\n", tiers=_transcript.TRACE_ONLY_TIERS, label=record.levelname
+            )
+        except Exception:  # noqa: BLE001 — logging must never raise
+            pass
 
 
-def _make_sink_pair(log_dir: Path) -> tuple[RotatingFileHandler, RotatingFileHandler]:
-    """Return the ``adscan.log`` (INFO+, DEBUG under --debug) + ``adscan.debug.log`` pair."""
+def _make_sink_pair(log_dir: Path) -> tuple[TraceRecordSink, None]:
+    """Return the trace sink of ``log_dir`` (the second slot is retired, always None)."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    info_handler = _make_file_handler(
-        log_dir / "adscan.log", max_bytes=10 * 1024 * 1024, level=_file_level
-    )
-    try:
-        debug_handler = _make_file_handler(
-            log_dir / "adscan.debug.log", max_bytes=25 * 1024 * 1024, level=logging.DEBUG
-        )
-    except Exception:
-        info_handler.close()
-        raise
-    return info_handler, debug_handler
+    return TraceRecordSink(log_dir), None
 
 
 def _detach(logger: logging.Logger, handler: Optional[logging.Handler]) -> None:
@@ -353,34 +487,79 @@ def _active_file_sinks() -> list[logging.Handler]:
     return []
 
 
-def _route_file_sinks(logger: logging.Logger) -> None:
-    """Attach exactly one family of file sinks to ``logger``.
+def active_log_dir() -> Optional[Path]:
+    """The directory the log files go to right now, or None (still buffering).
 
-    Workspace sinks when a workspace is active (global ones detached), else the
-    global sinks for a maintenance command, else the in-memory buffer. Whatever
-    the buffer held is written into the sinks that take over.
+    The active workspace's ``logs/``, else the global log directory of a
+    maintenance command. The console transcript follows it.
+    """
+    if _workspace_file_handler is not None:
+        return Path(_workspace_file_handler.baseFilename).parent
+    if _global_log_enabled and _file_handler is not None:
+        return Path(_file_handler.baseFilename).parent
+    return None
+
+
+def _transcript_target() -> Optional[tuple[Path, Optional[Path]]]:
+    """``(log_dir, workspace_root)`` for the console transcript, or None."""
+    if _workspace_file_handler is not None:
+        log_dir = Path(_workspace_file_handler.baseFilename).parent
+        return log_dir, log_dir.parent
+    if _global_log_enabled and _file_handler is not None:
+        return Path(_file_handler.baseFilename).parent, None
+    return None
+
+
+def _install_transcript_routing() -> None:
+    try:
+        from adscan_core.output import _transcript  # noqa: PLC0415
+
+        _transcript.set_directory_resolver(_transcript_target)
+        _transcript.flush_pending()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def emit_to_transcript(record: logging.LogRecord) -> None:
+    """Hand a record emitted outside the logger's handlers to the console transcript.
+
+    For the helpers that write a record straight to the file sinks (a
+    ``print_*_verbose`` line in a default run): the screen does not show it, the
+    verbose and debug transcripts must.
+    """
+    handler = _transcript_handler
+    if handler is None:
+        return
+    try:
+        handler.handle(record)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _route_file_sinks(logger: logging.Logger) -> None:
+    """Decide where this process's log files go, and hand over what was held.
+
+    The workspace's ``logs/`` when a workspace is active, else the global log
+    directory of a maintenance command, else nowhere yet: the in-memory buffer
+    holds the records (for the outside-workspace log), and the console
+    transcript holds its own renders until a directory appears. The trace sinks
+    are never attached to the logger (see :class:`TraceRecordSink`).
     """
     workspace = [
         h for h in (_workspace_file_handler, _workspace_debug_file_handler) if h is not None
     ]
     global_sinks = [h for h in (_file_handler, _debug_file_handler) if h is not None]
-    if workspace:
-        for handler in global_sinks:
-            _detach(logger, handler)
-        _detach(logger, _pre_workspace_buffer)
-        for handler in workspace:
-            _attach(logger, handler)
-        _pre_workspace_buffer.drain_into(workspace)
-        return
-    if _global_log_enabled and global_sinks:
-        _detach(logger, _pre_workspace_buffer)
-        for handler in global_sinks:
-            _attach(logger, handler)
-        _pre_workspace_buffer.drain_into(global_sinks)
-        return
-    for handler in global_sinks:
+    for handler in (*workspace, *global_sinks):
         _detach(logger, handler)
-    _attach(logger, _pre_workspace_buffer)
+    target = workspace or (global_sinks if _global_log_enabled else [])
+    if target:
+        _detach(logger, _pre_workspace_buffer)
+        # Records that reached the logger were already rendered into the
+        # transcript's own buffer; only the file-only ones still need writing.
+        _pre_workspace_buffer.drain_into(target, file_only=True)
+    else:
+        _attach(logger, _pre_workspace_buffer)
+    _install_transcript_routing()
 
 
 def emit_to_file_sinks(record: logging.LogRecord, *, respect_levels: bool = True) -> bool:
@@ -397,6 +576,7 @@ def emit_to_file_sinks(record: logging.LogRecord, *, respect_levels: bool = True
     Returns:
         True when a file sink (or the buffer) took the record.
     """
+    record.__dict__["_adscan_file_only"] = True
     sinks = _active_file_sinks()
     if not sinks:
         _pre_workspace_buffer.handle(record)
@@ -518,7 +698,7 @@ def enable_global_log_for_command(command: Optional[str]) -> bool:
     if name not in GLOBAL_LOG_COMMANDS:
         _register_outside_workspace_flush(log_dir)
         return False
-    if _file_handler is None or _debug_file_handler is None:
+    if _file_handler is None:
         try:
             _file_handler, _debug_file_handler = _make_sink_pair(log_dir)
         except PermissionError:
@@ -816,9 +996,8 @@ def init_logging(
     # Remove existing handlers to avoid duplicates
     logger.handlers.clear()
 
-    # File sinks. The level of the adscan.log sinks follows --debug (INFO by
-    # default); the *.debug.log sinks are always DEBUG.
-    _file_level = logging.DEBUG if debug_mode else logging.INFO
+    # The trace sinks take every file-only record (TraceRecordSink).
+    _file_level = logging.DEBUG
     for _handler in (_file_handler, _workspace_file_handler):
         if _handler is not None:
             _handler.setLevel(_file_level)
@@ -830,7 +1009,6 @@ def init_logging(
             _active_workspace_dir is not None
             and Path(workspace_dir) == _active_workspace_dir
             and _workspace_file_handler is not None
-            and _workspace_debug_file_handler is not None
         )
         if not same_workspace:
             for _handler in (_workspace_file_handler, _workspace_debug_file_handler):
@@ -917,6 +1095,18 @@ def init_logging(
 
     logger.addHandler(console_handler)
     _console_handler = console_handler
+
+    # Console transcript (adscan.log / adscan.verbose.log / adscan.debug.log):
+    # every record, rendered as the terminal of the level that shows it.
+    global _transcript_handler
+    if _transcript_handler is None:
+        try:
+            _transcript_handler = TranscriptLogHandler()
+        except Exception:  # noqa: BLE001
+            _transcript_handler = None
+    if _transcript_handler is not None:
+        logger.addHandler(_transcript_handler)
+    _install_transcript_routing()
 
     # Telemetry console handler (optional, always DEBUG level)
     # Mirrors all log records to an in-memory Rich console used only for
@@ -1248,17 +1438,8 @@ def update_logging_console_level(
         # except Exception:
         #     pass  # Don't fail if diagnostic logging fails
 
-    # File handlers control what is persisted to disk. We default to INFO+ so
-    # DEBUG-level internals are only written when debug mode is explicitly
-    # enabled, while telemetry handlers still receive DEBUG in all modes.
-    global _file_level
-    _file_level = logging.DEBUG if debug_mode else logging.INFO
-
-    if _file_handler is not None:
-        _file_handler.setLevel(_file_level)
-
-    if _workspace_file_handler is not None:
-        _workspace_file_handler.setLevel(_file_level)
+    # The trace is always DEBUG and the console transcript always carries
+    # the three levels, so a mode change touches neither.
 
     # Telemetry console handler should always be at DEBUG level
     # Ensure it remains at DEBUG even after mode updates
@@ -1290,7 +1471,8 @@ def get_logger() -> logging.Logger:
 def update_workspace_logging(workspace_dir: Optional[Path]):
     """Point the log files at a workspace, or detach them from it.
 
-    With a directory, ``<workspace>/logs/adscan.log`` and ``adscan.debug.log``
+    With a directory, ``<workspace>/logs/adscan.trace.log`` and the console
+    transcript (``adscan.log``, ``adscan.verbose.log``, ``adscan.debug.log``)
     become the ONLY file sinks: the global ones are detached and whatever the
     process logged before (held in memory) is written into the workspace log.
     With ``None`` the workspace files are closed (so the directory can be
@@ -1311,7 +1493,7 @@ def update_workspace_logging(workspace_dir: Optional[Path]):
     # re-attach) these handlers. See the top of init_logging.
     _active_workspace_dir = Path(workspace_dir) if workspace_dir else None
 
-    # The dev-only sanitizer trace also writes into the workspace's logs/:
+    # The opt-in sanitizer trace (ADSCAN_SANITIZER_TRACE=1) also writes into the workspace's logs/:
     # release its handle too (it reopens lazily under the new workspace).
     _telemetry_module = sys.modules.get("adscan_core.telemetry")
     if _telemetry_module is not None:
@@ -1319,6 +1501,15 @@ def update_workspace_logging(workspace_dir: Optional[Path]):
             _telemetry_module.close_sanitizer_trace()
         except Exception:
             pass
+
+    # The console transcript files close too (a workspace dir must be removable
+    # on Windows); they reopen under the next directory on the next write.
+    try:
+        from adscan_core.output._transcript import close_files  # noqa: PLC0415
+
+        close_files()
+    except Exception:  # noqa: BLE001
+        pass
 
     # Remove existing workspace handler if present
     for handler in (_workspace_file_handler, _workspace_debug_file_handler):

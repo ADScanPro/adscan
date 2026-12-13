@@ -53,6 +53,7 @@ from adscan_core.rich_output import (
     mark_sensitive,
     print_info_debug,
     print_success_verbose,
+    print_warning,
     print_warning_debug,
 )
 from adscan_core.rich_output import print_exception
@@ -857,17 +858,29 @@ class ClockSyncResult:
         offset_seconds: Measured DC-vs-host offset before stepping, when known.
         channel: DC-time channel that produced the reading, when known.
         detail: Human-readable diagnostic suitable for a debug log.
+        dc_time_utc: The domain controller's time as read, when a reading was
+            taken. The host's time at that instant is
+            ``dc_time_utc - offset_seconds``.
     """
 
     outcome: ClockSyncOutcome
     offset_seconds: float | None = None
     channel: str | None = None
     detail: str | None = None
+    dc_time_utc: datetime | None = None
 
     @property
     def stepped(self) -> bool:
         """True when the host clock was physically stepped."""
         return self.outcome is ClockSyncOutcome.SYNCED
+
+    @property
+    def compensated_in_memory(self) -> bool:
+        """True when a real offset was measured and seeded into Kerberos, not stepped."""
+        return (
+            self.outcome is ClockSyncOutcome.FELL_BACK_TO_REQUEST_SKEW
+            and self.offset_seconds is not None
+        )
 
 
 # Per-domain freshness memo + lock live on the ``shell`` (NOT in domains_data —
@@ -875,6 +888,58 @@ class ClockSyncResult:
 # lock dict is created lazily on first use.
 _CLOCK_SYNCED_ATTR = "_clock_synced_at"
 _CLOCK_LOCKS_ATTR = "_clock_sync_locks"
+_CLOCK_LAST_MEASUREMENT_ATTR = "_clock_last_measurement"
+_CLOCK_STEP_FORBIDDEN_ATTR = "_clock_step_forbidden"
+
+
+def forbid_clock_step(shell: Any) -> None:
+    """Declare that this session never changes the host clock.
+
+    For a session that must leave the machine as it found it, such as the
+    connection check (``adscan doctor``): the clock guard still measures the
+    domain controller's offset, and seeds it into Kerberos in memory, exactly
+    as it does where no host helper can step the clock. Every caller of the
+    guard (the transport seams, the PKINIT backstop, ``sync_clock_with_pdc``)
+    inherits the decision from here, so no path of that session can step it.
+    """
+    try:
+        setattr(shell, _CLOCK_STEP_FORBIDDEN_ATTR, True)
+    except Exception:  # noqa: BLE001 - a frozen stub cannot carry the flag
+        pass
+
+
+def clock_step_allowed(shell: Any) -> bool:
+    """False when :func:`forbid_clock_step` was declared for this session."""
+    return not bool(getattr(shell, _CLOCK_STEP_FORBIDDEN_ATTR, False))
+
+
+def last_clock_measurement(shell: Any, domain: str) -> ClockSyncResult | None:
+    """The guard's latest measured reading for ``domain`` in this session.
+
+    ``None`` when no reading was taken. Lets a caller explain an authentication
+    failure with the measured offset (both times) instead of guessing, and
+    without reading the domain controller's clock a second time.
+    """
+    memo = getattr(shell, _CLOCK_LAST_MEASUREMENT_ATTR, None)
+    if not isinstance(memo, dict):
+        return None
+    result = memo.get(str(domain or "").strip().lower())
+    return result if isinstance(result, ClockSyncResult) else None
+
+
+def _remember_measurement(shell: Any, domain_norm: str, result: ClockSyncResult) -> ClockSyncResult:
+    """Keep ``result`` as the latest reading for ``domain_norm`` when it carries one."""
+    if result.offset_seconds is None or result.dc_time_utc is None:
+        return result
+    memo = getattr(shell, _CLOCK_LAST_MEASUREMENT_ATTR, None)
+    if not isinstance(memo, dict):
+        memo = {}
+        try:
+            setattr(shell, _CLOCK_LAST_MEASUREMENT_ATTR, memo)
+        except Exception:  # noqa: BLE001 - shell may be a stub in tests
+            return result
+    memo[domain_norm] = result
+    return result
 
 
 def _clock_synced_at(shell: Any) -> dict:
@@ -966,6 +1031,25 @@ def _record_licence_dc_witness(dc_now: datetime) -> None:
     except Exception as exc:  # noqa: BLE001 — never affects the clock guard
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
+
+
+#: Shown when the web-session host-helper refused to step the clock because
+#: another assessment on this machine holds it for a different domain
+#: controller (``adscan_core.host_helper_session.CLOCK_HELD_ELSEWHERE``). The run
+#: goes on with the in-memory correction, which covers ordinary Kerberos but not
+#: certificate authentication.
+CLOCK_HELD_ELSEWHERE_NOTICE = (
+    "Another assessment on this machine holds the host clock for a different domain "
+    "controller, so this one corrects the time difference in memory instead. Steps "
+    "that sign in with a certificate (PKINIT) may fail until the other assessment ends."
+)
+
+
+def _clock_held_by_another_run(resp: Any) -> bool:
+    """True when the session helper refused the step for another run's hold."""
+    from adscan_core.host_helper_session import CLOCK_HELD_ELSEWHERE
+
+    return str(getattr(resp, "message", "") or "").startswith(CLOCK_HELD_ELSEWHERE)
 
 
 def _seed_kerbad_offset(realm: str, offset: float) -> None:
@@ -1121,6 +1205,13 @@ async def _ensure_clock_synced_fresh_locked(
             detail="DC-time read unavailable",
         )
 
+    def _measured(**fields: Any) -> ClockSyncResult:
+        # Every outcome below carries the reading it was decided on, and is kept
+        # as the session's latest measurement for this domain.
+        return _remember_measurement(
+            shell, domain_norm, ClockSyncResult(dc_time_utc=reading.when_utc, **fields)
+        )
+
     # Within tolerance → stamp fresh and DO NOT step. This is the no-skew /
     # GOAD regression guard: a lab in sync must keep host NTP on and its clock
     # untouched.
@@ -1138,10 +1229,31 @@ async def _ensure_clock_synced_fresh_locked(
             f"(<{_CLOCK_TOLERANCE_SECONDS}s); no step dc={marked_dc} "
             f"channel={reading.channel.value}"
         )
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.NOOP_IN_TOLERANCE,
             offset_seconds=offset,
             channel=reading.channel.value,
+        )
+
+    # A session that declared it never changes the host clock (the connection
+    # check) gets the same in-memory correction as a host without a helper,
+    # from every caller, the PKINIT backstop included.
+    if not clock_step_allowed(shell):
+        _seed_kerbad_offset(domain_norm, offset)
+        # Memoised like a step: the correction is in place for every later
+        # Kerberos client of this session, and the step it would retry is never
+        # allowed here, so re-reading the DC's clock per connection buys nothing.
+        memo[domain_norm] = now_mono
+        print_info_debug(
+            f"clock-sync-guard offset {offset:+.1f}s; this session does not step "
+            f"the host clock, seeded the Kerberos offset dc={marked_dc} "
+            f"channel={reading.channel.value}"
+        )
+        return _measured(
+            outcome=ClockSyncOutcome.FELL_BACK_TO_REQUEST_SKEW,
+            offset_seconds=offset,
+            channel=reading.channel.value,
+            detail="session does not step the host clock (seeded kerbad offset)",
         )
 
     # Stepping the host clock requires the privileged host helper.
@@ -1152,7 +1264,7 @@ async def _ensure_clock_synced_fresh_locked(
         # member-server auth failed under skew where the LDAP path had reactively
         # learned the offset first.
         _seed_kerbad_offset(domain_norm, offset)
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.FELL_BACK_TO_REQUEST_SKEW,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1197,7 +1309,7 @@ async def _ensure_clock_synced_fresh_locked(
     plausible, reason = is_plausible_reading(reading)
     if not plausible:
         print_warning_debug(reason or "clock-sync-guard reading failed sanity check")
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.FAILED,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1217,7 +1329,7 @@ async def _ensure_clock_synced_fresh_locked(
         # Physical step failed but the reading passed sanity: seed the measured
         # offset so kerbad still applies it in-memory across every transport.
         _seed_kerbad_offset(domain_norm, offset)
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.FAILED,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1229,8 +1341,10 @@ async def _ensure_clock_synced_fresh_locked(
             f"rc={getattr(set_resp, 'returncode', None)} "
             f"msg={getattr(set_resp, 'message', None)!r}"
         )
+        if _clock_held_by_another_run(set_resp):
+            print_warning(CLOCK_HELD_ELSEWHERE_NOTICE)
         _seed_kerbad_offset(domain_norm, offset)
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.FAILED,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1254,7 +1368,7 @@ async def _ensure_clock_synced_fresh_locked(
             f"Clock stepped to DC {marked_dc} (offset was {offset:+.1f}s; "
             "post-step verification read unavailable)"
         )
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.SYNCED,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1273,7 +1387,7 @@ async def _ensure_clock_synced_fresh_locked(
             f"Clock synchronized with DC {marked_dc} via {reading.channel.value} "
             f"(offset {offset:+.1f}s -> {new_offset:+.1f}s)"
         )
-        return ClockSyncResult(
+        return _measured(
             outcome=ClockSyncOutcome.SYNCED,
             offset_seconds=offset,
             channel=reading.channel.value,
@@ -1282,7 +1396,7 @@ async def _ensure_clock_synced_fresh_locked(
         f"clock-sync-guard step did not converge: offset still {new_offset:+.1f}s "
         f"after stepping dc={marked_dc}"
     )
-    return ClockSyncResult(
+    return _measured(
         outcome=ClockSyncOutcome.FAILED,
         offset_seconds=offset,
         channel=reading.channel.value,
@@ -1577,14 +1691,24 @@ def _restore_through_host_helper(sock_path: str, session_clock: Any) -> WallCloc
 
 
 def _record_license_mark_from_restored_clock() -> None:
-    """Advance the licence clock mark now that the clock is real time again."""
+    """Advance the licence clock mark now that the clock is real time again.
+
+    Only for a session that started an assessment: the mark is the license's
+    "Last assessment", and a connection check (``doctor``) steps the clock too
+    without being one.
+    """
     try:
         from adscan_core.tier import is_enterprise_edition
 
         if not is_enterprise_edition():
             return
-        from adscan_core.enterprise_license import record_last_seen
+        from adscan_core.enterprise_license import (
+            assessment_launched_in_process,
+            record_last_seen,
+        )
 
+        if not assessment_launched_in_process():
+            return
         record_last_seen(datetime.now(timezone.utc))
     except Exception:  # noqa: BLE001 — best-effort
         return

@@ -50,11 +50,13 @@ import re
 from enum import Enum
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
 from adscan_core.reporting.well_known_principals import is_broad_logon_principal
 from adscan_internal.services.edge_kind import (
     ControlStrength,
     EdgeKind,
     classify_edge_kind,
+    confers_control_over_target,
     edge_control_strength,
 )
 from adscan_internal.services.path_state import _PROVEN_STATUSES
@@ -74,8 +76,12 @@ class CompromiseClass(str, Enum):
 
     @property
     def display_label(self) -> str:
-        """Return the human label used in report and web surfaces."""
-        return _DISPLAY_LABELS[self]
+        """Return the human label used in report and web surfaces.
+
+        In the active report language: English outside a report scope (the
+        web), translated inside one.
+        """
+        return gettext(_DISPLAY_LABELS[self])
 
     @property
     def cli_badge(self) -> str:
@@ -84,13 +90,13 @@ class CompromiseClass(str, Enum):
 
 
 _DISPLAY_LABELS: dict[CompromiseClass, str] = {
-    CompromiseClass.DOMAIN_BREAKER: "Domain Breaker",
-    CompromiseClass.TIER0_CONTROL: "Tier 0 Control",
-    CompromiseClass.PRIVILEGED_ESCALATOR: "Privileged Escalator",
-    CompromiseClass.COMPROMISE_ENABLER: "Compromise Enabler",
-    CompromiseClass.TIER0_FOOTHOLD: "Critical Asset Access (post-exploitation pending)",
-    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: "Unauthenticated Principal (null session)",
-    CompromiseClass.NONE: "Standard",
+    CompromiseClass.DOMAIN_BREAKER: gettext_noop("Domain Breaker"),
+    CompromiseClass.TIER0_CONTROL: gettext_noop("Tier 0 Control"),
+    CompromiseClass.PRIVILEGED_ESCALATOR: gettext_noop("Privileged Escalator"),
+    CompromiseClass.COMPROMISE_ENABLER: gettext_noop("Compromise Enabler"),
+    CompromiseClass.TIER0_FOOTHOLD: gettext_noop("Critical Asset Access (post-exploitation pending)"),
+    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: gettext_noop("Unauthenticated Principal (null session)"),
+    CompromiseClass.NONE: gettext_noop("Standard"),
 }
 
 _CLI_BADGES: dict[CompromiseClass, str] = {
@@ -1620,6 +1626,18 @@ def privilege_tier_for_node(
     No group list, RID set or name heuristic is introduced here — this only
     routes to the existing axis-1 SSOT.
 
+    Doctrine (founder): tier is conferred by IDENTITY (well-known SIDs/RIDs, the
+    Exchange control-plane names, ADCS by kind, a DC, the domain) and by the
+    transitive ``MemberOf`` closure; and, for a non-principal CONFIGURATION
+    object that runs ON the computers it applies to, by WHAT IT APPLIES TO (a
+    writable GPO is tiered by the computers its ``GPOImmediateTask`` edges reach, in
+    the reach pass). A control edge (GenericAll, GenericWrite, WriteDACL,
+    WriteOwner, Owns, ...) confers REACH, never tier: it never lifts the tier of
+    the principal that holds it, so a Tier-2 user who can write a Tier-0 GPO
+    stays Tier 2 and the elevation is the ROUTE's severity, not the writer's own
+    tier. The container guard here keeps OUs/containers (and name-based
+    promotion) at Tier 2; only the reach-derived rule promotes a GPO.
+
     Args:
         node: A BloodHound/ADscan-shaped node dict, or ``None``.
         is_tier0_asset: Degraded Tier 0 signal the caller resolved outside group
@@ -1696,6 +1714,300 @@ def node_is_tier0_by_stamped_label(node: Mapping[str, Any] | None) -> bool:
     """
     tier = node_stamped_privilege_tier(node)
     return tier is not None and tier.is_tier0
+
+
+def _same_node(
+    from_node: Mapping[str, Any] | None, to_node: Mapping[str, Any] | None
+) -> bool:
+    """Whether a step's two endpoints are one object (a loop on a host)."""
+    if from_node is None or to_node is None:
+        return False
+    if from_node is to_node:
+        return True
+    from_id = str(from_node.get("id") or "").strip()
+    return bool(from_id) and from_id == str(to_node.get("id") or "").strip()
+
+
+def node_tier_number(node: Any) -> int | None:
+    """A graph node's coarse ESAE tier number (0/1/2), or ``None``.
+
+    Reads the membership-aware STAMPED ``privilege_tier``
+    (:func:`node_stamped_privilege_tier`), both Tier 0 subtiers collapsed to 0
+    (:func:`esae_tier_number`; lower is more privileged). A node with no stamp
+    (an older graph, a synthetic node) falls back to the identity direct-breaker
+    SSOT (:func:`is_direct_domain_breaker_target`: the domain object, the
+    RID-500/512/... principals, DC accounts) as Tier 0. ``None`` only when the
+    tier is genuinely unresolvable. Never reads the raw ``isTierZero``.
+    """
+    if not isinstance(node, Mapping):
+        return None
+    stamped = node_stamped_privilege_tier(node)
+    if stamped is not None:
+        return esae_tier_number(stamped)
+    if is_direct_domain_breaker_target(node):
+        return 0
+    return None
+
+
+#: Object kinds an AD CS step can TERMINATE on while granting something else:
+#: a certificate that signs in as a Tier 0 identity.
+_ADCS_TEMPLATE_TERMINAL_KINDS = frozenset({"certtemplate", "enterpriseca", "rootca", "aiaca", "ntauthstore"})
+
+
+def _relation_is_adcs_esc(relation: str) -> bool:
+    """Whether a relation is an AD CS ESC technique, from its name alone.
+
+    The reach reading: every ``ADCSESC*`` relation (lettered variants included)
+    is an AD CS escalation. The finding gate passes its own catalog verdict
+    instead (``is_adcs_esc``), because the catalog keys only some of them.
+    """
+    return re.sub(r"[^a-z0-9]+", "", str(relation or "").lower()).startswith("adcsesc")
+
+
+def _node_kind_lower(node: Any) -> str:
+    if not isinstance(node, Mapping):
+        return ""
+    kind = node.get("kind") or node.get("labels") or node.get("type")
+    if isinstance(kind, list):
+        kind = kind[0] if kind else ""
+    return str(kind or "").strip().lower()
+
+
+class TierCrossing:
+    """How one edge crosses the tier boundary: the ONE reading of its endpoints.
+
+    Every question about an edge's tiers is built on this record and nothing
+    else reads an edge's endpoint tiers to decide a finding or a choke point
+    (locked by ``tests/unit/services/test_choke_point_single_definition.py``).
+    The facts are computed on first use, so the choke-point stamp, which asks
+    only :attr:`enters_tier0` of every edge, never pays for the forest check.
+
+    * ``source_tier``: :func:`node_tier_number` of the source.
+    * ``target_tier``: where the edge LEADS (reach): the target's stamped tier
+      (a GPO, OU or group graded Tier 0 by what it controls carries that
+      stamp), except an AD CS step that terminates on a template or a CA, which
+      leads to a certificate that signs in as a Tier 0 identity (0).
+    * ``finding_target_tier``: ``target_tier``, except that EVERY AD CS ESC edge
+      counts as Tier 0 for the finding gate, ESC14 onto an ordinary victim
+      included (an ESC14 condition is reported whether or not it reaches Tier 0;
+      founder decision 2026-10-10, ``test_tier_jump_finding_gate.py``). Not a
+      reach fact: never used for a choke point.
+
+    The facts about WHO the source is and WHERE it sits (cross-forest, a broad
+    or non-compromisable identity) are not tiers: the finding gate reads them
+    from its own SSOTs in ``attack_graph_findings``. This module stays light (the
+    web backend imports it), so it imports none of them.
+    * ``source_stamped_tier`` / ``target_stamped_tier``: the stamped tiers only,
+      with no identity fallback, for a gate that drops an unstamped pair (the
+      session gate).
+    * ``loop``: both ends are one object (``xp_cmdshell`` on a host).
+    """
+
+    __slots__ = ("_from", "_to", "_relation", "_is_adcs_esc", "_cache")
+
+    def __init__(
+        self,
+        from_node: Mapping[str, Any] | None,
+        to_node: Mapping[str, Any] | None,
+        relation: str | None,
+        is_adcs_esc: bool | None,
+    ) -> None:
+        self._from = from_node if isinstance(from_node, Mapping) else None
+        self._to = to_node if isinstance(to_node, Mapping) else None
+        self._relation = str(relation or "")
+        self._is_adcs_esc = is_adcs_esc
+        self._cache: dict[str, Any] = {}
+
+    def _memo(self, name: str, compute: Any) -> Any:
+        if name not in self._cache:
+            self._cache[name] = compute()
+        return self._cache[name]
+
+    def _adcs_esc(self) -> bool:
+        if self._is_adcs_esc is not None:
+            return bool(self._is_adcs_esc)
+        return self._memo("adcs_esc", lambda: _relation_is_adcs_esc(self._relation))
+
+    @property
+    def source_tier(self) -> int | None:
+        return self._memo("source_tier", lambda: node_tier_number(self._from))
+
+    @property
+    def target_tier(self) -> int | None:
+        def compute() -> int | None:
+            if _node_kind_lower(self._to) in _ADCS_TEMPLATE_TERMINAL_KINDS and self._adcs_esc():
+                return 0
+            return node_tier_number(self._to)
+
+        return self._memo("target_tier", compute)
+
+    @property
+    def finding_target_tier(self) -> int | None:
+        return self._memo(
+            "finding_target_tier", lambda: 0 if self._adcs_esc() else node_tier_number(self._to)
+        )
+
+    @property
+    def source_stamped_tier(self) -> int | None:
+        """The source's STAMPED tier only (no identity fallback), or ``None``."""
+        stamped = node_stamped_privilege_tier(self._from)
+        return esae_tier_number(stamped) if stamped is not None else None
+
+    @property
+    def target_stamped_tier(self) -> int | None:
+        """The literal target's STAMPED tier only (no identity fallback), or ``None``."""
+        stamped = node_stamped_privilege_tier(self._to)
+        return esae_tier_number(stamped) if stamped is not None else None
+
+    @property
+    def loop(self) -> bool:
+        return _same_node(self._from, self._to)
+
+    @property
+    def resolvable(self) -> bool:
+        """Both tiers the finding gate compares are known."""
+        return self.source_tier is not None and self.finding_target_tier is not None
+
+    @property
+    def rises(self) -> bool:
+        """The source is strictly lower-privilege than where the edge leads (finding gate)."""
+        return self.resolvable and int(self.source_tier) > int(self.finding_target_tier)  # type: ignore[arg-type]
+
+    @property
+    def enters_tier0(self) -> bool:
+        """The edge crosses INTO Tier 0: it leads to Tier 0 from outside it, not a loop.
+
+        A source with no tier (a broad well-known population with no stamp)
+        counts as outside Tier 0.
+        """
+        return self.target_tier == 0 and self.source_tier != 0 and not self.loop
+
+
+def tier_crossing(
+    from_node: Mapping[str, Any] | None,
+    to_node: Mapping[str, Any] | None,
+    relation: str | None = None,
+    *,
+    is_adcs_esc: bool | None = None,
+) -> TierCrossing:
+    """Read one edge's endpoint tiers once (:class:`TierCrossing`).
+
+    ``relation`` decides the AD CS effective target; ``is_adcs_esc`` overrides
+    that verdict with the caller's own (the finding gate's catalog key).
+    """
+    return TierCrossing(from_node, to_node, relation, is_adcs_esc)
+
+
+def edge_tier_crossing(
+    edge: Mapping[str, Any],
+    nodes_map: Mapping[str, Any],
+    *,
+    is_adcs_esc: bool | None = None,
+) -> TierCrossing:
+    """:func:`tier_crossing` for a graph edge (its endpoints read from ``nodes_map``)."""
+    return tier_crossing(
+        nodes_map.get(str(edge.get("from") or "")),
+        nodes_map.get(str(edge.get("to") or "")),
+        str(edge.get("relation") or ""),
+        is_adcs_esc=is_adcs_esc,
+    )
+
+
+def is_tier0_boundary_step(
+    from_node: Mapping[str, Any] | None,
+    to_node: Mapping[str, Any] | None,
+    relation: str | None = None,
+) -> bool:
+    """Whether a step crosses INTO Tier 0, whatever its relation.
+
+    :attr:`TierCrossing.enters_tier0`: the step leads to Tier 0 (the target's
+    stamped tier; an AD CS step onto a template or CA leads to a Tier 0
+    certificate), its source is not Tier 0 (a broad population with no stamp
+    counts as outside), and it is not a loop on one object (``xp_cmdshell``,
+    ``SeImpersonate``, ``DumpLSA``, ``ScheduledTask`` on one host). The
+    building block of both choke-point rules below.
+    """
+    return tier_crossing(from_node, to_node, relation).enters_tier0
+
+
+def route_tier0_entry_index(steps: Iterable[Any]) -> int | None:
+    """The position of a ROUTE's choke point: its first step that enters Tier 0.
+
+    Within a route the choke point is the FIRST step whose source is outside
+    Tier 0 and whose target is inside it (:func:`is_tier0_boundary_step`),
+    whatever its relation: cutting it closes the route, and everything after it
+    already runs inside Tier 0. A session counts here (``user --SQLAdmin-->
+    DC01 --xp_cmdshell--> DC01 --SeImpersonate--> DC01 --DCSync--> domain``:
+    the choke is the ``SQLAdmin``, where a Tier 2 user reaches a Tier 0 host).
+    A loop never is one. Every surface that reasons about a route to the domain
+    (the remediation plan and its configuration screen, the CLI's route order
+    and choke-point lines) asks this.
+
+    The founder's cases, locked by tests:
+
+    * ``user --AdminTo--> SRV01 --HasSession--> DA1 --ScheduledTask--> DA1
+      --DCSync--> domain``: the ``HasSession`` (host to account, not a loop).
+    * ``user --AdminTo--> SRV01 --DumpLSA--> SRV01 --AllowedToDelegate--> DC01
+      --DCSync--> domain``: the ``AllowedToDelegate``.
+    * ``user --MemberOf--> SQLAdministrators --SQLAdmin--> DC01 ...``: the
+      group's ``SQLAdmin``; the user's ``MemberOf`` only narrows who can use it.
+
+    Args:
+        steps: The route's steps in order, each a ``(from_node, to_node[,
+            relation])`` sequence of graph node mappings and the relation.
+
+    Returns:
+        The 0-based position of the choke point, or ``None`` when the route
+        never crosses into Tier 0 (it starts inside, or ends outside).
+    """
+    for position, step in enumerate(steps):
+        try:
+            from_node, to_node = step[0], step[1]
+        except (TypeError, IndexError, KeyError):
+            continue
+        relation = step[2] if len(step) > 2 else None
+        if is_tier0_boundary_step(from_node, to_node, relation):
+            return position
+    return None
+
+
+def is_tier0_entry_step(
+    from_node: Mapping[str, Any] | None,
+    to_node: Mapping[str, Any] | None,
+    relation: str | None,
+) -> bool:
+    """Whether ONE step, seen on its own, enters Tier 0 (the choke point outside a route).
+
+    For a step with no route around it (an edge of the graph, a share row): a
+    boundary crossing (:func:`is_tier0_boundary_step`) whose relation CONFERS
+    control or privilege over the target
+    (:func:`edge_kind.confers_control_over_target`). Without the route there is
+    nothing to say the session leads anywhere, so reaching a Tier 0 object is
+    not enough. Inside a route, :func:`route_tier0_entry_index` decides instead.
+
+    The cases this rule was reasoned against:
+
+    * ``Authenticated Users --ADCSESC8/ADCSESC11--> Domain Controllers``: yes.
+      The relay yields a certificate that signs in as a domain controller.
+    * ``GenericWrite/GenericAll --> a Tier 0 GPO`` (or a Tier 0 group): yes.
+      Writing the policy runs code where it applies.
+    * ``Domain Users --ASREPRoasting/Kerberoasting--> a Tier 0 account``: yes,
+      the account's password.
+    * ``user --AdminTo--> DC``: yes. Local administration of a domain controller
+      is the domain's own Administrators; the credential read that follows needs
+      no further weakness.
+    * ``Everyone --ReadShare--> SYSVOL on a DC``: no. Access to a share on the
+      host, no control over it.
+    * ``Default Domain Policy --GPLink--> domain``: no. Structural; the control
+      is the write on the policy object.
+    * ``user --CanRDP/CanPSRemote--> DC``: no on its own (a session at the
+      user's own privilege, control pending); yes as a route's choke point.
+    * ``Account Operators --ADCSESC9--> Domain Admins``: no, the source is
+      already Tier 0.
+    """
+    return is_tier0_boundary_step(from_node, to_node, relation) and confers_control_over_target(
+        relation
+    )
 
 
 def _node_group_tokens_for_kind(node: Mapping[str, Any]) -> tuple[str, ...]:
@@ -2081,16 +2393,16 @@ def is_structural_hierarchy_source(node: Mapping[str, Any] | None) -> bool:
 # Axis 1 — the tier a principal/asset IS IN. Bank-auditor-clear wording that
 # names the containment boundary and the directness split.
 _PRIVILEGE_TIER_LABELS: dict[PrivilegeTier, str] = {
-    PrivilegeTier.TIER0_DIRECT: "Tier 0: Domain Control",
-    PrivilegeTier.TIER0_ESCALATION_CAPABLE: "Tier 0: Escalation-capable",
-    PrivilegeTier.TIER1: "Tier 1: Server / Application Admin",
-    PrivilegeTier.TIER2: "Tier 2: Standard",
+    PrivilegeTier.TIER0_DIRECT: gettext_noop("Tier 0: Domain Control"),
+    PrivilegeTier.TIER0_ESCALATION_CAPABLE: gettext_noop("Tier 0: Escalation-capable"),
+    PrivilegeTier.TIER1: gettext_noop("Tier 1: Server / Application Admin"),
+    PrivilegeTier.TIER2: gettext_noop("Tier 2: Standard"),
 }
 
 
 def privilege_tier_label(tier: PrivilegeTier) -> str:
     """Return the canonical buyer-facing label for a :class:`PrivilegeTier`."""
-    return _PRIVILEGE_TIER_LABELS.get(tier, "Tier 2: Standard")
+    return gettext(_PRIVILEGE_TIER_LABELS.get(tier, _PRIVILEGE_TIER_LABELS[PrivilegeTier.TIER2]))
 
 
 def install_privilege_tier_label_provider() -> None:
@@ -2135,6 +2447,195 @@ _PRIVILEGE_TIER_NUMBER: dict[PrivilegeTier, int] = {
 }
 
 
+#: Where a group's Tier 0 by delegation is recorded, with the counts the
+#: report names. ``base_tier`` keeps the identity-graded tier, so a membership
+#: change re-grades the group from it rather than from its own stamp.
+TIER0_DELEGATION_KEY = "tier0_delegation"
+
+
+def _membership_tier_index(graph: Mapping[str, Any]) -> tuple[
+    str,
+    dict[str, set[str]],
+    dict[str, Mapping[str, Any]],
+] | None:
+    """``(domain, members by group label, node by label)`` from the graph's MemberOf edges.
+
+    The membership SSOT (``prepare_membership_snapshot`` +
+    ``build_group_member_index``: transitive, primary group included) over the
+    graph itself, so the tier verdict and the members agree with every other
+    membership reader. ``None`` when the graph carries no membership.
+    """
+    from adscan_internal.services.group_member_index import (  # noqa: PLC0415
+        _canonical_membership_label,
+        build_group_member_index,
+    )
+    from adscan_internal.services.membership_snapshot_shape import (  # noqa: PLC0415
+        _canonical_principal_label_for_membership,
+        prepare_membership_snapshot,
+    )
+
+    nodes = graph.get("nodes")
+    edges = graph.get("edges")
+    if not isinstance(nodes, dict) or not isinstance(edges, list):
+        return None
+    domain = str(graph.get("domain") or "").strip()
+    member_edges = [
+        edge
+        for edge in edges
+        if isinstance(edge, Mapping) and str(edge.get("relation") or "") == "MemberOf"
+    ]
+    if not member_edges:
+        return None
+    snapshot = prepare_membership_snapshot({"nodes": nodes, "edges": member_edges}, domain)
+    users_by_group, computers_by_group, has_principals = build_group_member_index(
+        snapshot, domain
+    )
+    if not has_principals:
+        return None
+    members_by_group: dict[str, set[str]] = {}
+    for index in (users_by_group, computers_by_group):
+        for group, members in index.items():
+            members_by_group.setdefault(group, set()).update(members)
+    node_by_label: dict[str, Mapping[str, Any]] = {}
+    for node in nodes.values():
+        if not isinstance(node, dict):
+            continue
+        label = _canonical_membership_label(
+            domain, _canonical_principal_label_for_membership(node)
+        )
+        if label:
+            node_by_label.setdefault(label, node)
+    return domain, members_by_group, node_by_label
+
+
+def _group_label(domain: str, node: Mapping[str, Any]) -> str:
+    from adscan_internal.services.group_member_index import (  # noqa: PLC0415
+        _canonical_membership_label,
+    )
+    from adscan_internal.services.membership_snapshot_shape import (  # noqa: PLC0415
+        _canonical_principal_label_for_membership,
+    )
+
+    return _canonical_membership_label(
+        domain, _canonical_principal_label_for_membership(dict(node))
+    )
+
+
+def _members_outside_tier0(
+    members: set[str], node_by_label: Mapping[str, Mapping[str, Any]]
+) -> int:
+    outside = 0
+    for member in members:
+        member_tier = node_stamped_privilege_tier(node_by_label.get(member))
+        if member_tier is None or esae_tier_number(member_tier) != 0:
+            outside += 1
+    return outside
+
+
+def stamp_tier0_by_delegation(graph: Mapping[str, Any]) -> int:
+    """Grade a group whose transitive members are ALL Tier 0 as Tier 0 by delegation.
+
+    A group of PKI or directory administrators that is not nested in a Tier 0
+    group grades Tier 2 on its own identity, so every right it holds read as a
+    Tier 2 principal reaching Tier 0: a finding the client dismisses at once,
+    because only Tier 0 accounts can use those rights. The group IS part of the
+    control plane, by delegation. So:
+
+    * every transitive member Tier 0 (users and computers, from the membership
+      SSOT over the graph's own ``MemberOf`` edges, primary group included):
+      the group grades ``tier0_escalation_capable`` and carries
+      ``tier0_delegation``. Its rights are no Tier 2 exposure and no tier-jump
+      finding; a principal OUTSIDE Tier 0 that controls the group reaches
+      Tier 0 through it, which is the route that remains;
+    * any member outside Tier 0, or a member whose tier is unknown: the group is
+      left exactly as it was (:func:`group_members_outside_tier0` names the
+      count for a finding);
+    * no members, or a group of ANOTHER domain (whose membership this domain's
+      collection saw only in part): nothing is decided. An empty group, or
+      membership that was not read, must never suppress a finding.
+
+    Re-gradable: the identity tier is kept in ``tier0_delegation.base_tier``, so
+    a member added at runtime takes the group back out of Tier 0 and the stamp
+    goes. Returns the number of groups graded Tier 0 by delegation.
+    """
+    from adscan_internal.services.membership_snapshot_shape import (  # noqa: PLC0415
+        _node_kind,
+    )
+
+    index = _membership_tier_index(graph)
+    if index is None:
+        return 0
+    domain, members_by_group, node_by_label = index
+    graded = 0
+    for node in graph["nodes"].values():
+        if not isinstance(node, dict) or _node_kind(node) != "Group":
+            continue
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            continue
+        previous = props.get(TIER0_DELEGATION_KEY)
+        base_raw = (
+            previous.get("base_tier")
+            if isinstance(previous, Mapping) and previous.get("base_tier")
+            else props.get("privilege_tier")
+        )
+        try:
+            base_tier = PrivilegeTier(str(base_raw or "").strip().lower())
+        except ValueError:
+            continue
+        if esae_tier_number(base_tier) == 0:
+            continue
+        # Only a group of THIS graph's domain: a foreign group's membership is
+        # read here only as far as this domain's collection saw it (its own
+        # domain's members are absent), so "all members are Tier 0" would be a
+        # verdict on a partial member list.
+        label = str(node.get("label") or props.get("name") or "")
+        group_domain = str(
+            props.get("domain") or (label.rsplit("@", 1)[1] if "@" in label else "")
+        ).strip().lower()
+        own_group = not props.get("cross_domain_endpoint") and (
+            not group_domain or group_domain == domain.lower()
+        )
+        members = members_by_group.get(_group_label(domain, node), set()) if own_group else set()
+        delegated = bool(members) and _members_outside_tier0(members, node_by_label) == 0
+        if delegated:
+            props[TIER0_DELEGATION_KEY] = {
+                "base_tier": base_tier.value,
+                "member_count": len(members),
+                "members_outside_tier0": 0,
+            }
+            props["privilege_tier"] = PrivilegeTier.TIER0_ESCALATION_CAPABLE.value
+            graded += 1
+        elif isinstance(previous, Mapping):
+            # Re-graded out of Tier 0: drop the stamp, restore the identity tier.
+            props.pop(TIER0_DELEGATION_KEY, None)
+            props["privilege_tier"] = base_tier.value
+    return graded
+
+
+def group_members_outside_tier0(
+    graph: Mapping[str, Any], group_id: str
+) -> tuple[int, int] | None:
+    """``(members, members outside Tier 0)`` of one group, or ``None`` when unknown.
+
+    The same membership SSOT and tier reading as
+    :func:`stamp_tier0_by_delegation`, for a caller that names the count on a
+    finding a MIXED group holds.
+    """
+    nodes = graph.get("nodes")
+    node = nodes.get(group_id) if isinstance(nodes, Mapping) else None
+    if not isinstance(node, Mapping):
+        return None
+    index = _membership_tier_index(graph)
+    if index is None:
+        return None
+    domain, members_by_group, node_by_label = index
+    members = members_by_group.get(_group_label(domain, node), set())
+    if not members:
+        return None
+    return len(members), _members_outside_tier0(members, node_by_label)
+
+
 def esae_tier_number(tier: PrivilegeTier) -> int:
     """Return the coarse ESAE tier number (0/1/2) for a :class:`PrivilegeTier`.
 
@@ -2159,13 +2660,13 @@ def esae_tier_number(tier: PrivilegeTier) -> int:
 # separate "N executed end to end" count (the exposure EXISTS; whether it was
 # executed is a separate, stronger claim carried by the execution count).
 _COMPROMISE_REACH_LABELS: dict[CompromiseClass, str] = {
-    CompromiseClass.DOMAIN_BREAKER: "Path to full domain compromise, confirmed by configuration (reaches the domain itself)",
-    CompromiseClass.TIER0_CONTROL: "Control of a Tier 0 account, confirmed by configuration (no route on to the domain itself was found)",
-    CompromiseClass.TIER0_FOOTHOLD: "Foothold on a Tier 0 asset (control pending validation)",
-    CompromiseClass.PRIVILEGED_ESCALATOR: "Control of a Tier 0 escalation group (one technique from domain)",
-    CompromiseClass.COMPROMISE_ENABLER: "Path that advances toward Tier 0, confirmed by configuration",
-    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: "Unauthenticated reach",
-    CompromiseClass.NONE: "Standard reach",
+    CompromiseClass.DOMAIN_BREAKER: gettext_noop("Path to full domain compromise, confirmed by configuration (reaches the domain itself)"),
+    CompromiseClass.TIER0_CONTROL: gettext_noop("Control of a Tier 0 account, confirmed by configuration (no route on to the domain itself was found)"),
+    CompromiseClass.TIER0_FOOTHOLD: gettext_noop("Foothold on a Tier 0 asset (control pending validation)"),
+    CompromiseClass.PRIVILEGED_ESCALATOR: gettext_noop("Control of a Tier 0 escalation group (one technique from domain)"),
+    CompromiseClass.COMPROMISE_ENABLER: gettext_noop("Path that advances toward Tier 0, confirmed by configuration"),
+    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: gettext_noop("Unauthenticated reach"),
+    CompromiseClass.NONE: gettext_noop("Standard reach"),
 }
 
 
@@ -2178,7 +2679,7 @@ def compromise_reach_label(cls: CompromiseClass) -> str:
     (:func:`derive_compromise_class_from_path`); this function only translates
     it to client wording, it does not recompute reach.
     """
-    return _COMPROMISE_REACH_LABELS.get(cls, "Standard reach")
+    return gettext(_COMPROMISE_REACH_LABELS.get(cls, _COMPROMISE_REACH_LABELS[CompromiseClass.NONE]))
 
 
 # Axis 2, SHORT form — the same Compromise Reach axis, worded for KPI ROWS and
@@ -2188,13 +2689,13 @@ def compromise_reach_label(cls: CompromiseClass) -> str:
 # table. Keep it in lock-step with :data:`_COMPROMISE_REACH_LABELS` — the long form
 # is the prose, this is the column header for the same thing.
 _COMPROMISE_REACH_LABELS_SHORT: dict[CompromiseClass, str] = {
-    CompromiseClass.DOMAIN_BREAKER: "Full domain compromise",
-    CompromiseClass.TIER0_CONTROL: "Tier 0 control",
-    CompromiseClass.TIER0_FOOTHOLD: "Tier 0 foothold",
-    CompromiseClass.PRIVILEGED_ESCALATOR: "Tier 0 group takeover",
-    CompromiseClass.COMPROMISE_ENABLER: "Stepping-stone to Tier 0",
-    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: "Unauthenticated reach",
-    CompromiseClass.NONE: "Standard reach",
+    CompromiseClass.DOMAIN_BREAKER: gettext_noop("Full domain compromise"),
+    CompromiseClass.TIER0_CONTROL: gettext_noop("Tier 0 control"),
+    CompromiseClass.TIER0_FOOTHOLD: gettext_noop("Tier 0 foothold"),
+    CompromiseClass.PRIVILEGED_ESCALATOR: gettext_noop("Tier 0 group takeover"),
+    CompromiseClass.COMPROMISE_ENABLER: gettext_noop("Stepping-stone to Tier 0"),
+    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: gettext_noop("Unauthenticated reach"),
+    CompromiseClass.NONE: gettext_noop("Standard reach"),
 }
 
 
@@ -2208,7 +2709,7 @@ def compromise_reach_label_short(cls: CompromiseClass) -> str:
     read identically. The :class:`CompromiseClass` argument is the PATH's class;
     this only translates it to wording — it never recomputes reach.
     """
-    return _COMPROMISE_REACH_LABELS_SHORT.get(cls, "Standard reach")
+    return gettext(_COMPROMISE_REACH_LABELS_SHORT.get(cls, _COMPROMISE_REACH_LABELS_SHORT[CompromiseClass.NONE]))
 
 
 # Axis 2, TERMINUS form — the same Compromise Reach axis worded as the thing a
@@ -2221,13 +2722,13 @@ def compromise_reach_label_short(cls: CompromiseClass) -> str:
 # group as the destination breaks the nomenclature rule, and naming the
 # technique ("… → ESC13") leaves the reader with something they cannot act on.
 _COMPROMISE_TERMINUS_LABELS: dict[CompromiseClass, str] = {
-    CompromiseClass.DOMAIN_BREAKER: "Domain Compromised",
-    CompromiseClass.TIER0_CONTROL: "Tier 0 Control",
-    CompromiseClass.TIER0_FOOTHOLD: "Tier 0 Foothold",
-    CompromiseClass.PRIVILEGED_ESCALATOR: "Tier 0 Group Takeover",
-    CompromiseClass.COMPROMISE_ENABLER: "Stepping Stone to Tier 0",
-    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: "Unauthenticated Reach",
-    CompromiseClass.NONE: "Standard Reach",
+    CompromiseClass.DOMAIN_BREAKER: gettext_noop("Domain Compromised"),
+    CompromiseClass.TIER0_CONTROL: gettext_noop("Tier 0 Control"),
+    CompromiseClass.TIER0_FOOTHOLD: gettext_noop("Tier 0 Foothold"),
+    CompromiseClass.PRIVILEGED_ESCALATOR: gettext_noop("Tier 0 Group Takeover"),
+    CompromiseClass.COMPROMISE_ENABLER: gettext_noop("Stepping Stone to Tier 0"),
+    CompromiseClass.UNAUTHENTICATED_PRINCIPAL: gettext_noop("Unauthenticated Reach"),
+    CompromiseClass.NONE: gettext_noop("Standard Reach"),
 }
 
 
@@ -2239,7 +2740,7 @@ def compromise_terminus_label(cls: CompromiseClass) -> str:
     three. The :class:`CompromiseClass` argument is the PATH's class; this only
     translates it to wording, it never recomputes reach.
     """
-    return _COMPROMISE_TERMINUS_LABELS.get(cls, "Standard Reach")
+    return gettext(_COMPROMISE_TERMINUS_LABELS.get(cls, _COMPROMISE_TERMINUS_LABELS[CompromiseClass.NONE]))
 
 
 #: The domain-breaker terminus for a route that was NOT walked end to end
@@ -2247,7 +2748,7 @@ def compromise_terminus_label(cls: CompromiseClass) -> str:
 #: outcome and may head only a route ADscan executed to the end; a route whose
 #: entry step is proven but which stopped short reaches the domain, it did not
 #: take it (CLAUDE.md, Exposure Validation: partial is never "reached").
-DOMAIN_COMPROMISE_REACHABLE_TERMINUS = "Domain Compromise Reachable"
+DOMAIN_COMPROMISE_REACHABLE_TERMINUS = gettext_noop("Domain Compromise Reachable")
 
 
 def compromise_terminus_label_for_key(value: str, *, walked_end_to_end: bool = True) -> str:
@@ -2270,7 +2771,7 @@ def compromise_terminus_label_for_key(value: str, *, walked_end_to_end: bool = T
             cls = member
             break
     if cls is CompromiseClass.DOMAIN_BREAKER and not walked_end_to_end:
-        return DOMAIN_COMPROMISE_REACHABLE_TERMINUS
+        return gettext(DOMAIN_COMPROMISE_REACHABLE_TERMINUS)
     return compromise_terminus_label(cls)
 
 
@@ -2296,12 +2797,12 @@ def tier_glossary() -> list[dict[str, str]]:
         {
             "tier": PrivilegeTier.TIER0_DIRECT.value,
             "label": privilege_tier_label(PrivilegeTier.TIER0_DIRECT),
-            "groups": (
+            "groups": gettext(
                 "Domain Admins, Enterprise Admins, BUILTIN\\Administrators, "
                 "Domain Controllers, Schema Admins, krbtgt, the built-in "
                 "Administrator (RID 500); Domain Controller computers."
             ),
-            "meaning": (
+            "meaning": gettext(
                 "Identity control plane. Compromise is immediate, one-step "
                 "ownership of the domain."
             ),
@@ -2309,14 +2810,14 @@ def tier_glossary() -> list[dict[str, str]]:
         {
             "tier": PrivilegeTier.TIER0_ESCALATION_CAPABLE.value,
             "label": privilege_tier_label(PrivilegeTier.TIER0_ESCALATION_CAPABLE),
-            "groups": (
+            "groups": gettext(
                 "Backup Operators, Account Operators, Server Operators, "
                 "Print Operators, DnsAdmins, Cert Publishers, Key Admins, "
                 "Group Policy Creator Owners, the read-only Domain Controller "
                 "groups, and the Exchange privileged groups; the Certification "
                 "Authority and certificate templates."
             ),
-            "meaning": (
+            "meaning": gettext(
                 "Inside the Tier 0 boundary: not immediate domain ownership, "
                 "but owns the forest through one known escalation technique "
                 "(e.g. Backup Operators reading NTDS.dit)."
@@ -2325,7 +2826,7 @@ def tier_glossary() -> list[dict[str, str]]:
             # tooling_parity), derived from the collector follow-up mode so the
             # auditor question "why is Cryptographic Operators Tier 0?" has one
             # documented answer. Client-safe, native-tool-neutral prose.
-            "basis": (
+            "basis": gettext(
                 "Most groups in this tier have a concrete single-step escalation "
                 "to domain control. A small set (Cryptographic Operators, "
                 "Distributed COM Users, Performance Log Users) is included for "
@@ -2337,11 +2838,11 @@ def tier_glossary() -> list[dict[str, str]]:
         {
             "tier": PrivilegeTier.TIER1.value,
             "label": privilege_tier_label(PrivilegeTier.TIER1),
-            "groups": (
+            "groups": gettext(
                 "Member servers (SQL, Exchange, SharePoint, line-of-business "
                 "application servers) and the accounts that administer them."
             ),
-            "meaning": (
+            "meaning": gettext(
                 "Server and application plane. Controls business workloads "
                 "and their data, but not the identity control plane."
             ),
@@ -2349,7 +2850,7 @@ def tier_glossary() -> list[dict[str, str]]:
             # current Microsoft AD DS tier model states the tier is defined by
             # scope of control, not a static attribute, so ADscan infers it and
             # says so — the customer can override any Tier 1 verdict.
-            "basis": (
+            "basis": gettext(
                 "Tier 1 is inferred, not read from a fixed attribute: a machine "
                 "is graded Tier 1 from its server role (operating system and "
                 "published service names such as SQL or Exchange), and an account "
@@ -2364,8 +2865,8 @@ def tier_glossary() -> list[dict[str, str]]:
         {
             "tier": PrivilegeTier.TIER2.value,
             "label": privilege_tier_label(PrivilegeTier.TIER2),
-            "groups": "Standard user accounts and workstations.",
-            "meaning": (
+            "groups": gettext("Standard user accounts and workstations."),
+            "meaning": gettext(
                 "Standard user plane. No granted privilege over servers or "
                 "the domain by membership alone. This is where an intrusion "
                 "begins and what ADscan measures reach from."
@@ -2385,8 +2886,8 @@ def tier_model_notes() -> list[dict[str, str]]:
     """
     return [
         {
-            "heading": "Confidence of each tier",
-            "body": (
+            "heading": gettext("Confidence of each tier"),
+            "body": gettext(
                 "Tier 0 is determined deterministically from control-plane group "
                 "membership and Domain Controller role, so it is a high-confidence "
                 "classification. Tier 1 is inferred from server role and "
@@ -2396,8 +2897,8 @@ def tier_model_notes() -> list[dict[str, str]]:
             ),
         },
         {
-            "heading": "How ADscan maps to Microsoft's tier model",
-            "body": (
+            "heading": gettext("How ADscan maps to Microsoft's tier model"),
+            "body": gettext(
                 "ADscan applies Microsoft's AD DS tier model. Tier 0 (the "
                 "identity control plane) and Tier 1 (server and application "
                 "administration) follow Microsoft's definitions directly. For "
@@ -2409,8 +2910,8 @@ def tier_model_notes() -> list[dict[str, str]]:
             ),
         },
         {
-            "heading": "Enterprise Access Model mapping",
-            "body": (
+            "heading": gettext("Enterprise Access Model mapping"),
+            "body": gettext(
                 "For teams that use Microsoft's newer Enterprise Access Model, the "
                 "tiers map as follows: Tier 0 corresponds to the Control plane, "
                 "Tier 1 to the Management and Data/Workload plane, and Tier 2 to "
@@ -2425,29 +2926,29 @@ def tier_model_notes() -> list[dict[str, str]]:
 # ladder. SSOT for the glossary CONTENT (Phase 2 owns rendering: PDF annex + web
 # legend). Client-safe English, no em dashes, no offensive-tool names.
 _COMPROMISE_REACH_MEANINGS: dict[CompromiseClass, str] = {
-    CompromiseClass.DOMAIN_BREAKER: (
+    CompromiseClass.DOMAIN_BREAKER: gettext_noop(
         "The path reaches the domain itself, typically by taking control of a "
         "Domain Admin or a Domain Controller and replicating every password in "
         "the directory, so the domain is fully compromised."
     ),
-    CompromiseClass.TIER0_CONTROL: (
+    CompromiseClass.TIER0_CONTROL: gettext_noop(
         "The path's final step takes control of a Tier 0 account or machine "
         "(such as Domain Admins, the built-in Administrator, krbtgt or a Domain "
         "Controller), but no route from there to the domain itself was found, "
         "for example because its replication rights were removed. It is "
         "reported apart from full domain compromise for that reason."
     ),
-    CompromiseClass.TIER0_FOOTHOLD: (
+    CompromiseClass.TIER0_FOOTHOLD: gettext_noop(
         "The path's final step lands an interactive session on a Tier 0 "
         "machine (for example remote access to a Domain Controller). Full "
         "control of that machine is the next step and is pending validation."
     ),
-    CompromiseClass.PRIVILEGED_ESCALATOR: (
+    CompromiseClass.PRIVILEGED_ESCALATOR: gettext_noop(
         "The path's final step takes control of a Tier 0 escalation group "
         "(such as Backup Operators or DnsAdmins). Membership in that group "
         "reaches the domain through one further known technique."
     ),
-    CompromiseClass.COMPROMISE_ENABLER: (
+    CompromiseClass.COMPROMISE_ENABLER: gettext_noop(
         "The path's final step lands on a waypoint below Tier 0 that "
         "meaningfully advances toward domain compromise without yet reaching "
         "a Tier 0 asset."
@@ -2478,7 +2979,7 @@ def reach_glossary() -> list[dict[str, str]]:
             "klass": cls.value,
             "label": compromise_reach_label(cls),
             "label_short": compromise_reach_label_short(cls),
-            "meaning": _COMPROMISE_REACH_MEANINGS[cls],
+            "meaning": gettext(_COMPROMISE_REACH_MEANINGS[cls]),
         }
         for cls in COMPROMISE_REACH_ORDER
     ]

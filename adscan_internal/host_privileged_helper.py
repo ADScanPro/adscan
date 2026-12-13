@@ -678,32 +678,81 @@ def _set_clock_stepped_marker(present: bool) -> None:
         return
 
 
-def _run_clock_step_cmd(argv: list[str], *, timeout: int) -> HostHelperResponse:
+def _session_scan_id() -> str:
+    """The platform scan this helper serves (the launcher passes it through sudo)."""
+    return str(os.environ.get("ADSCAN_SCAN_ID", "") or "").strip()
+
+
+def _record_clock_change(previous: Any, new: Any, *, restored: bool, scan_ids: Any) -> None:
+    """Append the step or the restore to the appliance's clock-change trail.
+
+    The trail the console's option 14 and the start-up correction write, which
+    the platform puts in its audit log and the usage report carries (gate T3: a
+    scan moved the appliance an hour ahead and back with no record). Only on an
+    appliance; never raises, never blocks the clock operation.
+    """
+    try:
+        from adscan_core import appliance_clock_changes
+
+        appliance_clock_changes.record_scan_clock_change(
+            previous, new, restored=restored, scan_ids=tuple(scan_ids or ())
+        )
+    except Exception:  # noqa: BLE001 — the record must never break a step
+        return
+
+
+def _run_clock_step_cmd(
+    argv: list[str], *, timeout: int, target_iso: str | None = None
+) -> HostHelperResponse:
     """Run a command that steps the host clock, keeping the restore baseline.
 
     The first step of any session on the host records the wall clock and the
     elapsed clock BEFORE the step; the restore later sets "that wall clock +
-    elapsed", never the DC's time.
+    elapsed", never the DC's time. A step that moved the clock is recorded in
+    the appliance's clock-change trail with the scan it served: to
+    ``target_iso`` when the command sets an exact time, else to where the clock
+    measurably went (``ntpdate``, ``net time set``).
     """
+    from datetime import datetime, timezone
+
     try:
         from adscan_core import wall_clock
 
-        wall_clock.register_step_holder(os.getpid(), path=_CLOCK_BASELINE_FILE)
+        wall_clock.register_step_holder(
+            os.getpid(), path=_CLOCK_BASELINE_FILE, scan_id=_session_scan_id()
+        )
+        before = wall_clock.WallClockBaseline.capture()
     except Exception:  # noqa: BLE001 — a missing baseline must not block the step
         wall_clock = None  # type: ignore[assignment]
+        before = None
     resp = _run_cmd(argv, timeout=timeout)
     if resp.ok and wall_clock is not None:
         wall_clock.mark_stepped(path=_CLOCK_BASELINE_FILE)
         _set_clock_stepped_marker(True)
+        if before is not None:
+            previous = before.restored_wall_time()
+            try:
+                new = datetime.fromisoformat(target_iso) if target_iso else None
+            except ValueError:
+                new = None
+            if new is None:
+                new = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+            _record_clock_change(
+                previous, new, restored=False, scan_ids=(_session_scan_id(),)
+            )
     return resp
 
 
 def _restore_wall_clock(holder: int | None) -> HostHelperResponse:
     """Release ``holder``; restore the wall clock when it was the last one.
 
-    ``holder=None`` (a helper starting) only sweeps holders that died, which
-    restores a clock a crashed session left stepped.
+    ``holder=None`` (a helper starting, or :func:`restore_stale_clock`) only
+    sweeps holders that died, which restores a clock a crashed session left
+    stepped. A restore is recorded in the clock-change trail with the scans
+    that had joined the baseline.
     """
+    from datetime import datetime, timezone
+
     try:
         from adscan_core import wall_clock
     except Exception:  # noqa: BLE001
@@ -720,15 +769,37 @@ def _restore_wall_clock(holder: int | None) -> HostHelperResponse:
         return HostHelperResponse(True, 0, None, None, message)
     if not shutil_which("date"):
         return HostHelperResponse(False, 127, None, None, "date binary not found")
+    stepped_reading = datetime.fromtimestamp(time.time(), tz=timezone.utc)
     resp = _run_cmd(
         ["date", "-u", "-s", wall_clock.format_for_date_command(outcome.restore_to)],
         timeout=10,
     )
+    if resp.ok:
+        _record_clock_change(
+            stepped_reading,
+            outcome.restore_to,
+            restored=True,
+            scan_ids=outcome.scan_ids or (_session_scan_id(),),
+        )
     return HostHelperResponse(
         resp.ok, resp.returncode, resp.stdout, resp.stderr, "host clock restored"
         if resp.ok
         else (resp.message or "host clock restore failed"),
     )
+
+
+def restore_stale_clock() -> HostHelperResponse:
+    """Put back a clock a dead session left stepped, and record it (run as root).
+
+    The helper restores the clock when its session ends and sweeps dead holders
+    when the next one starts. A session killed outright (SIGKILL, an OOM, a
+    killed worker unit) runs neither, and on an appliance the next scan may be
+    days away. The worker's engine reaper therefore runs this (``adscan
+    host-helper --restore-stale-clock``) at worker start, after it stopped an
+    orphaned engine, and from the worker unit's ``ExecStopPost``. A clock a live
+    session still holds is left alone.
+    """
+    return _restore_wall_clock(None)
 
 
 def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
@@ -852,7 +923,9 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
         # use ``date -u -s`` as the canonical path because it works on both
         # systemd and non-systemd hosts.
         if shutil_which("date"):
-            return _run_clock_step_cmd(["date", "-u", "-s", datetime_iso], timeout=10)
+            return _run_clock_step_cmd(
+                ["date", "-u", "-s", datetime_iso], timeout=10, target_iso=datetime_iso
+            )
         return HostHelperResponse(False, 127, None, None, "date binary not found")
 
 

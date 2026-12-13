@@ -37,6 +37,8 @@ needs to.
 
 from __future__ import annotations
 
+import re
+
 #: How many characters a control card's subject line may carry.
 #:
 #: About five lines at the card's own 7.5pt over the two-column grid's 85mm
@@ -49,43 +51,61 @@ CONTROL_CARD_TEXT_BUDGET = 280
 CLAMP_ELLIPSIS = "…"
 
 
+#: Where a sentence ends: Latin punctuation followed by the start of the next
+#: sentence, or a full-width Chinese stop.
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÜÑ¿¡\"«“(\[])|(?<=[。！？])")
+
+
+def whole_sentences(text: object, limit: int) -> str:
+    """``text`` shortened to whole sentences within ``limit`` characters.
+
+    The ONE rule every client surface shortens prose by (corrective plan, control
+    cards). It never cuts inside a sentence and never adds an ellipsis: it keeps
+    the sentences that fit, and always the first one even when it alone is
+    longer, because a sentence missing its end reads as a different claim.
+    Judge findings A14 (plan) and the card follow-up (2026-12-03).
+    """
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    sentences = [part.strip() for part in _SENTENCE_END.split(value) if part.strip()]
+    kept: list[str] = []
+    length = 0
+    for sentence in sentences:
+        added = len(sentence) + (1 if kept else 0)
+        if kept and length + added > limit:
+            break
+        kept.append(sentence)
+        length += added
+    joiner = "" if kept and kept[0][-1:] in "。！？" else " "
+    return joiner.join(kept)
+
+
 def clamp_card_text(text: object, budget: int = CONTROL_CARD_TEXT_BUDGET) -> str:
-    """Return ``text`` fitted to ``budget``, cut only between words.
+    """Return ``text`` fitted to ``budget``, cut only between sentences.
 
     The ONE rule every control card cuts by. A text within the budget comes
-    back unchanged and carries no ellipsis, so the marker means something.
-    Beyond it, the text is cut at the last whitespace inside the budget and the
-    ellipsis is appended, which is why no card can print half a word.
+    back unchanged. Beyond it, the card keeps the whole sentences that fit
+    (always the first), so no card prints half a sentence or half a word. A
+    word-boundary cut with an ellipsis used to drop the end of a Spanish
+    description («…se leen en el…»), which reads as a different claim.
 
     Args:
         text: The text to fit. A non-string or empty value yields ``""``.
         budget: Character budget, defaulting to the card's own.
 
     Returns:
-        The fitted text. Never longer than ``budget`` plus the one-character
-        ellipsis, and never ending mid-word.
+        The fitted text, made of whole sentences.
     """
     raw = str(text or "").strip()
     if not raw or budget <= 0:
         return raw if budget > 0 else ""
-    if len(raw) <= budget:
-        return raw
-    head = raw[:budget]
-    cut = head.rfind(" ")
-    # A budget shorter than the first word has no boundary to cut on. Taking
-    # the whole first word is the lesser evil: a cut inside it is the exact
-    # defect this function exists to prevent, and no catalog entry opens with a
-    # 280-character word.
-    if cut <= 0:
-        space = raw.find(" ")
-        head = raw if space < 0 else raw[:space]
-    else:
-        head = head[:cut]
-    return f"{head.rstrip().rstrip(',;:')}{CLAMP_ELLIPSIS}"
+    return whole_sentences(raw, budget)
 
 
 __all__ = [
     "CLAMP_ELLIPSIS",
     "CONTROL_CARD_TEXT_BUDGET",
     "clamp_card_text",
+    "whole_sentences",
 ]

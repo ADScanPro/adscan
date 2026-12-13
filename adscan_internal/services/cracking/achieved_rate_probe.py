@@ -33,10 +33,15 @@ add ``-O`` here, and do not add it to the crack to make the two agree.
 Two hash-file cases, and they differ in one flag:
 
 * The caller supplies the REAL hash file (every execution lane does). The probe
-  runs it as it is, so the salt count is the one the crack will have, and the
-  potfile is left ENABLED: if those twelve seconds happen to recover a
-  password, the crack that follows reads it out of the potfile. The probe is
-  then a head start rather than discarded work.
+  runs it as it is, so the salt count is the one the crack will have, against a
+  PRIVATE pot of its own (and, with a rule file, a private debug trace). It
+  never writes the crack's pot directly: a pass reads every hash the pot holds
+  back with ``--show``, so a probe recovery written there was credited to
+  whichever pass read it next (eight passwords from a common list reported as
+  reuse). A password those seconds do recover is a real recovery, so it is
+  credited to the list the probe ran (``on_recovered``, traced like any pass)
+  and only THEN copied into the crack's pot, where the next pass harvests it as
+  something it did not find itself.
 * No hash file (the estimates artifact). The probe synthesizes a single
   SYNTHETIC target from hashcat's own example hash for the mode, with the
   potfile disabled. The example hash is mutated in its digest field first,
@@ -52,10 +57,21 @@ import json
 import os
 import re
 import shlex
+import shutil
+import stat
 from typing import Any, Callable, Optional
 
 from adscan_core import telemetry
-from adscan_core.rich_output import print_info_debug, print_warning_debug
+from adscan_core.rich_output import print_exception, print_info_debug, print_warning_debug
+from adscan_internal.services.cracking.potfile import (
+    HASHCAT_DEBUG_NAME,
+    HASHCAT_POTFILE_NAME,
+    hashcat_potfile_path,
+)
+
+#: The per-hash-file folder (inside the workspace) a probe keeps its private pot
+#: and debug trace in. Removed when the probe ends.
+PROBE_SCRATCH_DIRNAME = ".rate_probe"
 
 #: The probe's own wall-clock budget, handed to hashcat as ``--runtime`` so it
 #: stops and flushes of its own accord.
@@ -108,8 +124,8 @@ _MODE_IS_SALTED: dict[str, bool] = {
     "18200": True,  # AS-REP, etype 23
     "19600": True,  # Kerberoast TGS-REP, etype 17
     "19700": True,  # Kerberoast TGS-REP, etype 18
-    "19800": True,  # AS-REP, etype 17
-    "19900": True,  # AS-REP, etype 18
+    "32100": True,  # AS-REP, etype 17
+    "32200": True,  # AS-REP, etype 18
     "31300": True,  # timeroast
 }
 
@@ -358,6 +374,8 @@ def build_probe_argv(
     runtime_seconds: int = PROBE_RUNTIME_SECONDS,
     status_timer_seconds: int = PROBE_STATUS_TIMER_SECONDS,
     disable_potfile: bool = True,
+    potfile_path: Optional[str] = None,
+    debug_file: Optional[str] = None,
 ) -> "list[str]":
     """The probe's hashcat argv, mirroring the production crack's shape.
 
@@ -365,12 +383,12 @@ def build_probe_argv(
     --status-timer N [-D 2] --runtime=N [-r rules] <hashfile> <wordlist>``
     the crack runner builds, plus the short ``--runtime`` that bounds the probe.
 
-    ``disable_potfile`` adds ``--potfile-disable``, and is for the SYNTHETIC
-    target only: a hash that cannot crack has nothing to record, so keeping the
-    potfile out of it is tidier. It must be ``False`` for a probe running the
-    operator's REAL hash file, where a password recovered inside the probe
-    window has to survive into the crack that follows rather than being thrown
-    away.
+    The probe never names the crack's pot. ``potfile_path`` is the probe's OWN
+    private pot, for a probe over the operator's REAL hash file: what it
+    recovers is read back from there, credited to the list the probe ran, and
+    only then copied into the crack's pot. ``debug_file`` traces each recovery
+    to its list word when a rule file runs. Without a private pot the potfile is
+    disabled (``disable_potfile``, the synthetic target, which cannot crack).
 
     There is deliberately no ``-O``, no ``-w`` and no mask: the measurement is
     worth having only if it measures the configuration the crack will run in.
@@ -386,11 +404,18 @@ def build_probe_argv(
         "--status-json",
         "--status-timer",
         str(int(status_timer_seconds)),
-        *(["--potfile-disable"] if disable_potfile else []),
+        # Never the crack's pot: a pass credits what its --show reads back.
+        *(
+            ["--potfile-path", potfile_path]
+            if potfile_path
+            else ["--potfile-disable"]
+        ),
         *device_args,
         f"--runtime={int(runtime_seconds)}",
     ]
     if rule_path:
+        if potfile_path and debug_file:
+            argv += ["--debug-mode", "4", "--debug-file", debug_file]
         argv += ["-r", rule_path]
     argv += [hash_file, wordlist]
     return argv
@@ -406,6 +431,7 @@ def run_achieved_rate_probe(
     device_args: Optional["list[str]"] = None,
     scratch_dir: Optional[str] = None,
     runtime_seconds: int = PROBE_RUNTIME_SECONDS,
+    on_recovered: Optional[Callable[[dict, dict], None]] = None,
 ) -> Optional[float]:
     """Measure the rate a real crack achieves for one workload on this box.
 
@@ -418,14 +444,20 @@ def run_achieved_rate_probe(
         hash_file: The hash file the crack will actually run. Supplying it is
             what makes the measurement right for a SALTED mode, because the
             number of distinct hashes changes the rate as much as the rule
-            count does. The potfile stays enabled for this case, so a password
-            recovered inside the probe window reaches the crack that follows.
-            Omitted, a single uncrackable synthetic target is written instead.
+            count does. The probe cracks it against a private pot; what it
+            recovers is credited through ``on_recovered`` and then copied into
+            the crack's pot. Omitted, a single uncrackable synthetic target is
+            written instead.
         device_args: Device selection, e.g. ``["-D", "2"]``. Passed through so
             the probe measures on the devices the crack will run on.
         scratch_dir: Where a synthetic probe hashfile is written. Defaults to
             the PAL scratch dir. Unused when ``hash_file`` is supplied.
         runtime_seconds: The probe's own budget.
+        on_recovered: Hears ``({account: password}, {account: source record})``
+            for the passwords the probe recovered from the REAL hash file, the
+            records tracing each to the list it ran (``word_sources``). Called
+            before the recoveries reach the crack's pot, so the caller credits
+            them to the probe's list before any pass can read them back.
 
     Returns:
         Achieved H/s of keyspace position, or ``None`` when nothing could be
@@ -452,11 +484,17 @@ def run_achieved_rate_probe(
     # Only a file this function CREATED is removed afterwards. The operator's
     # real hash file is the caller's.
     synthetic_path: Optional[str] = None
+    probe_dir: Optional[str] = None
+    probe_pot: Optional[str] = None
+    probe_debug: Optional[str] = None
     try:
         session = unique_crack_session_name("adscan-rate-probe")
         if hash_file and os.path.isfile(hash_file):
             target = hash_file
             disable_potfile = False
+            probe_dir = _private_probe_dir(hash_file, session)
+            probe_pot = os.path.join(probe_dir, HASHCAT_POTFILE_NAME)
+            probe_debug = os.path.join(probe_dir, HASHCAT_DEBUG_NAME) if rule_path else None
         else:
             if scratch_dir:
                 base_dir = scratch_dir
@@ -481,6 +519,8 @@ def run_achieved_rate_probe(
             device_args=list(device_args or []),
             runtime_seconds=runtime_seconds,
             disable_potfile=disable_potfile,
+            potfile_path=probe_pot,
+            debug_file=probe_debug,
         )
         cmd = " ".join(shlex.quote(str(a)) for a in argv)
         # Serialized against every other hashcat launch through the shared
@@ -506,6 +546,19 @@ def run_achieved_rate_probe(
                 timeout=int(runtime_seconds) + 120,
                 untrusted_output=True,
             )
+            if probe_pot and hash_file:
+                # Inside the slot: no other hashcat appends to the crack's pot
+                # while the probe's recoveries are credited and copied in.
+                _settle_probe_recoveries(
+                    command_executor,
+                    mode=str(mode),
+                    hash_file=hash_file,
+                    probe_pot=probe_pot,
+                    probe_debug=probe_debug,
+                    wordlist=wordlist,
+                    rule_path=rule_path,
+                    on_recovered=on_recovered,
+                )
         if result is None:
             return None
         output = (
@@ -533,6 +586,101 @@ def run_achieved_rate_probe(
                         os.unlink(candidate)
         except OSError:
             pass
+        if probe_dir:
+            # The private pot and trace hold cleartext: never left behind.
+            shutil.rmtree(probe_dir, ignore_errors=True)
+            try:
+                os.rmdir(os.path.dirname(probe_dir))
+            except OSError:
+                pass
+
+
+def _private_probe_dir(hash_file: str, session: str) -> str:
+    """A fresh 0700 folder beside ``hash_file`` (inside the workspace) for the probe's pot."""
+    root = os.path.join(os.path.dirname(os.path.abspath(hash_file)), PROBE_SCRATCH_DIRNAME)
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, f"{os.getpid()}-{session}")
+    os.makedirs(path, exist_ok=False)
+    for folder in (root, path):
+        try:
+            os.chmod(folder, stat.S_IRWXU)
+        except OSError:
+            pass
+    return path
+
+
+def _settle_probe_recoveries(
+    command_executor: Callable[..., Any],
+    *,
+    mode: str,
+    hash_file: str,
+    probe_pot: str,
+    probe_debug: Optional[str],
+    wordlist: str,
+    rule_path: Optional[str],
+    on_recovered: Optional[Callable[[dict, dict], None]],
+) -> int:
+    """Credit what the probe recovered to its list, then copy it into the crack's pot.
+
+    Returns how many accounts the probe recovered. Best-effort: a failure keeps
+    the recovery out of the crack's pot, where the crack finds it again on its
+    own, rather than putting it there uncredited.
+    """
+    try:
+        if not os.path.isfile(probe_pot) or os.path.getsize(probe_pot) <= 0:
+            return 0
+        from adscan_internal.cli.tools_env import (  # noqa: PLC0415
+            maybe_wrap_hashcat_for_container,
+        )
+        from adscan_internal.services.cracking.word_sources import (  # noqa: PLC0415
+            attribute_recoveries,
+            read_debug_entries,
+        )
+        from adscan_internal.services.hashcat_service import (  # noqa: PLC0415
+            parse_hashcat_show_line,
+        )
+
+        show_argv = [
+            "hashcat",
+            "-m",
+            str(mode),
+            "--potfile-path",
+            probe_pot,
+            "--username",
+            "--outfile-format",
+            "2",
+            hash_file,
+            "--show",
+        ]
+        show = command_executor(
+            maybe_wrap_hashcat_for_container(" ".join(shlex.quote(a) for a in show_argv)),
+            timeout=120,
+            untrusted_output=True,
+        )
+        recovered: dict[str, str] = {}
+        for line in str(getattr(show, "stdout", "") or "").splitlines():
+            pair = parse_hashcat_show_line(line)
+            if pair is not None and pair[1]:
+                recovered[pair[0]] = pair[1]
+        if not recovered:
+            return 0
+        entries = read_debug_entries(probe_debug, 0) if (rule_path and probe_debug) else []
+        sources = attribute_recoveries(
+            recovered, wordlist=wordlist, rules_used=bool(rule_path), entries=entries
+        )
+        print_info_debug(
+            f"achieved-rate: the probe recovered {len(recovered)} password(s) "
+            f"(traced={len(sources)}), credited to {os.path.basename(wordlist)}"
+        )
+        if on_recovered is not None:
+            on_recovered(dict(recovered), dict(sources))
+        with open(probe_pot, "rb") as src, open(hashcat_potfile_path(hash_file), "ab") as dst:
+            shutil.copyfileobj(src, dst)
+        return len(recovered)
+    except Exception as exc:  # noqa: BLE001 -- the probe never fails a crack
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0
 
 
 __all__ = [

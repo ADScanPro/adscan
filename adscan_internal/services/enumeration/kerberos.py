@@ -7,7 +7,7 @@ This module provides Kerberos-focused enumeration operations including:
 
 Kerberos protocol operations (TGT, TGS, roasting) use kerbad via
 ``kerberos_transport``.  impacket.krb5 is intentionally absent from this
-module.  See AGENTS.md § Migration 4 for rationale.
+module.  See CLAUDE.md § Native Library Source Code for rationale.
 
 INTENTIONALLY KEPT ON IMPACKET (hard stops from migration spec):
 - ``rodc_golden_ticket.py`` — PAC forging, stays on impacket permanently
@@ -1039,10 +1039,10 @@ _ETYPE_LABEL: dict[str, str] = {
 
 # Hashcat modes differ between TGS-REP (kerberoast) and AS-REP (asreproast).
 #   kerberoast:  RC4=13100  AES-128=19600  AES-256=19700
-#   asreproast:  RC4=18200  AES-128=19800  AES-256=19900
+#   asreproast:  RC4=18200  AES-128=32100  AES-256=32200
 _HASHCAT_MODES: dict[str, dict[str, str]] = {
     "kerberoast": {"23": "13100", "17": "19600", "18": "19700"},
-    "asreproast": {"23": "18200", "17": "19800", "18": "19900"},
+    "asreproast": {"23": "18200", "17": "32100", "18": "32200"},
 }
 
 
@@ -1767,6 +1767,7 @@ class KerberosEnumerationMixin:
         output_file: Optional[Path] = None,
         scan_id: Optional[str] = None,
         timeout: int = 300,  # noqa: ARG002 — kept for back-compat; native path manages its own timeouts.
+        identifier_sink: Callable[[str, tuple[str, ...]], None] | None = None,
     ) -> List[KerberoastHash]:
         """Perform Kerberoasting natively via kerbad (no impacket scripts).
 
@@ -1853,6 +1854,7 @@ class KerberosEnumerationMixin:
             workspace_dir=workspace_dir,
             domains_data=domains_data,
             sync_clock=sync_clock,
+            identifier_sink=identifier_sink,
         )
 
         self.logger.info(
@@ -1896,6 +1898,7 @@ class KerberosEnumerationMixin:
         workspace_dir: str = "",
         domains_data: dict | None = None,
         sync_clock: Callable[[str], Any] | None = None,
+        identifier_sink: Callable[[str, tuple[str, ...]], None] | None = None,
     ) -> List[KerberoastHash]:
         """Enumerate roastable users via LDAP and request TGS tickets via kerbad.
 
@@ -1959,6 +1962,13 @@ class KerberosEnumerationMixin:
             "lastLogon",
             "objectClass",
         ]
+        # employeeID / employeeNumber (founder, 2026-11-18): read in the SAME
+        # LDAP query (no extra round-trip) ONLY so the per-account context crack
+        # can try a password a helpdesk set from them. They are handed to the
+        # in-memory sink per account and never persisted, logged, sprayed or
+        # reported. Read only when a sink wants them.
+        if identifier_sink is not None:
+            attributes.extend(["employeeID", "employeeNumber"])
 
         def _collect(connection: Any) -> list[dict[str, object]]:
             search_base = ",".join(
@@ -2013,6 +2023,19 @@ class KerberosEnumerationMixin:
                         "objectClass": object_classes,
                     }
                 )
+                if identifier_sink is not None:
+                    ids = tuple(
+                        str(value).strip()
+                        for key in ("employeeID", "employeeNumber")
+                        for value in self._attribute_values(mapping, key)
+                        if str(value).strip()
+                    )
+                    if ids:
+                        try:
+                            identifier_sink(sam, ids)
+                        except Exception as sink_exc:  # noqa: BLE001 — the sink is best-effort
+                            telemetry.capture_exception(sink_exc)
+                            print_exception(exception=sink_exc)
             # Raw vs filtered counts disambiguate an intermittent "0 SPN users":
             # 0 raw on a completed search => no SPN-bearing account (or the
             # search raced); raw>0 collected=0 => all hits disabled / sAM-less.
@@ -2689,8 +2712,10 @@ class KerberosEnumerationMixin:
         kerbad's ``asreproast`` generator sends an AS-REQ without pre-auth for
         each username and returns the hash formatted as hashcat 18200.
 
-        Hashcat format (kerbad TGTTicket2hashcat):
-            ``$krb5asrep$<etype>$<user>@<DOMAIN>:<checksum>$<ciphertext>``
+        Hashcat format (kerbad TGTTicket2hashcat): RC4
+            ``$krb5asrep$23$<user>@<DOMAIN>:<checksum>$<ciphertext>`` (18200),
+            AES ``$krb5asrep$<17|18>$<user>$<DOMAIN>$<checksum>$<ciphertext>``
+            (32100/32200).
         """
         filtered = [
             u

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from aiosmb import logger
 import json
 
 import aiosmb
@@ -30,11 +31,11 @@ class SMBDomain:
 			self.samr, err = await SAMRRPC.from_smbconnection(self.connection)
 			if err is not None:
 				raise err
-			logging.debug('Connecting to SAMR')
+			logger.debug('Connecting to SAMR')
 			try:
 				await self.samr.connect()
 			except Exception as e:
-				logging.exception('Failed to connect to SAMR')
+				logger.exception('Failed to connect to SAMR')
 				raise e
 				
 		self.domain_sid = await self.samr.get_domain_sid(self.domain_name)
@@ -90,11 +91,11 @@ async def domain_test(connection_string, domain_name, out_file = None, json_out 
 		await connection.login()
 		
 		async with SMBDomain(domain_name, connection=connection) as domain:
-			logging.debug('Connecting to SAMR')
+			logger.debug('Connecting to SAMR')
 			try:
 				await domain.open(access_level = samr.DOMAIN_ALL_ACCESS)
 			except Exception as e:
-				logging.exception('Failed to create domain object')
+				logger.exception('Failed to create domain object')
 				
 			info, err = await domain.get_info()
 			if err is not None:

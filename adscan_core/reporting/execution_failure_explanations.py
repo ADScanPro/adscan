@@ -37,7 +37,9 @@ from adscan_core.reporting.attack_step_reason_codes import (
     normalize_reason_code,
     reason_code_client_note,
 )
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
 from adscan_core.reporting.step_outcome_note import step_outcome_note
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,15 @@ class _Entry:
     next_step: str
 
 
+#: The readiness token for a delegation the KDC refused because it is
+#: Kerberos-only (no protocol transition). Derived by
+#: :func:`delegation_failure_code`, never from an error text.
+KERBEROS_ONLY_DELEGATION = "kerberos_only_delegation"
+
+#: SQL Server's own error text for a refused login, matched in a failure and
+#: never shown (the entry's headline is what a client reads).
+_MSSQL_LOGIN_FAILED_TEXT = "login failed for user"
+
 _AUTH = ReasonCode.AUTH_FAILED
 _UNREACHABLE = ReasonCode.TARGET_UNREACHABLE
 _REJECTED = ReasonCode.REJECTED
@@ -83,6 +94,272 @@ _NOT_AUTOMATED = ReasonCode.NOT_AUTOMATED
 _PRECONDITION = ReasonCode.PRECONDITION_MISSING
 _NO_CALLBACK = ReasonCode.COERCION_NO_CALLBACK
 _LISTENER = ReasonCode.LISTENER_UNAVAILABLE
+_DUMP = ReasonCode.DUMP_FAILED
+_CRED_NOT_RECOVERED = ReasonCode.CREDENTIAL_NOT_RECOVERED
+
+#: The error texts and tokens each entry also matches (case-insensitive),
+#: keyed by the entry's code. Matched in a failure, never shown to a client.
+_ALIASES: dict[str, tuple[str, ...]] = {
+    'KDC_ERR_PADATA_TYPE_NOSUPP': (
+        "PADATA_TYPE_NOSUPP",
+    ),
+    'KDC_ERR_CLIENT_NOT_TRUSTED': (
+        "CLIENT_NOT_TRUSTED",
+    ),
+    'KDC_ERR_INCONSISTENT_KEY_PURPOSE': (
+        "INCONSISTENT_KEY_PURPOSE",
+        "KDC_ERR_CERTIFICATE_MISMATCH",
+    ),
+    'KDC_ERR_PREAUTH_FAILED': (
+        "PREAUTH_FAILED",
+    ),
+    'KDC_ERR_CLIENT_REVOKED': (
+        "CLIENT_REVOKED",
+    ),
+    'KDC_ERR_KEY_EXPIRED': (
+        "KEY_EXPIRED",
+    ),
+    'KDC_ERR_C_PRINCIPAL_UNKNOWN': (
+        "C_PRINCIPAL_UNKNOWN",
+    ),
+    'KDC_ERR_S_PRINCIPAL_UNKNOWN': (
+        "S_PRINCIPAL_UNKNOWN",
+    ),
+    'KDC_ERR_ETYPE_NOSUPP': (
+        "ETYPE_NOSUPP",
+        "ETYPE_NOTSUPP",
+    ),
+    'kerberos_only_delegation': (),
+    'KDC_ERR_BADOPTION': (
+        "ERR_BADOPTION",
+    ),
+    'KDC_ERR_POLICY': (
+        "ERR_POLICY",
+    ),
+    'KDC_ERR_WRONG_REALM': (
+        "ERR_WRONG_REALM",
+    ),
+    'KRB_AP_ERR_SKEW': (
+        "AP_ERR_SKEW",
+        "CLOCK SKEW TOO GREAT",
+    ),
+    'KRB_AP_ERR_MODIFIED': (
+        "AP_ERR_MODIFIED",
+    ),
+    'KRB_AP_ERR_TKT_EXPIRED': (
+        "TKT_EXPIRED",
+    ),
+    'CERTSRV_E_TEMPLATE_DENIED': (
+        "TEMPLATE_DENIED",
+        # The HRESULT and text the CA returns with its disposition.
+        "0x80094012",
+        "DO NOT ALLOW THE CURRENT USER TO ENROLL",
+    ),
+    'CERTSRV_E_UNSUPPORTED_CERT_TYPE': (
+        "UNSUPPORTED_CERT_TYPE",
+        # The CA's own disposition text and HRESULT, as the native enrollment
+        # returns them ("Denied by Policy Module 0x80094800, The request was for
+        # a certificate template that is not supported by the Active Directory
+        # Certificate Services policy").
+        "0x80094800",
+        "NOT SUPPORTED BY THE ACTIVE DIRECTORY CERTIFICATE SERVICES POLICY",
+    ),
+    'CR_DISP_UNDER_SUBMISSION': (
+        "UNDER_SUBMISSION",
+        "REQUEST IS PENDING",
+        "TAKEN UNDER SUBMISSION",
+        "PENDING MANAGER APPROVAL",
+    ),
+    'CR_DISP_DENIED': (
+        "DISP_DENIED",
+        "REQUEST WAS DENIED",
+        # The CA's bare disposition text, when its policy module refuses a
+        # request and returns no HRESULT detail. The entries above this one
+        # match first, so a disposition that also names its HRESULT (a template
+        # the CA does not publish) keeps its more specific explanation.
+        "DENIED BY POLICY MODULE",
+    ),
+    'insufficientAccessRights': (
+        "INSUFFICIENT_ACCESS_RIGHTS",
+        "INSUFFICIENTACCESSRIGHTS",
+        "ERROR_DS_INSUFF_ACCESS_RIGHTS",
+    ),
+    'strongerAuthRequired': (
+        "STRONGERAUTHREQUIRED",
+        "STRONG_AUTH_REQUIRED",
+    ),
+    'constraintViolation': (
+        "CONSTRAINTVIOLATION",
+        "CONSTRAINT_VIOLATION",
+    ),
+    'unwillingToPerform': (
+        "UNWILLINGTOPERFORM",
+        "UNWILLING_TO_PERFORM",
+    ),
+    'noSuchObject': (
+        "NOSUCHOBJECT",
+        "NO_SUCH_OBJECT",
+    ),
+    'invalidCredentials': (
+        "INVALIDCREDENTIALS",
+        "SEC_E_LOGON_DENIED",
+        # A certificate presented over TLS (SASL EXTERNAL) that the domain
+        # controller did not map to an account: the certificate is the
+        # credential it refused.
+        "AUTHMETHODNOTSUPPORTED",
+        "AUTH_METHOD_NOT_SUPPORTED",
+    ),
+    'STATUS_ACCOUNT_LOCKED_OUT': (
+        "0XC0000234",
+        "LOCKED_OUT",
+    ),
+    'STATUS_ACCOUNT_DISABLED': (
+        "0XC0000072",
+    ),
+    'STATUS_PASSWORD_EXPIRED': (
+        "0XC0000071",
+    ),
+    'STATUS_ACCOUNT_RESTRICTION': (
+        "0XC000006E",
+    ),
+    'STATUS_NTLM_BLOCKED': (
+        "0XC0000418",
+    ),
+    'STATUS_LOGON_FAILURE': (
+        "0XC000006D",
+        "LOGON_FAILURE",
+    ),
+    'STATUS_ACCESS_DENIED': (
+        "0XC0000022",
+        "ACCESS_DENIED",
+        "ACCESS IS DENIED",
+        # The same answer from a remote procedure call (RPC fault 0x5).
+        "RPC_S_ACCESS_DENIED",
+        "STAGING_ACL_DENIED",
+        "NETLOGON_WRITE_DENIED_MXAC",
+    ),
+    'STATUS_BAD_NETWORK_NAME': (
+        "0XC00000CC",
+        "BAD_NETWORK_NAME",
+    ),
+    'STATUS_PIPE_NOT_AVAILABLE': (
+        "0XC00000AC",
+        "PIPE_NOT_AVAILABLE",
+    ),
+    'STATUS_PIPE_BROKEN': (
+        "0XC000014B",
+        "PIPE_BROKEN",
+        "CONNECTION RESET BY PEER",
+    ),
+    'CONNECTION_REFUSED': (
+        "CONNECTIONREFUSED",
+        "CONNECTION REFUSED",
+        "ECONNREFUSED",
+    ),
+    'TIMEOUT': (
+        "TIMED OUT",
+        "TIMEDOUT",
+        "TIMEOUTERROR",
+        "STATUS_IO_TIMEOUT",
+    ),
+    'NETWORK_UNREACHABLE': (
+        "NETWORK IS UNREACHABLE",
+        "NO ROUTE TO HOST",
+        "HOST IS UNREACHABLE",
+        "NOT REACHABLE FROM THE CURRENT VANTAGE",
+    ),
+    'source_principal_not_controlled': (),
+    'no_usable_execution_context': (
+        "missing stored credential",
+        "missing execution user context",
+        "no stored domain credential",
+        "missing credential",
+        "missing_execution_credential",
+        "missing_execution_password",
+        "from_label_missing_stored_credential",
+        "context_username_missing_credential",
+        "no_stored_credentials_available",
+        "no_authenticated_credential",
+        "no usable execution credential",
+        "no owned SPN-bearing trustee member",
+    ),
+    'no_session_for_required_privilege': (
+        "no session or credential provides the required privilege",
+    ),
+    'scoped_ticket_only': (
+        "only a scoped service ticket is available",
+    ),
+    'proven_access_holder_unresolved': (
+        "the account holding the proven access could not be resolved",
+        "session user is not resolvable",
+    ),
+    'missing_target_host': (
+        "missing pdc ip",
+        "missing adcs/ca info",
+        "missing pdc info",
+        "missing pdc/ca info",
+        "missing_pdc",
+        "missing source host details",
+        "missing from/to details",
+        "missing_from_to_details",
+        "target_missing",
+        "target_not_resolvable_host",
+        "host_unresolved",
+        "is not a resolvable host",
+        "host is not resolvable",
+        "host not resolvable",
+        "could not resolve victim host",
+    ),
+    'no_eligible_target': (
+        "no impersonation target selected",
+        "missing_target_user",
+        "missing_target_principal",
+        "missing_target_selector",
+        "invalid_target_user",
+        "invalid_target_principal",
+        "no privileged user found that can be delegated",
+    ),
+    'not_implemented': (
+        "not implemented yet",
+    ),
+    'relay_listener_unavailable': (
+        "relay listener port",
+        "listener_unavailable",
+    ),
+    'no_authentication_captured': (
+        "no authentication captured",
+        "did not reach the listener",
+        "coercion_no_callback",
+    ),
+    'host_offline': (
+        "filtered_port",
+    ),
+    'service_down': (
+        "closed_port",
+    ),
+    'no_privilege': (),
+    'xp_cmdshell_not_enabled': (),
+    'xp_cmdshell_enable_failed': (),
+    'xp_cmdshell_not_usable': (),
+    'mssql_linked_server_not_executable': (),
+    'auth_failed': (
+        "mssql_login_failed",
+        _MSSQL_LOGIN_FAILED_TEXT,
+    ),
+    'drsuapi_dynamic_rpc_unreachable': (
+        "DRSUAPI_DYNAMIC_PORTS_UNREACHABLE",
+        "49152-65535",
+    ),
+    'dump_failed': (
+        "HIVE_DUMP_FAILED",
+    ),
+    'no_machine_hash': (
+        "NO_MACHINE_ACCOUNT_HASH",
+    ),
+    'credential_not_recovered': (
+        "no credential recovered",
+    ),
+}
 
 # Ordered: the first entry whose code or alias appears in the text wins, so the
 # more specific codes come first (a PKINIT error before a generic logon failure).
@@ -90,510 +367,628 @@ _ENTRIES: tuple[_Entry, ...] = (
     # ── Kerberos: certificate sign-in (PKINIT) ──────────────────────────────
     _Entry(
         "KDC_ERR_PADATA_TYPE_NOSUPP",
-        ("PADATA_TYPE_NOSUPP",),
+        _ALIASES['KDC_ERR_PADATA_TYPE_NOSUPP'],
         _AUTH,
-        "The domain controller did not accept certificate sign-in.",
-        "The certificate was obtained, but the domain controller does not offer "
-        "Kerberos certificate authentication (PKINIT). This usually means the "
-        "domain controller holds no certificate valid for Kerberos authentication.",
-        "Authenticate with the certificate over LDAPS instead, or retry once the "
-        "domain controllers hold a Kerberos Authentication certificate.",
+        gettext_noop("The domain controller did not accept certificate sign-in."),
+        gettext_noop(
+            "The certificate was obtained, but the domain controller does not offer "
+            "Kerberos certificate authentication (PKINIT). This usually means the "
+            "domain controller holds no certificate valid for Kerberos authentication."
+        ),
+        gettext_noop(
+            "Authenticate with the certificate over LDAPS instead, or retry once the "
+            "domain controllers hold a Kerberos Authentication certificate."
+        ),
     ),
     _Entry(
         "KDC_ERR_CLIENT_NOT_TRUSTED",
-        ("CLIENT_NOT_TRUSTED",),
+        _ALIASES['KDC_ERR_CLIENT_NOT_TRUSTED'],
         _AUTH,
-        "The domain controller did not trust the certificate.",
-        "The domain controller rejected the certificate chain. Typical causes are "
-        "an issuing authority that is not in the enterprise NTAuth store, or a "
-        "clock difference with the domain controller at sign-in time.",
-        "Confirm the issuing CA is trusted for authentication and that the host "
-        "clock matches the domain controller, then retry the step.",
+        gettext_noop("The domain controller did not trust the certificate."),
+        gettext_noop(
+            "The domain controller rejected the certificate chain. Typical causes are "
+            "an issuing authority that is not in the enterprise NTAuth store, or a "
+            "clock difference with the domain controller at sign-in time."
+        ),
+        gettext_noop(
+            "Confirm the issuing CA is trusted for authentication and that the host "
+            "clock matches the domain controller, then retry the step."
+        ),
     ),
     _Entry(
         "KDC_ERR_INCONSISTENT_KEY_PURPOSE",
-        ("INCONSISTENT_KEY_PURPOSE", "KDC_ERR_CERTIFICATE_MISMATCH"),
+        _ALIASES['KDC_ERR_INCONSISTENT_KEY_PURPOSE'],
         _AUTH,
-        "The certificate is not valid for signing in.",
-        "The domain controller read the certificate but its usage does not allow "
-        "client authentication, or it does not map to the requested account.",
-        "Request the certificate from a template whose usage allows client "
-        "authentication, or authenticate it over LDAPS.",
+        gettext_noop("The certificate is not valid for signing in."),
+        gettext_noop(
+            "The domain controller read the certificate but its usage does not allow "
+            "client authentication, or it does not map to the requested account."
+        ),
+        gettext_noop(
+            "Request the certificate from a template whose usage allows client "
+            "authentication, or authenticate it over LDAPS."
+        ),
     ),
     # ── Kerberos: account and key ───────────────────────────────────────────
     _Entry(
         "KDC_ERR_PREAUTH_FAILED",
-        ("PREAUTH_FAILED",),
+        _ALIASES['KDC_ERR_PREAUTH_FAILED'],
         _AUTH,
-        "The domain controller rejected the credential.",
-        "The password or key used for this account is not the current one.",
-        "Refresh the stored credential for this account and retry the step.",
+        gettext_noop("The domain controller rejected the credential."),
+        gettext_noop("The password or key used for this account is not the current one."),
+        gettext_noop("Refresh the stored credential for this account and retry the step."),
     ),
     _Entry(
         "KDC_ERR_CLIENT_REVOKED",
-        ("CLIENT_REVOKED",),
+        _ALIASES['KDC_ERR_CLIENT_REVOKED'],
         _AUTH,
-        "The account cannot sign in right now.",
-        "The domain controller reports the account as disabled, locked out or "
-        "expired.",
-        "Check the account state in the directory; use another controlled "
-        "account for this step.",
+        gettext_noop("The account cannot sign in right now."),
+        gettext_noop(
+            "The domain controller reports the account as disabled, locked out or "
+            "expired."
+        ),
+        gettext_noop(
+            "Check the account state in the directory; use another controlled "
+            "account for this step."
+        ),
     ),
     _Entry(
         "KDC_ERR_KEY_EXPIRED",
-        ("KEY_EXPIRED",),
+        _ALIASES['KDC_ERR_KEY_EXPIRED'],
         _AUTH,
-        "The account password has expired.",
-        "The domain controller requires a password change before this account can "
-        "sign in.",
-        "Use another controlled account, or record the expired password as a "
-        "finding and continue with the next path.",
+        gettext_noop("The account password has expired."),
+        gettext_noop(
+            "The domain controller requires a password change before this account can "
+            "sign in."
+        ),
+        gettext_noop(
+            "Use another controlled account, or record the expired password as a "
+            "finding and continue with the next path."
+        ),
     ),
     _Entry(
         "KDC_ERR_C_PRINCIPAL_UNKNOWN",
-        ("C_PRINCIPAL_UNKNOWN",),
+        _ALIASES['KDC_ERR_C_PRINCIPAL_UNKNOWN'],
         _AUTH,
-        "The domain controller does not know this account.",
-        "The account name used for sign-in does not exist in the domain that was "
-        "asked, often because the account lives in another domain.",
-        "Confirm which domain owns the account and retry against that domain.",
+        gettext_noop("The domain controller does not know this account."),
+        gettext_noop(
+            "The account name used for sign-in does not exist in the domain that was "
+            "asked, often because the account lives in another domain."
+        ),
+        gettext_noop("Confirm which domain owns the account and retry against that domain."),
     ),
     _Entry(
         "KDC_ERR_S_PRINCIPAL_UNKNOWN",
-        ("S_PRINCIPAL_UNKNOWN",),
+        _ALIASES['KDC_ERR_S_PRINCIPAL_UNKNOWN'],
         _REJECTED,
-        "The domain controller does not know the requested service.",
-        "No account in the directory carries the service name that was requested, "
-        "so no ticket can be issued for it.",
-        "Check the service name and the target host name; retry with the host's "
-        "fully qualified name.",
+        gettext_noop("The domain controller does not know the requested service."),
+        gettext_noop(
+            "No account in the directory carries the service name that was requested, "
+            "so no ticket can be issued for it."
+        ),
+        gettext_noop(
+            "Check the service name and the target host name; retry with the host's "
+            "fully qualified name."
+        ),
     ),
     _Entry(
         "KDC_ERR_ETYPE_NOSUPP",
-        ("ETYPE_NOSUPP", "ETYPE_NOTSUPP"),
+        _ALIASES['KDC_ERR_ETYPE_NOSUPP'],
         _AUTH,
-        "The domain controller refused the requested encryption type.",
-        "The account or the domain only allows encryption types that the request "
-        "did not offer.",
-        "Retry the step; ADscan adapts to the domain's encryption policy once it "
-        "has observed it.",
+        gettext_noop("The domain controller refused the requested encryption type."),
+        gettext_noop(
+            "The account or the domain only allows encryption types that the request "
+            "did not offer."
+        ),
+        gettext_noop(
+            "Retry the step; ADscan adapts to the domain's encryption policy once it "
+            "has observed it."
+        ),
+    ),
+    # Before the generic refusal: the same KDC_ERR_BADOPTION, explained by the
+    # delegation's own configuration (``delegation_failure_code``).
+    _Entry(
+        KERBEROS_ONLY_DELEGATION,
+        _ALIASES[KERBEROS_ONLY_DELEGATION],
+        _REJECTED,
+        gettext_noop(
+            "The domain controller refused the delegation because it is set to Kerberos only."
+        ),
+        gettext_noop(
+            "The account's delegation has no protocol transition, so a ticket it obtains for a "
+            "user who never signed in to it cannot be forwarded to the target service. The "
+            "delegation can still be abused through further techniques that the scan does not "
+            "carry out on its own, so this is not a mitigating configuration."
+        ),
+        gettext_noop("Validate the step by hand with its manual command."),
     ),
     _Entry(
         "KDC_ERR_BADOPTION",
-        ("ERR_BADOPTION",),
+        _ALIASES['KDC_ERR_BADOPTION'],
         _REJECTED,
-        "The domain controller refused the delegation request.",
-        "The account is not allowed to obtain a ticket on behalf of the requested "
-        "user, or that user is marked as sensitive and cannot be delegated.",
-        "Pick a target user that can be delegated, or record the protected "
-        "account as a mitigating configuration.",
+        gettext_noop("The domain controller refused the delegation request."),
+        gettext_noop(
+            "The account is not allowed to obtain a ticket on behalf of the requested "
+            "user, or that user is marked as sensitive and cannot be delegated."
+        ),
+        gettext_noop(
+            "Pick a target user that can be delegated, or record the protected "
+            "account as a mitigating configuration."
+        ),
     ),
     _Entry(
         "KDC_ERR_POLICY",
-        ("ERR_POLICY",),
+        _ALIASES['KDC_ERR_POLICY'],
         _REJECTED,
-        "The domain controller refused the request by policy.",
-        "A logon restriction applies to this account, for example membership in "
-        "a protected group or a workstation restriction.",
-        "Check the account's logon restrictions and use another controlled "
-        "account for this step.",
+        gettext_noop("The domain controller refused the request by policy."),
+        gettext_noop(
+            "A logon restriction applies to this account, for example membership in "
+            "a protected group or a workstation restriction."
+        ),
+        gettext_noop(
+            "Check the account's logon restrictions and use another controlled "
+            "account for this step."
+        ),
     ),
     _Entry(
         "KDC_ERR_WRONG_REALM",
-        ("ERR_WRONG_REALM",),
+        _ALIASES['KDC_ERR_WRONG_REALM'],
         _AUTH,
-        "The request reached a domain controller of another domain.",
-        "The account or service belongs to a different Kerberos domain than the "
-        "domain controller that answered.",
-        "Retry against a domain controller of the account's own domain.",
+        gettext_noop("The request reached a domain controller of another domain."),
+        gettext_noop(
+            "The account or service belongs to a different Kerberos domain than the "
+            "domain controller that answered."
+        ),
+        gettext_noop("Retry against a domain controller of the account's own domain."),
     ),
     _Entry(
         "KRB_AP_ERR_SKEW",
-        ("AP_ERR_SKEW", "CLOCK SKEW TOO GREAT"),
+        _ALIASES['KRB_AP_ERR_SKEW'],
         _AUTH,
-        "The host clock is too far from the domain controller.",
-        "Kerberos accepts at most five minutes of difference between the two "
-        "clocks.",
-        "Synchronize the host clock with the domain controller and retry.",
+        gettext_noop("The host clock is too far from the domain controller."),
+        gettext_noop(
+            "Kerberos accepts at most five minutes of difference between the two "
+            "clocks."
+        ),
+        gettext_noop("Synchronize the host clock with the domain controller and retry."),
     ),
     _Entry(
         "KRB_AP_ERR_MODIFIED",
-        ("AP_ERR_MODIFIED",),
+        _ALIASES['KRB_AP_ERR_MODIFIED'],
         _AUTH,
-        "The target service could not read the ticket.",
-        "The ticket was issued for a service name that maps to a different key "
-        "than the one the target host uses.",
-        "Retry using the target host's fully qualified name.",
+        gettext_noop("The target service could not read the ticket."),
+        gettext_noop(
+            "The ticket was issued for a service name that maps to a different key "
+            "than the one the target host uses."
+        ),
+        gettext_noop("Retry using the target host's fully qualified name."),
     ),
     _Entry(
         "KRB_AP_ERR_TKT_EXPIRED",
-        ("TKT_EXPIRED",),
+        _ALIASES['KRB_AP_ERR_TKT_EXPIRED'],
         _AUTH,
-        "The Kerberos ticket expired during the step.",
-        "The ticket used by the step reached its end of life before the target "
-        "accepted it.",
-        "Retry the step; a fresh ticket is requested automatically.",
+        gettext_noop("The Kerberos ticket expired during the step."),
+        gettext_noop(
+            "The ticket used by the step reached its end of life before the target "
+            "accepted it."
+        ),
+        gettext_noop("Retry the step; a fresh ticket is requested automatically."),
     ),
     # ── Certificate authority ───────────────────────────────────────────────
     _Entry(
         "CERTSRV_E_TEMPLATE_DENIED",
-        ("TEMPLATE_DENIED",),
+        _ALIASES['CERTSRV_E_TEMPLATE_DENIED'],
         _REJECTED,
-        "The certificate authority denied enrollment on this template.",
-        "The account does not hold enrollment rights on the template at this "
-        "certificate authority.",
-        "Confirm which principal holds enrollment rights and run the step as that "
-        "principal.",
+        gettext_noop("The certificate authority denied enrollment on this template."),
+        gettext_noop(
+            "The account does not hold enrollment rights on the template at this "
+            "certificate authority."
+        ),
+        gettext_noop(
+            "Confirm which principal holds enrollment rights and run the step as that "
+            "principal."
+        ),
     ),
     _Entry(
         "CERTSRV_E_UNSUPPORTED_CERT_TYPE",
-        ("UNSUPPORTED_CERT_TYPE",),
+        _ALIASES['CERTSRV_E_UNSUPPORTED_CERT_TYPE'],
         _REJECTED,
-        "The certificate authority does not issue this template.",
-        "The template exists in the directory but is not published on the "
-        "certificate authority that received the request.",
-        "Retry against a certificate authority that publishes the template.",
+        gettext_noop("The certificate authority does not issue this template."),
+        gettext_noop(
+            "The template exists in the directory but is not published on the "
+            "certificate authority that received the request."
+        ),
+        gettext_noop("Retry against a certificate authority that publishes the template."),
     ),
     _Entry(
         "CR_DISP_UNDER_SUBMISSION",
-        (
-            "UNDER_SUBMISSION",
-            "REQUEST IS PENDING",
-            "TAKEN UNDER SUBMISSION",
-            "PENDING MANAGER APPROVAL",
-        ),
+        _ALIASES['CR_DISP_UNDER_SUBMISSION'],
         _REJECTED,
-        "The certificate request is waiting for approval.",
-        "The template requires a certificate manager to approve each request, so "
-        "no certificate was issued during the step.",
-        "Record the approval requirement as a mitigating configuration; the step "
-        "cannot complete unattended.",
+        gettext_noop("The certificate request is waiting for approval."),
+        gettext_noop(
+            "The template requires a certificate manager to approve each request, so "
+            "no certificate was issued during the step."
+        ),
+        gettext_noop(
+            "Record the approval requirement as a mitigating configuration; the step "
+            "cannot complete unattended."
+        ),
     ),
     _Entry(
         "CR_DISP_DENIED",
-        ("DISP_DENIED", "REQUEST WAS DENIED"),
+        _ALIASES['CR_DISP_DENIED'],
         _REJECTED,
-        "The certificate authority denied the request.",
-        "The certificate authority evaluated the request and refused to issue a "
-        "certificate.",
-        "Review the request details in the technical log and the template's "
-        "issuance requirements.",
+        gettext_noop("The certificate authority denied the request."),
+        gettext_noop(
+            "The certificate authority evaluated the request and refused to issue a "
+            "certificate."
+        ),
+        gettext_noop(
+            "Review the request details in the technical log and the template's "
+            "issuance requirements."
+        ),
     ),
     # ── LDAP ────────────────────────────────────────────────────────────────
     _Entry(
         "insufficientAccessRights",
-        ("INSUFFICIENT_ACCESS_RIGHTS", "INSUFFICIENTACCESSRIGHTS", "ERROR_DS_INSUFF_ACCESS_RIGHTS"),
+        _ALIASES['insufficientAccessRights'],
         _REJECTED,
-        "The directory refused the change for this account.",
-        "The account used for the step does not hold the right on the target "
-        "object that the change requires.",
-        "Confirm the right is held by the account that ran the step, or run it as "
-        "the principal that holds it.",
+        gettext_noop("The directory refused the change for this account."),
+        gettext_noop(
+            "The account used for the step does not hold the right on the target "
+            "object that the change requires."
+        ),
+        gettext_noop(
+            "Confirm the right is held by the account that ran the step, or run it as "
+            "the principal that holds it."
+        ),
     ),
     _Entry(
         "strongerAuthRequired",
-        ("STRONGERAUTHREQUIRED", "STRONG_AUTH_REQUIRED"),
+        _ALIASES['strongerAuthRequired'],
         _REJECTED,
-        "The directory requires a signed or encrypted connection.",
-        "The domain controller enforces LDAP signing or channel binding and "
-        "refused an unsigned request.",
-        "Retry the step; ADscan switches to a signed connection once it has "
-        "observed the requirement.",
+        gettext_noop("The directory requires a signed or encrypted connection."),
+        gettext_noop(
+            "The domain controller enforces LDAP signing or channel binding and "
+            "refused an unsigned request."
+        ),
+        gettext_noop(
+            "Retry the step; ADscan switches to a signed connection once it has "
+            "observed the requirement."
+        ),
     ),
     _Entry(
         "constraintViolation",
-        ("CONSTRAINTVIOLATION", "CONSTRAINT_VIOLATION"),
+        _ALIASES['constraintViolation'],
         _REJECTED,
-        "The directory rejected the value that was written.",
-        "The change broke a constraint on the attribute, such as a password "
-        "policy or a single-value rule.",
-        "Review the attempted value in the technical log; retry with a value the "
-        "policy accepts.",
+        gettext_noop("The directory rejected the value that was written."),
+        gettext_noop(
+            "The change broke a constraint on the attribute, such as a password "
+            "policy or a single-value rule."
+        ),
+        gettext_noop(
+            "Review the attempted value in the technical log; retry with a value the "
+            "policy accepts."
+        ),
     ),
     _Entry(
         "unwillingToPerform",
-        ("UNWILLINGTOPERFORM", "UNWILLING_TO_PERFORM"),
+        _ALIASES['unwillingToPerform'],
         _REJECTED,
-        "The directory declined the operation.",
-        "The domain controller refused to perform this change on the object, for "
-        "example on a protected or system-owned object.",
-        "Review the target object; the step may not apply to it.",
+        gettext_noop("The directory declined the operation."),
+        gettext_noop(
+            "The domain controller refused to perform this change on the object, for "
+            "example on a protected or system-owned object."
+        ),
+        gettext_noop("Review the target object; the step may not apply to it."),
     ),
     _Entry(
         "noSuchObject",
-        ("NOSUCHOBJECT", "NO_SUCH_OBJECT"),
+        _ALIASES['noSuchObject'],
         _REJECTED,
-        "The target object was not found in the directory.",
-        "The object the step acts on no longer exists or lives under another "
-        "distinguished name.",
-        "Refresh the directory data and retry the path.",
+        gettext_noop("The target object was not found in the directory."),
+        gettext_noop(
+            "The object the step acts on no longer exists or lives under another "
+            "distinguished name."
+        ),
+        gettext_noop("Refresh the directory data and retry the path."),
     ),
     _Entry(
         "invalidCredentials",
-        ("INVALIDCREDENTIALS", "SEC_E_LOGON_DENIED"),
+        _ALIASES['invalidCredentials'],
         _AUTH,
-        "The directory rejected the credential.",
-        "The domain controller did not accept the credential presented for this "
-        "account.",
-        "Refresh the stored credential for this account and retry the step.",
+        gettext_noop("The directory rejected the credential."),
+        gettext_noop(
+            "The domain controller did not accept the credential presented for this "
+            "account."
+        ),
+        gettext_noop("Refresh the stored credential for this account and retry the step."),
     ),
     # ── SMB / NTSTATUS ──────────────────────────────────────────────────────
     _Entry(
         "STATUS_ACCOUNT_LOCKED_OUT",
-        ("0XC0000234", "LOCKED_OUT"),
+        _ALIASES['STATUS_ACCOUNT_LOCKED_OUT'],
         _AUTH,
-        "The account is locked out.",
-        "The host refused sign-in because the account is locked.",
-        "Wait for the lockout window to expire or use another controlled account.",
+        gettext_noop("The account is locked out."),
+        gettext_noop("The host refused sign-in because the account is locked."),
+        gettext_noop("Wait for the lockout window to expire or use another controlled account."),
     ),
     _Entry(
         "STATUS_ACCOUNT_DISABLED",
-        ("0XC0000072",),
+        _ALIASES['STATUS_ACCOUNT_DISABLED'],
         _AUTH,
-        "The account is disabled.",
-        "The host refused sign-in because the account is disabled in the "
-        "directory.",
-        "Use another controlled account for this step.",
+        gettext_noop("The account is disabled."),
+        gettext_noop(
+            "The host refused sign-in because the account is disabled in the "
+            "directory."
+        ),
+        gettext_noop("Use another controlled account for this step."),
     ),
     _Entry(
         "STATUS_PASSWORD_EXPIRED",
-        ("0XC0000071",),
+        _ALIASES['STATUS_PASSWORD_EXPIRED'],
         _AUTH,
-        "The account password has expired.",
-        "The host refused sign-in until the password is changed.",
-        "Use another controlled account for this step.",
+        gettext_noop("The account password has expired."),
+        gettext_noop("The host refused sign-in until the password is changed."),
+        gettext_noop("Use another controlled account for this step."),
     ),
     _Entry(
         "STATUS_ACCOUNT_RESTRICTION",
-        ("0XC000006E",),
+        _ALIASES['STATUS_ACCOUNT_RESTRICTION'],
         _AUTH,
-        "A sign-in restriction applies to this account.",
-        "The account is not allowed to sign in this way, for example because of "
-        "a blank password rule or a logon-hours restriction.",
-        "Use another controlled account for this step.",
+        gettext_noop("A sign-in restriction applies to this account."),
+        gettext_noop(
+            "The account is not allowed to sign in this way, for example because of "
+            "a blank password rule or a logon-hours restriction."
+        ),
+        gettext_noop("Use another controlled account for this step."),
     ),
     _Entry(
         "STATUS_NTLM_BLOCKED",
-        ("0XC0000418",),
+        _ALIASES['STATUS_NTLM_BLOCKED'],
         _AUTH,
-        "The host does not accept NTLM sign-in.",
-        "The target only allows Kerberos for this kind of sign-in.",
-        "Retry the step; ADscan uses Kerberos once it has observed the policy.",
+        gettext_noop("The host does not accept NTLM sign-in."),
+        gettext_noop("The target only allows Kerberos for this kind of sign-in."),
+        gettext_noop("Retry the step; ADscan uses Kerberos once it has observed the policy."),
     ),
     _Entry(
         "STATUS_LOGON_FAILURE",
-        ("0XC000006D", "LOGON_FAILURE"),
+        _ALIASES['STATUS_LOGON_FAILURE'],
         _AUTH,
-        "The host rejected the credential.",
-        "The target did not accept the credential presented for this account.",
-        "Refresh the stored credential for this account and retry the step.",
+        gettext_noop("The host rejected the credential."),
+        gettext_noop("The target did not accept the credential presented for this account."),
+        gettext_noop("Refresh the stored credential for this account and retry the step."),
     ),
     _Entry(
         "STATUS_ACCESS_DENIED",
-        (
-            "0XC0000022",
-            "ACCESS_DENIED",
-            "ACCESS IS DENIED",
-            "STAGING_ACL_DENIED",
-            "NETLOGON_WRITE_DENIED_MXAC",
-        ),
+        _ALIASES['STATUS_ACCESS_DENIED'],
         _REJECTED,
-        "The host denied access for this account.",
-        "The account signed in but does not hold the right the step needs on the "
-        "target, such as local administrator rights.",
-        "Confirm the account's rights on the target, or run the step as an "
-        "account that holds them.",
+        gettext_noop("The host denied access for this account."),
+        gettext_noop(
+            "The account signed in but does not hold the right the step needs on the "
+            "target, such as local administrator rights."
+        ),
+        gettext_noop(
+            "Confirm the account's rights on the target, or run the step as an "
+            "account that holds them."
+        ),
     ),
     _Entry(
         "STATUS_BAD_NETWORK_NAME",
-        ("0XC00000CC", "BAD_NETWORK_NAME"),
+        _ALIASES['STATUS_BAD_NETWORK_NAME'],
         _REJECTED,
-        "The requested share does not exist on the host.",
-        "The step needs a share or service that the target does not expose.",
-        "Confirm the target host is the right one for this step.",
+        gettext_noop("The requested share does not exist on the host."),
+        gettext_noop("The step needs a share or service that the target does not expose."),
+        gettext_noop("Confirm the target host is the right one for this step."),
+    ),
+    _Entry(
+        "STATUS_PIPE_NOT_AVAILABLE",
+        _ALIASES['STATUS_PIPE_NOT_AVAILABLE'],
+        _REJECTED,
+        gettext_noop("A remote management service on the host did not answer."),
+        gettext_noop(
+            "The step reads the target through a remote management service, such as "
+            "Remote Registry, that is stopped or does not start for this account."
+        ),
+        gettext_noop(
+            "Confirm the service is running on the target, or run the step as an "
+            "account that is allowed to start it."
+        ),
     ),
     _Entry(
         "STATUS_PIPE_BROKEN",
-        ("0XC000014B", "PIPE_BROKEN", "CONNECTION RESET BY PEER"),
+        _ALIASES['STATUS_PIPE_BROKEN'],
         _REJECTED,
-        "The remote host closed the connection during the operation.",
-        "The target ended the session before the step completed. The cause is not "
-        "visible from the network.",
-        "Retry the step; if it repeats, check the target host's state and logs.",
+        gettext_noop("The remote host closed the connection during the operation."),
+        gettext_noop(
+            "The target ended the session before the step completed. The cause is not "
+            "visible from the network."
+        ),
+        gettext_noop("Retry the step; if it repeats, check the target host's state and logs."),
     ),
     # ── Reachability ────────────────────────────────────────────────────────
+    # Directory replication (DCSync) runs over TCP dynamic RPC only (MS-DRSR);
+    # named pipes do not carry it. When those ports are filtered the step is a
+    # network / vantage gap, never a rejection by the environment. Placed before
+    # the generic reachability entries so the dynamic-range cause wins.
+    _Entry(
+        "drsuapi_dynamic_rpc_unreachable",
+        _ALIASES['drsuapi_dynamic_rpc_unreachable'],
+        _UNREACHABLE,
+        gettext_noop(
+            "Directory replication could not be reached from this vantage point."
+        ),
+        gettext_noop(
+            "Directory replication runs over dynamic RPC ports 49152-65535, and "
+            "those ports did not answer from the scanning host to the domain "
+            "controller. The replication rights read from the directory still "
+            "stand; only the attempt was impossible from here."
+        ),
+        gettext_noop(
+            "Confirm that TCP ports 49152-65535 reach the domain controller from "
+            "this vantage point, then retry the step. On restricted networks only "
+            "well-known ports may be routed."
+        ),
+    ),
     _Entry(
         "CONNECTION_REFUSED",
-        ("CONNECTIONREFUSED", "CONNECTION REFUSED", "ECONNREFUSED"),
+        _ALIASES['CONNECTION_REFUSED'],
         _UNREACHABLE,
-        "The target refused the connection.",
-        "Nothing was listening on the port the step needs, or the connection was "
-        "refused before any sign-in.",
-        "Check the service is running on the target and reachable from this "
-        "vantage point.",
+        gettext_noop("The target refused the connection."),
+        gettext_noop(
+            "Nothing was listening on the port the step needs, or the connection was "
+            "refused before any sign-in."
+        ),
+        gettext_noop(
+            "Check the service is running on the target and reachable from this "
+            "vantage point."
+        ),
     ),
     _Entry(
         "TIMEOUT",
-        ("TIMED OUT", "TIMEDOUT", "TIMEOUTERROR", "STATUS_IO_TIMEOUT"),
+        _ALIASES['TIMEOUT'],
         _UNREACHABLE,
-        "The target did not answer in time.",
-        "The step waited for the target and received no answer within its time "
-        "budget.",
-        "Check reachability from this vantage point and retry the step.",
+        gettext_noop("The target did not answer in time."),
+        gettext_noop(
+            "The step waited for the target and received no answer within its time "
+            "budget."
+        ),
+        gettext_noop("Check reachability from this vantage point and retry the step."),
     ),
     _Entry(
         "NETWORK_UNREACHABLE",
-        (
-            "NETWORK IS UNREACHABLE",
-            "NO ROUTE TO HOST",
-            "HOST IS UNREACHABLE",
-            "NOT REACHABLE FROM THE CURRENT VANTAGE",
-        ),
+        _ALIASES['NETWORK_UNREACHABLE'],
         _UNREACHABLE,
-        "The target is not reachable from this vantage point.",
-        "There is no network route from the scanning host to the target.",
-        "Run the step from a vantage point with a route to the target, or through "
-        "a pivot.",
+        gettext_noop("The target is not reachable from this vantage point."),
+        gettext_noop("There is no network route from the scanning host to the target."),
+        gettext_noop(
+            "Run the step from a vantage point with a route to the target, or through "
+            "a pivot."
+        ),
     ),
     # ── ADscan readiness reasons (exact tokens) ─────────────────────────────
     _Entry(
         "source_principal_not_controlled",
-        (),
+        _ALIASES['source_principal_not_controlled'],
         _AUTH,
-        "The step starts from an account that is not controlled yet.",
-        "The preceding step that grants control of this account has not "
-        "succeeded, so ADscan did not run this one as another principal.",
-        "Complete the preceding step first, then retry the path.",
+        gettext_noop("The step starts from an account that is not controlled yet."),
+        gettext_noop(
+            "The preceding step that grants control of this account has not "
+            "succeeded, so ADscan did not run this one as another principal."
+        ),
+        gettext_noop("Complete the preceding step first, then retry the path."),
     ),
     _Entry(
         "no_usable_execution_context",
-        (
-            "missing stored credential",
-            "missing execution user context",
-            "no stored domain credential",
-            "missing credential",
-            "missing_execution_credential",
-            "missing_execution_password",
-            "no usable execution credential",
-            "no owned SPN-bearing trustee member",
-        ),
+        _ALIASES['no_usable_execution_context'],
         _AUTH,
-        "No stored credential can run this step.",
-        "ADscan holds no credential for the account this step must run as.",
-        "Obtain a credential for one of the affected accounts, then retry.",
+        gettext_noop("No stored credential can run this step."),
+        gettext_noop("ADscan holds no credential for the account this step must run as."),
+        gettext_noop("Obtain a credential for one of the affected accounts, then retry."),
     ),
     _Entry(
         "no_session_for_required_privilege",
-        ("no session or credential provides the required privilege",),
+        _ALIASES['no_session_for_required_privilege'],
         _AUTH,
-        "No proven session on the host gives this step the privilege it needs.",
-        "This step runs inside a session that a preceding access step proves on "
-        "the host, and no such session or stored credential was available.",
-        "Complete the access step that grants it on this host, then retry the path.",
+        gettext_noop("No proven session on the host gives this step the privilege it needs."),
+        gettext_noop(
+            "This step runs inside a session that a preceding access step proves on "
+            "the host, and no such session or stored credential was available."
+        ),
+        gettext_noop("Complete the access step that grants it on this host, then retry the path."),
     ),
     _Entry(
         "scoped_ticket_only",
-        ("only a scoped service ticket is available",),
+        _ALIASES['scoped_ticket_only'],
         _AUTH,
-        "The only credential held for this host opens a different service.",
-        "A ticket valid for a single service on this host was available, and "
-        "this step needs another service on it.",
-        "Obtain a credential valid for the service this step uses, then retry "
-        "the path.",
+        gettext_noop("The only credential held for this host opens a different service."),
+        gettext_noop(
+            "A ticket valid for a single service on this host was available, and "
+            "this step needs another service on it."
+        ),
+        gettext_noop(
+            "Obtain a credential valid for the service this step uses, then retry "
+            "the path."
+        ),
     ),
     _Entry(
         "proven_access_holder_unresolved",
-        (
-            "the account holding the proven access could not be resolved",
-            "session user is not resolvable",
-        ),
+        _ALIASES['proven_access_holder_unresolved'],
         _AUTH,
-        "The account holding the proven access could not be identified.",
-        "A preceding step proved this access on the host, but ADscan could not "
-        "tell which account holds it, so it did not run the step as a different "
-        "account.",
-        "Check the access step's source principal in the attack graph, then retry "
-        "the path.",
+        gettext_noop("The account holding the proven access could not be identified."),
+        gettext_noop(
+            "A preceding step proved this access on the host, but ADscan could not "
+            "tell which account holds it, so it did not run the step as a different "
+            "account."
+        ),
+        gettext_noop(
+            "Check the access step's source principal in the attack graph, then retry "
+            "the path."
+        ),
     ),
     _Entry(
         "missing_target_host",
-        (
-            "missing pdc ip",
-            "missing adcs/ca info",
-            "missing pdc info",
-            "missing pdc/ca info",
-            "missing_pdc",
-            "missing source host details",
-            "missing from/to details",
-            "missing_from_to_details",
-            "target_missing",
-            "target_not_resolvable_host",
-            "host_unresolved",
-            "is not a resolvable host",
-            "host is not resolvable",
-            "host not resolvable",
-            "could not resolve victim host",
-        ),
+        _ALIASES['missing_target_host'],
         _UNREACHABLE,
-        "The step's target could not be resolved.",
-        "The data needed to address the target of this step was not collected in "
-        "this scan.",
-        "Re-run collection for this domain, then retry the path.",
+        gettext_noop("The step's target could not be resolved."),
+        gettext_noop(
+            "The data needed to address the target of this step was not collected in "
+            "this scan."
+        ),
+        gettext_noop("Re-run collection for this domain, then retry the path."),
     ),
     _Entry(
         "no_eligible_target",
-        (
-            "no impersonation target selected",
-            "missing_target_user",
-            "missing_target_principal",
-            "missing_target_selector",
-            "invalid_target_user",
-            "invalid_target_principal",
-            "no privileged user found that can be delegated",
-        ),
+        _ALIASES['no_eligible_target'],
         _PRECONDITION,
-        "No account this step could act on was available.",
-        "The step needs a target account that meets its conditions, and none was "
-        "found or selected in this run.",
-        "Review which accounts qualify as the target of this step, then retry "
-        "the path.",
+        gettext_noop("No account this step could act on was available."),
+        gettext_noop(
+            "The step needs a target account that meets its conditions, and none was "
+            "found or selected in this run."
+        ),
+        gettext_noop(
+            "Review which accounts qualify as the target of this step, then retry "
+            "the path."
+        ),
     ),
     _Entry(
         "not_implemented",
-        ("not implemented yet",),
+        _ALIASES['not_implemented'],
         _NOT_AUTOMATED,
-        "This step is not automated and was not run.",
-        "The technique is mapped for this route, and the scan does not carry it "
-        "out on its own.",
-        "Validate the step by hand with its manual command.",
+        gettext_noop("This step is not automated and was not run."),
+        gettext_noop(
+            "The technique is mapped for this route, and the scan does not carry it "
+            "out on its own."
+        ),
+        gettext_noop("Validate the step by hand with its manual command."),
     ),
     # ── Relay / capture listener on the scanning host ───────────────────────
     # Before the coercion entry: when our own listener never opened, nothing
     # was coerced, so "the target never authenticated back" would be false.
     _Entry(
         "relay_listener_unavailable",
-        ("relay listener port", "listener_unavailable"),
+        _ALIASES['relay_listener_unavailable'],
         _LISTENER,
-        "The scanning host could not open the listener this step needs.",
-        "The local port was already in use on the scanning host or could not be "
-        "opened there, so the step stopped before the target was asked to "
-        "authenticate. This is a limit of the assessment host, not a finding "
-        "about the environment.",
-        "Free the port on the scanning host, then retry the step.",
+        gettext_noop("The scanning host could not open the listener this step needs."),
+        gettext_noop(
+            "The local port was already in use on the scanning host or could not be "
+            "opened there, so the step stopped before the target was asked to "
+            "authenticate. This is a limit of the assessment host, not a finding "
+            "about the environment."
+        ),
+        gettext_noop("Free the port on the scanning host, then retry the step."),
     ),
     # ── Coercion ────────────────────────────────────────────────────────────
     _Entry(
         "no_authentication_captured",
-        (
-            "no authentication captured",
-            "did not reach the listener",
-            "coercion_no_callback",
-        ),
+        _ALIASES['no_authentication_captured'],
         _NO_CALLBACK,
-        "The target never authenticated back after the coercion request.",
-        "The request was sent, and no sign-in from the target reached the "
-        "scanning host during the step.",
-        "Check that the target can reach the scanning host, then retry the step.",
+        gettext_noop("The target never authenticated back after the coercion request."),
+        gettext_noop(
+            "The request was sent, and no sign-in from the target reached the "
+            "scanning host during the step."
+        ),
+        gettext_noop("Check that the target can reach the scanning host, then retry the step."),
     ),
     # ── Step access verification (structured verifier tokens) ───────────────
     # The attack-step verifier stamps one of these on ``fail_reason``. They come
@@ -601,39 +996,142 @@ _ENTRIES: tuple[_Entry, ...] = (
     # denial) explains the step more precisely when present.
     _Entry(
         "host_offline",
-        ("filtered_port",),
+        _ALIASES['host_offline'],
         _UNREACHABLE,
-        "The target host did not answer on the port the step needs.",
-        "The host was offline, or the port was filtered between the scanning "
-        "host and the target.",
-        "Check that the host is up and reachable from this vantage point, then "
-        "retry the step.",
+        gettext_noop("The target host did not answer on the port the step needs."),
+        gettext_noop(
+            "The host was offline, or the port was filtered between the scanning "
+            "host and the target."
+        ),
+        gettext_noop(
+            "Check that the host is up and reachable from this vantage point, then "
+            "retry the step."
+        ),
     ),
     _Entry(
         "service_down",
-        ("closed_port",),
+        _ALIASES['service_down'],
         _UNREACHABLE,
-        "The service the step needs is not running on the host.",
-        "The host answered, and the port for this service was closed.",
-        "Confirm the service is enabled on the target, then retry the step.",
+        gettext_noop("The service the step needs is not running on the host."),
+        gettext_noop("The host answered, and the port for this service was closed."),
+        gettext_noop("Confirm the service is enabled on the target, then retry the step."),
     ),
     _Entry(
         "no_privilege",
-        (),
+        _ALIASES['no_privilege'],
         _REJECTED,
-        "The account signed in and lacks the access the step needs.",
-        "The host accepted the credential and then refused the operation for "
-        "this account.",
-        "Confirm the account's rights on the target, or run the step as an "
-        "account that holds them.",
+        gettext_noop("The account signed in and lacks the access the step needs."),
+        gettext_noop(
+            "The host accepted the credential and then refused the operation for "
+            "this account."
+        ),
+        gettext_noop(
+            "Confirm the account's rights on the target, or run the step as an "
+            "account that holds them."
+        ),
+    ),
+    # ── SQL Server command execution (exact tokens of the XpCmdshell step) ──
+    _Entry(
+        "xp_cmdshell_not_enabled",
+        _ALIASES['xp_cmdshell_not_enabled'],
+        _REJECTED,
+        gettext_noop("The SQL login is not allowed to turn on xp_cmdshell."),
+        gettext_noop(
+            "xp_cmdshell is off on this SQL Server instance, and the login the step ran "
+            "as may not change the server configuration, so no command was run and "
+            "nothing was changed."
+        ),
+        gettext_noop(
+            "Check which server roles the login holds on the instance; turning on "
+            "xp_cmdshell needs sysadmin or serveradmin."
+        ),
+    ),
+    _Entry(
+        "xp_cmdshell_enable_failed",
+        _ALIASES['xp_cmdshell_enable_failed'],
+        _REJECTED,
+        gettext_noop("xp_cmdshell could not be turned on through the linked server."),
+        gettext_noop(
+            "The linked server did not accept the configuration change. Either the link "
+            "does not allow remote procedure calls, or the login it maps to may not "
+            "change the remote server's configuration."
+        ),
+        gettext_noop(
+            "Check the link's RPC OUT setting and the server roles of the remote login "
+            "it maps to."
+        ),
+    ),
+    _Entry(
+        "xp_cmdshell_not_usable",
+        _ALIASES['xp_cmdshell_not_usable'],
+        _REJECTED,
+        gettext_noop("xp_cmdshell is on, and this SQL login may not run commands with it."),
+        gettext_noop(
+            "The login is not a sysadmin and the instance has no proxy account that "
+            "lets it use xp_cmdshell. The setting was put back as it was."
+        ),
+        gettext_noop(
+            "Check the login's EXECUTE permission on xp_cmdshell and the instance's "
+            "proxy account."
+        ),
+    ),
+    _Entry(
+        "mssql_linked_server_not_executable",
+        _ALIASES['mssql_linked_server_not_executable'],
+        _PRECONDITION,
+        gettext_noop("Commands cannot be executed through this linked server."),
+        gettext_noop(
+            "The link this route crosses does not allow remote procedure calls (RPC OUT "
+            "is off), or the route crosses a chain of links, so nothing was sent."
+        ),
+        gettext_noop(
+            "Record the link's RPC OUT setting as a mitigating configuration for this route."
+        ),
     ),
     _Entry(
         "auth_failed",
-        ("mssql_login_failed", "login failed for user"),
+        _ALIASES['auth_failed'],
         _AUTH,
-        "The host did not accept the credential for this account.",
-        "The sign-in was refused, so the step could not act on the target.",
-        "Refresh the stored credential for this account and retry the step.",
+        gettext_noop("The host did not accept the credential for this account."),
+        gettext_noop("The sign-in was refused, so the step could not act on the target."),
+        gettext_noop("Refresh the stored credential for this account and retry the step."),
+    ),
+    # ── Credential dump / recovery outcomes (exact tokens) ──────────────────
+    _Entry(
+        "dump_failed",
+        _ALIASES['dump_failed'],
+        _DUMP,
+        gettext_noop("The credential dump did not complete on the host."),
+        gettext_noop(
+            "The read of the host's credential stores did not finish, so no "
+            "secrets were recovered."
+        ),
+        gettext_noop("Confirm the account's rights on the host, then retry the step."),
+    ),
+    _Entry(
+        "no_machine_hash",
+        _ALIASES['no_machine_hash'],
+        _CRED_NOT_RECOVERED,
+        gettext_noop(
+            "The dump ran, and the account this step needed was not among the "
+            "recovered secrets."
+        ),
+        gettext_noop(
+            "Credentials were read from the host, and the machine account this "
+            "path escalates through was not present among them."
+        ),
+        gettext_noop("Review which account the step must recover, then retry the path."),
+    ),
+    _Entry(
+        "credential_not_recovered",
+        _ALIASES['credential_not_recovered'],
+        _CRED_NOT_RECOVERED,
+        gettext_noop("The step ran and recovered no usable credential."),
+        gettext_noop(
+            "The technique completed and produced no credential this path can "
+            "continue with."
+        ),
+        gettext_noop("Confirm the target account and its state, then retry the step."),
     ),
 )
 
@@ -660,9 +1158,9 @@ def _to_explanation(entry: _Entry) -> FailureExplanation:
     return FailureExplanation(
         code=entry.code,
         reason_code=entry.reason_code.value,
-        headline=entry.headline,
-        detail=entry.detail,
-        next_step=entry.next_step,
+        headline=gettext(entry.headline),
+        detail=gettext(entry.detail),
+        next_step=gettext(entry.next_step),
     )
 
 
@@ -710,6 +1208,28 @@ def explain_failure(*sources: Any) -> FailureExplanation | None:
         if pattern.search(blob):
             return _to_explanation(entry)
     return None
+
+
+def delegation_failure_code(*sources: Any, protocol_transition: bool | None) -> str:
+    """Return the canonical failure code of a delegation (S4U) step, or ``""``.
+
+    The one place a delegation failure is turned into the code its step
+    records, for every delegation executor (constrained, RBCD, any S4U2Self /
+    S4U2Proxy caller). ``KDC_ERR_BADOPTION`` on a delegation the directory
+    records WITHOUT protocol transition (``protocol_transition is False``)
+    becomes :data:`KERBEROS_ONLY_DELEGATION`: the KDC refuses to forward a
+    ticket the account obtained for a user who never signed in to it, which is
+    what Kerberos-only delegation means, not a protected user. An unknown flag
+    (``None``) never earns that claim. Any other recognised error keeps its own
+    code; nothing recognised yields ``""`` so the caller records no guess.
+    """
+
+    explanation = explain_failure(*sources)
+    if explanation is None:
+        return ""
+    if explanation.code == "KDC_ERR_BADOPTION" and protocol_transition is False:
+        return KERBEROS_ONLY_DELEGATION
+    return explanation.code
 
 
 def explain_by_code(code: Any) -> FailureExplanation | None:
@@ -810,7 +1330,7 @@ def _failure_texts(notes: Any) -> list[Any]:
 
 
 def _explanation_note(explanation: FailureExplanation) -> str:
-    return f"{explanation.headline} {explanation.detail}".strip()
+    return join_sentences((explanation.headline, explanation.detail)).strip()
 
 
 def _structural_reason(relation: str, notes: dict[str, Any]) -> str:

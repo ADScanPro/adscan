@@ -211,7 +211,15 @@ class WindowsAISensitiveAnalysisService:
             for entry in selected_entries
             if classify_vm_artifact(str(getattr(entry, "full_name", "") or "")) != "disk"
         ]
-        fetch_result = fetch_selected_entries(fetchable_entries, loot_dir)
+        # The copies this review fetches are bounded by the disk budget before
+        # the fetch; the files that do not fit are deferred, so the host is read
+        # only in part and that is declared as a coverage gap below.
+        from adscan_internal.services.share_content_retention import budget_phase_entries
+
+        budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+            loot_dir, fetchable_entries
+        )
+        fetch_result = fetch_selected_entries(budgeted_entries, loot_dir)
         fetch_duration_seconds = time.perf_counter() - fetch_started_at
         fetch_report_path = persist_fetch_report(
             phase_root_abs=phase_root_abs,
@@ -245,6 +253,11 @@ class WindowsAISensitiveAnalysisService:
         flagged_files = 0
         flagged_credentials = 0
         review_candidate_paths: list[str] = []
+        # The fetched copies to keep after the review: the ones that yielded a
+        # finding (evidence) and the ones the operator must open (review), so the
+        # rest can be pruned off disk once the review is reported.
+        evidence_local_paths: list[str] = []
+        review_local_paths: list[str] = []
         continue_after_findings: bool | None = None
         analysis_started_at = time.perf_counter()
         for candidate in prioritized_files:
@@ -366,10 +379,12 @@ class WindowsAISensitiveAnalysisService:
                         deterministic_findings += finding_count
                         flagged_files += 1
                         flagged_credentials += finding_count
+                        evidence_local_paths.append(local_path)
                     else:
                         deterministic_findings += len(pipeline_result.deterministic_findings)
                         flagged_files += 1
                         flagged_credentials += len(pipeline_result.deterministic_findings)
+                        evidence_local_paths.append(local_path)
                         render_findings_table(
                             shell,
                             candidate,
@@ -393,6 +408,7 @@ class WindowsAISensitiveAnalysisService:
                             break
                 else:
                     review_candidate_paths.append(f"{host}/{source_share}/{remote_path}")
+                    review_local_paths.append(local_path)
             if pipeline_result.error_message:
                 read_failures += 1
                 print_warning_debug(
@@ -409,6 +425,7 @@ class WindowsAISensitiveAnalysisService:
                 if pipeline_result.ai_findings:
                     flagged_files += 1
                     flagged_credentials += len(pipeline_result.ai_findings)
+                    evidence_local_paths.append(local_path)
                     render_findings_table(
                         shell,
                         candidate,
@@ -432,6 +449,7 @@ class WindowsAISensitiveAnalysisService:
                         break
                 else:
                     review_candidate_paths.append(f"{host}/{source_share}/{remote_path}")
+                    review_local_paths.append(local_path)
         analysis_duration_seconds = time.perf_counter() - analysis_started_at
         if flagged_files == 0 and review_candidate_paths:
             render_no_extracted_findings_preview(
@@ -453,6 +471,17 @@ class WindowsAISensitiveAnalysisService:
             f"loot={mark_sensitive(os.path.relpath(loot_dir, shell._get_workspace_cwd()), 'path')} "
             f"fetch_report={mark_sensitive(os.path.relpath(fetch_report_path, shell._get_workspace_cwd()), 'path')}"
         )
+        self._retain_review_content(
+            shell,
+            domain=domain,
+            host=host,
+            loot_dir=loot_dir,
+            source_share=source_share,
+            evidence_local_paths=evidence_local_paths,
+            review_local_paths=review_local_paths,
+            deferred_file_count=deferred_file_count,
+            disk_budget_bytes=disk_budget_bytes,
+        )
         return WindowsAISensitiveAnalysisResult(
             completed=True,
             prioritized_files=len(prioritized_files),
@@ -464,6 +493,77 @@ class WindowsAISensitiveAnalysisService:
             fetch_report_path=fetch_report_path,
             loot_dir=loot_dir,
         )
+
+    def _retain_review_content(
+        self,
+        shell: Any,
+        *,
+        domain: str,
+        host: str,
+        loot_dir: str,
+        source_share: str,
+        evidence_local_paths: list[str],
+        review_local_paths: list[str],
+        deferred_file_count: int,
+        disk_budget_bytes: int,
+    ) -> None:
+        """Prune the fetched copies to what the policy keeps, and declare gaps.
+
+        The disk twin of the share review for the AI-prioritized pass: the copies
+        are pruned and recorded for expiry through the retention SSOT
+        (:func:`~adscan_internal.services.share_content_retention.retain_reviewed_content`),
+        and the host is recorded as read in part when the byte budget deferred
+        files or the manual-look cap left files out. Never raises: retention must
+        not break a review that already produced its findings. The state file is
+        per domain, so one host does not overwrite another and the AI pass shares
+        the WinRM / database-server content-review gap of the deterministic
+        phases on the same transport.
+        """
+        from adscan_internal.services.share_content_retention import (
+            announce_budget_reached,
+            content_review_kind_for_transport,
+            record_share_content_outcome,
+            retain_reviewed_content,
+        )
+        from adscan_internal.workspaces import domain_subpath
+
+        phase_label = "AI prioritized file analysis"
+        kind = content_review_kind_for_transport(source_share)
+        try:
+            result = retain_reviewed_content(
+                shell,
+                domain=domain,
+                loot_dir=loot_dir,
+                phase_label=phase_label,
+                evidence_sources=(list(evidence_local_paths),),
+                review_sources=(list(review_local_paths),),
+            )
+            announce_budget_reached(
+                phase_label=phase_label,
+                partial=1 if deferred_file_count > 0 else 0,
+                budget_bytes=int(disk_budget_bytes or 0),
+            )
+            content_state_dir = domain_subpath(
+                shell._get_workspace_cwd(), shell.domains_dir, domain
+            )
+            record_share_content_outcome(
+                shell,
+                domain=domain,
+                state_dir=content_state_dir,
+                phase=f"{host}|ai_prioritized",
+                shares=[(host, source_share)],
+                partial_shares=[(host, source_share)] if deferred_file_count > 0 else [],
+                review_not_kept=result.review_not_kept,
+                kind=kind,
+            )
+        except Exception as exc:  # noqa: BLE001 - retention never breaks a finished review
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_warning(
+                f"Could not prune the reviewed copies of "
+                f"{mark_sensitive(phase_label, 'text')}; they stay in the workspace "
+                "until it is deleted."
+            )
 
     @staticmethod
     def _build_mapping_json(

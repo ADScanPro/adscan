@@ -60,6 +60,18 @@ def upsert_result_nodes(graph: dict[str, Any], result: CollectionResult) -> Upse
         if not payload:
             payload = result.nodes[sid].to_graph_payload()
         sid_to_graph_id[sid.upper()] = attack_graph_service._node_id(payload)  # noqa: SLF001
+    # A store written before 15.1.0 holds GPLink facts whose source is the
+    # policy GUID (the gPLink value), not the GPO's objectGUID. Index each GPO's
+    # policy GUID as an alias of its node so those facts resolve on rebuild,
+    # through the same translation the collector applies at emission.
+    from adscan_internal.services.collector.ldap_collector import (  # noqa: PLC0415
+        gpo_policy_guid_to_node_id,
+    )
+
+    for policy_guid, gpo_object_id in gpo_policy_guid_to_node_id(result).items():
+        graph_id = sid_to_graph_id.get(gpo_object_id)
+        if graph_id:
+            sid_to_graph_id.setdefault(policy_guid, graph_id)
     return UpsertedNodes(
         payloads=node_payloads,
         payload_by_sid=payload_by_sid,

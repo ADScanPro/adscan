@@ -40,14 +40,25 @@ from adscan_internal.services.john_artifact_cracking_service import (
 )
 
 # The benchmark modes the effort engine expects, identical to
-# ``cracking_benchmark.BENCHMARK_MODES``: NetNTLMv2, NetNTLMv1, Kerberoast
-# (TGS-REP, RC4), AS-REP Roasting (RC4), NT. Kept as a local literal (not
+# ``cracking_benchmark.BENCHMARK_MODES`` (the RC4-class modes, NT, the AES roast
+# modes and timeroast). Kept as a local literal (not
 # imported) so this CPU backend does not couple to the GPU module's import
 # graph. The duplication is deliberate and therefore has to be enforced: the two
 # tuples are asserted equal by
 # ``tests/unit/services/test_cracking_benchmark.py``, so a mode added on one
 # side can never silently leave the other backend unable to plan for it.
-BENCHMARK_MODES: tuple[str, ...] = ("5600", "5500", "13100", "18200", "1000")
+BENCHMARK_MODES: tuple[str, ...] = (
+    "5600",
+    "5500",
+    "13100",
+    "18200",
+    "1000",
+    "19600",
+    "19700",
+    "32100",
+    "32200",
+    "31300",
+)
 
 # A magnitude suffix John appends to a candidates-per-second figure. John prints
 # rates like ``2718K c/s`` or ``2.5M c/s``; map each suffix to its multiplier.
@@ -187,6 +198,9 @@ def run_john_benchmark(
 
     for mode in BENCHMARK_MODES:
         kind = resolve_kind_for_mode(mode)
+        # The self-test runs the format the mode cracks with, so its rate is
+        # that format's real cost (AES Kerberoast is ``krb5tgs-sha1``, about
+        # 300x to 600x the RC4 ``krb5tgs``). Timeroast has no John format.
         john_format = john_format_for(kind) if kind is not None else None
         if not john_format:
             print_warning_debug(

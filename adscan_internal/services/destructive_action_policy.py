@@ -34,6 +34,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from adscan_core.reporting.i18n import gettext, gettext_noop
 from adscan_core.reporting.execution_status import (
     DANGEROUS_DESTRUCTIVE_MARKER,
     step_is_safety_abstention as _shared_step_is_safety_abstention,
@@ -96,8 +97,8 @@ __all__ = [
 # and the attack-step narrative, and MIRRORED by the web platform (adscan_web
 # frontend, which runs as a separate process and cannot import this module). A
 # contract test keeps the two in sync so report and web say the same thing.
-SAFETY_ABSTENTION_LABEL = "Not executed for safety"
-SAFETY_ABSTENTION_LEAD = (
+SAFETY_ABSTENTION_LABEL = gettext_noop("Not executed for safety")
+SAFETY_ABSTENTION_LEAD = gettext_noop(
     "This attack path is real and exploitable. ADscan deliberately chose not to "
     "execute this step to avoid disrupting production systems."
 )
@@ -113,7 +114,7 @@ SAFETY_ABSTENTION_LEAD = (
 # and useful to the reader is that the step was derived from the environment's
 # own configuration and left unexercised, so the finding still stands on the
 # evidence that produced it.
-NOT_EXERCISED_STATEMENT = (
+NOT_EXERCISED_STATEMENT = gettext_noop(
     "This step was identified from the environment's configuration and was not "
     "exercised during this engagement."
 )
@@ -176,15 +177,15 @@ def skipped_by_default_in_audit(relation: str, target_kind: str | None) -> bool:
     return verdict.opt_in_only and not opt_in_default_for_environment("real")
 
 # Client-facing reasons — no offensive-tool names (they flow into deliverables).
-_FCP_COMPUTER_REASON = (
+_FCP_COMPUTER_REASON = gettext_noop(
     "Resetting a computer account password would disrupt that host; "
     "ADscan does not execute it."
 )
-_FCP_USER_REASON = (
+_FCP_USER_REASON = gettext_noop(
     "Resetting a user's password is disruptive and irreversible, so ADscan "
     "only executes it with explicit operator opt-in."
 )
-_GENERIC_HARD_BLOCK_REASON = (
+_GENERIC_HARD_BLOCK_REASON = gettext_noop(
     "This technique is disruptive and ADscan does not execute it automatically."
 )
 
@@ -225,7 +226,7 @@ PASSWORD_DEPENDENT_ACCOUNT_CLASSES: tuple[str, ...] = (
 #: the graph stamp decided instead of re-deriving it from fewer signals.
 PROTECTED_ACCOUNT_CLASS_KEY = "protected_account_class"
 
-_FCP_KRBTGT_REASON = (
+_FCP_KRBTGT_REASON = gettext_noop(
     "The krbtgt account encrypts every Kerberos ticket in the domain. A reset "
     "cannot be undone because its previous key cannot be restored, and a second "
     "reset, or one soon after a reset by your own team, invalidates every ticket "
@@ -233,14 +234,14 @@ _FCP_KRBTGT_REASON = (
     "controls the domain. You can confirm who holds it by reading the account's "
     "ACL with Get-Acl."
 )
-_FCP_MANAGED_SERVICE_REASON = (
+_FCP_MANAGED_SERVICE_REASON = gettext_noop(
     "Active Directory generates and rotates the password of a managed service "
     "account, and the services running under it depend on that value. Resetting "
     "it would break them, and the previous value cannot be restored. ADscan does "
     "not execute it. You can confirm who holds this right by reading the "
     "account's ACL with Get-Acl."
 )
-_FCP_DIRECTORY_SYNC_REASON = (
+_FCP_DIRECTORY_SYNC_REASON = gettext_noop(
     "This account carries directory synchronization with Entra ID, and the sync "
     "service stores its password. Resetting it would stop synchronization until "
     "the service is reconfigured, and the previous password cannot be restored. "
@@ -274,23 +275,23 @@ HARD_BLOCKED_TARGET_VARIANTS: dict[tuple[str, str], str] = {
 # appends to the fixed lead ("…real and exploitable… ADscan deliberately chose not
 # to execute…"), so they state the MECHANISM, not the abstention itself.
 _HARD_BLOCKED_REASONS: dict[str, str] = {
-    "zerologon": (
+    "zerologon": gettext_noop(
         "Exploiting this domain-controller authentication weakness resets the "
         "domain controller's own machine-account password to an empty value. That "
         "severs the controller from the domain and can take Active Directory "
         "offline for every user."
     ),
-    "nopac": (
+    "nopac": gettext_noop(
         "This technique creates and manipulates a machine account to impersonate a "
         "domain controller. Executing it leaves rogue accounts behind and can "
         "disrupt domain authentication."
     ),
-    "printnightmare": (
+    "printnightmare": gettext_noop(
         "This technique abuses the print spooler service to run code on the target "
         "with system privileges. Executing it can crash the spooler service or the "
         "host itself."
     ),
-    "dnsadminabuse": (
+    "dnsadminabuse": gettext_noop(
         "This technique loads attacker-controlled code into the DNS service running "
         "on the domain controller. Executing it can crash DNS and break name "
         "resolution across the whole domain."
@@ -303,14 +304,14 @@ _HARD_BLOCKED_REASONS: dict[str, str] = {
 # prose: name the disruption the client's own sysadmin would recognise, never a
 # tool and never ADscan's internals.
 _HARD_BLOCKED_DISRUPTION_CLAUSES: dict[str, str] = {
-    "zerologon": (
+    "zerologon": gettext_noop(
         "severed a domain controller from the domain and taken Active Directory "
         "offline for every user"
     ),
-    "nopac": "disrupted domain authentication and left rogue machine accounts behind",
-    "printnightmare": "crashed the print spooler service or the host running it",
-    "dnsadminabuse": "disrupted name resolution for your production domain",
-    _FCP_RELATION: (
+    "nopac": gettext_noop("disrupted domain authentication and left rogue machine accounts behind"),
+    "printnightmare": gettext_noop("crashed the print spooler service or the host running it"),
+    "dnsadminabuse": gettext_noop("disrupted name resolution for your production domain"),
+    _FCP_RELATION: gettext_noop(
         "broken the domain membership of the production host whose account "
         "password it resets"
     ),
@@ -318,13 +319,13 @@ _HARD_BLOCKED_DISRUPTION_CLAUSES: dict[str, str] = {
     # (see :func:`_abstention_technique_key`). The bare relation key above stays
     # the computer case, which is what a step stamped before the class existed
     # always was.
-    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_KRBTGT}": (
+    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_KRBTGT}": gettext_noop(
         "invalidated Kerberos tickets across the whole domain"
     ),
-    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_MANAGED_SERVICE}": (
+    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_MANAGED_SERVICE}": gettext_noop(
         "broken the services that run under a managed service account"
     ),
-    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_DIRECTORY_SYNC}": (
+    f"{_FCP_RELATION}.{PROTECTED_ACCOUNT_DIRECTORY_SYNC}": gettext_noop(
         "stopped directory synchronization with Entra ID"
     ),
 }
@@ -333,7 +334,7 @@ _HARD_BLOCKED_DISRUPTION_CLAUSES: dict[str, str] = {
 #: technique is one this table does not name specifically. Deliberately vague
 #: about the mechanism rather than guessing one: a wrong mechanism in a client
 #: deliverable is worse than a general one.
-GENERIC_DISRUPTION_CLAUSE = "disrupted production services"
+GENERIC_DISRUPTION_CLAUSE = gettext_noop("disrupted production services")
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,7 +389,7 @@ def _hard_blocked_reason(relation: str) -> str:
     """
     authored = _HARD_BLOCKED_REASONS.get(relation)
     if authored:
-        return authored
+        return gettext(authored)
     try:
         from adscan_internal.services.attack_step_support_registry import (
             POLICY_BLOCKED_RELATIONS,
@@ -698,11 +699,11 @@ def relation_safety_note(relation: str) -> str:
     if rel in _HARD_BLOCKED_RELATIONS:
         return _hard_blocked_reason(rel)
     if rel == _FCP_RELATION:
-        return _FCP_PROTECTED_ACCOUNTS_NOTE
+        return gettext(_FCP_PROTECTED_ACCOUNTS_NOTE)
     return ""
 
 
-_FCP_PROTECTED_ACCOUNTS_NOTE = (
+_FCP_PROTECTED_ACCOUNTS_NOTE = gettext_noop(
     "ADscan never resets the password of a computer account, the krbtgt account, "
     "a managed service account or an Entra ID sync account, in any scan policy. "
     "Running systems depend on those passwords and the previous value cannot be "
@@ -773,9 +774,13 @@ def safety_abstention_statement(client_safe_reason: str | None) -> str:
         framing lead is returned.
     """
     reason = str(client_safe_reason or "").strip()
+    lead = gettext(SAFETY_ABSTENTION_LEAD)
     if reason:
-        return f"{SAFETY_ABSTENTION_LEAD} {reason}"
-    return SAFETY_ABSTENTION_LEAD
+        # The reason arrives from ``classify_destructive`` in the active
+        # language, or stored on a step in the source one; a stored sentence is
+        # a fixed message, so it is its own key.
+        return f"{lead} {gettext(reason)}"
+    return lead
 
 
 def is_internal_engineering_reason(text: str | None) -> bool:
@@ -867,9 +872,12 @@ def non_execution_statement(details: dict | None) -> str:
     reason = client_safe_step_reason(details)
     if blocked_kind == DANGEROUS_DESTRUCTIVE_MARKER:
         return safety_abstention_statement(reason)
-    if reason:
-        return f"{NOT_EXERCISED_STATEMENT} {reason}"
-    return NOT_EXERCISED_STATEMENT
+    # The marker holds the English; the sentence is produced here, so it is
+    # translated here. The reason was authored by the producer and may have
+    # been stored on the step by a scan, which is a fixed sentence and its own
+    # message key.
+    statement = gettext(NOT_EXERCISED_STATEMENT)
+    return f"{statement} {gettext(reason)}" if reason else statement
 
 
 def safety_abstention_disruption_clause(relations: Iterable[str] | None) -> str:
@@ -893,9 +901,9 @@ def safety_abstention_disruption_clause(relations: Iterable[str] | None) -> str:
         if (normalized := str(raw or "").strip().lower())
     }
     if len(distinct) != 1:
-        return GENERIC_DISRUPTION_CLAUSE
-    return _HARD_BLOCKED_DISRUPTION_CLAUSES.get(
-        distinct.pop(), GENERIC_DISRUPTION_CLAUSE
+        return gettext(GENERIC_DISRUPTION_CLAUSE)
+    return gettext(
+        _HARD_BLOCKED_DISRUPTION_CLAUSES.get(distinct.pop(), GENERIC_DISRUPTION_CLAUSE)
     )
 
 

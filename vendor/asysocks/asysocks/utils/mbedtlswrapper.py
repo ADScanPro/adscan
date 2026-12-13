@@ -2,6 +2,7 @@ import asyncio
 import platform
 import traceback
 import logging
+from asysocks import logger
 from mbedtls import tls
 
 
@@ -102,7 +103,7 @@ class MBEDTLSWrapper:
 		except Exception as e:
 			traceback.print_exc()
 			print('__encrypt_ssl_rec %s' % e)
-			logging.debug('__encrypt_ssl_rec %s' % e)
+			logger.debug('__encrypt_ssl_rec %s' % e)
 	
 	async def __decrypt_ssl_rec(self):
 		"""
@@ -134,7 +135,7 @@ class MBEDTLSWrapper:
 			return
 		except Exception as e:
 			traceback.print_exc()
-			logging.debug('__decrypt_ssl_rec %s' % e)
+			logger.debug('__decrypt_ssl_rec %s' % e)
 
 	async def __read_ssl_record(self):
 		try:
@@ -168,7 +169,7 @@ class MBEDTLSWrapper:
 
 		except Exception as e:
 			traceback.print_exc()
-			logging.debug('__read_ssl_record %s' % e)
+			logger.debug('__read_ssl_record %s' % e)
 			await self.__ssl_in_q.put(b'')
 
 		#finally:
@@ -216,7 +217,7 @@ class MBEDTLSWrapper:
 
 		except Exception as e:
 			traceback.print_exc()
-			logging.debug('__do_handshake %s' % e)
+			logger.debug('__do_handshake %s' % e)
 			return None, e
 
 	@staticmethod

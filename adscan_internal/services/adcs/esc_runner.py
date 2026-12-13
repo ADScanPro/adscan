@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from adscan_internal.services.async_bridge import run_async_sync
 from adscan_internal.services.listener_ip import present_pending_callback_advice
-from adscan_internal.services.adcs.esc_types import EscConfig, EscResult
+from adscan_core.rich_output import print_exception
+from adscan_internal import telemetry
+from adscan_internal.services.adcs.esc_types import EscConfig, EscResult, EscStepRefused
 from adscan_internal.services.adcs.esc_preflight import (
     _ESC15_CONFIRM_TITLE,
     _ESC15_SCHANNEL_TITLE,
@@ -51,6 +53,20 @@ async def run_esc(config: EscConfig) -> EscResult:
     if not print_esc_preflight(config, steps):
         return EscResult(success=False, esc=config.esc, error="Aborted by user")
 
+    try:
+        return await _dispatch_esc(config)
+    except EscStepRefused as exc:
+        # The certification authority or the domain controller refused one
+        # exchange of the flow; the flow's rollback scope already ran. That is
+        # the step's outcome, stated through its reason, never an error banner:
+        # the traceback goes to the trace and debug files only.
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc, visible=False)
+        return EscResult(success=False, esc=config.esc, error=str(exc))
+
+
+async def _dispatch_esc(config: EscConfig) -> EscResult:
+    """Run the flow for ``config.esc`` (the pre-flight was already accepted)."""
     n = config.esc
     if n == 2:
         return await run_esc2(config)

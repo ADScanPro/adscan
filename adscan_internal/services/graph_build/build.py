@@ -49,6 +49,7 @@ from typing import Any
 from adscan_core.graph_compact import compact_graph
 from adscan_core.graph_store import GraphStore, StageRun
 from adscan_core.graph_store.records import STAGE_LEGACY_IMPORT
+from adscan_core.graph_suppression import activate_edge_suppressions, edge_is_suppressed
 from adscan_internal.services import attack_graph_core, attack_graph_service
 from adscan_internal.services.graph_build import ingest
 from adscan_internal.services.graph_build.api import (
@@ -168,6 +169,17 @@ def _emit_legacy_facts(
             continue
         entry = {k: v for k, v in stored.items() if k != "knowledge"}
         if entry.get("from") and entry.get("to"):
+            # The legacy-import branch appends raw edges directly (not through
+            # ``upsert_edge``), so the EdgeSelector check it shares is applied
+            # here too (spec § 5.2 item 3, the legacy-import branch). No-op
+            # outside a simulation.
+            if edge_is_suppressed(
+                str(entry["from"]),
+                str(entry["to"]),
+                str(entry.get("relation") or ""),
+                notes=entry.get("notes"),
+            ):
+                continue
             existing, _key = index.find(
                 edges,
                 from_id=str(entry["from"]),
@@ -266,7 +278,12 @@ def build_graph(store: GraphStore, context: GraphBuildContext) -> tuple[Graph, B
     guard = new_build_guard()
     held: dict[str, Any] = {}
     try:
-        return _build_graph(store, context, guard, held)
+        # The plan's EdgeSelectors are visible to every edge-producing seam of the
+        # build (``upsert_edge``, the legacy import, the overlay replay) for the
+        # life of the build. Empty plan: the contextvar is untouched, so a real
+        # build is byte-identical (``activate_edge_suppressions`` short-circuits).
+        with activate_edge_suppressions(context.suppressions.edge_selectors):
+            return _build_graph(store, context, guard, held)
     except MemoryCeilingReached:
         # The exception's traceback pins this frame and the build's frames: drop
         # what they reference so the stop actually frees the memory it guards.

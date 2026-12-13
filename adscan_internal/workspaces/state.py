@@ -201,6 +201,12 @@ def _apply_workspace_pacing_to_shell(
         setattr(shell, ATTR_PACING_REQUEST, None)
 
 
+def _workspace_report_language_for_save(shell: Any) -> str | None:
+    """The operator's explicit ``set report_language`` choice (``None`` = unset)."""
+    value = getattr(shell, "report_language", None)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _workspace_auto_revert_for_save(shell: Any) -> bool | None:
     """The operator's explicit ``set auto_revert`` choice (``None`` = unset)."""
     value = getattr(shell, "auto_revert", None)
@@ -284,6 +290,16 @@ def collect_workspace_variables_from_shell(shell: Any) -> dict[str, Any]:
         # ``set auto_revert on|off``. Dropped when unset so the workspace keeps
         # the type default (on for audit, off for ctf).
         "auto_revert": _workspace_auto_revert_for_save(shell),
+        # The language this workspace's reports render in, set with
+        # ``set report_language``. Dropped when unset so reports stay English.
+        "report_language": _workspace_report_language_for_save(shell),
+        # The command that last wrote this workspace's snapshot (``start``,
+        # ``ci``, ``execute``, ``recheck``). ``ci``'s clear guard reads it to
+        # tell an operator's interactive ``start`` work apart from a previous
+        # ``ci`` run's snapshot it may freely replace. Dropped when unset.
+        "last_session_command_type": (
+            str(getattr(shell, "session_command_type", "") or "").strip().lower() or None
+        ),
     }
     # The client's cleanup-only account, serialized by its own store (the only
     # reader and writer of the value). Absent when the workspace saved none.
@@ -294,6 +310,10 @@ def collect_workspace_variables_from_shell(shell: Any) -> dict[str, Any]:
         workspace_vars.pop("pacing", None)
     if workspace_vars.get("auto_revert") is None:
         workspace_vars.pop("auto_revert", None)
+    if workspace_vars.get("report_language") is None:
+        workspace_vars.pop("report_language", None)
+    if workspace_vars.get("last_session_command_type") is None:
+        workspace_vars.pop("last_session_command_type", None)
 
     domains_data = workspace_vars.get("domains_data")
     if isinstance(domains_data, dict):
@@ -448,6 +468,7 @@ def apply_workspace_variables_to_shell(
         "cracking_history": {},
         "listener_callback_history": {},
         "auto_revert": None,
+        "report_language": None,
     }
 
     for key, default in defaults.items():
@@ -481,6 +502,21 @@ def apply_workspace_variables_to_shell(
         for _, domain_data in domains_data.items():
             if isinstance(domain_data, dict):
                 domain_data.pop("credential_previews", None)
+
+    # Capture the command that last wrote this workspace's snapshot, from the
+    # file as it is on disk NOW, before any autosave of this session re-stamps
+    # it. ``ci``'s clear guard reads this to refuse wiping an operator's
+    # interactive ``start`` work without an explicit flag. Only a full
+    # workspace-root load carries the authoritative value; a partial payload
+    # leaves the previous capture in place.
+    if reset_missing_to_defaults:
+        prior_command = None
+        if isinstance(variables, dict):
+            prior_command = (
+                str(variables.get("last_session_command_type") or "").strip().lower()
+                or None
+            )
+        shell.workspace_prior_session_command = prior_command
 
 
 __all__ = [

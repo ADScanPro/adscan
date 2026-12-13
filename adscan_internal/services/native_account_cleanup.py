@@ -92,15 +92,27 @@ async def delete_domain_account_via_ldap_async(
     return confirmed
 
 
+#: Key set on a deletion's ``evidence`` dict when the pre-delete read FOUND the
+#: account, so a caller can tell "removed an account that was there" from "the
+#: account was never there" (both confirm as absent after the re-read).
+EVIDENCE_ACCOUNT_EXISTED = "account_existed"
+
+
+def _note_existed(evidence: dict | None) -> None:
+    if evidence is not None:
+        evidence[EVIDENCE_ACCOUNT_EXISTED] = True
+
+
 async def delete_domain_account_as(
-    ldap_config: object, *, username: str
+    ldap_config: object, *, username: str, evidence: dict | None = None
 ) -> tuple[bool, str | None]:
     """Delete domain account ``username`` binding with ``ldap_config``, then re-read.
 
     The bind is whoever performs the revert (the shared revert precedence builds
     the config per candidate). ``(True, None)`` only when a re-resolve after the
     delete finds no such account; an account already absent also confirms.
-    Transport errors propagate.
+    ``evidence`` (optional) receives :data:`EVIDENCE_ACCOUNT_EXISTED` when the
+    account was found before the delete. Transport errors propagate.
     """
     from adscan_internal.services.ldap_transport_service import (  # noqa: PLC0415
         async_connect_with_ldap_fallback,
@@ -113,6 +125,7 @@ async def delete_domain_account_as(
         if err is not None:
             raise err
         if user is not None:
+            _note_existed(evidence)
             user_dn = getattr(user, "distinguishedName", None)
             if not user_dn:
                 return False, "the account's DN could not be read"
@@ -141,7 +154,7 @@ def _samr_absent(error: object) -> bool:
 
 
 async def delete_account_via_samr_as(
-    smb_config: object, *, username: str
+    smb_config: object, *, username: str, evidence: dict | None = None
 ) -> tuple[bool, str | None]:
     """Delete account ``username`` from the host's SAM over SAMR, then re-read.
 
@@ -174,6 +187,7 @@ async def delete_account_via_samr_as(
             delete_error: str | None = None
             rid, err = await samr.get_user_rid_by_name(dhandle, username)
             if err is None:
+                _note_existed(evidence)
                 uhandle, err = await samr.open_user(dhandle, rid)
                 if err is not None:
                     delete_error = str(err)
@@ -200,8 +214,12 @@ def delete_minted_account_as(
     username: str,
     scope: str,
     kdc_ip: str | None = None,
+    evidence: dict | None = None,
 ) -> tuple[bool, str | None]:
     """Delete an account ADscan minted, authenticated as ``candidate``, then re-read.
+
+    ``evidence`` (optional) receives :data:`EVIDENCE_ACCOUNT_EXISTED` when a
+    pre-delete read found the account, whichever transport found it.
 
     The transport of the shared revert precedence for a minted account. Domain
     scope (a domain controller): native LDAP delete with a re-resolve, then SAMR
@@ -224,6 +242,7 @@ def delete_minted_account_as(
                 delete_domain_account_as(
                     candidate.ldap_config(dc_ip=dc_ip, dc_fqdn=dc_fqdn or None),
                     username=username,
+                    evidence=evidence,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - try SAMR as the same candidate
@@ -245,6 +264,7 @@ def delete_minted_account_as(
                     kdc_ip=kdc_ip or dc_ip or None,
                 ),
                 username=username,
+                evidence=evidence,
             )
         )
     except Exception as exc:  # noqa: BLE001

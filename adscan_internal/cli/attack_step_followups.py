@@ -399,9 +399,18 @@ def _resolve_domain_credential(
     domain: str,
     username: str,
 ) -> str | None:
-    """Return a stored credential for a domain user using case-insensitive lookup."""
+    """Return a stored credential for a domain user using case-insensitive lookup.
+
+    The client's cleanup account has none here: a follow-up never acts as it.
+    """
     normalized = _normalize_account(username)
     if not normalized:
+        return None
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(shell, domain, normalized):
         return None
     domain_data = getattr(shell, "domains_data", {}).get(domain, {})
     credentials = domain_data.get("credentials")

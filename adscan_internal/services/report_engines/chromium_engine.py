@@ -40,6 +40,7 @@ from adscan_internal.services.report_design.fonts import (
     OPTICAL_BINDER_JS,
     OPTICAL_LOADS_JS,
     OPTICAL_SIZE_AXES,
+    directory_script_override_css,
     resolve_engine_font_request,
     route_font_refs_to_engine,
 )
@@ -227,7 +228,7 @@ class ChromiumEngine(ReportEngine):
 
                     base_url_str = str(base_url) if base_url is not None else None
                     page.set_content(
-                        route_font_refs_to_engine(html_str),
+                        route_font_refs_to_engine(with_directory_script_forms(html_str)),
                         wait_until="networkidle",
                         timeout=60_000,
                     )
@@ -266,7 +267,40 @@ class ChromiumEngine(ReportEngine):
         # information (appended, so the laid-out pages are untouched).
         from adscan_core.pro_license.traceability import stamp_pdf
 
-        return stamp_pdf(pdf_bytes)
+        stamped = stamp_pdf(pdf_bytes)
+        # Read the text back as the client will, and declare (or, under the
+        # strict switch, refuse) unfilled fields and internal tokens. One seam,
+        # so every client PDF of both tiers is covered.
+        from adscan_internal.services.report_engines.text_check import (
+            verify_rendered_pdf_text,
+        )
+
+        verify_rendered_pdf_text(stamped, html_str)
+        return stamped
+
+
+_BODY_CLOSE_RE = re.compile(r"</body\s*>", re.IGNORECASE)
+
+
+def with_directory_script_forms(html: str) -> str:
+    """``html`` with the directory's Han form appended to its styles, when it is not the default.
+
+    One seam, so every PDF of both tiers prints Chinese and Japanese names in
+    the forms their directory writes them (see
+    :func:`~adscan_internal.services.report_design.fonts.directory_script_override_css`).
+    The rules go at the END of the document, after every stylesheet a template
+    or theme declared (some declare their faces in the body), because the last
+    rule declared wins. A document in the default form is returned unchanged.
+    """
+    css = directory_script_override_css(html)
+    if not css:
+        return html
+    style = f"<style>{css}</style>"
+    closes = list(_BODY_CLOSE_RE.finditer(html))
+    if not closes:
+        return html + style
+    at = closes[-1].start()
+    return html[:at] + style + html[at:]
 
 
 #: Process names of the headless browser Playwright launches (Chromium, the

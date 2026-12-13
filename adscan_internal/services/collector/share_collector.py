@@ -16,8 +16,10 @@ Effective-access verification: the share-level ACL alone over-reports access.
 Real access is share-ACL ∩ NTFS-folder-ACL. When BOTH the share SD and the
 NTFS folder-root SD can be read, the collector captures both raw SDs on the
 ``_ShareInfo`` so the host-collector can intersect them per-principal and tag
-the resulting edges ``ntfs_computed``. Otherwise edges keep the
-``share_acl_only`` tier (a real lead, but NTFS-unverified). See
+the resulting edges ``ntfs_computed``. Otherwise an edge is a single-layer lead:
+``share_acl_only`` when only the share's permissions were read (NTFS
+unverified), ``folder_acl_only`` when only the root folder's NTFS DACL was read
+(share permissions unread, level 502 refused). See
 ``share_ntfs_verification.py``.
 
 SID → graph node mapping uses the already-collected LDAP node set plus the
@@ -146,6 +148,45 @@ def parse_sd_aces(sd_bytes: bytes) -> list[tuple[str, int]]:
         return []
 
 
+#: ACCESS_DENIED_ACE_TYPE (MS-DTYP 2.4.4.1).
+_ACCESS_DENIED_ACE_TYPE = 0x01
+
+
+def parse_sd_deny_aces(sd_bytes: bytes) -> list[tuple[str, int]]:
+    """``(sid, mask)`` of the DENY ACEs of a raw security descriptor.
+
+    The counterpart of :func:`parse_sd_aces`: who a DACL takes access away
+    from. The share readers SSOT (``share_effective_readers``) removes them
+    from the principals the Allow ACEs grant.
+    """
+    try:
+        from impacket.ldap import ldaptypes
+
+        sd = ldaptypes.SR_SECURITY_DESCRIPTOR()
+        sd.fromString(sd_bytes)
+        dacl = sd["Dacl"]
+        if dacl is None:
+            return []
+        ace_list = getattr(dacl, "aces", None)
+        if ace_list is None:
+            ace_list = dacl.get("Data") or []
+        result = []
+        for ace in ace_list:
+            if ace.fields.get("AceType", -1) != _ACCESS_DENIED_ACE_TYPE:
+                continue
+            try:
+                sid_str = ace["Ace"]["Sid"].formatCanonical()
+                mask_val = int(ace["Ace"]["Mask"]["Mask"])
+            except (KeyError, TypeError, AttributeError):
+                continue
+            if sid_str and mask_val:
+                result.append((sid_str, mask_val))
+        return result
+    except Exception as exc:
+        print_info_debug(f"[share-collector] SD deny parse error: {exc}")
+        return []
+
+
 def mask_to_edge_kinds(mask: int) -> list[str]:
     """Map a share ACE mask to ADscan edge relation names."""
     kinds = []
@@ -154,9 +195,9 @@ def mask_to_edge_kinds(mask: int) -> list[str]:
     else:
         if mask & (_GENERIC_READ | _FILE_READ_BITS):
             kinds.append("ReadShare")
-        if mask & (
-            _GENERIC_WRITE | _GENERIC_EXECUTE | _FILE_WRITE_BITS | _FILE_EXECUTE
-        ):
+        # GENERIC_EXECUTE / FILE_EXECUTE are traverse/execute, never write —
+        # excluding them keeps "Read & Execute" from reading as "Read+Write".
+        if mask & (_GENERIC_WRITE | _FILE_WRITE_BITS):
             kinds.append("WriteShare")
     return kinds
 
@@ -200,12 +241,6 @@ class _ShareInfo:
     # descriptor, so it must never populate ``share_sd_bytes`` (gate finding R53).
     share_sd_bytes: bytes = b""  # share permissions (SRVSVC 502 only)
     ntfs_sd_bytes: bytes = b""  # share root folder NTFS DACL (SMB2 QueryInfo)
-    # Scanning-identity effective-access mask at the share root, from an MxAc
-    # (MAXIMUM_ALLOWED) probe. Populated ONLY when the NTFS root SD was
-    # unreadable (the share_acl_only fallback) so the classifier can tag the
-    # broad-group edge ``self_mxac`` with the real effective mask instead of the
-    # over-reported raw share grant. ``None`` when not probed / no access.
-    self_effective_mask: int | None = None
     # NTFS-verification tier + the REAL NTFS read-set, finalized by
     # ``_finalize_share_verification`` once every collection stage above has
     # run. Mirrors ``share_ntfs_verification.VERIFICATION_*`` (kept as plain
@@ -476,53 +511,21 @@ async def collect_shares_for_host(
                 f"aces={stats['aces']} ntfs_sd={stats['ntfs_sd']}"
             )
 
-    # MxAc fallback (MAXIMUM_ALLOWED): for shares whose NTFS root SD we could
-    # NOT read — the cases that otherwise stay share_acl_only and over-report a
-    # broad-group grant (e.g. Authenticated Users: Full Control on NETLOGON when
-    # NTFS actually restricts to Read) — ask the server for OUR effective access
-    # at the share root. Cheap: one MxAc open, root-only, reusing the live
-    # connection; runs only on the fallback shares. The mask is metadata; the
-    # classifier applies it to broad-group edges (which the scanning identity
-    # belongs to) as the self_mxac tier. Best-effort — never breaks collection.
-    # Fire MxAc for any share that grants a BROAD authentication group
-    # (Authenticated Users / Everyone / Users / Domain Users). Those edges are
-    # the over-reported false positives: the broad SIDs are OS-computed and have
-    # no confident group-closure, so their edges stay share_acl_only forever even
-    # when BOTH SDs are readable — so a "missing SD" trigger misses them (the bug
-    # this replaces). The scanning identity provably belongs to these groups, so
-    # its MxAc self-effective access is the right correction.
-    from adscan_internal.services.collector.share_ntfs_verification import (
-        is_broad_auth_sid,
-    )
-
-    needs_mxac = [
-        s for s in shares if any(is_broad_auth_sid(sid) for sid, _ in s.aces)
-    ]
-    if needs_mxac:
-        from adscan_internal.services.smb_effective_access_service import (
-            query_effective_root_access_on_machine,
-        )
-
-        # winacl FILE access bits (mirrors share_ntfs_verification constants).
-        _READ, _WRITE, _FULL = 0x00000001, 0x00000002, 0x001F01FF
-        for share in needs_mxac:
-            try:
-                ea = await query_effective_root_access_on_machine(
-                    machine=machine, share=share.name, host=target_host
-                )
-            except Exception as exc:  # noqa: BLE001 — best-effort metadata probe
-                print_info_debug(f"[share-collector] MxAc probe failed: {exc}")
-                continue
-            if ea.succeeded and ea.has_access:
-                mask = 0
-                if ea.can_read:
-                    mask |= _READ
-                if ea.can_write:
-                    mask |= _WRITE
-                if ea.can_write_dac or ea.can_write_owner:
-                    mask |= _FULL
-                share.self_effective_mask = mask
-
+    # A broad authentication group (Authenticated Users / Everyone / Users /
+    # Domain Users) is NOT probed with MxAc and is never attributed the scanning
+    # session's own effective access. MxAc (MAXIMUM_ALLOWED) reports the maximum
+    # the CALLER'S WHOLE TOKEN can do, collapsed into one mask — it cannot say
+    # which SID granted it, so projecting it onto a broad group is only valid
+    # when the caller is a representative member. Under the optional privileged
+    # refresh the caller is a Domain Admin, whose MxAc is Full Control via Domain
+    # Admins, not via the broad-group ACE — attributing it to Authenticated Users
+    # prints the false "every domain user has Full Control to SYSVOL". A broad
+    # SID's grant is instead graded from its LITERAL ACE in the DACL(s) by the
+    # host collector (``principal_is_per_principal_evaluable`` → ``ntfs_computed``
+    # when both layers are readable, else the honest single-layer lead), which
+    # needs no membership enumeration because the SID appears verbatim in the
+    # DACL. See CLAUDE.md "Who can ACCESS a share" and the spec
+    # 2026-11-27-share-access-tier-ladder-and-mxac-attribution.
     _finalize_share_verification(shares)
 
     return shares, error_reason
@@ -543,17 +546,27 @@ def _finalize_share_verification(shares: list[_ShareInfo]) -> None:
     READ_CONTROL was held on both), the share is tagged ``ntfs_computed`` and
     its ``ntfs_read_set`` is populated from the REAL NTFS ACEs (BUG A) —
     never left tagged ``share_acl_only`` (an honest but unverified lead) when
-    the NTFS SD is right there to read. When either SD is unreadable, the
-    share stays ``share_acl_only`` and ``ntfs_read_set`` stays empty — the raw
-    ``aces``/``share_sd_bytes`` are untouched either way, so every existing
-    consumer of the raw share-ACL edge is unaffected.
+    the NTFS SD is right there to read. When only the folder's NTFS SD was read
+    (level 502 refused), the share is ``folder_acl_only``: its lead came from
+    the folder layer and the share's own permissions stayed unread, the reverse
+    of ``share_acl_only``. When only the share SD was read, it stays
+    ``share_acl_only``. ``ntfs_read_set`` is filled only when both were read —
+    the raw ``aces``/``share_sd_bytes`` are untouched either way, so every
+    existing consumer of the raw share-ACL edge is unaffected.
     """
+    from adscan_internal.services.collector.share_ntfs_verification import (  # noqa: PLC0415
+        decide_verification_tier,
+    )
+
     for share in shares:
+        share.graph_verification = decide_verification_tier(
+            share_sd_readable=bool(share.share_sd_bytes),
+            ntfs_sd_readable=bool(share.ntfs_sd_bytes),
+            per_principal_eval_possible=True,
+        )
         if share.share_sd_bytes and share.ntfs_sd_bytes:
-            share.graph_verification = "ntfs_computed"
             share.ntfs_read_set = parse_sd_aces(share.ntfs_sd_bytes)
         else:
-            share.graph_verification = "share_acl_only"
             share.ntfs_read_set = []
 
 

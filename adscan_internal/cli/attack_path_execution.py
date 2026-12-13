@@ -13,14 +13,24 @@ from __future__ import annotations
 
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
+from adscan_core.scan_policy.execution import REASON_ASSESSMENT_START_CREDENTIAL
 
 from adscan_internal.services.ledger_guard import ledger_or_warn
+from adscan_internal.services.password_change_observation import (
+    WATCH_CHANGED,
+    WATCH_NOT_OBSERVED,
+    WATCH_STOPPED,
+    WATCH_UNREADABLE,
+    PwdLastSetReading,
+    watch_for_password_change,
+)
 
 from enum import Enum
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import asyncio
+import dataclasses
 import os
 import re
 import secrets
@@ -43,9 +53,21 @@ from adscan_internal import (
     print_warning_debug,
     telemetry,
 )
-from adscan_core.engagement.identity import attack_path_id_for_record
+from adscan_core.engagement.identity import (
+    PATH_ID_ALIASES_KEY,
+    attack_path_id_aliases,
+    attack_path_id_for_record,
+)
 from adscan_core.engagement.output_formats import SCHEMA_VERSION_KEY, output_marker
-from adscan_core.path_offer import build_path_offer_context
+from adscan_core.path_offer import (
+    build_path_offer_context,
+    not_offered_line,
+    route_number,
+    stamp_stable_route_numbers,
+    ROUTE_OFFER_PROMPT,
+    SCOPE_CONTINUATION_META_KEY,
+    offer_exclusion_kind,
+)
 from adscan_core.reporting.path_node_kinds import derive_path_node_kinds
 from adscan_core.reporting.step_outcome_note import (
     OUTCOME_NOTE_KEY,
@@ -77,9 +99,13 @@ from adscan_internal.services.attack_graph_service import (
     get_attack_path_summaries,
     get_owned_domain_usernames_for_attack_paths,
     resolve_netexec_target_for_node_label,
-    resolve_group_name_by_rid,
     resolve_group_user_members,
     update_edge_status_by_labels,
+)
+from adscan_internal.services.builtin_principal_identity import (
+    BUILTIN_ADMINISTRATORS_SID,
+    ENGLISH_DEFAULT_ALIAS_NAMES,
+    domain_admins_group,
 )
 from adscan_internal.services.credential_store_service import (
     get_capability_bearing_ccache,
@@ -88,19 +114,34 @@ from adscan_internal.services.credential_store_service import (
     resolve_execution_credential,
     resolve_local_credential_for_host,
 )
+from adscan_internal.services.route_artifact_registry import (
+    close_route_scope,
+    open_route_scope,
+    route_scope,
+)
+from adscan_internal.services.mssql_route_session import (
+    MssqlRouteSession,
+    is_mssql_session_relation,
+    resolve_mssql_route_session,
+)
 from adscan_internal.services.execution_credential_scope import (
     ACTOR_SOURCE_CARRY_FORWARD,
     ACTOR_SOURCE_GENERIC_HOST,
     ACTOR_SOURCE_MACHINE_ACCOUNT,
+    ACTOR_SOURCE_MSSQL_SESSION,
+    ACTOR_SOURCE_ROUTE_MATERIAL,
     ACTOR_SOURCE_SCOPED_TICKET,
     ACTOR_SOURCE_SOURCE_OWNED,
     ACTOR_SOURCE_UNAUTHENTICATED,
+    BIND_KIND_CAPTURE,
     BIND_KIND_GUEST,
     BIND_KIND_NULL,
+    REACHED_VIA_FOR_BIND_KIND,
     CarriedCredential,
     StepExecutionActor,
     derive_carried_credential,
     islocal_flag_for,
+    SCOPE_LOCAL,
     local_service_for_relation,
     relation_authenticates_to_source_host,
     relation_is_host_execution_read,
@@ -126,6 +167,7 @@ from adscan_internal.cli.ace_step_execution import (
     ACL_ACE_RELATIONS,
     build_ace_step_context,
     consume_ace_step_failure_reason,
+    consume_ace_step_unproven_outcome,
     describe_ace_relation_support,
     describe_ace_step_support,
     execute_ace_step,
@@ -155,15 +197,24 @@ from adscan_internal.services.attack_path_execution_run import (
     install_execution_run,
     new_run_id,
     notify_legacy_event,
-    prompt_execution_mode,
-    resolve_default_execution_mode,
+    resolve_route_walk_mode,
+    settle_active_step_before_followups,
+)
+from adscan_core.reporting.attack_path_step_walk import (
+    WALK_SKIP,
+    WALK_STOP,
+    decide_step_walk,
+    skip_line,
 )
 from adscan_internal.services.attack_step_support_registry import (
     CONTEXT_ONLY_RELATIONS,
     POLICY_BLOCKED_RELATIONS,
+    PRODUCER_PROVEN_RELATIONS,
     SUPPORTED_RELATION_NOTES,
     build_path_execution_priority_key,
     classify_relation_support,
+    judge_route_executability,
+    step_status_is_reused,
     describe_search_mode_label,
     describe_path_target_outcome,
     normalize_search_mode_label,
@@ -178,6 +229,7 @@ from adscan_internal.services.ldap_transport_service import (
     prepare_kerberos_ldap_environment,
 )
 from adscan_internal.services.attack_step_catalog import (
+    relation_dispatch_key,
     access_grant_satisfies_requirement,
     access_session_grant_for_relation,
     build_step_knowledge,
@@ -185,7 +237,10 @@ from adscan_internal.services.attack_step_catalog import (
     relation_requires_execution_context,
     required_context_for_relation,
 )
-from adscan_internal.services import scan_policy_enforcement
+from adscan_internal.services import policy_off_step, scan_policy_enforcement
+from adscan_internal.services.acl_technique_model import (
+    GROUP_POLICY_ABUSE as GROUP_POLICY_ABUSE_CHECK,
+)
 from adscan_core.reporting.engagement_scope import (
     EXECUTION_STATUS_OUTSIDE_SCOPE as _EXECUTION_STATUS_OUTSIDE_SCOPE,
 )
@@ -221,7 +276,6 @@ from adscan_internal.services.network_probe_service import (
     TCPProbeResult,
     SERVICE_PROBE_PORTS,
     action_to_service_ports,
-    tcp_probe,
     tcp_probe_multi,
 )
 from adscan_internal.services.smb_privilege import (
@@ -230,6 +284,7 @@ from adscan_internal.services.smb_privilege import (
 )
 from adscan_internal.services.rdp_login_service import scan_rdp_hosts
 from adscan_internal.services.winrm_access_probe_service import probe_winrm_available
+from adscan_internal.services.windows_account_commands import net_user_add_command
 from adscan_internal.integrations.mssql.native_backend import ImpacketMSSQLBackend
 from adscan_internal.workspaces import domain_subpath, resolve_workspace_cwd, write_json_file
 from adscan_internal.models.domain import resolve_dc_ip
@@ -237,12 +292,10 @@ from adscan_internal.models.domain import resolve_dc_ip
 
 ATTACK_PATH_SNAPSHOT_FILENAME = "attack_paths_snapshot.json"
 
-# Re-materialization recompute params. Mirror
-# ``report_service._compute_attack_paths_for_report`` (max_depth=10,
-# target="highvalue", target_mode="object") EXACTLY so the persisted snapshot
-# the paid web backend consumes matches the PDF report's live computation with
-# zero drift — both surfaces then render the same reconciled truth.
-_REMATERIALIZE_MAX_DEPTH = 10
+# Re-materialization recomputes the canonical domain listing
+# (``attack_graph_service.compute_canonical_domain_listing``), the same one the
+# PDF report computes, so the persisted snapshot the paid web backend consumes
+# matches it with zero drift.
 
 # Attack-step statuses that are NEVER re-runnable from the step selector — there
 # is nothing safe or meaningful to execute. ``blocked`` / ``safety_blocked`` =
@@ -412,7 +465,17 @@ def _get_stored_domain_credential_for_user(
     order (capability-bearing ccache -> password/NT hash -> Kerberos ccache).
     The actor resolver consults the same SSOT when ranking candidates, so "does
     this principal have a usable credential" has exactly one answer.
+
+    The client's cleanup account has no usable credential here, by design: a
+    recovered copy of its secret is evidence, and every attack step reads its
+    secret through this wrapper (``reserved_principals``).
     """
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(shell, domain, username):
+        return None
     return get_stored_domain_credential_for_user(
         getattr(shell, "domains_data", {}), domain=domain, username=username
     )
@@ -635,6 +698,27 @@ def _step_destructive_safety_block(step: dict[str, Any]) -> tuple[bool, str]:
     return verdict.hard_blocked, verdict.client_safe_reason
 
 
+#: Why the route-offer loop returned at the "skip" option.
+OFFER_EXIT_CONVERGED = "converged"
+OFFER_EXIT_SKIPPED = "skipped"
+
+
+def offer_exit_reason(
+    *, non_interactive: bool, selected_idx: int, default_idx: int, skip_idx: int
+) -> str:
+    """Whether reaching the skip option means the loop converged or an operator skipped.
+
+    An unattended run never chooses: it takes the default, and the default falls
+    on "skip" only when no route is left to pick (every candidate ran, was
+    tried in this session, or is not offerable). That is convergence, not a
+    decision, and the log must not call it one. An attended run that lands on
+    skip is an operator's choice.
+    """
+    if non_interactive and selected_idx >= skip_idx and default_idx >= skip_idx:
+        return OFFER_EXIT_CONVERGED
+    return OFFER_EXIT_SKIPPED
+
+
 def _update_attack_path_step_status_at_index(
     shell: Any,
     *,
@@ -800,86 +884,104 @@ def clear_writelogonscript_manual_validation(
     ]
 
 
-def _get_writelogonscript_lockout_policy_state(
+def _resolve_writelogonscript_pwd_last_set_host(
+    shell: Any, *, domain: str, use_kerberos: bool, fallback_host: str
+) -> str:
+    """Return the host ``pwdLastSet`` is read from: the PDC emulator.
+
+    A password change is forwarded to the PDC emulator urgently, so it is the
+    one domain controller that shows the change without waiting for normal
+    replication. Resolved through the lockout-authority SSOT (the true PDC when
+    the operator kept a replica as the operational DC) and ``resolve_dc_ip``.
+    A Kerberos read needs a host name for the LDAP SPN, so the FQDN is preferred
+    then; ``fallback_host`` is the host the step already reads the directory on.
+    """
+    from adscan_internal.cli.spraying import resolve_lockout_authority_ip
+
+    domain_data = getattr(shell, "domains_data", {}).get(domain, {}) or {}
+    read_ip = ""
+    hostname = ""
+    try:
+        authority = resolve_lockout_authority_ip(shell, domain)
+        read_ip = str(authority.read_ip or "").strip()
+        if authority.is_authoritative_pdc:
+            hostname = str(authority.kerberos_hostname or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    if not hostname and not (
+        str(domain_data.get("lockout_authority") or "").strip().lower() == "replica"
+    ):
+        hostname = str(domain_data.get("pdc_hostname_fqdn") or "").strip()
+    if use_kerberos:
+        return hostname or str(fallback_host or "").strip() or read_ip
+    return read_ip or hostname or str(fallback_host or "").strip()
+
+
+def _read_writelogonscript_pwd_last_set(
     shell: Any,
     *,
     domain: str,
-    username: str,
+    target_user: str,
+    exec_username: str,
     password: str,
-) -> dict[str, Any]:
-    """Return whether automatic post-stage validation is safe for this domain.
+    use_kerberos: bool,
+    fallback_host: str,
+) -> PwdLastSetReading:
+    """Read ``pwdLastSet`` of ``target_user`` from the PDC emulator (read-only).
 
-    Reads the domain lockout threshold via a FRESH native LDAP query
-    (``fetch_spray_policy_native`` — the same SSOT the spray path uses, which
-    never trusts a cached lockout value because a reactively-tightened GPO can
-    lock real accounts) instead of an ``nxc --pass-pol`` subprocess. Auto-
-    validation is safe iff no lockout is enforced (threshold absent/0); a
-    positive threshold means an auth attempt could count toward lockout, so
-    auto-validation is withheld.
+    Binds as the account the step already uses; no sign-in as ``target_user`` is
+    sent. Never raises: a failed read is a reading with ``ok=False``.
     """
-    from adscan_internal.models.domain import resolve_dc_ip
-    from adscan_internal.services.async_bridge import run_async_sync
-    from adscan_internal.services.spray_policy_service import (
-        fetch_spray_policy_native,
-    )
-
-    domain_data = getattr(shell, "domains_data", {}).get(domain, {}) or {}
-    dc_ip = resolve_dc_ip(domain_data)
-    if not dc_ip or not username or not password:
-        return {
-            "policy_known": False,
-            "auto_validation_safe": False,
-            "lockout_threshold": None,
-            "explicit_none": False,
-            "error": "Missing PDC or authenticated credential for the lockout-policy read.",
-        }
+    from adscan_internal.cli.exploits import _resolve_impacket_executor_ccache
+    from adscan_internal.services import ExploitationService
 
     try:
-        policy = run_async_sync(
-            fetch_spray_policy_native(
-                domain=domain,
-                dc_ip=dc_ip,
-                username=username,
-                password=password,
+        read_host = _resolve_writelogonscript_pwd_last_set_host(
+            shell,
+            domain=domain,
+            use_kerberos=use_kerberos,
+            fallback_host=fallback_host,
+        )
+        if not read_host or not target_user or not exec_username:
+            return PwdLastSetReading(
+                ok=False, error="No domain controller or account to read with."
             )
+        result = ExploitationService().acl.get_object_attributes(
+            pdc_host=read_host,
+            domain=domain,
+            username=exec_username,
+            password=password,
+            target_object=target_user,
+            attribute_names=("pwdLastSet",),
+            kerberos=use_kerberos,
+            ccache=(
+                _resolve_impacket_executor_ccache(shell, domain, exec_username)
+                if use_kerberos
+                else None
+            ),
+            timeout=60,
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
-        return {
-            "policy_known": False,
-            "auto_validation_safe": False,
-            "lockout_threshold": None,
-            "explicit_none": False,
-            "error": str(exc),
-        }
+        print_exception(exception=exc)
+        return PwdLastSetReading(ok=False, error=str(exc))
+    if not getattr(result, "success", False):
+        return PwdLastSetReading(
+            ok=False, error=str(getattr(result, "error_message", "") or "read failed")
+        )
+    attributes = getattr(result, "attributes", None) or {}
+    raw = str(attributes.get("pwdLastSet") or "").strip()
+    if not raw:
+        return PwdLastSetReading(
+            ok=False, error="The directory returned no pwdLastSet for the account."
+        )
+    return PwdLastSetReading(ok=True, raw=raw)
 
-    threshold = getattr(
-        getattr(policy, "default_policy", None), "lockout_threshold", None
-    )
-    if threshold is None:
-        return {
-            "policy_known": False,
-            "auto_validation_safe": False,
-            "lockout_threshold": None,
-            "explicit_none": False,
-            "error": "Native lockout-policy read returned no parseable threshold.",
-        }
-    if int(threshold) == 0:
-        # lockoutThreshold=0 → lockout disabled → auto-validation is safe.
-        return {
-            "policy_known": True,
-            "auto_validation_safe": True,
-            "lockout_threshold": 0,
-            "explicit_none": True,
-            "error": "",
-        }
-    return {
-        "policy_known": True,
-        "auto_validation_safe": False,
-        "lockout_threshold": int(threshold),
-        "explicit_none": False,
-        "error": "",
-    }
+
+#: Why the staged reset is handed to the operator instead of confirmed by ADscan.
+_WLS_MANUAL_REASON_UNREADABLE = "pwd_last_set_unreadable"
+_WLS_MANUAL_REASON_NOT_OBSERVED = "not_observed_within_wait"
 
 
 def _render_writelogonscript_manual_validation_panel(
@@ -887,40 +989,40 @@ def _render_writelogonscript_manual_validation_panel(
     domain: str,
     target_user: str,
     credential: str,
-    policy_state: dict[str, Any],
+    reason: str,
+    waited_seconds: int = 0,
 ) -> None:
-    """Render operator guidance when auto-validation is unsafe."""
+    """Render operator guidance when ADscan could not confirm the staged reset."""
     marked_domain = mark_sensitive(domain, "domain")
     marked_user = mark_sensitive(target_user, "user")
-    lockout_threshold = policy_state.get("lockout_threshold")
-    if policy_state.get("explicit_none"):
-        threshold_label = "None"
-    elif lockout_threshold is None:
-        threshold_label = "Unknown"
-    else:
-        threshold_label = str(lockout_threshold)
     message = Text()
     message.append(
-        "Automatic WriteLogonScript credential validation was skipped.\n",
+        "ADscan did not confirm the password reset staged by the logon script.\n",
         style="bold yellow",
     )
     message.append(
-        f"Target user: {marked_user}\n"
-        f"Domain: {marked_domain}\n"
-        f"Account lockout threshold: {mark_sensitive(threshold_label, 'text')}\n\n",
+        f"Target user: {marked_user}\nDomain: {marked_domain}\n\n",
         style="bold",
     )
     message.append("Why ADscan stopped here:\n", style="bold")
-    message.append(
-        " - Automatic LDAP polling would repeatedly test the staged password.\n"
-        " - In a domain with lockout enforcement, those retries could lock the account.\n\n",
-        style="dim",
-    )
+    if reason == _WLS_MANUAL_REASON_UNREADABLE:
+        message.append(
+            " - ADscan confirms the reset by reading when the account's password last changed.\n"
+            " - That read was not possible, and ADscan does not test the staged password\n"
+            "   repeatedly: each early attempt is a failed sign-in on the account.\n\n",
+            style="dim",
+        )
+    else:
+        message.append(
+            f" - The account's password did not change within the {waited_seconds} s wait:\n"
+            "   the user has not logged on and run the script yet.\n"
+            " - No sign-in was sent with the staged password.\n\n",
+            style="dim",
+        )
     message.append("Recommended next step:\n", style="bold")
     message.append(
         " - Wait for the target user to log on and trigger the script.\n"
-        " - Validate the new credential manually and carefully, using as few attempts as possible.\n"
-        " - Once confirmed, save it in ADscan with:\n",
+        " - Validate the new credential once, then save it in ADscan with:\n",
         style="dim",
     )
     message.append(
@@ -949,8 +1051,16 @@ def persist_attack_path_snapshot(
     target: str,
     target_mode: str,
     search_mode_label: str | None = None,
+    stamp_provisional_kpis: bool = True,
 ) -> None:
     """Persist the latest CLI-computed attack-path summaries for web consumption.
+
+    A domain-scope listing persisted while a scan runs also stamps the
+    provisional ``exposure_kpis`` block (throttled), so the scan page's "Routes
+    to domain compromise" shows a "So far" figure during the run instead of
+    "—" until the end (:func:`scan_headline_blocks.stamp_provisional_exposure_kpis`).
+    The scan-end seam passes ``stamp_provisional_kpis=False``: it stamps every
+    headline block itself.
 
     This is best-effort only and must never affect the existing CLI flow.
     """
@@ -1045,6 +1155,12 @@ def persist_attack_path_snapshot(
                     "steps": steps,
                 }
             )
+            # The ids a report printed for this route before 15.0.1, so an
+            # integrator keyed on one finds the route again. Written only when
+            # there is one (an executed route, or one keyed through a note).
+            aliases = attack_path_id_aliases(summary, domain)
+            if aliases:
+                snapshot_paths[-1][PATH_ID_ALIASES_KEY] = list(aliases)
             # The other domains this route's Tier-0 asset also reaches, for the
             # web CTEM's "this route also reaches <domain>" line. Written only
             # when present, so a single-domain snapshot is unchanged.
@@ -1075,6 +1191,34 @@ def persist_attack_path_snapshot(
     except Exception as exc:  # pragma: no cover - best effort only
         telemetry.capture_exception(exc)
         print_info_debug(f"[attack_paths] snapshot persistence failed: {exc}")
+        return
+    if stamp_provisional_kpis and scope == "domain":
+        _stamp_provisional_kpis_while_scanning(shell, domain, summaries)
+
+
+def _stamp_provisional_kpis_while_scanning(
+    shell: Any, domain: str, summaries: list[dict[str, Any]]
+) -> None:
+    """Stamp the provisional KPI block from a domain listing, only inside a scan."""
+    try:
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+        if not scan_control().in_scan():
+            return
+        from adscan_internal.services.scan_headline_blocks import (  # noqa: PLC0415
+            stamp_provisional_exposure_kpis,
+        )
+
+        if stamp_provisional_exposure_kpis(
+            resolve_workspace_cwd(shell), domain, summaries=summaries
+        ):
+            print_info_debug(
+                "[attack_paths] provisional exposure_kpis stamped: "
+                f"domain={mark_sensitive(domain, 'domain')} routes={len(summaries)}"
+            )
+    except Exception as exc:  # noqa: BLE001 - never affects the scan flow
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def rematerialize_attack_path_snapshot(
@@ -1126,18 +1270,11 @@ def rematerialize_attack_path_snapshot(
         # ``no_cache=True`` forces a read of the reconciled on-disk graph even if a
         # pre-reconciliation compute is still cached this process — freshness is the
         # whole point of this seam.
-        summaries = attack_graph_service.compute_display_paths_for_domain(
-            shell,
-            domain,
-            max_depth=_REMATERIALIZE_MAX_DEPTH,
-            target="highvalue",
-            target_mode="object",
-            display_friendly=True,
-            # Holistic keep_longest domain listing (matches the CLI/report default)
-            # so the persisted snapshot the web ingests carries the same distinct
-            # entry points + preserved PROVEN paths the operator sees.
-            keep_longest=True,
-            no_cache=True,
+        # The canonical domain listing (the report's, the web's), so the
+        # persisted snapshot the web ingests carries the same distinct entry
+        # points + preserved PROVEN paths the operator sees.
+        summaries = attack_graph_service.compute_canonical_domain_listing(
+            shell, domain, no_cache=True
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -1155,6 +1292,7 @@ def rematerialize_attack_path_snapshot(
         scope="domain",
         target="highvalue",
         target_mode="object",
+        stamp_provisional_kpis=False,
     )
     _stamp_headline_blocks_from_canonical_listing(shell, domain, summaries)
     return summaries
@@ -1261,6 +1399,20 @@ def rematerialize_attack_path_snapshots_at_scan_end(shell: Any) -> None:
 
     stamp_scan_controls_disclosure(shell)
 
+    # Broadcast-poisoning entry routes, from what the run captured and cracked,
+    # BEFORE the findings and the snapshot are rebuilt from the graph: a crack
+    # job's result can still be on the background bus at scan end (an unattended
+    # run drains it only at exit), and the route must be in this run's listing.
+    try:
+        from adscan_internal.services.poisoning_crack_routes import (  # noqa: PLC0415
+            reconcile_poisoning_routes,
+        )
+
+        reconcile_poisoning_routes(shell)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
     try:
         workspace_dir = str(getattr(shell, "current_workspace_dir", "") or "")
         if workspace_dir:
@@ -1275,6 +1427,21 @@ def rematerialize_attack_path_snapshots_at_scan_end(shell: Any) -> None:
         print_info_debug(
             f"[attack_paths] scan-end finding reconciliation failed: {exc}"
         )
+
+    # The hygiene panel's rows name the findings they are reported as; now that
+    # every finding carries its final rating, the persisted widget the platform
+    # ingests reads that rating (a finding can be elevated after collection).
+    try:
+        from adscan_internal.cli.widgets.widget_artifacts import (  # noqa: PLC0415
+            restamp_persisted_widget_ratings,
+        )
+
+        for domain in list((getattr(shell, "domains_data", {}) or {}).keys()):
+            if isinstance(domain, str) and domain.strip():
+                restamp_persisted_widget_ratings(shell, domain)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
     listings: dict[str, list[dict[str, Any]]] = {}
     try:
@@ -1303,6 +1470,16 @@ def rematerialize_attack_path_snapshots_at_scan_end(shell: Any) -> None:
     )
 
     stamp_host_reach_coverage_for_all_domains(shell)
+
+    # Broadcast-poisoning coverage: where poisoning listened and for how long,
+    # which hosts broadcast which names, where each capture came from, and the
+    # AD segments it did not run on. Stamped here, not in a report step, so a
+    # run without a report still declares it, with or without a finding.
+    from adscan_internal.services.poisoning_coverage_stamp import (
+        stamp_poisoning_coverage_for_all_domains,
+    )
+
+    stamp_poisoning_coverage_for_all_domains(shell)
 
     # Asset-scope coverage: the hosts and accounts the client excluded from this
     # assessment, and what that left unassessed. Stamped here so a run that
@@ -2145,7 +2322,10 @@ def _apply_scan_policy_readiness(
     if not scan_policy_enforcement.policy_active(shell):
         return
     steps = summary.get("steps") if isinstance(summary.get("steps"), list) else []
-    excluded = scan_policy_enforcement.excluded_relations_in(shell, steps)
+    path_domain = str(summary.get("domain") or "")
+    excluded = scan_policy_enforcement.excluded_relations_in(
+        shell, steps, domain=path_domain
+    )
     if not excluded:
         return
     meta["scan_policy_excluded_relations"] = excluded
@@ -2154,25 +2334,36 @@ def _apply_scan_policy_readiness(
     # (``build_path_execution_priority_key``), and the executor holds back a
     # directory write that could not lead anywhere (``_prefix_write_held_back``).
     pending = scan_policy_enforcement.pending_excluded_steps(
-        shell, steps, counts=_relation_is_executable_step
+        shell, steps, counts=_relation_is_executable_step, domain=path_domain
     )
     if pending:
         cut_idx, cut_step = pending[0]
         meta[scan_policy_enforcement.META_CUT_SHORT_AT_KEY] = cut_idx
+        cut_ids = scan_policy_enforcement.step_verdict(
+            shell, cut_step, domain=path_domain
+        ).check_ids
         meta[scan_policy_enforcement.META_CUT_SHORT_CHECK_KEY] = (
-            scan_policy_enforcement.check_id_for(
+            cut_ids[0]
+            if cut_ids
+            else scan_policy_enforcement.check_id_for(
                 shell, relation=str(cut_step.get("action") or "")
             )
         )
+        _stamp_policy_stop_label(shell, steps, cut_idx, cut_step, meta, domain=path_domain)
     first = scan_policy_enforcement.first_pending_excluded_step(
-        shell, steps, counts=_relation_is_executable_step
+        shell, steps, counts=_relation_is_executable_step, domain=path_domain
     )
     if first is None:
         return
     _idx, step = first
+    _stamp_policy_stop_label(shell, steps, _idx, step, meta, domain=path_domain)
     action = str(step.get("action") or "").strip()
-    check_id = scan_policy_enforcement.check_id_for(shell, relation=action)
-    title = scan_policy_enforcement.check_title(shell, check_id)
+    # An ACL right is excluded by its techniques: name every one that is off.
+    named_ids = list(
+        scan_policy_enforcement.step_verdict(shell, step, domain=path_domain).check_ids
+    ) or [scan_policy_enforcement.check_id_for(shell, relation=action)]
+    check_id = named_ids[0]
+    title = scan_policy_enforcement.titles_for(shell, named_ids)
     # Reason 2 (the policy enables the step and asks an operator, none present)
     # and reason 1 (the policy excludes it) keep separate words and tokens.
     awaiting = scan_policy_enforcement.refused_only_for_operator(shell, check_id)
@@ -2188,9 +2379,17 @@ def _apply_scan_policy_readiness(
         )
         meta["execution_not_executed_reason"] = REASON_AWAITING_APPROVAL
     else:
-        meta["execution_support_reason"] = (
-            f"Not executed: your scan policy excludes {title}."
-        )
+        # A step off by default for want of a cleanup account says so (and what
+        # the account needs): "your scan policy excludes it" would point at a
+        # policy change that does not run it.
+        cleanup_entry = scan_policy_enforcement.cleanup_dependent_entry(shell, check_id)
+        if cleanup_entry is not None:
+            meta["execution_support_reason"] = cleanup_entry.offer_reason
+            meta["execution_cleanup_cause"] = cleanup_entry.cause
+        else:
+            meta["execution_support_reason"] = (
+                f"Not executed: your scan policy excludes {title}."
+            )
         meta["execution_not_executed_reason"] = scan_policy_enforcement.NOT_EXECUTED_REASON
     meta["execution_scan_policy_check_id"] = check_id
     meta["execution_context_action"] = action.lower()
@@ -2203,12 +2402,153 @@ def _apply_scan_policy_readiness(
 
     notify_policy_skip(
         shell,
-        [check_id],
+        named_ids,
         subject=title,
-        key=check_id,
+        key="+".join(named_ids),
         announce=False,  # the listing labels the path; the recap names the reason
         awaiting_approval=awaiting,
     )
+
+
+def _executable_position(steps: list[Any], step_index: int) -> int:
+    """The 1-based position of ``step_index`` among a route's executable steps."""
+    position = 0
+    for idx, step in enumerate(steps or (), start=1):
+        if not isinstance(step, dict):
+            continue
+        if _relation_is_executable_step(str(step.get("action") or "")):
+            position += 1
+        if idx == step_index:
+            return position
+    return 0
+
+
+def _stamp_policy_stop_label(
+    shell: Any,
+    steps: list[Any],
+    step_index: int,
+    step: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    domain: str,
+) -> None:
+    """Interactive ``start``: say in the route list where the policy stops the route.
+
+    ``stops at step 2: Kerberoasting is off in your policy (default)``, from the
+    one ask / stop decision (``policy_off_step``). A route whose FIRST pending
+    step is off by default is marked so the list still offers it: picking it
+    asks whether to turn the step on. Unattended runs get nothing here.
+    """
+    from adscan_internal.services import policy_off_step  # noqa: PLC0415
+
+    if not policy_off_step.live_enable_interactive(shell):
+        return
+    try:
+        decision = policy_off_step.step_policy_off_decision(shell, step, domain=domain)
+        if not decision.asks and decision.action != "stop":
+            return
+        meta[policy_off_step.META_POLICY_STOP_LABEL_KEY] = policy_off_step.route_stop_label(
+            shell, position=_executable_position(steps, step_index), decision=decision
+        )
+        meta[policy_off_step.META_LIVE_ENABLE_KEY] = bool(decision.asks)
+    except Exception as exc:  # noqa: BLE001 - a label never breaks the listing
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _path_live_enable_offered(summary: dict[str, Any]) -> bool:
+    """True when a policy-off route may still be picked (interactive, off by default)."""
+    from adscan_internal.services.policy_off_step import (  # noqa: PLC0415
+        META_LIVE_ENABLE_KEY,
+    )
+
+    meta = summary.get("meta") if isinstance(summary.get("meta"), dict) else {}
+    return bool(isinstance(meta, dict) and meta.get(META_LIVE_ENABLE_KEY))
+
+
+def _turn_on_first_policy_off_step(
+    shell: Any,
+    *,
+    domain: str,
+    summary: dict[str, Any],
+    context_username: str | None = None,
+    context_password: str | None = None,
+) -> dict[str, Any] | None:
+    """Ask about a first pending step that is off by default; re-annotate when turned on.
+
+    Returns the route re-annotated under the changed policy when the operator
+    turned the step on, else ``None`` (the caller refuses the route as before).
+    Only an interactive ``start`` asks (``policy_off_step``).
+    """
+    from adscan_internal.services import policy_off_step  # noqa: PLC0415
+
+    steps = summary.get("steps") if isinstance(summary.get("steps"), list) else []
+    first = scan_policy_enforcement.first_pending_excluded_step(
+        shell, steps, counts=_relation_is_executable_step, domain=domain
+    )
+    if first is None:
+        return None
+    step_index, step = first
+    in_scope = _policy_off_step_in_scope(
+        shell,
+        domain=domain,
+        steps=steps,
+        step=step,
+        step_index=step_index,
+        context_username=context_username,
+        context_password=context_password,
+    )
+    if not policy_off_step.settle_policy_off_step(
+        shell,
+        step=step,
+        step_index=step_index,
+        domain=domain,
+        in_scope=in_scope,
+        position=_executable_position(steps, step_index),
+        total=sum(
+            1
+            for item in steps
+            if isinstance(item, dict)
+            and _relation_is_executable_step(str(item.get("action") or ""))
+        ),
+    ):
+        return None
+    return annotate_summary_execution_readiness(
+        shell,
+        domain=domain,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+    )
+
+
+def _policy_off_step_in_scope(
+    shell: Any,
+    *,
+    domain: str,
+    steps: list[Any] | None,
+    step: dict[str, Any],
+    step_index: int,
+    context_username: str | None = None,
+    context_password: str | None = None,
+) -> bool:
+    """Whether the engagement scope lets the step run. A step outside it is never asked."""
+    try:
+        _prepare_engagement_scope_for_steps(shell, domain=domain, steps=[step])
+        verdict = _step_engagement_scope(
+            shell,
+            domain=domain,
+            step=step,
+            steps=steps,
+            step_index=step_index,
+            context_username=context_username,
+            context_password=context_password,
+        )
+        return bool(verdict.allowed)
+    except Exception as exc:  # noqa: BLE001 - an unknown scope is never asked about
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
 
 
 def _path_excluded_by_scan_policy(summary: dict[str, Any]) -> bool:
@@ -2234,10 +2574,12 @@ def _refuse_path_for_scan_policy(
         shell,
         summary.get("steps") if isinstance(summary.get("steps"), list) else [],
         counts=_relation_is_executable_step,
+        domain=domain,
     )
     if first is None:
         return
     step_index, step = first
+    target_kind = scan_policy_enforcement.step_target_kind(shell, step, domain=domain)
     details = step.get("details") if isinstance(step.get("details"), dict) else {}
     action = str(step.get("action") or "").strip()
     from_label = str(details.get("from") or "")
@@ -2248,11 +2590,12 @@ def _refuse_path_for_scan_policy(
             policy_skip_explanation,
         )
 
+        named_ids = scan_policy_enforcement.step_policy_verdict(
+            shell, action, target_kind=target_kind
+        ).check_ids or (scan_policy_enforcement.check_id_for(shell, relation=action),)
         run.refuse(
             f"{action} {scan_policy_enforcement.REFUSAL_SUFFIX}",
-            explanation=policy_skip_explanation(
-                shell, scan_policy_enforcement.check_id_for(shell, relation=action)
-            ),
+            explanation=policy_skip_explanation(shell, named_ids[0]),
         )
 
     def _record(message: str, _details: dict[str, Any]) -> None:
@@ -2279,7 +2622,35 @@ def _refuse_path_for_scan_policy(
         to_label=to_label,
         step_status=str(step.get("status") or "theoretical"),
         event_recorder=_record,
+        target_kind=target_kind,
     )
+    # Every later step the policy also excludes carries the same note, so a
+    # route the policy keeps from starting reads as excluded at each step it
+    # would not run (both steps of Group Policy abuse, for example), not only
+    # at the first. The explanation is collapsed by the skip-notice SSOT.
+    for later_index, later_step in scan_policy_enforcement.pending_excluded_steps(
+        shell,
+        summary.get("steps") if isinstance(summary.get("steps"), list) else [],
+        counts=_relation_is_executable_step,
+        domain=domain,
+    ):
+        if later_index <= step_index:
+            continue
+        later_details = (
+            later_step.get("details") if isinstance(later_step.get("details"), dict) else {}
+        )
+        scan_policy_enforcement.refuse_relation(
+            shell,
+            str(later_step.get("action") or "").strip(),
+            surface="attack_path",
+            domain=domain,
+            from_label=str(later_details.get("from") or ""),
+            to_label=str(later_details.get("to") or ""),
+            step_status=str(later_step.get("status") or "theoretical"),
+            target_kind=scan_policy_enforcement.step_target_kind(
+                shell, later_step, domain=domain
+            ),
+        )
 
 
 def _refuse_step_for_scan_policy(
@@ -2323,6 +2694,7 @@ def _refuse_step_for_scan_policy(
         to_label=to_label,
         step_status=str(step.get("status") or "theoretical"),
         event_recorder=_record,
+        target_kind=scan_policy_enforcement.step_target_kind(shell, step, domain=domain),
     )
 
 
@@ -2357,6 +2729,7 @@ def _step_engagement_scope(
         from_label=str(details.get("from") or ""),
         to_label=str(details.get("to") or ""),
         details=details,
+        affected_hosts=_gpo_change_affected_hosts(step, steps, step_index),
     )
     if not verdict.allowed:
         return verdict
@@ -2453,7 +2826,7 @@ def _prepare_engagement_scope_for_steps(
                 labels.setdefault(owners["source"], {})[from_label] = None
             if to_label:
                 labels.setdefault(owners["target"], {})[to_label] = None
-            for host, owner in _step_contact_hosts(
+            for host, owner, _contact in _step_contact_hosts(
                 shell,
                 domain=domain,
                 relation=str(step.get("action") or "").strip().lower(),
@@ -2483,8 +2856,8 @@ def _step_contact_hosts(
     details: dict[str, Any],
     source_domain: str,
     target_domain: str,
-) -> list[tuple[str, str]]:
-    """The hosts a step sends packets to, as ``(host, owning domain)``.
+) -> list[tuple[str, str, Any]]:
+    """The hosts a step contacts, as ``(host, owning domain, contact)``.
 
     * the SOURCE host of a step that runs inside a session on it (the dump
       family, ``HasSession``, a credential read off its file system);
@@ -2498,23 +2871,29 @@ def _step_contact_hosts(
     (``execution_credential_scope``), the target's kind from the principal-kind
     SSOT (``_resolve_from_node_kind``), never from the shape of a name.
     """
-    key = str(relation or "").strip().lower()
-    hosts: list[tuple[str, str]] = []
+    from adscan_internal.services.engagement_scope import Contact  # noqa: PLC0415
 
-    def _add(label: str, dnshostname: Any, owner: str) -> None:
+    key = str(relation or "").strip().lower()
+    host_contact = Contact()
+    hosts: list[tuple[str, str, Any]] = []
+
+    def _add(label: str, dnshostname: Any, owner: str, contact: Any = host_contact) -> None:
         host = str(dnshostname or "").strip()
         if not host and label:
             resolved = resolve_netexec_target_for_node_label(shell, domain, node_label=label)
             host = resolved.strip() if isinstance(resolved, str) else ""
-        if host and (host, owner) not in hosts:
-            hosts.append((host, owner))
+        if host and not any(h == host and o == owner for h, o, _c in hosts):
+            hosts.append((host, owner, contact))
 
     if key == "dcsync":
         dc_host = _resolve_step_execution_host(
             shell, domain=domain, relation=key, from_label=from_label, to_label=to_label
         )
         if dc_host:
-            hosts.append((dc_host, target_domain))
+            # Directory replication reads the directory through the controller
+            # and runs nothing on it, so the controller is contacted for the
+            # directory plane, which a directory-only controller serves.
+            hosts.append((dc_host, target_domain, Contact("drsuapi")))
         return hosts
     if relation_runs_in_source_host_session(key):
         _add(from_label, details.get("source_dnshostname"), source_domain)
@@ -2527,6 +2906,71 @@ def _step_contact_hosts(
     if target_is_host:
         _add(to_label, details.get("target_dnshostname"), target_domain)
     return hosts
+
+
+def gpo_plant_host_label(details: Mapping[str, Any] | None, to_label: str) -> str:
+    """The ONE computer a GPOImmediateTask step plants its task for.
+
+    A member computer is the step's own target; a domain controller is named in
+    the step's notes, because that step targets the domain's Administrators. The
+    executor plants for this host, and the scope judges this host: the two read
+    the same function so they can never name different computers.
+    """
+    details = details if isinstance(details, Mapping) else {}
+    return str(
+        details.get("target_host_dnshostname")
+        or details.get("target_host")
+        or details.get("target_dnshostname")
+        or to_label
+        or ""
+    ).strip()
+
+
+def _gpo_change_affected_hosts(
+    step: dict[str, Any],
+    steps: list[Any] | None,
+    step_index: int | None,
+) -> list[str] | None:
+    """The computers a route's change to a Group Policy object reaches, or ``None``.
+
+    The only change a route makes to a Group Policy object is the
+    GPOImmediateTask plant, and the plant is item-level targeted to exactly one
+    named computer by construction (``gpo_immediate_task_xml`` refuses a task
+    without its ``FilterComputer``). Every other computer the policy is linked
+    to evaluates the filter and runs nothing. So under an asset scope, the hosts
+    that change reaches are the plant's target, not every computer under the
+    link (an excluded member server sharing the link with the domain controller
+    the route plants on is never acted on, and the route still runs).
+
+    Returns the plant host for the GPOImmediateTask step itself, and for the
+    control step onto the Group Policy object that the route's NEXT executable
+    step plants from. ``None`` everywhere else: the reach stays unknown and the
+    scope SSOT keeps its conservative answer.
+    """
+    key = str(step.get("action") or "").strip().lower()
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    if key == "gpoimmediatetask":
+        host = gpo_plant_host_label(details, str(details.get("to") or ""))
+        return [host] if host else None
+    if not steps or not step_index:
+        return None
+    target = str(details.get("to") or "").strip().lower()
+    if not target:
+        return None
+    for later in steps[step_index:]:
+        if not isinstance(later, dict):
+            continue
+        action = str(later.get("action") or "").strip()
+        if not action or not _relation_is_executable_step(action):
+            continue
+        if action.lower() != "gpoimmediatetask":
+            return None
+        later_details = later.get("details") if isinstance(later.get("details"), dict) else {}
+        if str(later_details.get("from") or "").strip().lower() != target:
+            return None
+        host = gpo_plant_host_label(later_details, str(later_details.get("to") or ""))
+        return [host] if host else None
+    return None
 
 
 def _step_execution_scope(
@@ -2583,10 +3027,11 @@ def _step_execution_scope(
             source_domain=str(getattr(verdict.source, "domain", "") or domain),
             target_domain=str(getattr(verdict.target, "domain", "") or domain),
         )
-        for host, owner in hosts:
+        for host, owner, contact in hosts:
             # Signing in to a host, or running on it, is an ordinary host
-            # contact: nothing narrower is stated.
-            host_verdict = host_scope_verdict(shell, host=host, domain=owner or None)
+            # contact; a DCSync is directory replication through the controller
+            # (``Contact("drsuapi")``), which a directory-only controller serves.
+            host_verdict = host_scope_verdict(shell, host=host, domain=owner or None, contact=contact)
             if not host_verdict.allowed:
                 return replace(verdict, allowed=False, target_asset=host_verdict)
     except Exception as exc:  # noqa: BLE001 - an unreadable host verdict is not a permission
@@ -2675,6 +3120,53 @@ def _first_pending_step_outside_scope(
     return None
 
 
+def _pending_step_domain_outside_scope(
+    shell: Any, *, domain: str, steps: list[Any]
+) -> str:
+    """The domain a startable route leaves the scope into, or ``""``.
+
+    Judged are every pending executable step and the route's LAST step, whatever
+    its relation: a route that ends in a domain outside the scope (an MSSQL
+    linked-server hop into a trusted forest is a context step, yet it is where
+    the route lands) is not a choice either. Only the domain axis of the scope
+    SSOT (``step_scope_verdict``) counts: a domain the recorded decision keeps
+    out, or that nobody put in scope. An undeterminable domain is not reported
+    here (the executor still refuses the step when it reaches it); the asset
+    axis and the executing host are runtime questions the executor asks at the
+    step itself. Never raises.
+    """
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        step_scope_verdict,
+    )
+
+    try:
+        step_list = [step for step in (steps or ()) if isinstance(step, dict)]
+        last = step_list[-1] if step_list else None
+        for step in step_list:
+            if scan_policy_enforcement.step_already_processed(step):
+                continue
+            action = str(step.get("action") or "").strip()
+            if not action:
+                continue
+            if step is not last and not _relation_is_executable_step(action):
+                continue
+            details = step.get("details") if isinstance(step.get("details"), dict) else {}
+            verdict = step_scope_verdict(
+                shell,
+                path_domain=domain,
+                from_label=str(details.get("from") or ""),
+                to_label=str(details.get("to") or ""),
+                details=details,
+            )
+            out_domain = str(verdict.out_of_scope_domain or "").strip()
+            if out_domain:
+                return out_domain
+    except Exception as exc:  # noqa: BLE001 - the offer filter never breaks the listing
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return ""
+
+
 def _apply_engagement_scope_readiness(
     shell: Any,
     *,
@@ -2697,6 +3189,9 @@ def _apply_engagement_scope_readiness(
     )
 
     steps = summary.get("steps") if isinstance(summary.get("steps"), list) else []
+    # A stale continuation stamp from an earlier annotation never survives a
+    # re-annotation (the scope may have been decided since).
+    meta.pop(SCOPE_CONTINUATION_META_KEY, None)
     # A no-op after the list pre-pass; a route annotated on its own tells the
     # session about its next step here.
     _prepare_engagement_scope_for_steps(shell, domain=domain, steps=[_next_pending_step(summary)])
@@ -2713,6 +3208,14 @@ def _apply_engagement_scope_readiness(
         print_exception(exception=exc)
         return
     if hit is None:
+        # The route can start here, but a later step leaves the scope (the
+        # MSSQL linked-server hop into a trusted forest is the common case):
+        # offering it would put an out-of-scope step in front of the operator,
+        # whose only outcome is a refusal at the boundary. The route stays
+        # mapped and reported; the offer lists it as mapped, not offered.
+        continuation = _pending_step_domain_outside_scope(shell, domain=domain, steps=steps)
+        if continuation:
+            meta[SCOPE_CONTINUATION_META_KEY] = continuation
         return
     _idx, step, verdict = hit
     step_details = step.get("details") if isinstance(step.get("details"), dict) else {}
@@ -2783,6 +3286,93 @@ def _refuse_path_outside_engagement_scope(
         verdict=verdict,
         event_stage="path_blocked",
     )
+
+
+#: Shell attribute: the steps whose scope refusal an execution offer already
+#: noted, as ``(domain, from, relation, to, verdict reason)``.
+_SCOPE_NOTED_UNSTARTABLE_ATTR = "_attack_path_scope_noted_unstartable"
+
+
+def _note_scope_refusal_on_unstartable_routes(
+    shell: Any,
+    *,
+    domain: str,
+    summaries: Iterable[Any],
+    context_username: str | None = None,
+    context_password: str | None = None,
+) -> int:
+    """Record the scope reason on the first step of every route the offer cannot start.
+
+    A route whose first pending step the engagement scope keeps out is never an
+    execution choice (``_path_offerable_for_execution``), so the executor never
+    reaches the step and nothing recorded WHY it did not run: the report then
+    read it "not run in this assessment", a silent gap the step-coverage gate
+    fails (release gate 15.1.0, goad-asset-scope). The step is refused here
+    through the scope SSOT's own seam (``refuse_outside_scope``: the edge note
+    ``outside_engagement_scope`` with the asset outcome, the refusal in
+    ``scope.json``, one operator line), once per step and verdict in a session,
+    with no execution event (no route was started). Returns how many steps were
+    noted. Never raises.
+    """
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        refuse_outside_scope,
+    )
+
+    noted = getattr(shell, _SCOPE_NOTED_UNSTARTABLE_ATTR, None)
+    if not isinstance(noted, set):
+        noted = set()
+        try:
+            setattr(shell, _SCOPE_NOTED_UNSTARTABLE_ATTR, noted)
+        except Exception:  # noqa: BLE001 - a shell without attributes notes every time
+            pass
+    count = 0
+    for summary in summaries or ():
+        if not isinstance(summary, dict) or not _path_outside_engagement_scope(summary):
+            continue
+        try:
+            steps = summary.get("steps") if isinstance(summary.get("steps"), list) else []
+            hit = _first_pending_step_outside_scope(
+                shell,
+                domain=domain,
+                steps=steps,
+                context_username=context_username,
+                context_password=context_password,
+            )
+            if hit is None:
+                continue
+            _step_index, step, verdict = hit
+            details = step.get("details") if isinstance(step.get("details"), dict) else {}
+            action = str(step.get("action") or "").strip()
+            from_label = str(details.get("from") or "")
+            to_label = str(details.get("to") or "")
+            asset = getattr(verdict, "asset_refusal", None)
+            key = (
+                str(domain or "").strip().lower(),
+                from_label.strip().lower(),
+                action.lower(),
+                to_label.strip().lower(),
+                str(getattr(asset, "reason", "") or verdict.out_of_scope_domain or ""),
+            )
+            if key in noted:
+                continue
+            noted.add(key)
+            refuse_outside_scope(
+                shell,
+                relation=action,
+                out_domain=verdict.out_of_scope_domain,
+                surface="attack_path",
+                path_domain=domain,
+                from_label=from_label,
+                to_label=to_label,
+                source_domain=verdict.source.domain,
+                step_status=str(step.get("status") or "theoretical"),
+                asset_verdict=asset,
+            )
+            count += 1
+        except Exception as exc:  # noqa: BLE001 - a note never breaks the offer
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return count
 
 
 def _refuse_outside_scope_step(
@@ -2951,6 +3541,90 @@ def _refuse_step_outside_engagement_scope(
     return True
 
 
+def _refuse_step_acting_as_cleanup_account(
+    shell: Any,
+    *,
+    domain: str,
+    summary: dict[str, Any],
+    step: dict[str, Any],
+    step_index: int,
+    context_username: str | None = None,
+    context_password: str | None = None,
+) -> bool:
+    """THE per-step seam that keeps a route from acting as the cleanup account.
+
+    Returns True (and notes ``reserved_cleanup_account`` on the step's edge, its
+    status unchanged) when no account but the client's cleanup account could run
+    the step: its source is the cleanup account, or is reached from it only
+    through membership (``svc -> MemberOf -> Administrators -> DCSync``). The
+    caller stops the route there; the route stays partial with the stop named.
+    A step another held account can run is never refused here.
+    """
+    key = str(step.get("action") or "").strip().lower()
+    if not key or not (key in ACL_ACE_RELATIONS or relation_requires_execution_context(key)):
+        return False
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    from_label = str(details.get("from") or "")
+    to_label = str(details.get("to") or "")
+    try:
+        actor = resolve_step_execution_actor(
+            shell,
+            domain=domain,
+            relation=key,
+            from_label=from_label,
+            to_label=to_label,
+            summary=summary,
+            context_username=context_username,
+            context_password=context_password,
+            steps=summary.get("steps") if isinstance(summary.get("steps"), list) else None,
+            step_index=step_index,
+            strict_source=True,
+            interactive=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - the executor's own actor checks still apply
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+    if actor is not None:
+        return False
+    from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+        _actor_is_reserved_cleanup_account,
+    )
+
+    nodes = summary.get("nodes") if isinstance(summary.get("nodes"), list) else []
+    steps = summary.get("steps") if isinstance(summary.get("steps"), list) else []
+    if not nodes or step_index < 1 or step_index >= len(nodes):
+        return False
+    if not _actor_is_reserved_cleanup_account(
+        shell, domain=domain, nodes=nodes, steps=steps, index=step_index
+    ):
+        return False
+    from adscan_core.scan_policy.annotate import NOTE_REASON_KEY  # noqa: PLC0415
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        REASON_RESERVED_CLEANUP_ACCOUNT,
+    )
+
+    try:
+        update_edge_status_by_labels(
+            shell,
+            domain,
+            from_label=str(nodes[step_index - 1] or from_label),
+            relation=str(step.get("action") or ""),
+            to_label=str(nodes[step_index] or to_label),
+            status=str(step.get("status") or "").strip().lower() or "theoretical",
+            notes={NOTE_REASON_KEY: REASON_RESERVED_CLEANUP_ACCOUNT},
+        )
+    except Exception as exc:  # noqa: BLE001 - the stop itself still holds
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    print_info(
+        f"Path stopped before {mark_sensitive(str(step.get('action') or ''), 'detail')}: "
+        "it would act as the cleanup account, which ADscan keeps to undo its own "
+        "changes and never acts as."
+    )
+    return True
+
+
 def _prefix_write_held_back(
     shell: Any,
     *,
@@ -2985,7 +3659,10 @@ def _prefix_write_held_back(
     later = [
         (idx, excluded)
         for idx, excluded in scan_policy_enforcement.pending_excluded_steps(
-            shell, steps, counts=_relation_is_executable_step
+            shell,
+            steps,
+            counts=_relation_is_executable_step,
+            domain=str(summary.get("domain") or ""),
         )
         if idx > step_index
     ]
@@ -2996,12 +3673,26 @@ def _prefix_write_held_back(
     if terminal and _normalize_account(str(details.get("to") or "")) == terminal:
         return None
     relation = str(later[0][1].get("action") or "")
-    check_id = scan_policy_enforcement.check_id_for(shell, relation=relation)
-    return {
+    named_ids = list(
+        scan_policy_enforcement.step_verdict(
+            shell, later[0][1], domain=str(summary.get("domain") or "")
+        ).check_ids
+    ) or [scan_policy_enforcement.check_id_for(shell, relation=relation)]
+    held: dict[str, str] = {
         "relation": relation,
-        "check_id": check_id,
-        "title": scan_policy_enforcement.check_title(shell, check_id),
+        "check_id": named_ids[0],
+        "title": scan_policy_enforcement.titles_for(shell, named_ids),
     }
+    # In an interactive ``start`` a later step off only by default is asked
+    # about when the route reaches it, so this write may still lead somewhere.
+    if (
+        policy_off_step.live_enable_interactive(shell)
+        and policy_off_step.step_policy_off_decision(
+            shell, later[0][1], domain=str(summary.get("domain") or "")
+        ).asks
+    ):
+        held["askable"] = "1"
+    return held
 
 
 def _operator_runs_held_back_write(shell: Any, *, action: str, title: str) -> bool:
@@ -3031,6 +3722,93 @@ def _operator_runs_held_back_write(shell: Any, *, action: str, title: str) -> bo
         return False
 
 
+def _step_approved_with_its_card(shell: Any) -> bool:
+    """True when the operator already approved THIS step, with its card, in this walk.
+
+    The card named what the step does, what it changes and how the change is
+    undone, so a technique's own "proceed?" question would ask the same thing a
+    second time. Outside a step-by-step walk (an unattended run, a REPL command
+    run on its own) it is False and the technique keeps its own question.
+    """
+    run = get_active_execution_run(shell)
+    return bool(run is not None and run.current_step_approved())
+
+
+def _operator_may_override_held_back_write(shell: Any) -> bool:
+    """Whether a person at an interactive ``start`` may choose a held-back write.
+
+    The same condition as :func:`_operator_runs_held_back_write`, without the
+    question: in a step-by-step walk the warning goes on the step's card and
+    approving the step makes the change.
+    """
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        ENTRY_INTERACTIVE,
+        run_entry,
+    )
+
+    return run_entry(shell) == ENTRY_INTERACTIVE and not is_non_interactive(shell)
+
+
+def _held_back_card_note(held_back: dict[str, str] | None) -> str:
+    """The step-card line for a write a later excluded step makes pointless."""
+    title = str((held_back or {}).get("title") or "a later step")
+    if (held_back or {}).get("askable"):
+        return (
+            f"{title} later in this route is off by default in your scan policy. You "
+            "will be asked whether to turn it on when the route reaches it; if you keep "
+            "it off, this change leads nowhere."
+        )
+    return (
+        f"{title} later in this route is excluded by the scan policy, so this "
+        "change leads nowhere. Approve only if you want the change made anyway."
+    )
+
+
+def _route_offer_reaches_an_operator(shell: Any) -> bool:
+    """True when the route offer is put to a person (terminal or relayed console).
+
+    False when the run is unattended and the scan policy answers the offer
+    (``relay_operator_decision``), or no console is attached to relay it: the
+    default is then taken locally, and nobody chose it.
+    """
+    try:
+        if not is_non_interactive(shell):
+            return True
+        from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+            relay_operator_decision,
+        )
+        from adscan_internal.interactive_requests import (  # noqa: PLC0415
+            is_remote_interaction_enabled,
+        )
+
+        return bool(
+            relay_operator_decision(shell, "attack_path_execution")
+            and is_remote_interaction_enabled()
+        )
+    except Exception as exc:  # noqa: BLE001 - when unknown, keep the hint
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return True
+
+
+def _current_edge_notes(
+    shell: Any, *, domain: str, relation: str, from_label: str, to_label: str
+) -> dict[str, Any]:
+    """The notes the graph edge of a step carries now (``{}`` when unknown)."""
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            edge_notes_by_labels,
+        )
+
+        return edge_notes_by_labels(
+            shell, domain, from_label=from_label, relation=relation, to_label=to_label
+        )
+    except Exception as exc:  # noqa: BLE001 - best effort; the step note still records the hold-back
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
+
+
 def _hold_back_prefix_write(
     shell: Any,
     *,
@@ -3049,8 +3827,14 @@ def _hold_back_prefix_write(
     own label (:func:`held_back_write_label`), and a ``step_blocked`` /
     ``not_executed`` event. Every surface reads it through the shared annotation.
     """
+    from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+        declined_reason,
+    )
     from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        NOTE_HELD_BACK_BY_KEY,
+        NOTE_HELD_BACK_TITLE_KEY,
         NOTE_LABEL_KEY,
+        NOTE_REASON_KEY,
         held_back_write_label,
     )
 
@@ -3058,11 +3842,29 @@ def _hold_back_prefix_write(
     action = str(step.get("action") or "").strip()
     from_label = str(details.get("from") or "")
     to_label = str(details.get("to") or "")
-    label = held_back_write_label(held_back.get("title") or "")
-    notes = {
-        **scan_policy_enforcement.scan_policy_note(held_back.get("check_id") or ""),
-        NOTE_LABEL_KEY: label,
+    title = str(held_back.get("title") or "")
+    label = held_back_write_label(title)
+    held_back_note = {
+        NOTE_HELD_BACK_BY_KEY: str(held_back.get("relation") or ""),
+        NOTE_HELD_BACK_TITLE_KEY: title,
     }
+    # The step's edge is shared by every route that crosses it. A reason the
+    # step carries on its own (it was declined earlier because its change could
+    # not be shown undoable) is true on every route, so it stays the edge's
+    # reason; the held-back reason belongs to THIS route and is told by this
+    # route's run (and re-checked per route by the annotation).
+    edge_notes = _current_edge_notes(
+        shell, domain=domain, relation=action, from_label=from_label, to_label=to_label
+    )
+    own_reason = declined_reason(edge_notes) or declined_reason(details)
+    if own_reason:
+        notes = {NOTE_REASON_KEY: own_reason, **held_back_note}
+    else:
+        notes = {
+            **scan_policy_enforcement.scan_policy_note(held_back.get("check_id") or ""),
+            NOTE_LABEL_KEY: label,
+            **held_back_note,
+        }
     _update_attack_path_step_status_at_index(
         shell,
         domain=domain,
@@ -3126,20 +3928,41 @@ def _settle_step_not_executed_by_policy(
     )
     title = scan_policy_enforcement.check_title(shell, check_id)
     settle_status = "discovered" if status_is_not_run(pre_step_status) else pre_step_status
+    # A technique whose change no available account could undo is declined with
+    # its own reason (``revert_not_permitted``), not as a policy exclusion.
+    reason = str(refusal.get("reason") or "") or scan_policy_enforcement.NOT_EXECUTED_REASON
+    notes = scan_policy_enforcement.scan_policy_note(check_id)
+    notes[scan_policy_enforcement.NOTE_REASON_KEY] = reason
+    message = f"{title} {scan_policy_enforcement.REFUSAL_SUFFIX}"
+    if reason != scan_policy_enforcement.NOT_EXECUTED_REASON:
+        from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+            DECLINED_REASONS,
+        )
+
+        from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+            REASON_LABELS as _ROUTE_GAP_LABELS,
+        )
+
+        label = str(
+            DECLINED_REASONS.get(reason, {}).get("label")
+            or _ROUTE_GAP_LABELS.get(reason)
+            or reason
+        )
+        message = label if title == check_id else f"{title}: {label}"
     _update_attack_path_step_status_at_index(
         shell,
         domain=domain,
         summary=summary,
         step_index=step_index - 1,
         status=settle_status,
-        notes=scan_policy_enforcement.scan_policy_note(check_id),
+        notes=notes,
     )
     _record_attack_path_execution_event(
         shell,
         domain=domain,
         summary=summary,
         event_stage="step_blocked",
-        message=f"{title} {scan_policy_enforcement.REFUSAL_SUFFIX}",
+        message=message,
         step_index=step_index,
         total_steps=total_steps,
         executable_step_index=executable_step_index,
@@ -3148,7 +3971,7 @@ def _settle_step_not_executed_by_policy(
         from_label=from_label,
         to_label=to_label,
         step_status="not_executed",
-        reason=scan_policy_enforcement.NOT_EXECUTED_REASON,
+        reason=reason,
     )
 
 
@@ -3346,7 +4169,11 @@ def offer_attack_path_execution(
     )
     meta = annotated.get("meta") or {}
     support_status = str(meta.get("execution_support_status") or "").strip().lower()
-    if support_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED:
+    if support_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED and not (
+        _path_live_enable_offered(annotated)
+    ):
+        # A first step off by default goes on: the execution boundary asks
+        # whether to turn it on (interactive ``start`` only).
         _refuse_path_for_scan_policy(shell, domain=domain, summary=annotated)
         return False
     if support_status == _EXECUTION_STATUS_OUTSIDE_SCOPE:
@@ -3420,13 +4247,10 @@ def offer_attack_path_execution(
     # off is silent).
     render_didactic_for_path(shell, annotated)
     run_id = new_run_id()
-    execution_mode = prompt_execution_mode(
-        shell,
-        domain=domain,
-        summary=annotated,
-        run_id=run_id,
-        default_mode=resolve_default_execution_mode(shell),
-    )
+    # No "how to run it" question: where a person decides, the route runs one
+    # step at a time and each step that will execute asks first (founder,
+    # 2026-11-27). ``None`` means nobody can answer, so nothing runs.
+    execution_mode = resolve_route_walk_mode(shell)
     if execution_mode is None:
         return False
     execute_selected_attack_path(
@@ -3478,16 +4302,39 @@ _NOT_OFFERABLE_SUPPORT_STATUSES: frozenset[str] = frozenset(
 def _path_offerable_for_execution(summary: dict[str, Any]) -> bool:
     """Whether a route may appear as a choice in the execution offer.
 
-    False only for a route whose first pending step the readiness overlay
-    marked as excluded by the scan policy or outside the engagement scope:
-    selecting it could only produce a refusal, and a relayed offer with it
-    preselected would let silence or a stray click pick a route the policy
-    forbids. Every other route (unsupported, blocked, needing a credential,
-    already exploited) stays offered for its detail and pivot flows.
+    False for a route whose first pending step the readiness overlay marked as
+    excluded by the scan policy or outside the engagement scope, for a route
+    whose next step ADscan does not execute for that target type
+    (``unsupported``), and for an avenue closed by configuration: selecting any
+    of them could only print "not implemented", "nothing to execute" or a
+    refusal, and a relayed offer would let a stray click pick it. Each stays
+    mapped with its reason (``path_offer``). Every other route (blocked,
+    needing a credential, already exploited) stays offered for its detail and
+    pivot flows.
     """
+    if offer_exclusion_kind(summary):
+        return False
     meta = summary.get("meta") if isinstance(summary.get("meta"), dict) else {}
     status = str((meta or {}).get("execution_support_status") or "").strip().lower()
+    if (
+        status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED
+        and _path_live_enable_offered(summary)
+    ):
+        # Interactive ``start`` only (the flag is never stamped elsewhere): the
+        # first step is off by default, and picking the route asks whether to
+        # turn it on.
+        return True
     return status not in _NOT_OFFERABLE_SUPPORT_STATUSES
+
+
+def _policy_stop_label(summary: dict[str, Any]) -> str:
+    """The route-list label naming where the scan policy stops the route, or ``""``."""
+    from adscan_internal.services.policy_off_step import (  # noqa: PLC0415
+        META_POLICY_STOP_LABEL_KEY,
+    )
+
+    meta = summary.get("meta") if isinstance(summary.get("meta"), dict) else {}
+    return str((meta or {}).get(META_POLICY_STOP_LABEL_KEY) or "").strip()
 
 
 def attack_path_session_signature(summary: dict[str, Any]) -> tuple | None:
@@ -3674,6 +4521,78 @@ def autocorrect_summary_statuses_from_steps(
     return fixed
 
 
+def route_has_pending_step(summary: dict[str, Any]) -> bool:
+    """Whether a route still has a step that never ran and could be executed.
+
+    The per-step rules of route validation (founder decision 2026-11-17): a
+    ``success`` step is never re-run, an ``attempted`` step is not re-run (it
+    already failed for a recorded cause), and a step that never ran is executed
+    when the policy, the scope and a held credential allow it. So a ``partial``
+    route is still worth offering only while it carries a never-run step; one
+    whose only unproven steps were attempted is as validated as it will get.
+    Structural glue (``MemberOf`` and the other context relations) never runs and
+    never counts. The checker ``scripts/check_step_execution_coverage.py``
+    applies the same rule.
+    """
+    from adscan_core.scan_policy.annotate import status_is_not_run  # noqa: PLC0415
+
+    return any(status_is_not_run(status) for status in _executable_step_statuses(summary))
+
+
+def _executable_step_statuses(summary: dict[str, Any]) -> list[str]:
+    """The normalized status of each step of a route that can run (glue left out)."""
+    from adscan_internal.services.attack_paths_core import (  # noqa: PLC0415
+        _CONTEXT_RELATIONS_LOWER,
+    )
+
+    steps = summary.get("steps") if isinstance(summary, dict) else None
+    if not isinstance(steps, list):
+        return []
+    statuses: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        action = str(step.get("action") or "").strip().lower()
+        if not action or action in _CONTEXT_RELATIONS_LOWER:
+            continue
+        status = str(step.get("status") or "").strip().lower()
+        if status == "structural":
+            continue
+        statuses.append(status)
+    return statuses
+
+
+def route_settled_step_count(summary: dict[str, Any]) -> int:
+    """How many of a route's executable steps have run (any outcome).
+
+    The progress mark of the route offer's per-session guard: a route already
+    dispatched in this offer is offered again only once this count grew past
+    what the route's own attempt left, which happens when ANOTHER route ran a
+    step this one shares (an edge's status is shared by every route crossing
+    it). Each re-offer needs a strictly larger count, so a route is re-offered
+    at most once per step and the loop still converges. Counted with the same
+    rule as :func:`route_has_pending_step`.
+    """
+    from adscan_core.scan_policy.annotate import status_is_not_run  # noqa: PLC0415
+
+    return sum(
+        1 for status in _executable_step_statuses(summary) if not status_is_not_run(status)
+    )
+
+
+#: Route statuses an execution offer may resume: a route never touched, and a
+#: route partly proven whose remaining never-run steps can still be executed.
+_RESUMABLE_ROUTE_STATUSES = frozenset({"theoretical", "partial"})
+
+
+def _route_is_resumable(summary: dict[str, Any], statuses: set[str] | frozenset[str]) -> bool:
+    """Whether an offer working on ``statuses`` should pick this route on its own."""
+    status = str(summary.get("status") or "theoretical").strip().lower()
+    if status not in statuses or status not in _RESUMABLE_ROUTE_STATUSES:
+        return False
+    return status == "theoretical" or route_has_pending_step(summary)
+
+
 def _path_is_actionable_for_execution_prompt(
     summary: dict[str, Any],
     *,
@@ -3685,7 +4604,11 @@ def _path_is_actionable_for_execution_prompt(
         status, desired_statuses
     ):
         return False
-    if status not in {"theoretical", "attempted"}:
+    if status == "partial":
+        # A partly proven route is worth offering while a never-run step remains.
+        if not route_has_pending_step(summary):
+            return False
+    elif status not in {"theoretical", "attempted"}:
         return False
     if not _path_is_supported_for_execution(summary):
         return False
@@ -4223,7 +5146,7 @@ def _attack_path_step_source_is_actionable_in_domain(
     # Users / Domain Computers are NOT here: they carry real member lists via the
     # membership SSOT and satisfy the general rule below trivially — every owned
     # domain principal IS a member.)
-    if is_wellknown_all_principals_source(from_label):
+    if is_wellknown_all_principals_source(from_label, shell=shell, domain=domain):
         if (
             context_username
             or context_password
@@ -4654,9 +5577,9 @@ def _existing_step_cancel_message(step_index: int, action: str) -> str:
     return (
         f"Attack path stopped at step #{step_index} ({safe_action}): it has not "
         "been completed with the credentials currently available, and the "
-        "remaining steps depend on it. Launch the path again and accept the "
-        "re-run to retry that step, or obtain the credential it was meant to "
-        "produce first."
+        "remaining steps depend on it. To retry that step, run the path again "
+        "and choose it as the starting step, or obtain the credential it was "
+        "meant to produce first."
     )
 
 
@@ -4690,6 +5613,20 @@ def _attack_path_processed_step_is_bypassable(
     )
 
 
+def manufactured_followup_primary_is_proven(
+    steps: list[dict[str, Any]], primary_index: int | None
+) -> bool:
+    """Whether the access step a follow-up was manufactured from has SUCCEEDED."""
+    if primary_index is None or primary_index < 1 or primary_index > len(steps):
+        return False
+    primary = steps[primary_index - 1]
+    if not isinstance(primary, dict):
+        return False
+    return (
+        str(primary.get("status") or "").strip().lower() in _STEP_SUCCEEDED_STATUSES
+    )
+
+
 def _attack_path_actionable_start_indices(
     shell: Any,
     *,
@@ -4719,6 +5656,12 @@ def _attack_path_actionable_start_indices(
     begin at a step whose precondition nothing in the session had established.
     This is where the strict ownership question belongs; the execution loop no
     longer re-asks it between steps.
+
+    Once that primary access step has SUCCEEDED, the precondition is established
+    and the follow-up IS a start step (subject to the engagement scope). Without
+    this, an unattended run, which never re-runs a proven step, had no start at
+    all for a route whose access step ran on an earlier pass, and the follow-up
+    was reported as lacking a credential it never needed.
     """
     out: list[int] = []
     for idx in executable_indices:
@@ -4732,8 +5675,23 @@ def _attack_path_actionable_start_indices(
             in _NON_RERUNNABLE_STEP_STATUSES
         ):
             continue
+        # A step ADscan has no executor for is never a start point, whatever its
+        # status: a proven one is reused by the route, and starting AT it would
+        # ask ADscan to run what it cannot run. Later steps are still offered.
+        if (
+            classify_relation_support(str(step_item.get("action") or "")).kind
+            == "unsupported"
+        ):
+            print_info_debug(
+                "[attack_paths] step with no executor not offered as a start step: "
+                f"index={idx} "
+                f"action={mark_sensitive(str(step_item.get('action') or ''), 'detail')}"
+            )
+            continue
         # S3: a step the scan policy excludes is never an actionable start.
-        if scan_policy_enforcement.step_excluded(shell, step_item):
+        if scan_policy_enforcement.step_excluded(
+            shell, step_item, domain=domain
+        ):
             print_info_debug(
                 "[attack_paths] scan-policy excluded step not offered as a start "
                 f"step: index={idx} "
@@ -4755,6 +5713,35 @@ def _attack_path_actionable_start_indices(
                 relation=step_relation,
                 from_label=str(step_details.get("from") or "").strip(),
             )
+            if manufactured_followup_primary_is_proven(steps, primary_index):
+                # The precondition is established: the access step this
+                # follow-up was manufactured from already SUCCEEDED. Declining it
+                # here left a route whose primary ran in an earlier pass with no
+                # start at all once an unattended run stopped re-running proven
+                # steps (2026-11-17), and the fallback then wrote "no credential
+                # for its source" on a step whose acting credential was held.
+                # The ownership question stays the wrong one for this family:
+                # the relation branch resolves its actor through the actor SSOT
+                # (carry-forward from the proven access step) and fails honestly
+                # when no material exists. The engagement scope still applies.
+                scope_reason = _step_asset_scope_refusal_reason(
+                    shell,
+                    domain=domain,
+                    step=step_item,
+                    steps=steps,
+                    step_index=idx,
+                    context_username=context_username,
+                    context_password=context_password,
+                )
+                print_info_debug(
+                    "[attack_paths] engine-manufactured follow-up offered as a "
+                    f"start step (primary step {primary_index} proven): index={idx} "
+                    f"action={mark_sensitive(step_relation, 'detail')} "
+                    f"scope_refused={bool(scope_reason)}"
+                )
+                if not scope_reason:
+                    out.append(idx)
+                continue
             print_info_debug(
                 "[attack_paths] engine-manufactured follow-up not offered as a "
                 f"start step: index={idx} "
@@ -4792,6 +5779,51 @@ def _attack_path_entry_principal_label(
         if from_label:
             return from_label
     return ""
+
+
+def _render_route_stopped_at_tried_step_panel(
+    tried_steps: Iterable[Any],
+    *,
+    later_start_indices: list[int],
+) -> None:
+    """Say that a route stops at a step tried before, and what can still start.
+
+    Shown instead of "Attack Path Not Implemented" when the step ADscan has no
+    executor for already RAN and did not succeed: the honest statement is that
+    it was tried, with the reason recorded then.
+    """
+    lines: list[str] = [
+        "This path goes through a step that was tried before and did not succeed,",
+        "so it cannot be walked from its beginning.",
+        "",
+    ]
+    for tried in tried_steps:
+        reason = str(getattr(tried, "reason", "") or "").strip()
+        lines.append(
+            f"Step #{getattr(tried, 'index', '?')} "
+            f"{rich_markup_escape(str(getattr(tried, 'action', '') or 'N/A'))}: "
+            + (
+                f"tried before, did not succeed ({rich_markup_escape(reason)})."
+                if reason
+                else "tried before, did not succeed (no cause was recorded)."
+            )
+        )
+    lines.append("")
+    if later_start_indices:
+        offered = ", ".join(f"#{idx}" for idx in later_start_indices)
+        lines.append(
+            f"A later step can start with material you already hold: step {offered}."
+        )
+    else:
+        lines.append(
+            "No later step can start with the material held now, so nothing is executed."
+        )
+    print_panel(
+        "\n".join(lines),
+        title=Text("Attack Path Stops At A Step Tried Before", style="bold yellow"),
+        border_style="yellow",
+        expand=False,
+    )
 
 
 def _render_no_actionable_start_panel(
@@ -4930,12 +5962,26 @@ def _resolve_attack_path_start_step(
     # auto-START from an already-SUCCEEDED step: a proven step must not be
     # silently re-executed unattended. Re-running a succeeded step is an explicit
     # OPERATOR affordance in the interactive selector (default-No confirm), not a
-    # CI default. Attempted/failed steps (not proven) remain auto-startable.
+    # CI default. Nor from an ATTEMPTED step: it already ran and failed for a
+    # recorded cause, and an unattended scan never retries it (founder decision
+    # 2026-11-17). A later never-run step whose source is held still starts. A
+    # recheck walk exists to re-run steps, so it keeps retrying them.
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        ENTRY_RECHECK,
+        run_entry,
+    )
+
+    _retries_attempted = run_entry(shell) == ENTRY_RECHECK
     auto_start_indices = [
         idx
         for idx in actionable_start_indices
         if str(steps[idx - 1].get("status") or "").strip().lower()
         not in _STEP_SUCCEEDED_STATUSES
+        and (
+            _retries_attempted
+            or str(steps[idx - 1].get("status") or "").strip().lower()
+            not in _STEP_DID_NOT_COMPLETE_STATUSES
+        )
     ]
 
     # --- Non-interactive: start from the first ACTIONABLE step, skip otherwise ---
@@ -4959,6 +6005,14 @@ def _resolve_attack_path_start_step(
             "[attack_paths] no actionable start step (source principal not "
             f"controlled); skipping execution: domain={mark_sensitive(domain, 'domain')}"
         )
+        if first_pending_idx is not None:
+            # The route has a never-run step and no held credential can take it:
+            # the deliverable says so on that step, never a bare "not run".
+            from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+                record_no_source_credential,
+            )
+
+            record_no_source_credential(shell, domain=domain, summary=summary)
         return None
 
     # --- Text-only fallback (no _questionary_select) ---
@@ -5236,22 +6290,64 @@ def _extract_vulnerable_template_from_step_details(
     return None
 
 
-def _ca_enrollment_port_reachable(connect_ip: str, *, port: int = 445) -> bool:
-    """Best-effort live TCP probe of a CA's enrollment port (never raises).
+def _extract_vulnerable_templates_from_step_details(
+    details: dict[str, Any],
+) -> list[str]:
+    """Every vulnerable certificate TEMPLATE the step records, in order, deduplicated.
 
-    A CA host can RESOLVE yet have the enrollment surface closed (the Engagement-Lab
-    ``forward`` case: resolves to an IP, but SMB/RPC does not answer). Reachability
-    is a per-CA, per-port property, so the selection LIVE-probes the MS-ICPR /
-    RPC-over-SMB enrollment port (445) rather than trusting a cached verdict —
-    mirrors the "always live-probe the service port" rule in
-    ``host_address_resolver``. Returns ``True`` only when the port answers.
+    A derived template escalation aggregates every template that gives the same
+    principal the same compromise (one ``ADCSESC1`` step to Domain Admins can
+    carry ``ESC1`` and ``WebServer``), and each template is published by its own
+    authorities. Execution pairs each template with an authority that publishes
+    it (:func:`resolve_esc_execution_ca`), so it needs all of them, not the first.
+    """
+    out: list[str] = []
+    vr_list = details.get("vulnerable_resources")
+    if not isinstance(vr_list, list):
+        return out
+    for entry in vr_list:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("kind") or "").strip().lower() not in {
+            "certtemplate",
+            "certificatetemplate",
+        }:
+            continue
+        name = str(entry.get("name") or "").strip()
+        if name and name.casefold() not in {t.casefold() for t in out}:
+            out.append(name)
+    return out
+
+
+#: Key under which :func:`resolve_esc_execution_ca` records, on the step
+#: details, the templates the authority it chose publishes (casefolded, the one
+#: it was chosen for first). ``_resolve_adcs_template_candidates`` keeps only
+#: those, so a template is never sent to an authority that does not publish it
+#: (the CA answers ``CERTSRV_E_UNSUPPORTED_CERT_TYPE``, 0x80094800).
+ESC_CA_PUBLISHED_TEMPLATES_KEY = "_esc_ca_published_templates"
+
+
+def _ca_enrollment_port_reachable(connect_ip: str) -> bool:
+    """Best-effort live probe of a CA's RPC enrollment ports (never raises).
+
+    A CA host can RESOLVE yet have the enrollment surface closed (resolves to an
+    IP, but RPC does not answer). Reachability is a per-CA property, so the
+    selection LIVE-probes through the ONE CA reachability probe the collector
+    also uses (``ca_host_access.probe_ca_enrollment_reach``: the endpoint mapper
+    and SMB), rather than trusting a cached verdict. Returns ``True`` only when
+    an enrollment port answers.
     """
     ip = str(connect_ip or "").strip()
     if not ip:
         return False
     try:
-        result = run_async_sync(tcp_probe(ip, port, timeout=3.0))
-        return getattr(result, "status", "") == "open"
+        from adscan_internal.services.adcs.ca_host_access import (  # noqa: PLC0415
+            ENROLLMENT_REACHABLE,
+            probe_ca_enrollment_reach,
+        )
+
+        reach = run_async_sync(probe_ca_enrollment_reach(ip, timeout=3.0))
+        return reach == ENROLLMENT_REACHABLE
     except Exception as exc:  # noqa: BLE001 — best-effort probe; absence != closed
         print_exception(exception=exc)
         return False
@@ -5378,7 +6474,123 @@ def _resolve_reachable_publishing_ca(
     return None
 
 
+#: Why a template escalation cannot run when its template is published by no
+#: certificate authority at all. Distinct from "the authority did not answer":
+#: nothing on the network can be fixed to make it run.
+ESC_TEMPLATE_UNPUBLISHED_REASON = (
+    "No certificate authority publishes the vulnerable template, so it cannot be "
+    "requested; the escalation becomes possible only if an administrator publishes it."
+)
+
+#: Why an escalation cannot run when its authority could not be resolved or
+#: reached from the scanning host (an honest data gap).
+ESC_CA_UNREACHABLE_REASON = (
+    "CA host for the vulnerable CA/template could not be resolved or reached; "
+    "provide ADSCAN_HOST_IP_<HOST>=<ip> to validate."
+)
+
+
+def esc_execution_ca_unavailable_reason(
+    shell: Any, domain: str, details: dict[str, Any]
+) -> str:
+    """The step reason when ``resolve_esc_execution_ca`` found no CA. ONE place.
+
+    A template no authority publishes is a different outcome from an authority
+    that did not answer, and saying "could not be resolved or reached" for the
+    first sent the reader after a network problem that did not exist. The
+    collector's own answer (``template_published`` on the step notes) is read
+    first, then the enterprise-CA inventory.
+    """
+    if _extract_vulnerable_ca_from_step_details(details) is None:
+        template_cn = _extract_vulnerable_template_from_step_details(details)
+        if template_cn and not _template_published_by_any_ca(
+            shell, domain, template_cn, details
+        ):
+            return ESC_TEMPLATE_UNPUBLISHED_REASON
+    return ESC_CA_UNREACHABLE_REASON
+
+
+def _template_published_by_any_ca(
+    shell: Any, domain: str, template_cn: str, details: dict[str, Any]
+) -> bool:
+    """Whether any enterprise CA lists ``template_cn`` (never raises; unknown reads True)."""
+    recorded = details.get("template_published")
+    if isinstance(recorded, bool):
+        return recorded
+    key = str(template_cn or "").strip().casefold()
+    try:
+        from adscan_internal.services.local_graph_service import (  # noqa: PLC0415
+            LocalGraphService,
+        )
+
+        records = LocalGraphService(shell)._inventory_records(  # noqa: SLF001
+            domain, "adcs_enterprise_cas.json"
+        )
+    except Exception as exc:  # noqa: BLE001 - unknown is never "unpublished"
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return True
+    if not records:
+        return True
+    for record in records:
+        published = record.get("certificate_templates") or []
+        if not isinstance(published, (list, tuple)):
+            published = [published]
+        if key in {str(t).strip().casefold() for t in published if t}:
+            return True
+    return False
+
+
+def _ca_published_template_keys(shell: Any, domain: str, ca_name: str) -> set[str]:
+    """Casefolded template names the enterprise CA ``ca_name`` publishes (never raises)."""
+    try:
+        from adscan_internal.services.local_graph_service import (  # noqa: PLC0415
+            LocalGraphService,
+        )
+
+        records = LocalGraphService(shell)._inventory_records(  # noqa: SLF001
+            domain, "adcs_enterprise_cas.json"
+        )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return set()
+    wanted = str(ca_name or "").split("@", 1)[0].strip().casefold()
+    for record in records:
+        name = str(record.get("name") or "").split("@", 1)[0].strip().casefold()
+        if name != wanted:
+            continue
+        published = record.get("certificate_templates") or []
+        if not isinstance(published, (list, tuple)):
+            published = [published]
+        return {str(t).strip().casefold() for t in published if str(t).strip()}
+    return set()
+
+
 def resolve_esc_execution_ca(
+    shell: Any,
+    domain: str,
+    details: dict[str, Any],
+    *,
+    domain_data: dict[str, Any],
+) -> tuple[str, str, str | None] | None:
+    """Resolve the CA an ADCS ESC step targets, and record it for the step.
+
+    The record (``services.adcs.step_run_record``) is what lets the step name
+    the template AND the authority it was proven through: every ESC branch
+    resolves its CA here, so every ESC records it, the CA escalations included.
+    """
+    target = _resolve_esc_execution_ca_impl(shell, domain, details, domain_data=domain_data)
+    if target is not None:
+        from adscan_internal.services.adcs.step_run_record import (  # noqa: PLC0415
+            record_execution_ca,
+        )
+
+        record_execution_ca(shell, ca_name=target[0], ca_fqdn=target[2], ca_host=target[1])
+    return target
+
+
+def _resolve_esc_execution_ca_impl(
     shell: Any,
     domain: str,
     details: dict[str, Any],
@@ -5440,10 +6652,24 @@ def resolve_esc_execution_ca(
             spn_fqdn or None,
         )
 
-    # (b) Template-anchored — pick a reachable CA that publishes the template.
-    template_cn = _extract_vulnerable_template_from_step_details(details)
-    if template_cn:
-        return _resolve_reachable_publishing_ca(shell, domain, template_cn)
+    # (b) Template-anchored — pair a template with a reachable CA that
+    # publishes it. Each template of an aggregated step has its own publishing
+    # authorities, so they are tried in turn and the first template whose
+    # authority answers wins; the authority's published templates are recorded
+    # so the template chosen next is one IT publishes.
+    details.pop(ESC_CA_PUBLISHED_TEMPLATES_KEY, None)
+    template_cns = _extract_vulnerable_templates_from_step_details(details)
+    for template_cn in template_cns:
+        target = _resolve_reachable_publishing_ca(shell, domain, template_cn)
+        if target is None:
+            continue
+        published = _ca_published_template_keys(shell, domain, target[0])
+        details[ESC_CA_PUBLISHED_TEMPLATES_KEY] = [template_cn.casefold()] + sorted(
+            published - {template_cn.casefold()}
+        )
+        return target
+    if template_cns:
+        return None
 
     # (c) Legacy fallback — the domain-wide scalar (byte-identical to before).
     ca_name = str(domain_data.get("ca") or "")
@@ -5559,6 +6785,37 @@ def _select_adcs_template(
 
 
 def _resolve_adcs_template_candidates(
+    shell: Any,
+    **kwargs: Any,
+) -> list[str]:
+    """Resolve certificate templates for an ADCS ESC step, paired with its CA.
+
+    When :func:`resolve_esc_execution_ca` chose a template-anchored authority,
+    only the templates that authority publishes are offered, the one it was
+    chosen for first: a template sent to an authority that does not publish it
+    is refused (0x80094800) and the step would fail for a reason that is not
+    the client's.
+    """
+    templates = _resolve_adcs_template_candidates_unpaired(shell, **kwargs)
+    details = kwargs.get("details")
+    published = (
+        details.get(ESC_CA_PUBLISHED_TEMPLATES_KEY) if isinstance(details, dict) else None
+    )
+    if not isinstance(published, list) or not published:
+        return templates
+    order = {key: index for index, key in enumerate(published)}
+    paired = [t for t in templates if str(t).strip().casefold() in order]
+    paired.sort(key=lambda t: order[str(t).strip().casefold()])
+    dropped = [t for t in templates if t not in paired]
+    if dropped:
+        print_info_debug(
+            "adcs-ca-select: not offering template(s) the chosen CA does not publish: "
+            + ", ".join(mark_sensitive(t, "service") for t in dropped)
+        )
+    return paired
+
+
+def _resolve_adcs_template_candidates_unpaired(
     shell: Any,
     *,
     domain: str,
@@ -5696,6 +6953,7 @@ def _resolve_execution_user(
     max_options: int = 20,
     strict_source: bool = False,
     relation: str | None = None,
+    exclude_principals: Iterable[str] | None = None,
 ) -> str | None:
     """Resolve an execution user for attack steps that require credentials.
 
@@ -5720,43 +6978,7 @@ def _resolve_execution_user(
         max_options=max_options,
         strict_source=strict_source,
         relation=relation,
-    )
-
-
-def _resolve_golden_cert_execution_user(
-    shell: Any,
-    *,
-    domain: str,
-    context_username: str | None,
-    summary: dict[str, object],
-    from_label: str | None,
-) -> str | None:
-    """Resolve execution user for AD CS ESC5, preferring CA machine account creds."""
-    domains_data = getattr(shell, "domains_data", None)
-    domain_data = (
-        domains_data.get(domain)
-        if isinstance(domains_data, dict) and isinstance(domains_data.get(domain), dict)
-        else {}
-    )
-    creds = domain_data.get("credentials") if isinstance(domain_data, dict) else {}
-    if isinstance(creds, dict) and creds:
-        from_user = _normalize_account(from_label or "")
-        cred_keys = {str(k).lower(): str(k) for k in creds.keys()}
-        source_kind = str(_resolve_from_node_kind(shell, domain, from_label) or "").lower()
-        if source_kind == "computer" and from_user in cred_keys:
-            selected = cred_keys[from_user]
-            print_info_debug(
-                "adcsesc5: Using CA machine credential from step source: "
-                f"{mark_sensitive(selected, 'user')}"
-            )
-            return selected
-
-    return _resolve_execution_user(
-        shell,
-        domain=domain,
-        context_username=context_username,
-        summary=summary,
-        from_label=from_label,
+        exclude_principals=exclude_principals,
     )
 
 
@@ -5923,7 +7145,26 @@ def _resolve_owned_spn_member_for_rbcd(
     (usually single) owned computer account and let the S4U surface the precise
     DC rejection if it is not actually a member. Returns the sAMAccountName, or
     ``None`` when no owned computer account exists.
+
+    Among equally valid accounts, one whose credential the EXECUTING ROUTE produced
+    comes first (a route proves itself with its own material). This resolver stays
+    outside the actor ladder because the ladder cannot express the constraint (the
+    member must carry an SPN); the branch records the choice and its lineage through
+    :func:`_record_constrained_step_actor`.
     """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        route_produced_credential,
+    )
+
+    def _route_own_first(machines: list[str]) -> list[str]:
+        return sorted(
+            machines,
+            key=lambda m: (
+                not route_produced_credential(shell, principal=m, domain=domain),
+                m.lower(),
+            ),
+        )
+
     domain_data = (getattr(shell, "domains_data", {}) or {}).get(domain, {}) or {}
     creds = domain_data.get("credentials", {}) or {}
     owned_machines = sorted(
@@ -5951,6 +7192,7 @@ def _resolve_owned_spn_member_for_rbcd(
         closure = (
             _build_recursive_membership_closure(domain, snapshot) if snapshot else {}
         )
+        confirmed: list[str] = []
         for principal_label, groups in (closure or {}).items():
             p_sam = str(principal_label).split("@", 1)[0].strip().lower()
             if p_sam not in owned_sams:
@@ -5960,12 +7202,24 @@ def _resolve_owned_spn_member_for_rbcd(
                 for g in (groups or ())
             ):
                 for machine in owned_machines:
-                    if machine.split("@", 1)[0].strip().lower() == p_sam:
-                        return machine
+                    if (
+                        machine.split("@", 1)[0].strip().lower() == p_sam
+                        and machine not in confirmed
+                    ):
+                        confirmed.append(machine)
+        if confirmed:
+            # Membership order is kept (the first confirmed member, as before);
+            # a member this route produced moves ahead of it.
+            own = [
+                m
+                for m in confirmed
+                if route_produced_credential(shell, principal=m, domain=domain)
+            ]
+            return (own or confirmed)[0]
     except Exception as exc:  # noqa: BLE001 — membership confirmation is best-effort
         telemetry.capture_exception(exc)
 
-    return owned_machines[0]
+    return _route_own_first(owned_machines)[0]
 
 
 def resolve_owned_machine_account_for_host(
@@ -6125,45 +7379,80 @@ def _print_st_logon_exhausted_panel(
     )
 
 
+def _minted_ticket_rejection_notes(outcome: Any) -> dict[str, Any]:
+    """Reason notes for a step whose minted ticket the target host refused.
+
+    ``outcome`` is a mint result or a retry result carrying ``ticket_rejected``
+    (set from the persistence seam's answer). Empty otherwise, so the step keeps
+    whatever cause it already recorded.
+    """
+    if not getattr(outcome, "ticket_rejected", False):
+        return {}
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+        ReasonCode,
+    )
+
+    return {
+        REASON_CODE_KEY: ReasonCode.AUTH_FAILED.value,
+        "reason": "service_ticket_rejected_by_target",
+    }
+
+
+def _relay_ticket_rejection_notes(shell: Any) -> dict[str, Any]:
+    """Step notes when the relay's minted ticket was refused by the victim host.
+
+    Empty when nothing was refused. The sentence comes from the persistence seam
+    (``service_ticket_acceptance``), the same one every ticket-minting step uses.
+    """
+    try:
+        from adscan_internal.cli.relay_rbcd import TICKET_REJECTION_ATTR  # noqa: PLC0415
+
+        rejection = str(getattr(shell, TICKET_REJECTION_ATTR, "") or "").strip()
+    except Exception:  # noqa: BLE001
+        rejection = ""
+    if not rejection:
+        return {}
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+        ReasonCode,
+    )
+
+    return {
+        REASON_CODE_KEY: ReasonCode.AUTH_FAILED.value,
+        "reason": "service_ticket_rejected_by_target",
+        "error": rejection,
+    }
+
+
 def _probe_ticket_network_logon(
     *, domain: str, target_ip: str, target_fqdn: str, kdc_ip: str, ccache_path: str
 ) -> tuple[bool, str | None]:
-    """Cheap SMB session_setup probe: does this minted ticket grant a NETWORK
-    logon to the target?
+    """Present a minted ticket to its target: ``(ok, status_text)``.
 
-    Ground truth for the case an LDAP attribute cannot tell us: a principal may
-    hold the privilege (e.g. replication) yet the target denies it a network
-    logon (STATUS_LOGON_TYPE_NOT_GRANTED via SeDenyNetworkLogonRight). We detect
-    it BEFORE chaining the consuming step. Returns ``(ok, status_text)``:
-    ``(True, None)`` when a session is established; ``(False, <error>)`` on any
-    auth/connect failure (the caller classifies whether it is a logon-type
-    denial worth caching vs a transient error).
+    A thin adapter over the ONE presentation seam
+    (``service_ticket_acceptance.present_ticket_to_host``), kept for the retry
+    loop's fallback when a mint did not persist through
+    ``persist_service_ticket``. Every flow that persists there has already been
+    presented, and this returns that recorded answer. Never probe a ticket any
+    other way.
     """
-
-    from adscan_internal.services.smb_transport import (  # noqa: PLC0415
-        SMBConfig,
-        smb_machine_for,
+    from adscan_internal.services.service_ticket_acceptance import (  # noqa: PLC0415
+        present_ticket_to_host,
     )
 
-    async def _run() -> tuple[bool, str | None]:
-        cfg = SMBConfig(
-            target_ip=target_ip,
-            target_hostname=target_fqdn or None,
-            domain=domain,
-            kdc_ip=kdc_ip or target_ip,
-            ccache_path=ccache_path,
-            use_kerberos=True,
-        )
-        try:
-            async with smb_machine_for(cfg):
-                return True, None
-        except Exception as exc:  # noqa: BLE001 — any failure is a non-ok probe
-            return False, str(exc)
-
-    try:
-        return run_on_new_loop(_run())
-    except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+    acceptance = present_ticket_to_host(
+        {},
+        domain=domain,
+        target_host=target_fqdn or target_ip,
+        ccache_path=ccache_path,
+        # The seam resolves the address of THAT host from its name. A caller's
+        # address is used only when no name was given: presenting the ticket to
+        # another machine would be refused for the right reason and read wrong.
+        connect_address=None if target_fqdn else (target_ip or None),
+        kdc_ip=kdc_ip or None,
+    )
+    return acceptance.accepted, (acceptance.status or None)
 
 
 def _resolve_workspace_dir(shell: Any, domain: str) -> str:
@@ -6823,8 +8112,13 @@ def _execute_writelogonscript_precheck(
     details: dict[str, Any],
     context_username: str | None,
     context_password: str | None,
+    steps: list[dict[str, Any]] | None = None,
+    step_index: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Confirm logon-script staging access for the current execution token.
+
+    The token is the step's actor, resolved by the actor SSOT (``steps`` and the
+    1-based ``step_index`` give it the route the step belongs to).
 
     Tries a non-intrusive MxAc effective-access check on the target share
     root first (no file written). If MxAc confirms WRITE the precheck passes
@@ -6840,21 +8134,23 @@ def _execute_writelogonscript_precheck(
         query_effective_root_access,
     )
 
-    exec_username = _resolve_execution_user(
+    exec_username, password, _islocal = _resolve_step_actor_identity(
         shell,
         domain=domain,
-        context_username=context_username,
-        summary=summary,
+        relation="writelogonscript",
         from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=steps,
+        step_index=step_index,
     )
     if not exec_username:
         return (
             "blocked",
             {"reason": "no_usable_execution_context"},
         )
-    password = context_password or _resolve_domain_password(
-        shell, domain, exec_username
-    )
     if not password:
         return (
             "blocked",
@@ -7142,15 +8438,18 @@ def _execute_writelogonscript_force_change_password_strategy(
     if not isinstance(strategy, dict):
         return ("unsupported_strategy", {"reason": "unsupported_next_step_strategy"})
 
-    exec_username = _resolve_execution_user(
+    _summary_steps = summary.get("steps")
+    exec_username, password, _islocal = _resolve_step_actor_identity(
         shell,
         domain=domain,
-        context_username=context_username,
-        summary=summary,
+        relation="writelogonscript",
         from_label=from_label,
-    )
-    password = context_password or _resolve_domain_password(
-        shell, domain, exec_username
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=_summary_steps if isinstance(_summary_steps, list) else None,
+        step_index=current_step_index + 1,
     )
     if not exec_username or not password:
         return (
@@ -7371,7 +8670,9 @@ def _execute_writelogonscript_force_change_password_strategy(
                 "blocked",
                 {"reason": "operator_cancelled_disruptive_writelogonscript"},
             )
-        if not Confirm.ask("Proceed with WriteLogonScript staging?", default=False):
+        if not _step_approved_with_its_card(shell) and not Confirm.ask(
+            "Proceed with WriteLogonScript staging?", default=False
+        ):
             return (
                 "blocked",
                 {"reason": "operator_cancelled_disruptive_writelogonscript"},
@@ -7408,6 +8709,23 @@ def _execute_writelogonscript_force_change_password_strategy(
                 f"path={mark_sensitive(stale_managed_script_path, 'path')} "
                 f"error={mark_sensitive(stale_managed_script_delete_error, 'text')}"
             )
+    # The reset this script performs is confirmed later by the account's
+    # pwdLastSet moving, so its value is recorded now, before anything is staged.
+    pwd_last_set_baseline = _read_writelogonscript_pwd_last_set(
+        shell,
+        domain=domain,
+        target_user=next_target_user,
+        exec_username=str(exec_username),
+        password=password,
+        use_kerberos=bool(use_kerberos),
+        fallback_host=target_host,
+    )
+    if not pwd_last_set_baseline.ok:
+        print_info_debug(
+            "[writelogonscript] pwdLastSet baseline not readable: "
+            f"target={mark_sensitive(next_target_user, 'user')} "
+            f"error={mark_sensitive(pwd_last_set_baseline.error, 'text')}"
+        )
     upload_result = upload_service.upload_file(
         target_host=target_host,
         share_name=str(precheck_notes.get("share") or "NETLOGON").strip() or "NETLOGON",
@@ -7601,6 +8919,10 @@ def _execute_writelogonscript_force_change_password_strategy(
             ),
             "generated_password": selected_password,
             "target_login_required": True,
+            "pwd_last_set_baseline": pwd_last_set_baseline.raw,
+            "pwd_last_set_baseline_readable": bool(pwd_last_set_baseline.ok),
+            "pwd_last_set_baseline_error": pwd_last_set_baseline.error,
+            "pwd_last_set_read_kerberos": bool(use_kerberos),
             "auth_mode": upload_result.auth_mode,
             "selected_staging_candidate": str(
                 precheck_notes.get("selected_staging_candidate") or ""
@@ -7662,154 +8984,124 @@ def _mark_writelogonscript_cleanup_panel(
     )
 
 
-def _poll_writelogonscript_followup_credential(
+def _watch_writelogonscript_pwd_last_set(
     shell: Any,
     *,
     domain: str,
-    summary: dict[str, Any],
-    from_label: str,
-    to_label: str,
     target_user: str,
-    target_password: str,
+    baseline: PwdLastSetReading,
+    read: Callable[[], PwdLastSetReading],
 ) -> dict[str, Any]:
-    """Poll for the downstream credential created by a staged logon script.
+    """Wait for the staged logon script to run, by watching ``pwdLastSet``.
 
-    The logon script only becomes effective once the target user logs on. This
-    helper waits in short intervals, verifies the staged password silently, and
-    preserves detailed timing/attempt metadata in the step notes so operators
-    can understand whether the path is still pending or already confirmed.
+    The script only runs when the target user logs on. This wait re-reads the
+    account's ``pwdLastSet`` at a gentle interval and sends NO sign-in: nothing
+    here can add a failed logon to the account, whatever lockout threshold or
+    fine-grained password policy applies to it. Returns the watch status
+    (``changed`` / ``not_observed`` / ``stopped`` / ``unreadable``) with timing.
     """
+    from adscan_core.scan_control.visible_wait import visible_wait  # noqa: PLC0415
+
     initial_wait_seconds = _env_int(
-        "ADSCAN_WRITELOGONSCRIPT_POLL_SECONDS",
-        60,
-        minimum=5,
+        "ADSCAN_WRITELOGONSCRIPT_POLL_SECONDS", 60, minimum=5
     )
     extend_wait_seconds = _env_int(
-        "ADSCAN_WRITELOGONSCRIPT_POLL_EXTEND_SECONDS",
-        initial_wait_seconds,
-        minimum=5,
+        "ADSCAN_WRITELOGONSCRIPT_POLL_EXTEND_SECONDS", initial_wait_seconds, minimum=5
     )
     interval_seconds = _env_int(
-        "ADSCAN_WRITELOGONSCRIPT_POLL_INTERVAL_SECONDS",
-        5,
-        minimum=1,
+        "ADSCAN_WRITELOGONSCRIPT_POLL_INTERVAL_SECONDS", 15, minimum=5
     )
     max_extensions = _env_int(
-        "ADSCAN_WRITELOGONSCRIPT_POLL_MAX_EXTENSIONS",
-        10,
-        minimum=0,
+        "ADSCAN_WRITELOGONSCRIPT_POLL_MAX_EXTENSIONS", 10, minimum=0
     )
     auto_extend = is_non_interactive(shell) or _env_flag_enabled(
         "ADSCAN_WRITELOGONSCRIPT_AUTO_EXTEND"
     )
 
-    attempts = 0
-    total_wait_seconds = 0
-    current_wait_budget = initial_wait_seconds
-    extensions_used = 0
-    started_at = datetime.now(UTC)
-
     marked_target_user = mark_sensitive(target_user, "user")
     marked_domain = mark_sensitive(domain, "domain")
-    marked_from = mark_sensitive(from_label, "user")
-    marked_to = mark_sensitive(to_label, "user")
-    step_count = (
-        len(summary.get("steps", [])) if isinstance(summary.get("steps"), list) else 0
-    )
+    started_at = datetime.now(UTC)
+    started_monotonic = time.monotonic()
+    reads = 0
+    read_failures = 0
+    extensions_used = 0
+    current_wait_budget = initial_wait_seconds
     print_info(
-        "WriteLogonScript validation started: polling LDAP for "
-        f"{marked_target_user}@{marked_domain} for up to {initial_wait_seconds}s."
-    )
-    print_info_debug(
-        "[writelogonscript] polling context initialized: "
-        f"from={marked_from} to={marked_to} target={marked_target_user} "
-        f"domain={marked_domain} summary_steps={step_count}"
+        "WriteLogonScript validation started: watching when the password of "
+        f"{marked_target_user}@{marked_domain} last changed, for up to "
+        f"{initial_wait_seconds}s. No sign-in is sent while waiting."
     )
 
+    def _notes(status: str, **extra: Any) -> dict[str, Any]:
+        finished_at = datetime.now(UTC)
+        return {
+            "watch_status": status,
+            "pwd_last_set_reads": reads,
+            "pwd_last_set_read_failures": read_failures,
+            "verification_wait_seconds": max(
+                0, int(time.monotonic() - started_monotonic)
+            ),
+            "verification_started_at": started_at.isoformat(),
+            "verification_completed_at": finished_at.isoformat(),
+            "verification_extensions_used": extensions_used,
+            **extra,
+        }
+
     while True:
-        deadline = time.monotonic() + current_wait_budget
         print_info_debug(
-            "[writelogonscript] follow-up credential polling window started: "
+            "[writelogonscript] pwdLastSet watch window started: "
             f"domain={marked_domain} target={marked_target_user} "
             f"budget_seconds={current_wait_budget} interval_seconds={interval_seconds} "
             f"extensions_used={extensions_used}"
         )
-        while True:
-            attempts += 1
-            print_info_debug(
-                "[writelogonscript] polling attempt: "
-                f"domain={marked_domain} target={marked_target_user} "
-                f"attempt={attempts} waited_seconds={total_wait_seconds}"
+        # The logon is an external event (the user signs in whenever they do), so
+        # each window is a visible, stoppable wait through the SSOT.
+        with visible_wait(
+            f"Waiting for {marked_target_user} to log on and run the staged logon script.",
+            cap_seconds=current_wait_budget,
+            step_id="writelogonscript_logon_wait",
+            label="Waiting for the target user to log on",
+            domain=domain,
+            details=(
+                f"ADscan reads every {interval_seconds} s when the account's password "
+                "last changed. No sign-in is sent while waiting.",
+            ),
+        ) as wait:
+            outcome = watch_for_password_change(
+                read=read,
+                baseline=baseline,
+                budget_seconds=current_wait_budget,
+                interval_seconds=interval_seconds,
+                sleep=wait.sleep,
             )
-            verified = False
-            try:
-                verified = bool(
-                    shell.verify_domain_credentials(
-                        domain,
-                        target_user,
-                        target_password,
-                        ui_silent=True,
-                    )
-                )
-            except Exception as exc:  # noqa: BLE001
-                telemetry.capture_exception(exc)
-                print_info_debug(
-                    "[writelogonscript] follow-up verification attempt failed: "
-                    f"target={marked_target_user} error={exc}"
-                )
-            if verified:
-                detected_at = datetime.now(UTC)
-                elapsed_seconds = max(
-                    0,
-                    int((detected_at - started_at).total_seconds()),
-                )
-                print_info(
-                    "WriteLogonScript validation succeeded: "
-                    f"{marked_target_user}@{marked_domain} authenticated after {elapsed_seconds}s."
-                )
-                return {
-                    "verification_status": "confirmed",
-                    "verification_attempts": attempts,
-                    "verification_wait_seconds": elapsed_seconds,
-                    "verification_started_at": started_at.isoformat(),
-                    "verification_completed_at": detected_at.isoformat(),
-                    "verification_extensions_used": extensions_used,
-                    "target_login_required": False,
-                }
+            if outcome.status == WATCH_CHANGED:
+                wait.observed(f"the password of {marked_target_user} changed")
+        reads += outcome.reads
+        read_failures += outcome.read_failures
 
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds <= 0:
-                break
-            sleep_seconds = min(interval_seconds, max(1, int(remaining_seconds)))
-            print_info_debug(
-                "[writelogonscript] credential not active yet: "
-                f"target={marked_target_user} sleeping_seconds={sleep_seconds} "
-                f"remaining_seconds={max(0, int(remaining_seconds))}"
+        if outcome.status == WATCH_CHANGED:
+            return _notes(
+                WATCH_CHANGED,
+                pwd_last_set_observed=(
+                    outcome.reading.raw if outcome.reading is not None else ""
+                ),
             )
-            time.sleep(sleep_seconds)
-            total_wait_seconds += sleep_seconds
+        if outcome.status == WATCH_STOPPED:
+            return _notes(WATCH_STOPPED, verification_stopped_by_operator=True)
+        if outcome.status == WATCH_UNREADABLE:
+            print_warning(
+                "WriteLogonScript validation stopped: ADscan could not read when the "
+                f"password of {marked_target_user}@{marked_domain} last changed."
+            )
+            return _notes(WATCH_UNREADABLE, pwd_last_set_read_error=outcome.last_error)
 
-        timeout_at = datetime.now(UTC)
-        elapsed_seconds = max(0, int((timeout_at - started_at).total_seconds()))
+        waited = max(0, int(time.monotonic() - started_monotonic))
         print_warning(
-            "WriteLogonScript validation is still pending: "
-            f"{marked_target_user}@{marked_domain} did not authenticate within {elapsed_seconds}s."
+            "WriteLogonScript validation is still pending: the password of "
+            f"{marked_target_user}@{marked_domain} did not change within {waited}s."
         )
         if extensions_used >= max_extensions:
-            print_info_debug(
-                "[writelogonscript] maximum polling extensions reached: "
-                f"target={marked_target_user} max_extensions={max_extensions}"
-            )
-            return {
-                "verification_status": "pending",
-                "verification_attempts": attempts,
-                "verification_wait_seconds": elapsed_seconds,
-                "verification_started_at": started_at.isoformat(),
-                "verification_completed_at": timeout_at.isoformat(),
-                "verification_extensions_used": extensions_used,
-                "target_login_required": True,
-            }
-
+            return _notes(WATCH_NOT_OBSERVED)
         if auto_extend:
             extensions_used += 1
             current_wait_budget = extend_wait_seconds
@@ -7818,28 +9110,139 @@ def _poll_writelogonscript_followup_credential(
                 f"waiting another {extend_wait_seconds}s for {marked_target_user}@{marked_domain}."
             )
             continue
-
         if Confirm.ask(
-            f"Keep polling {marked_target_user}@{marked_domain} for another {extend_wait_seconds}s?",
+            f"Keep waiting for {marked_target_user}@{marked_domain} another {extend_wait_seconds}s?",
             default=True,
         ):
             extensions_used += 1
             current_wait_budget = extend_wait_seconds
-            print_info(
-                "WriteLogonScript validation extended by operator: "
-                f"waiting another {extend_wait_seconds}s."
-            )
             continue
+        return _notes(WATCH_NOT_OBSERVED)
 
-        return {
-            "verification_status": "pending",
-            "verification_attempts": attempts,
-            "verification_wait_seconds": elapsed_seconds,
-            "verification_started_at": started_at.isoformat(),
-            "verification_completed_at": timeout_at.isoformat(),
-            "verification_extensions_used": extensions_used,
-            "target_login_required": True,
+
+def _confirm_writelogonscript_reset_once(
+    shell: Any, *, domain: str, target_user: str, target_password: str
+) -> dict[str, Any]:
+    """Sign in ONCE with the password the staged script sets: the step's proof.
+
+    Called only after the account's ``pwdLastSet`` moved. The sign-in goes
+    through the normal guarded path and is never repeated: a refusal means the
+    password was changed by something other than the staged script (or the
+    lockout guard withheld the attempt), and that is reported as it is.
+    """
+    from adscan_core import auth_attempt_guard  # noqa: PLC0415
+
+    verified = False
+    try:
+        verified = bool(
+            shell.verify_domain_credentials(
+                domain, target_user, target_password, ui_silent=True
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    rejected = False
+    if not verified:
+        try:
+            rejected = (
+                auth_attempt_guard.secret_rejection(domain, target_user, target_password)
+                is not None
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return {
+        "confirmation_sign_ins": 1,
+        "confirmation_sign_in_accepted": verified,
+        "confirmation_sign_in_rejected_by_domain": rejected,
+    }
+
+
+def _await_writelogonscript_password_reset(
+    shell: Any,
+    *,
+    domain: str,
+    target_user: str,
+    target_password: str,
+    baseline: PwdLastSetReading,
+    read: Callable[[], PwdLastSetReading],
+) -> dict[str, Any]:
+    """Confirm the reset a staged logon script performs, without probing by sign-in.
+
+    Watches ``pwdLastSet`` (zero sign-ins) and, once it moved past the value
+    recorded before staging, signs in exactly once with the staged password.
+
+    ``verification_status`` is ``confirmed`` (the one sign-in was accepted),
+    ``reset_not_confirmed`` (the password changed but the one sign-in was not
+    accepted), ``pending`` (no change within the wait, or the operator stopped
+    it) or ``manual_required`` (the directory could not be read).
+    """
+    marked_target_user = mark_sensitive(target_user, "user")
+    marked_domain = mark_sensitive(domain, "domain")
+    notes = _watch_writelogonscript_pwd_last_set(
+        shell,
+        domain=domain,
+        target_user=target_user,
+        baseline=baseline,
+        read=read,
+    )
+    notes["verification_attempts"] = 0
+    status = str(notes.get("watch_status") or "")
+    if status == WATCH_UNREADABLE:
+        notes.update(
+            {
+                "verification_status": "manual_required",
+                "manual_validation_required": True,
+                "manual_validation_reason": _WLS_MANUAL_REASON_UNREADABLE,
+                "target_login_required": True,
+            }
+        )
+        return notes
+    if status != WATCH_CHANGED:
+        notes.update(
+            {
+                "verification_status": "pending",
+                "verification_outcome": (
+                    "stopped_by_operator"
+                    if status == WATCH_STOPPED
+                    else _WLS_MANUAL_REASON_NOT_OBSERVED
+                ),
+                "target_login_required": True,
+            }
+        )
+        return notes
+
+    notes.update(
+        _confirm_writelogonscript_reset_once(
+            shell,
+            domain=domain,
+            target_user=target_user,
+            target_password=target_password,
+        )
+    )
+    notes["verification_attempts"] = 1
+    if notes.get("confirmation_sign_in_accepted"):
+        print_info(
+            "WriteLogonScript validation succeeded: the password of "
+            f"{marked_target_user}@{marked_domain} changed and the staged password "
+            f"signed in, after {notes.get('verification_wait_seconds', 0)}s."
+        )
+        notes.update({"verification_status": "confirmed", "target_login_required": False})
+        return notes
+    print_warning(
+        f"The password of {marked_target_user}@{marked_domain} changed during the wait, "
+        "but the password the staged script sets did not sign in. ADscan tried once and "
+        "does not repeat it: the password was most likely changed by something else."
+    )
+    notes.update(
+        {
+            "verification_status": "reset_not_confirmed",
+            "verification_outcome": "password_changed_but_staged_password_not_accepted",
+            "target_login_required": False,
         }
+    )
+    return notes
 
 
 def _revert_writelogonscript_writes(
@@ -9239,6 +10642,7 @@ def _resolve_unauthenticated_step_bind_kind(
         unauthenticated_entry_reached_via_from_label,
     )
     from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_BROADCAST_POISONING,
         REACHED_VIA_GUEST_SESSION,
     )
 
@@ -9283,6 +10687,9 @@ def _resolve_unauthenticated_step_bind_kind(
     if not reached_via:
         reached_via = unauthenticated_entry_reached_via_from_label(from_label)
 
+    if reached_via == REACHED_VIA_BROADCAST_POISONING:
+        # A capture the run already made: never re-sent, never mapped to a bind.
+        return BIND_KIND_CAPTURE
     return BIND_KIND_GUEST if reached_via == REACHED_VIA_GUEST_SESSION else BIND_KIND_NULL
 
 
@@ -9321,6 +10728,8 @@ def _execute_unauthenticated_entry_step(
     owner = _normalize_account(to_label)
     marked_owner = markup_object_label(to_label or "?")
     session_label = "guest" if bind_kind == BIND_KIND_GUEST else "null"
+    reached_via = REACHED_VIA_FOR_BIND_KIND.get(bind_kind, REACHED_VIA_FOR_BIND_KIND[BIND_KIND_NULL])
+    from_capture = bind_kind == BIND_KIND_CAPTURE
 
     _record_attack_path_execution_event(
         shell,
@@ -9328,7 +10737,10 @@ def _execute_unauthenticated_entry_step(
         summary=summary,
         event_stage="step_attempting",
         message=(
-            f"Reading {to_label} over an unauthenticated SMB {session_label} session "
+            f"Using the credential for {to_label} recovered from a capture on the "
+            "network segment (no credential required)."
+            if from_capture
+            else f"Reading {to_label} over an unauthenticated SMB {session_label} session "
             "(no credential required)."
         ),
         step_index=step_index,
@@ -9353,7 +10765,9 @@ def _execute_unauthenticated_entry_step(
             summary=summary,
             event_stage="step_failed",
             message=(
-                f"The unauthenticated read did not yield a usable credential for {to_label}."
+                f"No recovered credential is stored for {to_label}."
+                if from_capture
+                else f"The unauthenticated read did not yield a usable credential for {to_label}."
             ),
             step_index=step_index,
             total_steps=total_steps,
@@ -9366,7 +10780,9 @@ def _execute_unauthenticated_entry_step(
             reason="unauthenticated_read_no_credential",
         )
         print_warning(
-            f"The unauthenticated {session_label} session did not yield a credential for "
+            f"No recovered credential is stored for {marked_owner}. Stopping this path."
+            if from_capture
+            else f"The unauthenticated {session_label} session did not yield a credential for "
             f"{marked_owner}. Stopping this path."
         )
         return False
@@ -9386,7 +10802,7 @@ def _execute_unauthenticated_entry_step(
             relation=action,
             to_label=to_label,
             status="success",
-            notes={"reached_via": bind_kind, "unauthenticated_reachable": True},
+            notes={"reached_via": reached_via, "unauthenticated_reachable": True},
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -9396,7 +10812,7 @@ def _execute_unauthenticated_entry_step(
             shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
                 domain=domain,
                 status="success",
-                notes={"reached_via": bind_kind},
+                notes={"reached_via": reached_via},
             )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
@@ -9407,7 +10823,10 @@ def _execute_unauthenticated_entry_step(
         summary=summary,
         event_stage="step_succeeded",
         message=(
-            f"Recovered the credential for {to_label} over an unauthenticated "
+            f"Used the credential for {to_label} recovered from a capture on the network "
+            "segment; no credential was required to obtain it."
+            if from_capture
+            else f"Recovered the credential for {to_label} over an unauthenticated "
             f"{session_label} session — no credential was required to read it."
         ),
         step_index=step_index,
@@ -9457,6 +10876,372 @@ def _actor_outside_engagement_scope(shell: Any, domain: str, username: str, *, r
     return actor_scope_refusal(shell, domain=domain, username=username, rung=rung) is not None
 
 
+def _actor_reserved_for_cleanup(shell: Any, domain: str, username: str, *, rung: str) -> bool:
+    """True when ``username`` is the client's cleanup account (never an actor).
+
+    The reservation SSOT (``reserved_principals``) decides; applied to the ladder
+    rungs that pick a single principal. The source-owned candidates are filtered
+    by the same predicate inside :func:`resolve_execution_candidates`.
+    """
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if not is_reserved_cleanup_principal(shell, domain, username):
+        return False
+    print_info_debug(
+        f"attack_paths: skipping {rung} {mark_sensitive(username, 'user')}: it is the "
+        "cleanup account, reserved for undoing ADscan's changes"
+    )
+    return True
+
+
+def _resolve_route_material_actor(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    resolved_host: str | None,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+) -> StepExecutionActor | None:
+    """Return the actor for material THIS route produced that CAN ACT AS this step's
+    source, or ``None`` — the FIRST, GENERIC actor rung.
+
+    A step that produces a credential (a created or promoted account, a recovered
+    hash/key, a ticket) declares it in the route-artifact registry. For ANY later step
+    of the route — the immediate next one or one further ahead — this rung picks the
+    produced principal that can act as the step's SOURCE: it IS the source, or belongs
+    to it through the membership closure the SSOT already knows (including the runtime
+    membership the route just created via ``add_runtime_user_group_membership`` /
+    ``add_runtime_admin_to_edge``). It is ranked ABOVE the scoped-ticket and
+    machine-account rungs, so a route proves itself with its own material and never
+    borrows another route's ticket. When no produced material satisfies the source
+    (the route pivoted to another principal by another path), it returns ``None`` and
+    the normal ladder runs — never another route's material passed off as own proof.
+
+    The "can act as the source" test is the source-ownership resolution the strict
+    gate already uses (``resolve_execution_candidates(strict_source=True)``), filtered
+    to the principals THIS route produced; the secret resolves from the store exactly
+    like any owned principal.
+
+    Only CREDENTIAL material counts (an account whose password, hash or key this route
+    recovered, or an account it created): a ticket the route minted names the principal
+    it impersonates, which the route does not hold. A host-local credential counts only
+    for the host that holds the account.
+    """
+    try:
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            CREDENTIAL_MATERIAL_KINDS,
+            route_created_principal,
+            route_materials,
+        )
+        from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+            route_key_for_record,
+        )
+    except Exception as exc:  # noqa: BLE001 - never block the ladder on an import
+        telemetry.capture_exception(exc)
+        return None
+
+    route_key = route_key_for_record(summary)
+    step_domain = str(domain or "").strip().rstrip(".").lower()
+    produced: set[str] = set()
+    for m in route_materials(shell):
+        if m.kind not in CREDENTIAL_MATERIAL_KINDS or not m.principal.strip():
+            continue
+        if route_key and m.produced_by_route and m.produced_by_route != route_key:
+            continue
+        if m.domain and step_domain and m.domain != step_domain:
+            continue
+        if m.scope == "local" and not (
+            resolved_host and m.host and hosts_match(m.host, resolved_host)
+        ):
+            continue
+        produced.add(m.principal.strip().lower())
+    if not produced:
+        return None
+
+    from_node_kind = _resolve_from_node_kind(shell, domain, from_label) or None
+    candidates, _tag = resolve_execution_candidates(
+        shell,
+        domain=domain,
+        context_username=context_username,
+        summary=summary,
+        from_label=from_label,
+        from_node_kind=from_node_kind,
+        host=resolved_host,
+        strict_source=True,
+        relation=relation,
+    )
+    for candidate in candidates:
+        if candidate.strip().lower() not in produced:
+            continue
+        if _actor_outside_engagement_scope(
+            shell, domain, candidate, rung="route-produced material"
+        ) or _actor_reserved_for_cleanup(
+            shell, domain, candidate, rung="route-produced material"
+        ):
+            continue
+        secret, islocal = _resolve_actor_secret(
+            shell,
+            domain=domain,
+            relation=relation,
+            username=candidate,
+            resolved_host=resolved_host,
+            context_username=context_username,
+            context_password=context_password,
+            raw_principal_label=from_label,
+        )
+        if not secret:
+            continue
+        print_info_debug(
+            f"attack_paths {relation}: using material this route produced that can act "
+            f"as the step source — {mark_sensitive(candidate, 'user')}"
+        )
+        return StepExecutionActor(
+            username=candidate,
+            secret=secret,
+            islocal=islocal,
+            source=ACTOR_SOURCE_ROUTE_MATERIAL,
+            own_material=True,
+            created_by_route=route_created_principal(
+                shell,
+                principal=candidate,
+                host=(resolved_host or "") if islocal == "true" else "",
+            ),
+        )
+    return None
+
+
+def _service_ticket_for_ccache(shell: Any, domain: str, ccache_path: str) -> Any:
+    """The stored ``ServiceTicket`` whose ccache is ``ccache_path``, or ``None``."""
+    wanted = str(ccache_path or "").strip()
+    domains_data = getattr(shell, "domains_data", None)
+    if not wanted or not isinstance(domains_data, dict):
+        return None
+    try:
+        from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+            CredentialStoreService,
+        )
+
+        for ticket in CredentialStoreService().iter_service_tickets(
+            domains_data=domains_data, domain=domain
+        ):
+            if str(ticket.ccache_path or "").strip() == wanted:
+                return ticket
+    except Exception as exc:  # noqa: BLE001 - lineage never blocks the ladder
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return None
+
+
+def _scoped_ticket_lineage(
+    shell: Any, *, domain: str, ccache_path: str
+) -> tuple[bool, dict[str, str] | None]:
+    """Whether the ticket at ``ccache_path`` is the executing route's own, and if not,
+    the route that minted it (``{"source", "target"}``) when that is known."""
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        route_material_origin,
+        ticket_is_route_own,
+    )
+
+    ticket = _service_ticket_for_ccache(shell, domain, ccache_path)
+    source_step = getattr(ticket, "source_step", None) if ticket is not None else None
+    if ticket_is_route_own(shell, ccache_path=ccache_path, source_step=source_step):
+        return True, None
+    origin = route_material_origin(shell, ccache_path=ccache_path)
+    if origin is None and ticket is not None:
+        stored = (getattr(ticket, "notes", None) or {}).get("route_origin")
+        if isinstance(stored, dict) and (stored.get("source") or stored.get("target")):
+            origin = {
+                "source": str(stored.get("source") or ""),
+                "target": str(stored.get("target") or ""),
+            }
+    return False, origin
+
+
+def _account_lineage(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    username: str,
+    islocal: str,
+    from_label: str,
+    resolved_host: str | None,
+    summary: dict[str, Any],
+    context_username: str | None,
+) -> tuple[bool, dict[str, str] | None]:
+    """Whether the account a host-only rung picked is the executing route's own.
+
+    The machine-account and generic-host rungs pick an account because it opens the
+    HOST, not because it can act as the step's source. It is the route's own when the
+    route recovered or created its credential, when it is the credential the route is
+    being executed with, or when it CAN act as the step's source after all (it is the
+    source, or an owned member of it: any owned principal of the source is valid
+    proof). Otherwise it is foreign, and the route that recovered it is returned when
+    known.
+    """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        route_material_origin,
+        route_produced_credential,
+    )
+
+    local_host = (resolved_host or "") if islocal == "true" else ""
+    if route_produced_credential(shell, principal=username, host=local_host, domain=domain):
+        return True, None
+    account = _normalize_account(username)
+    if account and account == _normalize_account(context_username or ""):
+        return True, None
+    if account and account == _normalize_account(from_label or ""):
+        return True, None
+    try:
+        candidates, _tag = resolve_execution_candidates(
+            shell,
+            domain=domain,
+            context_username=context_username,
+            summary=summary,
+            from_label=from_label,
+            from_node_kind=_resolve_from_node_kind(shell, domain, from_label) or None,
+            host=resolved_host,
+            strict_source=True,
+            relation=relation,
+        )
+        if any(_normalize_account(c) == account for c in candidates):
+            return True, None
+    except Exception as exc:  # noqa: BLE001 - lineage never blocks the ladder
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return False, route_material_origin(shell, principal=username, host=local_host)
+
+
+def _resolve_mssql_session_actor(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    session: MssqlRouteSession,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    strict_source: bool,
+    interactive: bool,
+    in_route: bool,
+) -> StepExecutionActor | None:
+    """The login an in-SQL step runs as: the one the route's SQL session arrived with.
+
+    Resolves the actor of the session's ARRIVAL step (its source login against the
+    arrival instance), the same way that step resolved it, so every in-SQL step of
+    the route signs in as one identity. Returns ``None`` when the arrival login has
+    no usable credential: the step is then not runnable, and it never falls back to
+    the account of the host node the step is drawn on.
+
+    Lineage: the arrival login is the route's own material when it is the arrival
+    source or an owned member of it (or a credential the route produced); any other
+    account is foreign and is reported as such.
+    """
+    login_label = session.login_label
+    resolved = resolve_netexec_target_for_node_label(
+        shell, domain, node_label=session.instance_label
+    )
+    instance_host = (
+        resolved.strip()
+        if isinstance(resolved, str) and resolved.strip()
+        else session.instance_label
+    )
+    # The arrival step resolves its login through the ladder, whose first rung is
+    # the material this route produced that can act as the arrival source: the
+    # session must name the same login, or its steps would sign in as another one.
+    route_login = _resolve_route_material_actor(
+        shell,
+        domain=domain,
+        relation=session.arrival_relation,
+        from_label=login_label,
+        resolved_host=instance_host,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+    )
+    if route_login is not None:
+        return dataclasses.replace(route_login, source=ACTOR_SOURCE_MSSQL_SESSION)
+    if interactive:
+        username = _resolve_execution_user(
+            shell,
+            domain=domain,
+            context_username=context_username,
+            summary=summary,
+            from_label=login_label,
+            strict_source=strict_source,
+        )
+    else:
+        candidates, _tag = resolve_execution_candidates(
+            shell,
+            domain=domain,
+            context_username=context_username,
+            summary=summary,
+            from_label=login_label,
+            from_node_kind=_resolve_from_node_kind(shell, domain, login_label) or None,
+            host=instance_host,
+            strict_source=strict_source,
+            relation=session.arrival_relation,
+        )
+        username = candidates[0] if candidates else None
+    if not username:
+        print_info_debug(
+            f"attack_paths {relation}: the SQL session of this route arrived as "
+            f"{mark_sensitive(login_label, 'user')}, and no credential is held for it"
+        )
+        return None
+    if _actor_reserved_for_cleanup(shell, domain, username, rung="sql session login"):
+        return None
+    secret, islocal = _resolve_actor_secret(
+        shell,
+        domain=domain,
+        relation=session.arrival_relation,
+        username=username,
+        resolved_host=instance_host,
+        context_username=context_username,
+        context_password=context_password,
+        raw_principal_label=login_label,
+    )
+    if not secret:
+        return None
+    own_material: bool | None = None
+    origin: Any = None
+    if in_route:
+        own_material, origin = _account_lineage(
+            shell,
+            domain=domain,
+            relation=session.arrival_relation,
+            username=username,
+            islocal=islocal,
+            from_label=login_label,
+            resolved_host=instance_host,
+            summary=summary,
+            context_username=context_username,
+        )
+    print_info_debug(
+        f"attack_paths {relation}: running in the SQL session this route arrived "
+        f"with, as {mark_sensitive(username, 'user')} on "
+        f"{mark_sensitive(instance_host, 'hostname')}"
+        + (
+            f" through linked server {mark_sensitive(session.linked_server, 'hostname')}"
+            if session.linked_server
+            else ""
+        )
+    )
+    return StepExecutionActor(
+        username=username,
+        secret=secret,
+        islocal=islocal,
+        source=ACTOR_SOURCE_MSSQL_SESSION,
+        own_material=own_material,
+        material_origin=None if own_material else origin,
+    )
+
+
 def resolve_step_execution_actor(
     shell: Any,
     *,
@@ -9471,8 +11256,349 @@ def resolve_step_execution_actor(
     step_index: int | None = None,
     strict_source: bool = False,
     interactive: bool = True,
+    executing: bool | None = None,
+    step_labels: tuple[str, str] | None = None,
+    carried: CarriedCredential | None = None,
+    exclude_principals: Iterable[str] | None = None,
 ) -> StepExecutionActor | None:
     """The ONE resolver for "what actor + secret runs this step?".
+
+    Thin seam over :func:`_resolve_step_execution_actor_ladder` (the ladder itself,
+    documented there). The ladder computes ONCE whether the material it picked is
+    the executing route's own lineage (``StepExecutionActor.own_material``); this
+    seam records that choice for the route (``record_route_step_actor``) so the ONE
+    edge-status seam stamps it on every status write of the step, whatever branch
+    wrote it. ``executing`` says the caller is about to RUN the step as the returned
+    actor (default: ``interactive``); a read-only gate records nothing.
+    ``step_labels`` is the ``(from, to)`` the step's status is WRITTEN under when it
+    differs from the labels the actor is resolved against (a session follow-up
+    resolves its actor at the session host): the record must sit under the labels
+    the status write carries, or the seam would never find it.
+    ``carried`` is the credential the previous step handed over, already scoped to
+    this step by the loop (``scope_carried_credential_to_step``): when the actor
+    the ladder picked IS that credential and it names an account of one host's
+    SAM, the actor keeps that host-local scope (``islocal``), which the store
+    alone cannot say for a secret that came through the run's context.
+    ``exclude_principals`` names accounts THIS step must not run as (every rung
+    skips them): an ESC enrollment re-resolves its actor without the account it
+    would impersonate, since enrolling as the target proves nothing.
+    """
+    actor = _resolve_step_execution_actor_ladder(
+        shell,
+        domain=domain,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=steps,
+        step_index=step_index,
+        strict_source=strict_source,
+        interactive=interactive,
+        exclude_principals=exclude_principals,
+    )
+    if (
+        actor is not None
+        and actor.islocal != "true"
+        and islocal_flag_for(carried, username=actor.username, secret=actor.secret) == "true"
+    ):
+        actor = dataclasses.replace(actor, islocal="true")
+    if actor is not None and (interactive if executing is None else executing):
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            record_route_step_actor,
+        )
+
+        record_route_step_actor(
+            shell,
+            relation=relation,
+            from_label=step_labels[0] if step_labels else from_label,
+            to_label=step_labels[1] if step_labels else to_label,
+            username=actor.username,
+            source=actor.source,
+            own_material=actor.own_material,
+            created=actor.created_by_route,
+            origin=actor.material_origin,
+        )
+    return actor
+
+
+def _resolve_step_actor_identity(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    steps: list[dict[str, Any]] | None = None,
+    step_index: int | None = None,
+    carried: CarriedCredential | None = None,
+    step_labels: tuple[str, str] | None = None,
+    exclude_principals: Iterable[str] | None = None,
+) -> tuple[str | None, str | None, str]:
+    """``(username, secret, islocal)`` of the actor that runs an executor branch.
+
+    The ONE call an executor branch makes to learn who it runs as. It asks the
+    actor SSOT (:func:`resolve_step_execution_actor`), so every branch gets the
+    same ladder: the material this route produced that can act as the step's
+    source, then the source-owned principal, with the secret read under the
+    context guard (a carried secret only for the carried principal) and under the
+    principal's own forest. The choice is recorded for the route's lineage. A
+    branch never reads the stored credential of the node it is drawn on by itself
+    (``_resolve_execution_user`` + ``_resolve_domain_password``): that skips the
+    route's own material, pairs the carried secret with another account, and
+    leaves the step out of the route's lineage. Locked by
+    ``tests/unit/cli/test_executor_branches_resolve_actor_through_ssot.py``.
+
+    When no actor has usable material the secret is ``None`` and the username is
+    the principal that WOULD run the step (read-only, never prompts), so the
+    branch can name it in its refusal; ``None`` when the step has no source-owned
+    principal at all.
+    """
+    actor = resolve_step_execution_actor(
+        shell,
+        domain=domain,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=steps,
+        step_index=step_index,
+        strict_source=False,
+        interactive=True,
+        step_labels=step_labels,
+        carried=carried,
+        exclude_principals=exclude_principals,
+    )
+    if actor is not None and actor.username and actor.secret:
+        return actor.username, actor.secret, actor.islocal
+    try:
+        candidates, _tag = resolve_execution_candidates(
+            shell,
+            domain=domain,
+            context_username=context_username,
+            summary=summary,
+            from_label=from_label,
+            from_node_kind=_resolve_from_node_kind(shell, domain, from_label) or None,
+            relation=str(relation or "").strip().lower() or None,
+            exclude_principals=exclude_principals,
+        )
+    except Exception as exc:  # noqa: BLE001 - naming the would-be actor is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        candidates = []
+    return (candidates[0] if candidates else None), None, "false"
+
+
+def _rerun_esc_without_impersonation_target(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    steps: list[dict[str, Any]] | None,
+    step_index: int | None,
+    esc_result: Any,
+) -> tuple[str, str] | None:
+    """Another actor for an ESC step whose actor turned out to BE its target.
+
+    ``esc_result`` is the enrollment's answer. When it says the executing account
+    is the account the certificate would impersonate
+    (``not_executed_reason=escalation_actor_is_target``), the actor is resolved
+    again through :func:`_resolve_step_actor_identity` (the actor SSOT) with that
+    account excluded, so the step runs as another owned member of its source and
+    validates the route. Returns ``(username, secret)`` for the re-run, or
+    ``None`` when the result is anything else or no other member holds a usable
+    credential: the step then keeps the declared reason (mapped, not performed).
+    Never a hand-rolled pick: the same ladder, ranking, scope and cleanup-account
+    filters decide.
+    """
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        REASON_ESC_ACTOR_IS_TARGET,
+    )
+
+    evidence = getattr(esc_result, "evidence", None)
+    if not isinstance(evidence, dict):
+        return None
+    if evidence.get("not_executed_reason") != REASON_ESC_ACTOR_IS_TARGET:
+        return None
+    target = str(evidence.get("impersonation_target") or "").strip()
+    if not target:
+        return None
+    username, secret, _islocal = _resolve_step_actor_identity(
+        shell,
+        domain=domain,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=steps,
+        step_index=step_index,
+        exclude_principals=(target,),
+    )
+    if (
+        not username
+        or not secret
+        or _normalize_account(username) == _normalize_account(target)
+    ):
+        print_info_debug(
+            f"attack_paths {relation}: no owned member of "
+            f"{markup_object_label(from_label)} other than "
+            f"{mark_sensitive(target, 'user')} holds a usable credential; "
+            "the step stays mapped, not performed"
+        )
+        return None
+    print_info(
+        f"Running this step as {mark_sensitive(username, 'user')}: "
+        f"{mark_sensitive(target, 'user')} is the account it impersonates."
+    )
+    return username, secret
+
+
+def _resolve_relay_step_actor(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    steps: list[dict[str, Any]] | None,
+    step_index: int | None,
+) -> tuple[str | None, str | None]:
+    """``(username, secret)`` of the account a coerce-and-relay step acts as.
+
+    The relay's own identity is the coerced host's; this is the account that
+    triggers the coercion, creates the delegate and reverts. Any domain account
+    can do that, so it is resolved by the actor SSOT like every other step: the
+    material this route produced, then the credential the route carried, then an
+    owned principal of the step's source. When the route carried nothing, the
+    domain's session account is offered to the SSOT as the carried credential: it
+    stays the answer when the route has nothing better (what the step always ran
+    as), and it is recorded as the route's own material. The SSOT still refuses it
+    when it cannot be an acting identity (the cleanup account, an account the
+    engagement scope excludes, one that cannot sign in).
+    """
+    carried_user, carried_secret = context_username, context_password
+    if not (carried_user and carried_secret):
+        carried_user = carried_secret = None
+        # Nothing carried. An account this route produced that can act as the
+        # source comes first (read-only probe of the ladder's first rung); only
+        # without one is the session account offered as the carried credential.
+        probe = resolve_step_execution_actor(
+            shell,
+            domain=domain,
+            relation=relation,
+            from_label=from_label,
+            to_label=to_label,
+            summary=summary,
+            context_username=None,
+            context_password=None,
+            steps=steps,
+            step_index=step_index,
+            strict_source=True,
+            interactive=False,
+            executing=False,
+        )
+        if probe is None or probe.source != ACTOR_SOURCE_ROUTE_MATERIAL:
+            from adscan_internal.cli.relay_rbcd import _shell_domain_creds  # noqa: PLC0415
+
+            session_user, session_secret = _shell_domain_creds(shell, domain)
+            carried_user, carried_secret = (session_user or None), (session_secret or None)
+    username, secret, _islocal = _resolve_step_actor_identity(
+        shell,
+        domain=domain,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=carried_user,
+        context_password=carried_secret,
+        steps=steps,
+        step_index=step_index,
+    )
+    return username, secret
+
+
+def _record_constrained_step_actor(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    username: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+) -> None:
+    """Record, for the route's lineage, an actor a branch chose under a constraint
+    the ladder cannot express (an SPN-bearing member of an RBCD trustee).
+
+    The lineage rule is the ladder's own (:func:`_account_lineage`): the account is
+    the route's material when the route produced its credential, when it is the
+    carried principal, or when it can act as the step's source; otherwise it is
+    foreign and the route does not read as proven with it. A no-op outside a route.
+    """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        active_route_scope,
+        record_route_step_actor,
+    )
+
+    if active_route_scope(shell) is None or not str(username or "").strip():
+        return
+    own, origin = _account_lineage(
+        shell,
+        domain=domain,
+        relation=str(relation or "").strip().lower(),
+        username=username,
+        islocal="false",
+        from_label=from_label,
+        resolved_host=None,
+        summary=summary,
+        context_username=context_username,
+    )
+    record_route_step_actor(
+        shell,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        username=username,
+        source=ACTOR_SOURCE_SOURCE_OWNED if own else ACTOR_SOURCE_MACHINE_ACCOUNT,
+        own_material=own,
+        origin=None if own else origin,
+    )
+
+
+def _resolve_step_execution_actor_ladder(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    steps: list[dict[str, Any]] | None = None,
+    step_index: int | None = None,
+    strict_source: bool = False,
+    interactive: bool = True,
+    exclude_principals: Iterable[str] | None = None,
+) -> StepExecutionActor | None:
+    """The actor ladder behind :func:`resolve_step_execution_actor`.
 
     Composes every material source into one result the start-step selector, the
     per-step context builder, and the dump executor all consume, so they can
@@ -9484,8 +11610,16 @@ def resolve_step_execution_actor(
     purpose-minted scoped ticket outranks a generic machine account, so a fixed
     machine→user→ticket order would get it backwards:
 
+    0.5. (ANY relation) material THIS ROUTE produced that CAN ACT AS this step's
+       source — the account a create/promote step of this route minted (kept alive
+       until the route ends), chosen for any later step (the next one or one further
+       ahead) when it is the source or belongs to it through the membership closure
+       (runtime membership included). A route proves itself with its own material,
+       never with another route's ticket or machine account. ``None`` when the route
+       produced nothing that satisfies this step's source (so a normal route and a
+       route that pivoted elsewhere are unchanged).
     1. (Set B only) a scoped ``ServiceTicket`` opening exactly this (relation ×
-       host) — the most specific proof, used AS-IS and never re-minted.
+       host) — used AS-IS and never re-minted.
     2. (carry-forward relations) a proven prior-access foothold on this host.
     3. (Set B only) an OWNED MACHINE ACCOUNT aliasing the host — a DC replicating
        from itself, or a host dumping its own SAM.
@@ -9508,9 +11642,34 @@ def resolve_step_execution_actor(
     identity a step runs as. When that leaves no actor, the step seam reports
     the step as outside the engagement scope.
 
+    **Own lineage first (inside an executing route).** A route proves itself with
+    its own material. While a route is executing, a rung whose material is NOT the
+    route's own (a scoped ticket another route minted; a machine account the route
+    neither recovered nor can act as the source through) does not win outright: it
+    is held as the FALLBACK and the ladder goes on to the source-owned rung, resolved
+    source-faithfully. An own-lineage actor found there runs the step; only when the
+    route has none does the held foreign material run it (the read still happens, and
+    the route then does not count as validated end to end). Outside a route there is
+    no lineage and the ladder is exactly the ranked order above.
+
     Returns a :class:`StepExecutionActor`, or ``None`` when no material exists.
     """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        active_route_scope,
+    )
+
     key = str(relation or "").strip().lower()
+    excluded_keys = frozenset(
+        _normalize_account(name) for name in exclude_principals or () if _normalize_account(name)
+    )
+
+    def _is_excluded(username: Any) -> bool:
+        return bool(excluded_keys) and _normalize_account(str(username or "")) in excluded_keys
+
+    # Lineage exists only while a route is executing on this thread.
+    in_route = active_route_scope(shell) is not None
+    own_lineage: bool | None = True if in_route else None
+    foreign_fallback: StepExecutionActor | None = None
 
     # --- Step 0: synthetic Unauthenticated entry source (credential-less bind) ---
     # The FIFTH actionable route, BEFORE the owned-principal ladder: a step sourced
@@ -9533,20 +11692,73 @@ def resolve_step_execution_actor(
             islocal="false",
             source=ACTOR_SOURCE_UNAUTHENTICATED,
             bind_kind=unauth_bind_kind,
+            own_material=own_lineage,
         )
+
+    # --- Step 0.2: the SQL session the route arrived with (in-SQL steps) ---
+    # A step that runs INSIDE SQL Server (xp_cmdshell, the SYSTEM escalations, an
+    # OPENROWSET read, a linked-server hop) runs in the session the route opened
+    # at its arrival step, as the arrival login. It is never resolved from the
+    # host node the step is drawn on: the database server's machine account is a
+    # different identity (usually not even a login of the instance), and a
+    # credential for it held from another route is not this route's material.
+    # With no arrival step behind it (a standalone step) the ladder below applies.
+    if is_mssql_session_relation(key):
+        mssql_session = resolve_mssql_route_session(steps, step_index)
+        if mssql_session is not None:
+            return _resolve_mssql_session_actor(
+                shell,
+                domain=domain,
+                relation=key,
+                session=mssql_session,
+                summary=summary,
+                context_username=context_username,
+                context_password=context_password,
+                strict_source=strict_source,
+                interactive=interactive,
+                in_route=in_route,
+            )
 
     is_host_read = relation_is_host_execution_read(key)
     resolved_host = _resolve_step_execution_host(
         shell, domain=domain, relation=key, from_label=from_label, to_label=to_label
     )
 
+    # --- Step 0.5: material THIS route produced (the FIRST, GENERIC rung) ---
+    # A route proves itself with its OWN material, for ANY later step — not only a
+    # host read. An account a create/promote step of this route minted (ScheduledTask,
+    # MSSQL escalation, GPO), kept alive until the route ends, that CAN ACT AS this
+    # step's source (it is the source, or a member of it per the membership closure,
+    # including the runtime membership the route just created) is used first, ranked
+    # ABOVE the scoped-ticket and machine-account rungs. Without this a later step
+    # borrows another route's ticket and the route reads ``exploited`` with the wrong
+    # actor. ``None`` when the route produced nothing that satisfies the source.
+    route_material_actor = _resolve_route_material_actor(
+        shell,
+        domain=domain,
+        relation=key,
+        from_label=from_label,
+        resolved_host=resolved_host,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+    )
+    if route_material_actor is not None and not _is_excluded(route_material_actor.username):
+        return route_material_actor
+
     # --- Step 1: scoped ServiceTicket opening (relation × host) [Set B only] ---
     if is_host_read and resolved_host:
         scoped = resolve_execution_credential(
             shell, domain=domain, host=resolved_host, relation=key
         )
-        if scoped is not None and _actor_outside_engagement_scope(
-            shell, domain, scoped[0], rung="scoped-ticket principal"
+        if scoped is not None and (
+            _is_excluded(scoped[0])
+            or _actor_outside_engagement_scope(
+                shell, domain, scoped[0], rung="scoped-ticket principal"
+            )
+            or _actor_reserved_for_cleanup(
+                shell, domain, scoped[0], rung="scoped-ticket principal"
+            )
         ):
             # The ticket acts AS this principal on the host: an excluded account
             # is never the acting identity, however the ticket was obtained.
@@ -9559,11 +11771,26 @@ def resolve_step_execution_actor(
                 f"{mark_sensitive(ticket_user, 'user')} "
                 f"(ccache={mark_sensitive(ccache_path, 'path')})"
             )
-            return StepExecutionActor(
+            ticket_actor = StepExecutionActor(
                 username=ticket_user,
                 secret=ccache_path,
                 islocal="false",
                 source=ACTOR_SOURCE_SCOPED_TICKET,
+            )
+            if not in_route:
+                return ticket_actor
+            ticket_own, ticket_origin = _scoped_ticket_lineage(
+                shell, domain=domain, ccache_path=ccache_path
+            )
+            if ticket_own:
+                return dataclasses.replace(ticket_actor, own_material=True)
+            # Another route's ticket: held as the fallback (see the docstring).
+            print_info_debug(
+                f"attack_paths {key}: that ticket was not minted by this route; "
+                "looking for the route's own material first"
+            )
+            foreign_fallback = dataclasses.replace(
+                ticket_actor, own_material=False, material_origin=ticket_origin
             )
 
     # --- Step 2: carried foothold (carry_forward relations only) ---
@@ -9577,9 +11804,15 @@ def resolve_step_execution_actor(
         context_username=context_username,
         context_password=context_password,
     )
+    if carried_actor and _is_excluded(carried_actor):
+        carried_actor = None
     if carried_actor and _actor_cannot_sign_in(shell, domain, carried_actor, rung="carried foothold"):
         carried_actor = None
     if carried_actor and _actor_outside_engagement_scope(
+        shell, domain, carried_actor, rung="carried foothold"
+    ):
+        carried_actor = None
+    if carried_actor and _actor_reserved_for_cleanup(
         shell, domain, carried_actor, rung="carried foothold"
     ):
         carried_actor = None
@@ -9600,6 +11833,7 @@ def resolve_step_execution_actor(
                 secret=secret,
                 islocal=islocal,
                 source=ACTOR_SOURCE_CARRY_FORWARD,
+                own_material=own_lineage,
             )
 
     # --- Step 3: owned MACHINE ACCOUNT of the host [Set B only] ---
@@ -9607,11 +11841,17 @@ def resolve_step_execution_actor(
         machine_account = resolve_owned_machine_account_for_host(
             shell, domain=domain, host=resolved_host
         )
+        if machine_account and _is_excluded(machine_account):
+            machine_account = None
         if machine_account and _actor_cannot_sign_in(
             shell, domain, machine_account, rung="owned machine account"
         ):
             machine_account = None
         if machine_account and _actor_outside_engagement_scope(
+            shell, domain, machine_account, rung="owned machine account"
+        ):
+            machine_account = None
+        if machine_account and _actor_reserved_for_cleanup(
             shell, domain, machine_account, rung="owned machine account"
         ):
             machine_account = None
@@ -9632,14 +11872,40 @@ def resolve_step_execution_actor(
                     f"{mark_sensitive(machine_account, 'user')} for "
                     f"{mark_sensitive(resolved_host, 'hostname')}"
                 )
-                return StepExecutionActor(
+                machine_actor = StepExecutionActor(
                     username=machine_account,
                     secret=secret,
                     islocal=islocal,
                     source=ACTOR_SOURCE_MACHINE_ACCOUNT,
                 )
+                if not in_route:
+                    return machine_actor
+                machine_own, machine_origin = _account_lineage(
+                    shell,
+                    domain=domain,
+                    relation=key,
+                    username=machine_account,
+                    islocal=islocal,
+                    from_label=from_label,
+                    resolved_host=resolved_host,
+                    summary=summary,
+                    context_username=context_username,
+                )
+                if machine_own:
+                    return dataclasses.replace(machine_actor, own_material=True)
+                if foreign_fallback is None:
+                    foreign_fallback = dataclasses.replace(
+                        machine_actor,
+                        own_material=False,
+                        material_origin=machine_origin,
+                    )
 
     # --- Step 4: source-owned principal (the ONLY route for Set A) ---
+    # With foreign material held as the fallback, only a SOURCE-FAITHFUL principal
+    # may pre-empt it: the non-strict "any stored credential" resolution is not the
+    # route's proof and must not displace material that can at least run the read.
+    if foreign_fallback is not None:
+        strict_source = True
     from_node_kind = _resolve_from_node_kind(shell, domain, from_label) or None
     if interactive:
         source_owned_user = _resolve_execution_user(
@@ -9652,6 +11918,7 @@ def resolve_step_execution_actor(
             host=resolved_host,
             strict_source=strict_source,
             relation=key,
+            exclude_principals=excluded_keys,
         )
     else:
         candidates, _tag = resolve_execution_candidates(
@@ -9664,6 +11931,7 @@ def resolve_step_execution_actor(
             host=resolved_host,
             strict_source=strict_source,
             relation=key,
+            exclude_principals=excluded_keys,
         )
         source_owned_user = candidates[0] if candidates else None
     if source_owned_user:
@@ -9683,7 +11951,13 @@ def resolve_step_execution_actor(
                 secret=secret,
                 islocal=islocal,
                 source=ACTOR_SOURCE_SOURCE_OWNED,
+                own_material=own_lineage,
             )
+
+    # The route has no own-lineage actor for this step: the held foreign material
+    # runs it (the fallback ladder stays), recorded as foreign.
+    if foreign_fallback is not None:
+        return foreign_fallback
 
     # --- Step 5: generic host-aware credential (non-strict Set B only) ---
     if is_host_read and not strict_source:
@@ -9694,7 +11968,10 @@ def resolve_step_execution_actor(
             summary=summary,
             from_label=from_label,
             host=resolved_host,
+            exclude_principals=excluded_keys,
         )
+        if generic_user and _is_excluded(generic_user):
+            generic_user = None
         if generic_user:
             secret, islocal = _resolve_host_step_credential(
                 shell,
@@ -9707,14 +11984,344 @@ def resolve_step_execution_actor(
                 raw_principal_label=from_label,
             )
             if secret:
-                return StepExecutionActor(
+                generic_actor = StepExecutionActor(
                     username=generic_user,
                     secret=secret,
                     islocal=islocal,
                     source=ACTOR_SOURCE_GENERIC_HOST,
                 )
+                if not in_route:
+                    return generic_actor
+                generic_own, generic_origin = _account_lineage(
+                    shell,
+                    domain=domain,
+                    relation=key,
+                    username=generic_user,
+                    islocal=islocal,
+                    from_label=from_label,
+                    resolved_host=resolved_host,
+                    summary=summary,
+                    context_username=context_username,
+                )
+                return dataclasses.replace(
+                    generic_actor,
+                    own_material=generic_own,
+                    material_origin=None if generic_own else generic_origin,
+                )
 
     return None
+
+
+def resolve_foreign_reserve_actor(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    exclude_username: str,
+) -> StepExecutionActor | None:
+    """The foreign RESERVE for a host-read step of the executing route, or ``None``.
+
+    The material another route produced that the ladder ranks BEHIND the route's
+    own: a scoped ticket for the host that this route did not mint, then an owned
+    machine account of the host that this route neither recovered nor can act as
+    the step's source through. It runs the step only as the ONE retry after the
+    route's own actor was refused for a credential-side cause
+    (:func:`retry_step_with_foreign_reserve`).
+
+    ``None`` outside a route, for a step that is not a host read (a modification
+    never runs as a principal that does not hold the source), when there is no such
+    material, and when the only material names ``exclude_username`` (the same
+    principal is never retried). Every candidate passes the same scope and
+    cleanup-account filters as a ladder rung.
+    """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        active_route_scope,
+    )
+
+    key = str(relation or "").strip().lower()
+    if active_route_scope(shell) is None or not relation_is_host_execution_read(key):
+        return None
+    resolved_host = _resolve_step_execution_host(
+        shell, domain=domain, relation=key, from_label=from_label, to_label=to_label
+    )
+    if not resolved_host:
+        return None
+    excluded = _normalize_account(exclude_username or "")
+
+    def _usable(username: str, rung: str) -> bool:
+        if _normalize_account(username) == excluded:
+            return False
+        return not (
+            _actor_outside_engagement_scope(shell, domain, username, rung=rung)
+            or _actor_reserved_for_cleanup(shell, domain, username, rung=rung)
+        )
+
+    def _foreign_ticket(ticket: Any) -> bool:
+        own, _origin = _scoped_ticket_lineage(
+            shell, domain=domain, ccache_path=str(ticket.ccache_path or "")
+        )
+        return not own and _usable(str(ticket.impersonated_user or ""), "reserve ticket")
+
+    scoped = resolve_execution_credential(
+        shell, domain=domain, host=resolved_host, relation=key, accept=_foreign_ticket
+    )
+    if scoped is not None:
+        ticket_user, ccache_path = scoped
+        _own, origin = _scoped_ticket_lineage(shell, domain=domain, ccache_path=ccache_path)
+        return StepExecutionActor(
+            username=ticket_user,
+            secret=ccache_path,
+            islocal="false",
+            source=ACTOR_SOURCE_SCOPED_TICKET,
+            own_material=False,
+            material_origin=origin,
+        )
+
+    machine_account = resolve_owned_machine_account_for_host(
+        shell, domain=domain, host=resolved_host
+    )
+    if (
+        machine_account
+        and _usable(machine_account, "reserve machine account")
+        and not _actor_cannot_sign_in(
+            shell, domain, machine_account, rung="reserve machine account"
+        )
+    ):
+        secret, islocal = _resolve_actor_secret(
+            shell,
+            domain=domain,
+            relation=key,
+            username=machine_account,
+            resolved_host=resolved_host,
+            context_username=context_username,
+            context_password=context_password,
+            raw_principal_label=from_label,
+        )
+        if secret:
+            own, origin = _account_lineage(
+                shell,
+                domain=domain,
+                relation=key,
+                username=machine_account,
+                islocal=islocal,
+                from_label=from_label,
+                resolved_host=resolved_host,
+                summary=summary,
+                context_username=context_username,
+            )
+            if not own:
+                return StepExecutionActor(
+                    username=machine_account,
+                    secret=secret,
+                    islocal=islocal,
+                    source=ACTOR_SOURCE_MACHINE_ACCOUNT,
+                    own_material=False,
+                    material_origin=origin,
+                )
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class ReserveRetry:
+    """What :func:`retry_step_with_foreign_reserve` did.
+
+    ``attempted`` is whether the step ran a second time; ``succeeded`` whether that
+    second run worked; ``actor`` the reserve it ran as (``None`` when it did not
+    run); ``reason`` the failure wording for the step when it stays failed: the
+    FIRST attempt's cause, with the second attempt mentioned.
+    """
+
+    attempted: bool = False
+    succeeded: bool = False
+    actor: StepExecutionActor | None = None
+    reason: str | None = None
+
+
+def retry_step_with_foreign_reserve(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    failed_username: str,
+    failed_secret: str | None,
+    failed_islocal: str,
+    failure_reason: str | None,
+    run: Callable[[StepExecutionActor], tuple[bool, str | None]],
+    actor_labels: tuple[str, str] | None = None,
+) -> ReserveRetry:
+    """Run a failed host-read step ONCE more with the foreign reserve, when justified.
+
+    Called by a step branch after its attempt with the route's OWN material failed.
+    The step runs again only when all of this holds:
+
+    * a route is executing and the failed actor was the route's own material;
+    * the failure was on the CREDENTIAL side (``step_actor_fallback.
+      credential_side_failure``: the sign-in was refused, the account is unusable,
+      the ticket was rejected or expired, NTLM is refused for the principal). A
+      failure of the target or the technique is not retried: it would fail the same;
+    * a foreign reserve exists and names a DIFFERENT principal;
+    * the sign-in guard allows that principal (the lockout protection).
+
+    ``run(actor)`` executes the step as ``actor`` and returns ``(ok, reason)``. One
+    retry, never more. Both attempts are recorded on the step (who, the result and
+    why it ran again). When the retry works, the step's recorded actor becomes the
+    reserve (``own_material=False`` with its origin): the step is ``success`` and
+    the route reads ``partial``. When it fails too, the step stays as the route's
+    own actor left it and the reason mentions the second attempt.
+
+    ``actor_labels`` is the ``(from, to)`` the ACTOR is resolved against when it
+    differs from the step's own labels (see ``resolve_step_execution_actor``).
+    """
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        record_route_step_actor,
+        record_route_step_attempts,
+        route_step_actor_record,
+    )
+    from adscan_internal.services.step_actor_fallback import (  # noqa: PLC0415
+        credential_side_failure,
+        reserve_attempt_refusal,
+    )
+
+    no_retry = ReserveRetry(reason=failure_reason)
+    record = route_step_actor_record(
+        shell, relation=relation, from_label=from_label, to_label=to_label
+    )
+    if record is None or record.own_material is not True:
+        return no_retry
+    if _normalize_account(record.username) != _normalize_account(failed_username or ""):
+        return no_retry
+    resolve_from, resolve_to = actor_labels or (from_label, to_label)
+    key = str(relation or "").strip().lower()
+    resolved_host = _resolve_step_execution_host(
+        shell, domain=domain, relation=key, from_label=resolve_from, to_label=resolve_to
+    )
+    cause = credential_side_failure(
+        shell,
+        domain=domain,
+        username=failed_username,
+        secret=failed_secret,
+        host=resolved_host,
+        islocal=failed_islocal,
+        reason=failure_reason,
+    )
+    if cause is None:
+        return no_retry
+    reserve = resolve_foreign_reserve_actor(
+        shell,
+        domain=domain,
+        relation=key,
+        from_label=resolve_from,
+        to_label=resolve_to,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        exclude_username=failed_username,
+    )
+    if reserve is None:
+        return no_retry
+    first = {
+        "principal": failed_username,
+        "outcome": "failed",
+        "foreign": False,
+        "reason": cause,
+    }
+    refusal = reserve_attempt_refusal(
+        domain=domain,
+        username=reserve.username,
+        secret=reserve.secret,
+        host=resolved_host,
+        islocal=reserve.islocal,
+    )
+    if refusal is not None:
+        print_info_debug(
+            f"attack_paths {key}: no second attempt as "
+            f"{mark_sensitive(reserve.username, 'user')}: the sign-in guard refused it"
+        )
+        return no_retry
+
+    print_info(
+        f"{mark_sensitive(failed_username, 'user')} was refused ({cause}). Running the "
+        f"step once more as {mark_sensitive(reserve.username, 'user')}, a credential "
+        "obtained through another route."
+    )
+    # The retry runs as the reserve: record it BEFORE running, so every status the
+    # run writes is stamped with the identity that is really signing in.
+    record_route_step_actor(
+        shell,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        username=reserve.username,
+        source=reserve.source,
+        own_material=False,
+        origin=reserve.material_origin,
+    )
+    try:
+        ok, second_reason = run(reserve)
+    except Exception:
+        # The step's own error handling decides; the ledger goes back to the
+        # route's own actor first so a later write is not stamped as the reserve.
+        record_route_step_actor(
+            shell,
+            relation=relation,
+            from_label=from_label,
+            to_label=to_label,
+            username=record.username,
+            source=record.source,
+            own_material=record.own_material,
+            created=record.created,
+            origin=record.origin,
+        )
+        raise
+    second = {
+        "principal": reserve.username,
+        "outcome": "success" if ok else "failed",
+        "foreign": True,
+        "reason": "" if ok else str(second_reason or ""),
+        "retried_because": cause,
+    }
+    if not ok:
+        record_route_step_actor(
+            shell,
+            relation=relation,
+            from_label=from_label,
+            to_label=to_label,
+            username=record.username,
+            source=record.source,
+            own_material=record.own_material,
+            created=record.created,
+            origin=record.origin,
+        )
+    record_route_step_attempts(
+        shell,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        attempts=[first, second],
+    )
+    if ok:
+        return ReserveRetry(attempted=True, succeeded=True, actor=reserve)
+    first_reason = str(failure_reason or "").strip() or f"the sign-in was refused ({cause})"
+    tail = f" ({second_reason})" if second_reason else ""
+    return ReserveRetry(
+        attempted=True,
+        succeeded=False,
+        actor=reserve,
+        reason=(
+            f"{first_reason}; a second attempt with a credential obtained through "
+            f"another route also failed{tail}"
+        ),
+    )
 
 
 def _extract_linked_server_from_step(step: dict[str, Any]) -> str | None:
@@ -9744,6 +12351,48 @@ def _extract_linked_server_from_step(step: dict[str, Any]) -> str | None:
     return None
 
 
+#: xp_cmdshell outcomes where the server refused what the step needs: the
+#: option could not be enabled, or the login may not run it once enabled.
+_XPCMDSHELL_REFUSED_REASONS: frozenset[str] = frozenset(
+    {"xp_cmdshell_enable_failed", "xp_cmdshell_not_enabled", "xp_cmdshell_not_usable"}
+)
+
+
+def _xpcmdshell_failure_reason_code(reason: str) -> dict[str, str]:
+    """``{"reason_code": ...}`` for a refused xp_cmdshell, else ``{}`` (resolver decides)."""
+    if str(reason or "") in _XPCMDSHELL_REFUSED_REASONS:
+        from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+            ReasonCode,
+        )
+
+        return {"reason_code": ReasonCode.REJECTED.value}
+    return {}
+
+
+def _xpcmdshell_not_run_notes(shell: Any, reason: str) -> dict[str, Any] | None:
+    """The not-run note when the XpCmdshell step ran nothing, else ``None``.
+
+    A declined enable is the operator's "no" (who and when, or awaiting
+    approval); a linked server outside the engagement scope is the scope reason.
+    """
+    from adscan_core.reporting.engagement_scope import (  # noqa: PLC0415
+        NOT_EXECUTED_OUTSIDE_SCOPE,
+    )
+
+    token = str(reason or "")
+    if token == NOT_EXECUTED_OUTSIDE_SCOPE:
+        from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+            NOT_EXECUTED_REASON_KEY,
+        )
+
+        return {NOT_EXECUTED_REASON_KEY: NOT_EXECUTED_OUTSIDE_SCOPE}
+    if token == "operator_declined_enable":
+        from adscan_internal.cli.mssql import _operator_decline_notes  # noqa: PLC0415
+
+        return _operator_decline_notes(shell, opted_out=False)
+    return None
+
+
 def _resolve_xpcmdshell_source_and_link(
     shell: Any,
     *,
@@ -9765,6 +12414,16 @@ def _resolve_xpcmdshell_source_and_link(
         ``(source_host, linked_server)`` — ``source_host`` may be None when no
         target resolves; ``linked_server`` is None for a local execution.
     """
+    # The route's SQL session is the SSOT for the instance and the link; the walk
+    # below only serves a step with no session behind it (legacy shapes).
+    session = resolve_mssql_route_session(steps, current_step_index)
+    if session is not None:
+        resolved_instance = resolve_netexec_target_for_node_label(
+            shell, domain, node_label=session.instance_label
+        )
+        if isinstance(resolved_instance, str) and resolved_instance.strip():
+            return resolved_instance.strip(), session.linked_server
+
     access_array_index: int | None = None
     source_host: str | None = None
     # steps[current_step_index - 1] is the current XpCmdshell step; walk earlier.
@@ -9808,6 +12467,53 @@ def _resolve_xpcmdshell_source_and_link(
     return source_host, linked_server
 
 
+def _resolve_in_sql_step_identity(
+    shell: Any,
+    *,
+    domain: str,
+    relation: str,
+    from_label: str,
+    to_label: str,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    steps: list[dict[str, Any]],
+    step_index: int,
+) -> tuple[str | None, str | None, str | None]:
+    """``(username, secret, blocker_sentence)`` for a step that runs inside SQL Server.
+
+    The identity is the route's SQL session (the login its arrival step signed in
+    with), resolved by the actor SSOT, which also records it for the route's
+    lineage. ``blocker_sentence`` is set when what the collector observed says the
+    step cannot run through the session's linked server (RPC OUT off, a chain of
+    links): nothing is sent then. A step with no arrival step behind it is resolved
+    by the same SSOT's ladder (the step's own source, then the run's context).
+    """
+    session = resolve_mssql_route_session(steps, step_index)
+    if session is not None:
+        blocker = session.execution_blocker(relation)
+        if blocker:
+            return None, None, session.blocker_sentence(blocker)
+    # With a session the SSOT returns the arrival login; without one (a
+    # standalone step) its ladder resolves the step's own source, then the run's
+    # context. Either way the branch never reads a stored credential itself.
+    actor = resolve_step_execution_actor(
+        shell,
+        domain=domain,
+        relation=relation,
+        from_label=from_label,
+        to_label=to_label,
+        summary=summary,
+        context_username=context_username,
+        context_password=context_password,
+        steps=steps,
+        step_index=step_index,
+    )
+    if actor is None:
+        return None, None, None
+    return actor.username, actor.secret, None
+
+
 def _run_post_xpcmdshell_success_chain(
     shell: Any,
     *,
@@ -9820,6 +12526,7 @@ def _run_post_xpcmdshell_success_chain(
     to_label: str,
     xp_result: Any,
     summary: dict[str, Any] | None,
+    os_identity: str = "",
 ) -> None:
     """Run the two best-effort follow-ups after a graph-driven xp_cmdshell success.
 
@@ -9886,6 +12593,7 @@ def _run_post_xpcmdshell_success_chain(
             to_label=to_label,
             xp_result=xp_result,
             summary=summary,
+            os_identity=os_identity,
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -9910,13 +12618,18 @@ def _run_post_xpcmdshell_success_chain(
 
 
 def _resolve_domain_admin_group_candidates(shell: Any, domain: str) -> list[str]:
-    """Return candidate localized names for the Domain Admins group."""
-    candidates: list[str] = []
-    resolved = resolve_group_name_by_rid(shell, domain, 512)
-    if isinstance(resolved, str) and resolved.strip():
-        candidates.append(resolved.strip())
-    candidates.extend(["Domain Admins", "Admins. del dominio"])
+    """Return the names to try for Domain Admins (RID 512), directory name first.
 
+    The name is the one the domain was created with (localized on a domain
+    created in another language), read from the directory by RID through the
+    built-in principal SSOT. Only when it could not be read are the English
+    and Spanish defaults tried; the RID-512 re-read decides the outcome either
+    way.
+    """
+    identity = domain_admins_group(shell, domain)
+    if identity.name_resolved:
+        return [identity.name]
+    candidates = [identity.name, "Admins. del dominio"]
     unique: list[str] = []
     seen: set[str] = set()
     for name in candidates:
@@ -9927,6 +12640,97 @@ def _resolve_domain_admin_group_candidates(shell: Any, domain: str) -> list[str]
         seen.add(key)
         unique.append(normalized)
     return unique
+
+
+def _register_hassession_existing_membership(
+    shell: Any,
+    *,
+    domain: str,
+    target_user: str,
+    target_host: str,
+    exec_username: str,
+    is_dc_target: bool,
+    selected_group: str | None,
+) -> str | None:
+    """Ledger an EXISTING account ADscan added to the elevated group; the change id.
+
+    The membership is reverted at the end of the step through the shared
+    precedence (``_revert_hassession_changes`` settles this record). On a domain
+    target the group is Domain Admins, protected by AdminSDHolder, so SDProp's
+    possible residue on the account is recorded as its own manual item. Never
+    raises.
+    """
+    from adscan_internal.services import cleanup_taxonomy as _hs_tax  # noqa: PLC0415
+    from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+        record_protected_group_residue,
+    )
+
+    group_name = _elevation_group_name(
+        shell, domain, is_dc_target=is_dc_target, selected_group=selected_group
+    )
+    change_id: str | None = None
+    ledger = ledger_or_warn(shell)
+    if ledger is not None:
+        try:
+            change_id = ledger.register_change(
+                kind="group_membership_added",
+                domain=domain,
+                target=f"{target_user} -> {group_name}",
+                detail={
+                    "target_domain": domain,
+                    "username": target_user,
+                    "group": group_name,
+                    # The revert fields every reader takes (domain membership only).
+                    **(
+                        {"target_group": group_name, "added_user": target_user}
+                        if is_dc_target
+                        else {}
+                    ),
+                    "is_dc_target": is_dc_target,
+                    "target_host": target_host,
+                    "exec_username": exec_username,
+                    "executor_username": exec_username,
+                    "credential_lookup_domain": domain,
+                    "existing_account": True,
+                },
+                method=(
+                    "ScheduledTask (existing account to Domain Admins)"
+                    if is_dc_target
+                    else "ScheduledTask (existing account to local Administrators)"
+                ),
+            )
+            ledger.set_revert_metadata(
+                change_id,
+                remediation_command=_hs_tax.MANUAL_GROUP_MEMBERSHIP.replace(
+                    "GROUP", group_name
+                ).replace("MEMBER", target_user),
+                remediation_object_dn=target_user,
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    if is_dc_target:
+        record_protected_group_residue(
+            shell, domain=domain, member=target_user, group=group_name
+        )
+    return change_id
+
+
+def _elevation_group_name(
+    shell: Any, domain: str, *, is_dc_target: bool, selected_group: str | None
+) -> str:
+    """The group a HasSession elevation used, as the directory names it.
+
+    ``selected_group`` (the name the add succeeded with) wins. Otherwise Domain
+    Admins under the directory's own name on a DC, or the host's local
+    Administrators alias on a member server (its revert goes through SAMR by
+    RID 544, so this label never drives an undo there).
+    """
+    if selected_group:
+        return selected_group
+    if is_dc_target:
+        return domain_admins_group(shell, domain).name
+    return ENGLISH_DEFAULT_ALIAS_NAMES[BUILTIN_ADMINISTRATORS_SID]
 
 
 def _resolve_hassession_verify_delay_seconds(shell: Any | None = None) -> float:
@@ -10267,6 +13071,140 @@ def _run_hassession_rollback(
 _HASSESSION_CHANNEL_KIND = "hassession_session_channel"
 
 
+def _schedule_hassession_route_revert(
+    shell: Any,
+    *,
+    domain: str,
+    summary: dict[str, Any],
+    target_user: str,
+    target_password: str | None,
+    exec_username: str,
+    exec_password: str,
+    is_dc_target: bool,
+    target_host: str,
+    session_user: str,
+    group_candidates: list[str],
+    user_created_by_us: bool,
+    user_change_id: str | None,
+    group_change_id: str | None,
+    selected_group: str | None,
+    membership_verified: bool,
+    step_index: int,
+    escalation_failed: bool,
+) -> bool:
+    """Decide WHEN the ScheduledTask account/membership is reverted.
+
+    Returns ``True`` when the caller must revert now (at the end of this step), and
+    ``False`` after deferring the revert to the end of the route.
+
+    Route-end is the default inside a route: the route-artifact registry owns every
+    revertible change of a step executed within a route and drains it in the
+    executor's ``finally``, on every exit (success, a later failure, an operator
+    stop). The created or promoted account is also the credential a later step of a
+    successful route authenticates as, so a VERIFIED escalation records it as this
+    route's own material (the actor resolver prefers it over another route's ticket).
+    Only a step executed OUTSIDE a route (no active run) is its own scope and reverts
+    now.
+    """
+    run = get_active_execution_run(shell)
+    if run is None:
+        return True
+    try:
+        from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+            route_key_for_record,
+        )
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            MATERIAL_DOMAIN_CREDENTIAL,
+            MATERIAL_LOCAL_CREDENTIAL,
+            record_route_material,
+            register_route_deferred_revert,
+        )
+
+        route_key = route_key_for_record(summary)
+        if membership_verified and not escalation_failed:
+            record_route_material(
+                shell,
+                kind=(
+                    MATERIAL_DOMAIN_CREDENTIAL
+                    if is_dc_target
+                    else MATERIAL_LOCAL_CREDENTIAL
+                ),
+                principal=target_user,
+                host="" if is_dc_target else target_host,
+                scope="domain" if is_dc_target else "local",
+                route_key=route_key,
+                step_index=step_index,
+                domain=domain if is_dc_target else "",
+                created=bool(user_created_by_us),
+            )
+
+        def _deferred_revert() -> None:
+            _revert_hassession_changes(
+                shell,
+                domain=domain,
+                target_user=target_user,
+                target_password=target_password,
+                exec_username=exec_username,
+                exec_password=exec_password,
+                is_dc_target=is_dc_target,
+                target_host=target_host,
+                session_user=session_user,
+                group_candidates=group_candidates,
+                user_created_by_us=user_created_by_us,
+                user_change_id=user_change_id,
+                group_change_id=group_change_id,
+                selected_group=selected_group,
+                membership_verified=membership_verified,
+            )
+            _clear_hassession_cleanup_checkpoint(shell, domain=domain)
+
+        register_route_deferred_revert(
+            shell,
+            key=f"scheduledtask:{_normalize_account(target_user)}@{target_host}",
+            description=(
+                "ScheduledTask created/promoted administrator "
+                f"{_normalize_account(target_user)}"
+            ),
+            revert=_deferred_revert,
+            change_ids=(user_change_id, group_change_id),
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 - on any failure, revert now (safe default)
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return True
+
+
+def _retire_created_local_admin_credential(
+    shell: Any, *, domain: str, host: str, username: str
+) -> None:
+    """Drop a deleted created local administrator from ``local_credentials``. Never raises."""
+    try:
+        from adscan_internal.services.created_local_admin_credential import (  # noqa: PLC0415
+            CREATED_LOCAL_ADMIN_SERVICE,
+            created_local_admin_store_host,
+        )
+        from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+            CredentialStoreService,
+        )
+
+        fqdn = host if "." in str(host or "") and not str(host).replace(".", "").isdigit() else ""
+        removed = CredentialStoreService().remove_local_credential(
+            domains_data=getattr(shell, "domains_data", None) or {},
+            domain=domain,
+            host=created_local_admin_store_host(host, fqdn),
+            service=CREATED_LOCAL_ADMIN_SERVICE,
+            username=username,
+        )
+        if removed and getattr(shell, "current_workspace_dir", None) and hasattr(
+            shell, "save_workspace_data"
+        ):
+            shell.save_workspace_data()
+    except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a revert
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def _revert_hassession_changes(
     shell: Any,
     *,
@@ -10326,7 +13264,23 @@ def _revert_hassession_changes(
     scope = "domain" if is_dc_target else "local"
     domain_flag = " /domain" if is_dc_target else ""
     group_verb = "group" if is_dc_target else "localgroup"
-    group_name = selected_group or ("Domain Admins" if is_dc_target else "Administrators")
+    group_name = _elevation_group_name(
+        shell, domain, is_dc_target=is_dc_target, selected_group=selected_group
+    )
+    # A domain group is removed and re-read by its SID, which needs no name:
+    # a removal naming a group that does not exist would leave the change in
+    # place. The manual instruction names it as the directory does, or by SID.
+    da_identity = (
+        domain_admins_group(shell, domain, allow_network=True) if is_dc_target else None
+    )
+    group_directory_identity = (
+        (da_identity.sid or group_name) if da_identity is not None else group_name
+    )
+    manual_group = (
+        (selected_group or da_identity.manual_identity)
+        if da_identity is not None
+        else group_name
+    )
     dc_ip, dc_fqdn = resolve_domain_dc(shell, domain)
     marked_user = mark_sensitive(target_user, "user")
 
@@ -10407,7 +13361,7 @@ def _revert_hassession_changes(
                 shell,
                 candidate,
                 domain=domain,
-                group=group_name,
+                group=group_directory_identity,
                 member=target_user,
                 pdc_host=dc_fqdn or dc_ip,
             )
@@ -10451,7 +13405,7 @@ def _revert_hassession_changes(
             revert_and_confirm=_group_attempt,
             verification_method=VERIFY_GROUP_MEMBERSHIP,
             manual_instructions=_hs_tax.MANUAL_GROUP_MEMBERSHIP.replace(
-                "GROUP", group_name
+                "GROUP", manual_group
             ).replace("MEMBER", target_user),
             object_dn=target_user,
             creator_username=exec_username,
@@ -10482,6 +13436,13 @@ def _revert_hassession_changes(
             description="HasSession account deletion",
         )
         account_reverted = account_result.confirmed
+        if account_reverted and not is_dc_target:
+            # The member's created account was stored as a LOCAL credential of
+            # that host; a record left behind would advertise an account that no
+            # longer exists.
+            _retire_created_local_admin_credential(
+                shell, domain=domain, host=target_host, username=target_user
+            )
 
     # Keep the runtime membership snapshot symmetric with the add: only a
     # VERIFIED membership of an account ADscan created was recorded, so only
@@ -10805,7 +13766,20 @@ def _run_scheduledtask_identity_handoff(
                 f"The command run through the session did not run as {session_user}",
                 output,
             )
-            notes = {**base_notes, "reason": summary, OUTCOME_NOTE_KEY: summary}
+            # The cause lives in the human note; stamp the structured second-level
+            # code too, or the step reaches the client (and the coverage gate) as
+            # an attempted step with no recorded cause.
+            from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                REASON_CODE_KEY,
+                ReasonCode,
+            )
+
+            notes = {
+                **base_notes,
+                "reason": summary,
+                OUTCOME_NOTE_KEY: summary,
+                REASON_CODE_KEY: ReasonCode.SESSION_HANDOFF_FAILED.value,
+            }
             status = "failed"
         try:
             update_edge_status_by_labels(
@@ -11002,6 +13976,92 @@ def _is_user_domain_admin_via_sid(
         return None
 
 
+def _verify_replication_capable_actor(
+    shell: Any,
+    *,
+    domain: str,
+    actor: str,
+    actor_secret: str,
+) -> tuple[bool | None, "Any"]:
+    """Verify that ``actor`` can replicate ``domain``'s credential database.
+
+    Returns ``(qualifies, evidence)``:
+
+    * ``(True, CompromiseEvidence.DOMAIN_ADMIN_MEMBERSHIP)`` — recursive SID
+      resolution (authenticating AS ``actor`` with ``actor_secret``) shows the
+      principal is a member of a group that owns the forest: Domain Admins,
+      Enterprise Admins, or BUILTIN Administrators of this domain. One round trip
+      proves both that the secret works and that the account holds that control.
+    * ``(True, CompromiseEvidence.REPLICATION_RIGHTS_VERIFIED)`` — the principal
+      is not in one of those groups, but it (or a group in its closure) is the
+      ``from`` of a collected ``DCSync -> Domain`` ACL grant: an explicit
+      replication-rights holder.
+    * ``(False, None)`` — the directory answered and the principal has none of
+      the above.
+    * ``(None, None)`` — the membership could not be verified (LDAP unreachable).
+      Never promotes.
+    """
+    from adscan_internal.services.domain_compromise_promotion import (
+        CompromiseEvidence,
+    )
+
+    membership_qualifies: bool | None = None
+    try:
+        from adscan_internal.cli.ldap import get_recursive_principal_group_sids_in_chain
+        from adscan_internal.services.privileged_group_classifier import (
+            classify_privileged_membership_from_group_sids,
+        )
+
+        group_sids = get_recursive_principal_group_sids_in_chain(
+            shell,
+            domain=domain,
+            target_samaccountname=actor,
+            auth_username=actor,
+            auth_password=actor_secret,
+            retries=4,
+            retry_delay_seconds=1.0,
+            retry_backoff=1.75,
+            retry_on_empty=True,
+            prefer_kerberos=True,
+            allow_ntlm_fallback=True,
+        )
+        if group_sids is None:
+            membership_qualifies = None
+        elif not group_sids:
+            membership_qualifies = False
+        else:
+            membership = classify_privileged_membership_from_group_sids(group_sids)
+            if (
+                membership.domain_admin
+                or membership.enterprise_admins
+                or membership.administrators
+            ):
+                return True, CompromiseEvidence.DOMAIN_ADMIN_MEMBERSHIP
+            membership_qualifies = False
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        membership_qualifies = None
+
+    # Not a member of the forest-owning groups (or could not verify membership):
+    # check for an explicit DCSync grant held by the principal. This reads the
+    # collected graph only (no extra auth), so it is consulted whether the
+    # membership round trip resolved or not — a replication-rights holder is as
+    # much domain control as DA membership.
+    try:
+        from adscan_internal.services.attack_graph_service import (
+            principal_holds_dcsync_grant,
+        )
+
+        if principal_holds_dcsync_grant(shell, domain, actor):
+            return True, CompromiseEvidence.REPLICATION_RIGHTS_VERIFIED
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+    return membership_qualifies, None
+
+
 def _promote_pwned_on_verified_da_dcsync_actor(
     shell: Any,
     *,
@@ -11009,90 +14069,201 @@ def _promote_pwned_on_verified_da_dcsync_actor(
     actor_username: str,
     actor_secret: str,
     actor_islocal: bool,
+    replication_not_run: str | None = None,
 ) -> None:
-    """Promote ``domain`` to ``pwned`` when a DCSync step's actor is a controlled DA.
+    """Promote ``domain`` to ``pwned`` when a DCSync step's actor can replicate it.
 
-    This is the SSOT for the ``pwned`` decision at the DCSync attack-STEP terminal.
-    A domain is ``pwned`` once ADscan has PROVEN control over a Domain Admin — not
-    only after krbtgt extraction. Reaching a DCSync step with a controlled principal
-    that is verified (recursive SID resolution) to be a Domain Admin proves that
-    control, so promotion fires HERE, at the step, **even when the operator skips
-    the actual credential dump** (declined the full replication, or ran a scoped
-    dump that never touched krbtgt). krbtgt is still extracted whenever the dump
-    RUNS — it stays valuable persistence material — but it is no longer the
-    condition for ``pwned``.
+    This is the SSOT for the ``pwned`` decision at the DCSync attack-STEP. A
+    domain is ``pwned`` once ADscan has PROVEN control over a principal that can
+    replicate the domain's credential database — a member of Domain Admins /
+    Enterprise Admins / Administrators, or an explicit DCSync-rights holder — not
+    only after krbtgt extraction. The DCSync step reaches this promoter in EVERY
+    settled outcome (executed, declined by the operator, excluded by the scan
+    policy, awaiting an approval) as long as the step's actor credential is HELD:
+    reaching the step with a verified replication-capable principal proves the
+    control, so promotion fires HERE even when the credential dump never runs.
+    krbtgt is still extracted whenever the dump RUNS — it stays valuable
+    persistence material — but it is no longer the condition for ``pwned``.
 
-    Exposure-Validation discipline: promotion requires VERIFIED DA control, never
-    "the DCSync step was reached". The actor already comes from
-    ``resolve_step_execution_actor`` (a principal we control); confirming via
-    ``_is_user_domain_admin_via_sid`` that it is a Domain Admin closes the honest
-    condition. An unverifiable membership (LDAP unreachable → ``None``) does NOT
-    promote — a false "domain compromised" in the client report is forbidden.
+    ``replication_not_run`` records WHY the dump did not run when the step was
+    settled without executing (``operator_declined`` / ``excluded_by_scan_policy``
+    / ``operator_required``), so the report and the web can say "Domain
+    compromised; credential replication not performed".
 
-    Best-effort: never raises (a promotion failure must not abort step execution).
-    ``promote_to_pwned`` is idempotent, so a later krbtgt-driven dump that also
-    promotes is a harmless no-op.
+    Exposure-Validation discipline: promotion requires VERIFIED replication
+    capability, never "the DCSync step was reached". An unverifiable membership
+    (LDAP unreachable) does NOT promote — a false "domain compromised" in the
+    client report is forbidden. Best-effort: never raises.
     """
-    actor = (actor_username or "").strip()
-    if not actor or not (actor_secret or "").strip():
+    promote_pwned_on_verified_domain_admin(
+        shell,
+        domain=domain,
+        username=actor_username,
+        secret=actor_secret,
+        islocal=actor_islocal,
+        evidence_ref="dcsync_step_verified_da",
+        replication_not_run=replication_not_run,
+    )
+
+
+def _promote_pwned_for_settled_dcsync_step(
+    shell: Any,
+    *,
+    domain: str,
+    step: dict[str, Any],
+    steps: list[dict[str, Any]],
+    step_index: int,
+    summary: dict[str, Any],
+    context_username: str | None,
+    context_password: str | None,
+    replication_not_run: str,
+) -> None:
+    """Promote ``domain`` to ``pwned`` for a DCSync step settled WITHOUT executing.
+
+    The executed DCSync branch promotes off its resolved actor; the step can also
+    be settled before that branch (the operator declined it, or the scan policy
+    excludes it). Reaching such a step still proves domain compromise IF the
+    step's actor credential is HELD and that principal is verified
+    replication-capable — so this resolves the actor through the SAME SSOT
+    (``resolve_step_execution_actor``, non-executing) and promotes with the reason
+    the dump did not run.
+
+    The HELD-credential gate is ``resolve_step_execution_actor`` itself: it
+    returns ``None`` when no credential to a source-faithful actor is held, so a
+    route declined before any replication-capable credential was obtained never
+    promotes (founder decision, 2026-12-03).
+    """
+    if relation_dispatch_key(str(step.get("action") or "").strip()) != "dcsync":
         return
-    # A local (host-SAM) account is never a domain principal, so it can never be a
-    # Domain Admin — skip the LDAP round-trip and never promote off it.
-    if actor_islocal:
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    from_label = str(details.get("from") or "").strip()
+    to_label = str(details.get("to") or "").strip()
+    try:
+        actor = resolve_step_execution_actor(
+            shell,
+            domain=domain,
+            relation="dcsync",
+            from_label=from_label,
+            to_label=to_label,
+            summary=summary,
+            context_username=context_username,
+            context_password=context_password,
+            steps=steps,
+            step_index=step_index,
+            strict_source=False,
+            interactive=False,
+            executing=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - resolution never breaks the walk
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
         return
-    # Fast path: an executed dump that replicated Tier-0 secrets already promoted
-    # via secretsdump (evidence DOMAIN_ADMIN_MEMBERSHIP). Skip the DA-verification
-    # LDAP round-trip when the domain is already pwned — promote_to_pwned would be
-    # a no-op anyway. The verification is only needed for the SKIPPED-dump case.
+    if actor is None or not (actor.secret or "").strip():
+        # No held credential to a source-faithful actor: nothing to verify, and a
+        # route declined before a replication-capable credential was obtained must
+        # NOT promote.
+        return
+    _promote_pwned_on_verified_da_dcsync_actor(
+        shell,
+        domain=domain,
+        actor_username=actor.username,
+        actor_secret=actor.secret,
+        actor_islocal=str(actor.islocal).strip().lower() == "true",
+        replication_not_run=replication_not_run,
+    )
+
+
+def promote_pwned_on_verified_domain_admin(
+    shell: Any,
+    *,
+    domain: str,
+    username: str,
+    secret: str,
+    islocal: bool = False,
+    evidence_ref: str,
+    replication_not_run: str | None = None,
+) -> bool:
+    """Promote ``domain`` to ``pwned`` when ``username`` can replicate it, verified.
+
+    The one place the ``pwned`` decision is taken off proven control of a
+    replication-capable principal. The DCSync attack-step terminal is the sole
+    producer (the actor of the step, even when the dump is skipped): proven
+    control of a principal that can replicate the domain's credentials is domain
+    compromise whether or not a DCSync runs afterwards, so the operator may
+    decline the replication and the report still says the domain fell.
+
+    Exposure-Validation discipline: the principal's capability is resolved from
+    the directory (:func:`_verify_replication_capable_actor`), authenticating AS
+    that principal with the held secret, so one round trip proves both that the
+    secret works and that the account owns the forest (DA / EA / Administrators)
+    or holds an explicit DCSync grant. ``None`` (could not verify) or ``False``
+    never promotes; a local account never promotes (it is not a domain principal).
+    Best-effort, never raises; ``promote_to_pwned`` is idempotent. Returns
+    ``True`` only when this call promoted the domain.
+
+    ``replication_not_run`` is forwarded to :func:`promote_to_pwned` so the
+    "replication not performed" reason reaches the report and the web.
+    """
+    actor = (username or "").strip()
+    actor_secret = secret or ""
+    if not actor or not actor_secret.strip():
+        return False
+    # A local (host-SAM) account is never a domain principal, so it can never
+    # replicate the domain — skip the LDAP round-trip and never promote off it.
+    if islocal:
+        return False
+    # Fast path: the domain is already pwned (an executed dump or an earlier
+    # producer promoted it); promote_to_pwned would be a no-op anyway.
     try:
         domains_data = getattr(shell, "domains_data", None)
         entry = domains_data.get(domain) if isinstance(domains_data, dict) else None
         if isinstance(entry, dict) and entry.get("auth") == "pwned":
-            return
+            return False
     except Exception:  # noqa: BLE001
         pass
     try:
-        is_da = _is_user_domain_admin_via_sid(
+        qualifies, evidence = _verify_replication_capable_actor(
             shell,
             domain=domain,
-            target_user=actor,
-            auth_username=actor,
-            auth_password=actor_secret,
+            actor=actor,
+            actor_secret=actor_secret,
         )
-        if not is_da:
-            # False (not a DA) or None (could not verify) → do NOT promote. Only
-            # a positive, verified DA membership proves domain control.
+        if not qualifies or evidence is None:
+            # False (verified not replication-capable) or None (could not verify)
+            # → do NOT promote. Only positive, verified control promotes.
             marked_actor = mark_sensitive(actor, "user")
             print_info_debug(
-                "dcsync-pwned: not promoting — DCSync actor "
-                f"{marked_actor} is not a verified Domain Admin "
-                f"(is_da={is_da})."
+                f"pwned-on-da ({evidence_ref}): not promoting — "
+                f"{marked_actor} is not a verified replication-capable principal "
+                f"(qualifies={qualifies})."
             )
-            return
+            return False
 
         from adscan_internal.services.domain_compromise_promotion import (
-            CompromiseEvidence,
             promote_to_pwned,
         )
 
         promoted = promote_to_pwned(
             shell,
             domain=domain,
-            evidence=CompromiseEvidence.DOMAIN_ADMIN_MEMBERSHIP,
+            evidence=evidence,
             username=actor,
             credential=actor_secret or None,
-            evidence_ref="dcsync_step_verified_da",
+            evidence_ref=evidence_ref,
+            replication_not_run=replication_not_run or None,
         )
         if promoted:
             marked_actor = mark_sensitive(actor, "user")
             print_info_debug(
-                "dcsync-pwned: promoted domain to pwned — DCSync step actor "
-                f"{marked_actor} verified as a controlled Domain Admin."
+                f"pwned-on-da ({evidence_ref}): promoted domain to pwned — "
+                f"{marked_actor} verified as a controlled replication-capable "
+                f"principal (evidence={evidence})."
             )
+        return bool(promoted)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
-
+        return False
 
 def _find_next_step_by_action(
     steps: list[dict[str, Any]],
@@ -11805,6 +14976,62 @@ def _scan_control_should_stop() -> bool:
     return scan_control().should_stop()
 
 
+#: The elevation steps the command-execution step runs inside its own follow-up.
+_IN_SQL_FOLLOWUP_RELATIONS: frozenset[str] = frozenset(
+    {"mssqlseimpersonateescalation", "mssqltokentheftescalation"}
+)
+
+
+def _walk_after_in_sql_followup(
+    shell: Any,
+    *,
+    steps: list[Any],
+    step_index: int,
+    executable_indices: list[int],
+) -> tuple[bool, set[int]]:
+    """Whether the walk goes on after the command-execution step, and what it ran.
+
+    The command-execution step runs the elevation that follows it as part of its
+    own work, and that elevation records its outcome on the step the route draws
+    for it. So after it:
+
+    * no executable step is left: the walk is over (``False``);
+    * the next step is not such an elevation: the walk goes on to it (``True``);
+    * the next step IS the elevation and it succeeded in this run: it is passed
+      over (returned in the set) and the walk goes on to what follows it;
+    * the elevation did not succeed (attempted, not run, refused): the walk
+      stops there, and that step carries the reason the later ones depend on.
+
+    Returns:
+        ``(walk_on, indices the follow-up already executed)``.
+    """
+    nested: set[int] = set()
+    # The step drawn right after this one, whether or not the plan counts it.
+    next_index = step_index + 1
+    next_step = steps[next_index - 1] if 0 < next_index <= len(steps) else None
+    next_key = relation_dispatch_key(
+        str(next_step.get("action") or "") if isinstance(next_step, dict) else ""
+    )
+    if next_key in _IN_SQL_FOLLOWUP_RELATIONS:
+        run = get_active_execution_run(shell)
+        status = run.status_in_run(next_index) if run is not None else ""
+        if status != "success":
+            print_info_debug(
+                "[attack_paths] walk ends at the SQL elevation step: "
+                f"index={next_index} status={status or 'not_recorded'}"
+            )
+            return False, set()
+        nested.add(next_index)
+    later = [
+        index for index in executable_indices if index > step_index and index not in nested
+    ]
+    print_info_debug(
+        "[attack_paths] after the SQL command-execution step: "
+        f"nested_done={sorted(nested)} remaining={len(later)}"
+    )
+    return bool(later), nested
+
+
 def execute_selected_attack_path(
     shell: Any,
     domain: str,
@@ -11820,16 +15047,14 @@ def execute_selected_attack_path(
 
     Opens an :class:`AttackPathExecutionRun` around the execution so the
     operator (CLI and web) gets the plan, a per-step outcome and one result
-    summary on every exit path. ``execution_mode`` is ``continuous`` (default)
-    or ``step`` (confirm before each executable step); a run with no operator
-    and no remote bridge always runs continuously and never blocks.
+    summary on every exit path. ``execution_mode`` is ``continuous``
+    or ``step`` (confirm before each step that will execute). When it is not
+    given, :func:`resolve_route_walk_mode` decides: step by step wherever a
+    person decides, continuously for an unattended run.
 
     Returns:
         True if an execution attempt was started, False otherwise.
     """
-    from adscan_internal.interactive_requests import (  # noqa: PLC0415
-        is_remote_interaction_enabled,
-    )
 
     # --- Collapsed sibling-pivot selection ---
     # When the selected path is a collapsed fan-out (N interchangeable pivot
@@ -11868,47 +15093,457 @@ def execute_selected_attack_path(
     # A nested execution (a follow-up that executes another path while a run is
     # open) reports into the run already open; it does not start a second one.
     if get_active_execution_run(shell) is not None:
-        return _execute_selected_attack_path_impl(
-            shell,
-            domain,
-            summary=summary,
-            context_username=context_username,
-            context_password=context_password,
-            search_mode_label=search_mode_label,
+        # Its own route scope: what the nested route produces is its own material,
+        # never the enclosing route's (and the reverse).
+        with route_scope(shell, summary):
+            return _execute_selected_attack_path_impl(
+                shell,
+                domain,
+                summary=summary,
+                context_username=context_username,
+                context_password=context_password,
+                search_mode_label=search_mode_label,
+            )
+
+    # Where a person decides, the route runs one step at a time (founder,
+    # 2026-11-27). A caller that passed no mode, in a run nobody can answer
+    # (``None``), keeps its historical default: step mode when the policy leaves
+    # each step to an operator (so no step runs without an approval and the gate
+    # records the route as awaiting approval), otherwise continuous.
+    mode = execution_mode or resolve_route_walk_mode(shell)
+    if mode is None:
+        from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+            policy_asks_operator,
         )
 
-    mode = execution_mode or resolve_default_execution_mode(shell)
-    if (
-        mode == MODE_STEP
-        and is_non_interactive(shell)
-        and not is_remote_interaction_enabled()
-    ):
+        mode = MODE_STEP if policy_asks_operator(shell) else MODE_CONTINUOUS
         print_info_debug(
-            "attack_paths step mode downgraded to continuous: no operator and no remote bridge"
+            f"attack_paths walk mode with nobody to answer: mode={mode}"
         )
-        mode = MODE_CONTINUOUS
     run = AttackPathExecutionRun(shell, domain=domain, summary=summary, run_id=run_id, mode=mode)
     install_execution_run(shell, run)
+    # The route's scope: from here until the ``finally`` below, a credential the
+    # credential seam stores and a ticket the ticket seam persists on this thread
+    # are THIS route's material, and the actor resolver knows which route it serves.
+    _route_scope = open_route_scope(shell, summary)
+    unwinding = False
     try:
         run.start()
-        return _execute_selected_attack_path_impl(
-            shell,
-            domain,
-            summary=summary,
-            context_username=context_username,
-            context_password=context_password,
-            search_mode_label=search_mode_label,
+        # The route's own long scan_control step: "Skip current step" ends THIS
+        # route before its next step (the executor checks between steps), and
+        # the deferred reverts below still run on that way out.
+        from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+            route_step,
         )
+
+        with route_step(domain=domain, total_steps=None):
+            return _execute_selected_attack_path_impl(
+                shell,
+                domain,
+                summary=summary,
+                context_username=context_username,
+                context_password=context_password,
+                search_mode_label=search_mode_label,
+            )
     except BaseException as exc:
+        unwinding = True
         run.record_error(exc)
         raise
     finally:
+        # Reverts a step owed to the END of the route (the GPOImmediateTask created
+        # administrator) run here, on every way out: last step done, a later step
+        # failed, the operator skipped or stopped the route, or an error.
+        try:
+            from adscan_internal.services.route_deferred_reverts import (  # noqa: PLC0415
+                drain_route_deferred_reverts,
+            )
+
+            drain_route_deferred_reverts(
+                shell, reason="route_unwinding" if unwinding else "route_end"
+            )
+        except Exception as exc:  # noqa: BLE001 - never mask the run's result
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        close_route_scope(shell, _route_scope)
         install_execution_run(shell, None)
         try:
-            run.finish()
+            # The result is reported first; the follow-ups a step handed off
+            # run after it, unless the run is unwinding (an error or an
+            # operator abort), when no new work is started.
+            run.finish(run_followups=not unwinding)
         except Exception as exc:  # noqa: BLE001 - the summary must never mask the run
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
+
+
+def _select_st_impersonation_principal(
+    shell: Any,
+    *,
+    domain: str,
+    target_samname: str,
+    target_is_dc: bool,
+    purpose: str,
+    prompt_title: str,
+    excluded: set[str],
+) -> str | None:
+    """Pick the principal a service-ticket step impersonates (shared by ST steps).
+
+    Thin view over the ONE selector
+    (:func:`adscan_internal.services.st_impersonation.select_st_impersonation_principal`):
+    on a domain controller its own machine account first, when eligible, then
+    the eligible Domain Admins; on a member the eligible Domain Admins. Nothing
+    eligible (or a cancel) returns ``None`` and leaves the precise reason on the
+    selection (``st_impersonation.last_selection``), so the step stops instead
+    of guessing.
+    """
+    from adscan_internal.services.st_impersonation import (  # noqa: PLC0415
+        select_st_impersonation_principal,
+    )
+
+    return select_st_impersonation_principal(
+        shell,
+        domain=domain,
+        target_samname=target_samname,
+        target_is_dc=target_is_dc,
+        purpose=purpose,
+        prompt_title=prompt_title,
+        excluded=excluded,
+    ).principal
+
+
+def _st_actor_notes(shell: Any, impersonated: str | None) -> dict[str, Any]:
+    """Who a service-ticket step acted as, for that step's record.
+
+    The selection's own notes when it names the same principal (the kind, the
+    drawn default, whether an operator chose otherwise); the bare name
+    otherwise.
+    """
+    from adscan_internal.services.st_impersonation import last_selection  # noqa: PLC0415
+
+    name = str(impersonated or "").strip()
+    if not name:
+        return {}
+    selection = last_selection(shell)
+    if selection is not None and str(selection.principal or "").strip().lower() == name.lower():
+        return selection.as_notes()
+    return {"impersonated": name}
+
+
+def _st_no_principal_reason(shell: Any) -> str:
+    """The reason the last service-ticket selection found nobody to impersonate."""
+    from adscan_internal.services.st_impersonation import last_selection  # noqa: PLC0415
+
+    selection = last_selection(shell)
+    return str(getattr(selection, "reason", "") or "") if selection is not None else ""
+
+
+#: Outcomes of :func:`_run_kerberos_only_delegation_step` for its caller.
+KCD_STEP_SUCCEEDED = "succeeded"
+KCD_STEP_FAILED = "failed"
+KCD_STEP_NOT_RUN = "not_run"
+
+
+def _run_kerberos_only_delegation_step(
+    shell: Any,
+    *,
+    domain: str,
+    from_label: str,
+    to_label: str,
+    exec_username: str,
+    password: str,
+    delegated_spn: str,
+    source_domain: str | None,
+    source_kdc: str | None,
+    step_context: Callable[..., Any],
+) -> tuple[str, str]:
+    """Walk a Kerberos-only (no protocol transition) ``AllowedToDelegate`` edge.
+
+    The RBCD-to-self chain: the delegating computer account grants itself RBCD
+    to a controlled computer account, which mints a forwardable ticket of the
+    impersonated user to the delegating account; the delegating account then
+    runs S4U2Proxy with it to the delegated SPN. The service-ticket family is
+    persisted scoped (``service_tickets``), which the next step of the path
+    (DCSync on a DC) consumes scoped-ticket-first.
+
+    Order, each stop leaving the step with ONE honest reason:
+
+    1. The delegating account is not a computer account (principal-kind SSOT):
+       the chain does not apply. ``theoretical`` + ``not_automated``, nothing sent.
+    2. The policy excludes ``module:kerberos_only_constrained_delegation``:
+       refused through the policy SSOT (``excluded_by_scan_policy``), nothing sent.
+    3. The operator declines the directory change: ``operator_declined``.
+    4. Preparation (computer account + RBCD-on-self, once): no controlled
+       computer is ``PRECONDITION_MISSING``; a failed write is ``attempted`` with
+       its cause.
+    5. The two hops inside the shared network-logon retry loop
+       (``st_logon_retry``): a principal the target denies a network logon is
+       cached and another is offered, without preparing again.
+
+    Returns ``(outcome, reason)``: ``KCD_STEP_SUCCEEDED``, ``KCD_STEP_FAILED``
+    (the caller halts the path) or ``KCD_STEP_NOT_RUN`` (nothing executed), and a
+    one-line reason for the halt line.
+    """
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+        ReasonCode,
+    )
+    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+        REASON_NOT_AUTOMATED,
+        REASON_OPERATOR_DECLINED,
+    )
+    from adscan_internal.services import scan_policy_enforcement  # noqa: PLC0415
+    from adscan_internal.services._kerberos_spn import (  # noqa: PLC0415
+        normalize_kerberos_target_hostname,
+    )
+    from adscan_internal.services.attack_step_domain_resolution import (  # noqa: PLC0415
+        resolve_step_domains,
+    )
+    from adscan_internal.services.directory_change_consent import (  # noqa: PLC0415
+        confirm_directory_change,
+    )
+    from adscan_internal.services.domain_controller_classifier import (  # noqa: PLC0415
+        is_dc_host,
+    )
+    from adscan_internal.services.exploitation.kcd_no_protocol_transition_executor import (  # noqa: PLC0415
+        prepare_kcd_no_protocol_transition,
+        run_mint_kcd_no_protocol_transition,
+    )
+    from adscan_internal.services.exploitation.st_logon_retry import (  # noqa: PLC0415
+        run_st_mint_with_logon_retry,
+    )
+    from adscan_internal.services.principal_kind import (  # noqa: PLC0415
+        resolve_principal_kind,
+    )
+    from adscan_internal.services.scan_phases import (  # noqa: PLC0415
+        KERBEROS_ONLY_DELEGATION_CHECK_ID,
+    )
+
+    relation = "AllowedToDelegate"
+
+    def _settle(status: str, notes: dict[str, Any]) -> None:
+        try:
+            update_edge_status_by_labels(
+                shell,
+                domain,
+                from_label=from_label,
+                relation=relation,
+                to_label=to_label,
+                status=status,
+                notes=notes,
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+
+    # 1. Only a computer account can grant itself RBCD.
+    kind = resolve_principal_kind(shell, domain, from_label)
+    if kind != "computer":
+        _settle(
+            "theoretical",
+            {
+                "not_executed_reason": REASON_NOT_AUTOMATED,
+                REASON_CODE_KEY: ReasonCode.NOT_AUTOMATED.value,
+            },
+        )
+        print_info_debug(
+            "[attack_paths] Kerberos-only AllowedToDelegate from a "
+            f"{kind or 'unknown'}-kind principal: the RBCD-to-self chain needs a "
+            "computer account, so the step is mapped and not run."
+        )
+        return KCD_STEP_NOT_RUN, ""
+
+    # 2. The policy decides the write apart from the read-only variant.
+    if scan_policy_enforcement.check_excluded(shell, KERBEROS_ONLY_DELEGATION_CHECK_ID):
+        scan_policy_enforcement.refuse(
+            shell,
+            KERBEROS_ONLY_DELEGATION_CHECK_ID,
+            surface="attack_path",
+            domain=domain,
+            relation=relation,
+            from_label=from_label,
+            to_label=to_label,
+            step_status="theoretical",
+        )
+        return KCD_STEP_NOT_RUN, ""
+
+    # 3. Consent for the directory change (policy in unattended runs).
+    if not confirm_directory_change(
+        shell,
+        "This Kerberos-only constrained delegation needs a computer account and a "
+        "resource-based delegation entry on the delegating account, both removed at "
+        "the end of the run. Make these changes?",
+        check_id=KERBEROS_ONLY_DELEGATION_CHECK_ID,
+    ):
+        _settle("theoretical", {"not_executed_reason": REASON_OPERATOR_DECLINED})
+        return KCD_STEP_NOT_RUN, ""
+
+    src_domain = (source_domain or domain or "").strip()
+    delegating_user = str(exec_username or "").split("@", 1)[0].strip()
+    deleg_short = delegating_user.rstrip("$")
+    delegating_fqdn = (
+        normalize_kerberos_target_hostname(deleg_short, src_domain)
+        or f"{deleg_short}.{src_domain}".lower()
+    )
+    spn_host = (
+        delegated_spn.split("/", 1)[1].split(":", 1)[0].strip() if "/" in delegated_spn else ""
+    )
+    step_domains = resolve_step_domains(
+        shell,
+        from_label=from_label,
+        to_label=to_label,
+        path_domain=domain,
+        exec_username=exec_username,
+    )
+    tgt_domain = step_domains.target_domain or domain
+    target_fqdn = normalize_kerberos_target_hostname(spn_host, tgt_domain) or spn_host
+    target_samname = str(to_label or "").split("@", 1)[0].strip()
+    target_is_dc = is_dc_host(host=target_fqdn, domains_data=shell.domains_data, domain=tgt_domain)
+    kdc_ip = step_domains.target_kdc or step_domains.source_kdc or source_kdc or ""
+
+    with step_context(
+        action=relation,
+        from_label=from_label,
+        to_label=to_label,
+        notes={"username": exec_username, "variant": "kerberos_only"},
+    ):
+        # 4. Prepare once: computer account + RBCD-on-self.
+        preparation = prepare_kcd_no_protocol_transition(
+            shell=shell,
+            domain=domain,
+            delegating_user=delegating_user,
+            delegating_secret=password,
+            delegating_kind=kind,
+            source_domain=step_domains.source_domain or src_domain,
+        )
+        if not preparation.success:
+            reason = (
+                ReasonCode.PRECONDITION_MISSING.value
+                if preparation.precondition_missing
+                else ReasonCode.CAUSE_NOT_RECORDED.value
+            )
+            _settle(
+                "attempted",
+                {"username": exec_username, REASON_CODE_KEY: reason, "error": preparation.error or ""},
+            )
+            print_warning(
+                "Kerberos-only constrained delegation did not run: "
+                f"{preparation.error or 'the RBCD-to-self preparation did not complete.'}"
+            )
+            return KCD_STEP_FAILED, preparation.error or ""
+
+        # 5. Two hops per principal, re-selecting on a network-logon denial.
+        def _mint(principal: str):
+            return run_mint_kcd_no_protocol_transition(
+                shell=shell,
+                preparation=preparation,
+                domain=domain,
+                delegating_user=delegating_user,
+                delegating_secret=password,
+                delegating_fqdn=delegating_fqdn,
+                delegated_spn=delegated_spn,
+                target_fqdn=target_fqdn,
+                impersonate_user=principal,
+                source_domain=step_domains.source_domain or src_domain,
+                source_kdc=step_domains.source_kdc or source_kdc,
+                target_domain=tgt_domain,
+            )
+
+        def _probe(ccache_path: str) -> tuple[bool, str | None]:
+            return _probe_ticket_network_logon(
+                domain=tgt_domain,
+                target_ip=kdc_ip if target_is_dc else (target_fqdn or kdc_ip),
+                target_fqdn=target_fqdn,
+                kdc_ip=kdc_ip,
+                ccache_path=ccache_path,
+            )
+
+        def _mark_attempted(principal: str) -> None:
+            _settle("attempted", {"username": exec_username, "impersonate": principal})
+
+        def _denied(principal: str, host: str, attempt: int) -> None:
+            _print_st_logon_denied_panel(
+                principal=principal, host=host, attempt=attempt, is_dc=target_is_dc
+            )
+
+        retry = run_st_mint_with_logon_retry(
+            shell=shell,
+            domain=tgt_domain,
+            target_host=target_fqdn,
+            select_principal=lambda excluded: _select_st_impersonation_principal(
+                shell,
+                domain=tgt_domain,
+                target_samname=target_samname,
+                target_is_dc=target_is_dc,
+                purpose="Kerberos-only constrained delegation (S4U2Proxy)",
+                prompt_title=(
+                    f"Impersonation target for constrained delegation to {target_samname}"
+                ),
+                excluded=excluded,
+            ),
+            mint=_mint,
+            probe=_probe,
+            on_attempt=_mark_attempted,
+            on_logon_denied=_denied,
+        )
+        mint_result = retry.mint_result
+        if retry.success:
+            _settle(
+                "success",
+                {
+                    "username": exec_username,
+                    **_st_actor_notes(shell, retry.impersonate_user),
+                    "minted_spns": getattr(mint_result, "minted_spns", []),
+                    "tickets_persisted": getattr(mint_result, "tickets_persisted", 0),
+                    "delegate_account": preparation.delegate_user,
+                    "denied_principals": retry.denied_principals,
+                },
+            )
+            return KCD_STEP_SUCCEEDED, ""
+
+        error = getattr(mint_result, "error", None) or retry.last_error or ""
+        if retry.cancelled:
+            # No principal to impersonate (none eligible, or the operator chose
+            # none). The preparation already ran, so the step acted: attempted,
+            # with the missing prerequisite as its cause.
+            error = (
+                _st_no_principal_reason(shell)
+                or "no eligible principal to impersonate was selected"
+            )
+            _settle(
+                "attempted",
+                {
+                    "username": exec_username,
+                    REASON_CODE_KEY: ReasonCode.NO_IMPERSONATION_PRINCIPAL.value,
+                    "error": error,
+                },
+            )
+            print_warning(f"Kerberos-only constrained delegation did not run: {error}.")
+            return KCD_STEP_FAILED, error
+        if retry.exhausted:
+            _print_st_logon_exhausted_panel(
+                host=target_fqdn, denied_principals=retry.denied_principals, is_dc=target_is_dc
+            )
+            error = error or "every eligible principal was denied a network logon"
+        if getattr(retry, "ticket_rejected", False):
+            # The target answered the minted ticket with a rejection: the
+            # delegation produced a ticket, and that ticket does not open the
+            # host. An authentication failure with the target's own status,
+            # never "cause not recorded".
+            error = retry.last_error or error
+        _settle(
+            "attempted",
+            {
+                "username": exec_username,
+                REASON_CODE_KEY: (
+                    ReasonCode.AUTH_FAILED.value
+                    if getattr(retry, "ticket_rejected", False)
+                    else ReasonCode.CAUSE_NOT_RECORDED.value
+                ),
+                "error": error,
+                "denied_principals": retry.denied_principals,
+            },
+        )
+        print_warning(f"Kerberos-only constrained delegation did not complete: {error or 'unknown error'}.")
+        return KCD_STEP_FAILED, error
 
 
 def _execute_selected_attack_path_impl(
@@ -11946,9 +15581,25 @@ def _execute_selected_attack_path_impl(
     _gate_status = str(_gate_meta.get("execution_support_status") or "").strip().lower()
     # S1: the first pending executable step is excluded by the scan policy, so
     # the path is mapped and never started (no clock step, no cleanup scope).
+    # In an interactive ``start`` a step off only by the base's default is asked
+    # about once; turned on, the route is re-annotated under the changed policy.
     if _gate_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED:
-        _refuse_path_for_scan_policy(shell, domain=domain, summary=summary)
-        return False
+        _turned_on = _turn_on_first_policy_off_step(
+            shell,
+            domain=domain,
+            summary=summary,
+            context_username=context_username,
+            context_password=context_password,
+        )
+        if _turned_on is None:
+            _refuse_path_for_scan_policy(shell, domain=domain, summary=summary)
+            return False
+        summary = _turned_on
+        _gate_meta = summary.get("meta") or {}
+        _gate_status = str(_gate_meta.get("execution_support_status") or "").strip().lower()
+        if _gate_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED:
+            _refuse_path_for_scan_policy(shell, domain=domain, summary=summary)
+            return False
     if _gate_status == _EXECUTION_STATUS_OUTSIDE_SCOPE:
         _refuse_path_outside_engagement_scope(
             shell,
@@ -11995,6 +15646,22 @@ def _execute_selected_attack_path_impl(
             )
         return False
     # --- End boundary enforcement ---
+
+    # One route starts with an empty material lineage: the actor resolver's first
+    # rung ("material this route produced") must never read an account a PRIOR route
+    # created. ``execute_selected_attack_path`` opens the route's scope (which starts
+    # it empty); a direct call with no scope open starts empty here.
+    try:
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            active_route_scope,
+            reset_route_artifacts,
+        )
+
+        if active_route_scope(shell) is None:
+            reset_route_artifacts(shell)
+    except Exception as exc:  # noqa: BLE001 - never block a run on bookkeeping
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
     # SSOT physical clock-sync guard: ensure the host clock is fresh-synced to
     # the DC (and host NTP held off) BEFORE any step dispatch. The per-request
@@ -12329,6 +15996,20 @@ def _execute_selected_attack_path_impl(
                     ReasonCode.CERT_ISSUED_NOT_AUTHED.value
                 )
             else:
+                # A coerce-and-relay step (ESC8 / ESC11 / CoerceAndRelayNtlmToAdcs)
+                # records WHY it did not issue a certificate in its evidence (no
+                # listener, nothing authenticated back, or the CA refused the
+                # relayed request). Classify that into a specific reason code so
+                # both client surfaces read the cause instead of "no cause
+                # recorded". Returns "" for a non-relay ADCS step, which then
+                # falls back to the recorded error text below.
+                from adscan_internal.services.adcs.esc_relay import (  # noqa: PLC0415
+                    relay_failure_reason_code,
+                )
+
+                relay_reason = relay_failure_reason_code(evidence)
+                if relay_reason:
+                    notes_with_reason[REASON_CODE_KEY] = relay_reason
                 # The cause the ESC runner recorded (e.g. the relay listener
                 # could not open its port) travels with the step, so the reason
                 # SSOT classifies it instead of reading "no cause recorded".
@@ -12336,6 +16017,18 @@ def _execute_selected_attack_path_impl(
                 recorded_error = str(getattr(esc_result, "error", None) or "").strip()
                 if recorded_error and not notes_with_reason.get("error"):
                     notes_with_reason["error"] = recorded_error
+                # Class backstop: an ADCS step that did not issue a certificate
+                # and surfaced no relay reason, no reason_code and no recorded
+                # error has nothing for the reason SSOT to classify, so it would
+                # land on "no cause recorded" (the gate's ATTEMPTED_WITHOUT_CAUSE).
+                # A precondition the step needed was absent; record that honest
+                # cause rather than a blank. The specific short-circuits above
+                # (exec-is-target → not_executed_reason, relay/error cases) are
+                # handled before this and never reach it.
+                if not notes_with_reason.get(REASON_CODE_KEY) and not recorded_error:
+                    notes_with_reason[REASON_CODE_KEY] = (
+                        ReasonCode.PRECONDITION_MISSING.value
+                    )
             try:
                 update_edge_status_by_labels(
                     shell,
@@ -12502,8 +16195,13 @@ def _execute_selected_attack_path_impl(
                 if not isinstance(step_item, dict):
                     continue
                 action = str(step_item.get("action") or "").strip()
-                key = action.lower()
+                key = relation_dispatch_key(action)
                 if key not in kinds:
+                    continue
+                if kind_label == "unsupported" and step_status_is_reused(
+                    step_item.get("status")
+                ):
+                    # A proven step is reused: it is not what blocks the route.
                     continue
                 details = (
                     step_item.get("details")
@@ -12535,11 +16233,12 @@ def _execute_selected_attack_path_impl(
             for a in unique_actions
             if classify_relation_support(a).kind == "policy_blocked"
         ]
-        unsupported = [
-            a
-            for a in unique_actions
-            if classify_relation_support(a).kind == "unsupported"
-        ]
+        # Judged on the steps that will actually RUN. A step that is already
+        # proven is reused, whatever its relation, so it never blocks the route;
+        # one that already ran and did not succeed is reported as tried, with its
+        # reason, never as "not implemented".
+        route_verdict = judge_route_executability(steps)
+        unsupported = list(route_verdict.not_implemented)
 
         # Target-aware safety hard-block: a ForceChangePassword whose TARGET is a
         # computer/machine account resets that host's password and is disruptive.
@@ -12555,7 +16254,7 @@ def _execute_selected_attack_path_impl(
                 )
                 if not is_hard_blocked:
                     continue
-                destructive_action = str(step.get("action") or "").strip().lower()
+                destructive_action = relation_dispatch_key(str(step.get("action") or ""))
                 if destructive_action:
                     destructive_blocked_reasons[destructive_action] = safety_reason
 
@@ -12603,7 +16302,7 @@ def _execute_selected_attack_path_impl(
                         if isinstance(step, dict)
                         else ""
                     )
-                    key = action.lower()
+                    key = relation_dispatch_key(action)
                     if key in destructive_blocked_reasons:
                         executable_label = Text("No", style="bold yellow")
                         notes = destructive_blocked_reasons.get(key, "")
@@ -12661,8 +16360,13 @@ def _execute_selected_attack_path_impl(
                 step_status="blocked",
                 reason=", ".join(unsupported),
             )
+            # The catalog's own reason when it has one (a relation reported as a
+            # finding and never executed says so), else the generic wording.
             unsupported_actions = {
-                str(action).strip().lower(): "Not implemented yet in ADscan"
+                relation_dispatch_key(str(action)): (
+                    classify_relation_support(str(action)).reason
+                    or "Not implemented yet in ADscan"
+                )
                 for action in unsupported
             }
             _mark_blocked_steps(
@@ -12688,8 +16392,11 @@ def _execute_selected_attack_path_impl(
                         if isinstance(step, dict)
                         else ""
                     )
-                    key = action.lower()
-                    if key in supported_actions:
+                    key = relation_dispatch_key(action)
+                    if isinstance(step, dict) and step_status_is_reused(step.get("status")):
+                        supported_label = Text("Done", style="bold green")
+                        notes = "Already proven: reused, not run again"
+                    elif key in supported_actions:
                         supported_label = Text("Yes", style="bold green")
                         notes = supported_actions.get(key, "")
                     elif key in non_executable_actions:
@@ -12737,6 +16444,10 @@ def _execute_selected_attack_path_impl(
 
         execution_started = False
         implicitly_satisfied_step_indices: set[int] = set()
+        # Steps a PREVIOUS step of this walk already executed and recorded as
+        # part of its own work (the SQL elevation that runs inside the command
+        # execution step). The walk passes over them and goes on to what follows.
+        executed_inside_previous_step: set[int] = set()
         if not isinstance(steps, list) or not steps:
             _record_attack_path_execution_event(
                 shell,
@@ -12764,11 +16475,52 @@ def _execute_selected_attack_path_impl(
                 continue
             executable_indices.append(step_idx)
         last_executable_idx = executable_indices[-1] if executable_indices else 0
+        start_candidate_indices = executable_indices
+        if route_verdict.tried_before:
+            # The route cannot pass through a step that already ran, did not
+            # succeed and has no executor. It is not "not implemented": it was
+            # tried. A later step is offered when its own material exists.
+            later_indices = [
+                step_idx
+                for step_idx in executable_indices
+                if step_idx > route_verdict.last_tried_index
+            ]
+            later_start_indices = (
+                []
+                if is_non_interactive(shell)
+                else _attack_path_actionable_start_indices(
+                    shell,
+                    domain=domain,
+                    steps=steps,
+                    executable_indices=later_indices,
+                    context_username=context_username,
+                    context_password=context_password,
+                )
+            )
+            _render_route_stopped_at_tried_step_panel(
+                route_verdict.tried_before,
+                later_start_indices=later_start_indices,
+            )
+            if not later_start_indices:
+                _record_attack_path_execution_event(
+                    shell,
+                    domain=domain,
+                    summary=summary,
+                    event_stage="path_blocked",
+                    message=(
+                        "Attack path execution stopped at a step that was tried before "
+                        "and did not succeed."
+                    ),
+                    step_status="blocked",
+                    reason=", ".join(step.action for step in route_verdict.tried_before),
+                )
+                return False
+            start_candidate_indices = later_indices
         resume_from_step_idx = _resolve_attack_path_start_step(
             shell,
             domain=domain,
             steps=steps,
-            executable_indices=executable_indices,
+            executable_indices=start_candidate_indices,
             non_executable_actions=non_executable_actions,
             dangerous_actions=dangerous_actions,
             summary=summary,
@@ -12816,6 +16568,11 @@ def _execute_selected_attack_path_impl(
             last_outcome: dict[str, Any] | None = None,
         ) -> None:
             """Render and execute runtime follow-ups for a successful terminal step."""
+            # The step's outcome (and, for the route's last step, the run
+            # result) is reported BEFORE any follow-up starts, so the operator
+            # never watches a finished step read as running while its
+            # follow-ups work. Work the step's technique handed off runs here.
+            settle_active_step_before_followups(shell)
             followups = list(initial_followups or [])
             outcome_followups: list[Any] = []
             effective_outcome = (
@@ -12946,44 +16703,35 @@ def _execute_selected_attack_path_impl(
             if not isinstance(outcome, dict):
                 return
             outcome_key = str(outcome.get("key") or "").strip().lower()
-            if outcome_key == "credential_already_held":
-                # A step that was not run because its result was already in
-                # hand (a password reset of an account whose credential the
-                # session holds): continue the path as that account with the
-                # held credential, and put the edge back to "discovered" with
-                # the reason, so it never reads as executed or as failed.
-                held_user = _normalize_account(
+            if outcome_key == REASON_ASSESSMENT_START_CREDENTIAL:
+                # The step would obtain the account this assessment runs as: it
+                # was refused, not run (mapped, not performed). The route goes on
+                # as that account, which is the assessment's own material, and
+                # the step is put back to "discovered" with the reason, so it
+                # reads not executed and the route partial.
+                start_user = _normalize_account(
                     str(outcome.get("compromised_user") or "")
                 )
-                held_secret = str(outcome.get("credential") or "").strip()
-                if held_user and held_secret:
+                start_secret = str(outcome.get("credential") or "").strip()
+                if start_user and start_secret:
                     _set_carried_execution_credential(
-                        username=held_user,
-                        secret=held_secret,
-                        source_action="credential_already_held",
-                    )
-                    print_info_debug(
-                        "[attack_paths] step not run, credential already held; "
-                        f"continuing as {mark_sensitive(held_user, 'user')}"
+                        username=start_user,
+                        secret=start_secret,
+                        source_action=REASON_ASSESSMENT_START_CREDENTIAL,
                     )
                 try:
-                    from adscan_core.reporting.attack_path_execution_events import (
+                    from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
                         NOT_EXECUTED_REASON_KEY,
-                        NOT_NEEDED_CREDENTIAL_ALREADY_HELD,
                     )
-                    from adscan_internal.services.attack_graph_runtime_service import (
+                    from adscan_internal.services.attack_graph_runtime_service import (  # noqa: PLC0415
                         update_active_step_status,
                     )
 
-                    # The reason is the "not needed" vocabulary SSOT: the run
-                    # summary, the reports and the web word it from there.
                     update_active_step_status(
                         shell,
                         domain=domain,
                         status="discovered",
-                        notes={
-                            NOT_EXECUTED_REASON_KEY: NOT_NEEDED_CREDENTIAL_ALREADY_HELD
-                        },
+                        notes={NOT_EXECUTED_REASON_KEY: REASON_ASSESSMENT_START_CREDENTIAL},
                     )
                 except Exception as exc:  # noqa: BLE001
                     telemetry.capture_exception(exc)
@@ -13167,30 +16915,6 @@ def _execute_selected_attack_path_impl(
             )
             return False
 
-        def _confirm_step_rerun(prompt: str, *, default: bool) -> bool:
-            """Return a rerun decision while honoring non-interactive defaults."""
-            if hasattr(shell, "_questionary_confirm"):
-                resolved = shell._questionary_confirm(
-                    prompt,
-                    default=default,
-                    timeout_result=False,
-                    context={
-                        "remote_interaction": True,
-                        "category": "attack_path_execution",
-                        "domain": domain,
-                    },
-                )
-                if isinstance(resolved, bool):
-                    return resolved
-            if is_non_interactive(shell):
-                print_info_debug(
-                    "[attack_paths] step rerun defaulted (non-interactive): "
-                    f"domain={mark_sensitive(domain, 'domain')} "
-                    f"prompt={mark_sensitive(prompt, 'detail')} default={default!r}"
-                )
-                return default
-            return Confirm.ask(prompt, default=default)
-
         def _decide_existing_step_handling(
             *,
             step: dict[str, Any],
@@ -13198,76 +16922,57 @@ def _execute_selected_attack_path_impl(
             action: str,
             from_label: str,
             to_label: str,
-        ) -> str:
-            """Return `execute`, `skip`, or `cancel` for one previously processed step."""
-            status = str(step.get("status") or "").strip().lower()
-            if status not in {"success", "attempted"}:
-                return "execute"
-            if step_index in implicitly_satisfied_step_indices:
-                print_info_debug(
-                    "[attack_paths] skipping implicitly satisfied step in current execution: "
-                    f"index={step_index} status={mark_sensitive(status, 'detail')} "
-                    f"action={mark_sensitive(action or 'N/A', 'detail')}"
-                )
-                return "skip"
-            if status == "success" and _env_flag_enabled(
-                "ADSCAN_ATTACK_PATH_RERUN_SUCCESS_STEPS"
-            ):
-                print_info_debug(
-                    "[attack_paths] forcing success-step re-execution via env flag: "
-                    f"index={step_index} action={mark_sensitive(action or 'N/A', 'detail')}"
-                )
-                return "execute"
+            step_mode: bool,
+        ) -> Any:
+            """What the walk does with one step, from its status (the walk SSOT).
 
-            bypassable = _attack_path_processed_step_is_bypassable(
-                shell,
-                domain=domain,
-                summary=summary,
-                steps=steps,
-                executable_indices=executable_indices,
-                step_index=step_index,
-                step_status=status,
-                context_username=context_username,
-                context_password=context_password,
+            Never asks anything: a step already validated or attempted earlier is
+            skipped with one line (or stops the route when the steps after it
+            cannot go on without it), and a step that will execute is approved
+            by the single per-step confirmation (``begin_step``). The only
+            re-run on purpose is the operator choosing an already-run step as
+            the route's starting step in an interactive session.
+            """
+            status = str(step.get("status") or "").strip().lower()
+            bypassable: bool | None = None
+            if (
+                status in {"success", "attempted"}
+                and step_index not in implicitly_satisfied_step_indices
+            ):
+                bypassable = _attack_path_processed_step_is_bypassable(
+                    shell,
+                    domain=domain,
+                    summary=summary,
+                    steps=steps,
+                    executable_indices=executable_indices,
+                    step_index=step_index,
+                    step_status=status,
+                    context_username=context_username,
+                    context_password=context_password,
+                )
+            decision = decide_step_walk(
+                status,
+                step_mode=step_mode,
+                bypassable=bypassable,
+                implicitly_satisfied=step_index in implicitly_satisfied_step_indices,
+                operator_chose_start=(
+                    step_index == resume_from_step_idx and not is_non_interactive(shell)
+                ),
+                force_rerun_success=_env_flag_enabled(
+                    "ADSCAN_ATTACK_PATH_RERUN_SUCCESS_STEPS"
+                ),
             )
-            if bypassable:
-                if status == "success":
-                    prompt = (
-                        f"Step #{step_index} ({action}) is already marked success and "
-                        "ADscan can continue without re-running it. Re-run it anyway?"
-                    )
-                else:
-                    prompt = (
-                        f"Step #{step_index} ({action}) was already attempted, but ADscan "
-                        "can continue without re-running it. Re-run it anyway?"
-                    )
-            elif status == "success":
-                prompt = (
-                    f"Step #{step_index} ({action}) is marked success, but ADscan cannot "
-                    "continue from it with the currently available credentials. "
-                    "Re-run it now? Declining stops this attack path."
-                )
-            else:
-                prompt = (
-                    f"Step #{step_index} ({action}) was already attempted and ADscan cannot "
-                    "continue past it with the currently available credentials. "
-                    "Retry it now? Declining stops this attack path."
-                )
-            rerun = _confirm_step_rerun(prompt, default=False)
             print_info_debug(
-                "[attack_paths] existing-step rerun decision: "
-                f"index={step_index} status={mark_sensitive(status, 'detail')} "
+                "[attack_paths] walk decision: "
+                f"index={step_index} status={mark_sensitive(status or 'never_run', 'detail')} "
                 f"action={mark_sensitive(action or 'N/A', 'detail')} "
                 f"from={markup_object_label(from_label or 'N/A')} "
                 f"to={markup_object_label(to_label or 'N/A')} "
-                f"bypassable={bypassable!r} "
-                f"rerun={rerun!r}"
+                f"bypassable={bypassable!r} step_mode={step_mode!r} "
+                f"decision={decision.action} skip={decision.skip_kind or '-'} "
+                f"rerun={decision.rerun_reason or '-'}"
             )
-            if rerun:
-                return "execute"
-            if bypassable:
-                return "skip"
-            return "cancel"
+            return decision
 
         # The credential this path carries from one step to the next, WITH the
         # authority it belongs to. ``carried_*`` is the durable pair; the
@@ -13293,6 +16998,8 @@ def _execute_selected_attack_path_impl(
                 continue
             if idx < resume_from_step_idx:
                 continue
+            if idx in executed_inside_previous_step:
+                continue
             # Scan control checkpoint between attack steps: a skipped phase or a
             # stopped scan executes no further step of this path. The path's
             # own cleanup and status recording below still run; the abort is
@@ -13301,9 +17008,32 @@ def _execute_selected_attack_path_impl(
                 print_info_debug(
                     f"[attack-path] stopping before step {idx}: scan control stop requested"
                 )
+                # A stop lands only BETWEEN steps, so no directory change is
+                # left half done. The steps left carry the operator's reason
+                # (who asked and when), never a blank "not run".
+                from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+                    current_stop_request,
+                    record_route_stopped,
+                )
+
+                record_route_stopped(
+                    shell, domain=domain, summary=summary, request=current_stop_request()
+                )
+                print_info(
+                    f"Route stopped by the operator before step {idx}; the steps left "
+                    "are recorded as not run."
+                )
                 break
             action = str(step.get("action") or "").strip()
-            key = action.lower()
+            # A step names only the certification authority IT resolved.
+            from adscan_internal.services.adcs.step_run_record import (  # noqa: PLC0415
+                begin_step as _begin_adcs_step_record,
+            )
+
+            _begin_adcs_step_record(shell)
+            # ONE spelling per relation: the graph's name and the catalog's key
+            # (``XpCmdshell`` / ``xp_cmdshell``) dispatch to the same arm.
+            key = relation_dispatch_key(action)
             if key in non_executable_actions:
                 # Context-only edge (e.g. membership expansion), skip execution.
                 continue
@@ -13337,7 +17067,7 @@ def _execute_selected_attack_path_impl(
             # excluded step keeps its status, carries the excluded_by_scan_policy
             # note and stops the path. One that already ran in an earlier scan
             # and can be passed over is not executed again, so the path goes on.
-            if scan_policy_enforcement.step_excluded(shell, step):
+            if scan_policy_enforcement.step_excluded(shell, step, domain=domain):
                 _policy_details = (
                     step.get("details")
                     if isinstance(step.get("details"), dict)
@@ -13362,18 +17092,54 @@ def _execute_selected_attack_path_impl(
                         f"action={mark_sensitive(action, 'detail')}"
                     )
                     continue
-                _refuse_step_for_scan_policy(
+                # Interactive ``start``: a step off only by the base's default is
+                # asked about once (turn on / not now / keep off). Never outside
+                # the engagement scope, never a locked or explicit "off".
+                _turned_on_live = policy_off_step.settle_policy_off_step(
                     shell,
-                    domain=domain,
-                    summary=summary,
                     step=step,
                     step_index=idx,
-                    total_steps=total_executable_steps,
-                    last_executable_idx=last_executable_idx,
-                    from_label=str(_policy_details.get("from") or ""),
-                    to_label=str(_policy_details.get("to") or ""),
+                    domain=domain,
+                    in_scope=_policy_off_step_in_scope(
+                        shell,
+                        domain=domain,
+                        steps=steps,
+                        step=step,
+                        step_index=idx,
+                        context_username=context_username,
+                        context_password=context_password,
+                    ),
                 )
-                return execution_started
+                if not _turned_on_live or scan_policy_enforcement.step_excluded(
+                    shell, step, domain=domain
+                ):
+                    _refuse_step_for_scan_policy(
+                        shell,
+                        domain=domain,
+                        summary=summary,
+                        step=step,
+                        step_index=idx,
+                        total_steps=total_executable_steps,
+                        last_executable_idx=last_executable_idx,
+                        from_label=str(_policy_details.get("from") or ""),
+                        to_label=str(_policy_details.get("to") or ""),
+                    )
+                    # pwned SSOT: a DCSync step the scan policy excludes still
+                    # proves domain compromise when its actor credential is held
+                    # and verified replication-capable. Promote here, recording
+                    # that the replication was not performed.
+                    _promote_pwned_for_settled_dcsync_step(
+                        shell,
+                        domain=domain,
+                        step=step,
+                        steps=steps,
+                        step_index=idx,
+                        summary=summary,
+                        context_username=context_username,
+                        context_password=context_password,
+                        replication_not_run="excluded_by_scan_policy",
+                    )
+                    return execution_started
             # Engagement scope (contractual, every run mode): a step whose acting
             # object or target belongs to a domain outside the scope never runs.
             # The route stays mapped; the step carries the outside-the-scope note.
@@ -13389,15 +17155,41 @@ def _execute_selected_attack_path_impl(
                 context_password=context_password,
             ):
                 return execution_started
+            # The client's cleanup account is never an acting identity: a step
+            # only it could run stops the route, with the reason on the step.
+            if _refuse_step_acting_as_cleanup_account(
+                shell,
+                domain=domain,
+                summary=summary,
+                step=step,
+                step_index=idx,
+                context_username=context_username,
+                context_password=context_password,
+            ):
+                return execution_started
             # A directory write in a prefix the policy will not let complete
             # is held back (founder decision 2026-11-08, D-2b, replaces D-2 there):
             # read-only prefix steps still run, a write that would lead nowhere
             # does not, unless an interactive operator chooses it.
+            _active_run = get_active_execution_run(shell)
+            _step_mode = _active_run is not None and _active_run.mode == MODE_STEP
             _held_back = _prefix_write_held_back(
                 shell, summary=summary, steps=steps, step_index=idx, step=step
             )
-            if _held_back is not None and not _operator_runs_held_back_write(
-                shell, action=action, title=str(_held_back.get("title") or "")
+            # In an interactive walk the held-back warning is a line of the
+            # step's card, and approving the step makes the change: one
+            # question per step, never two.
+            _held_back_on_card = (
+                _held_back is not None
+                and _step_mode
+                and _operator_may_override_held_back_write(shell)
+            )
+            if (
+                _held_back is not None
+                and not _held_back_on_card
+                and not _operator_runs_held_back_write(
+                    shell, action=action, title=str(_held_back.get("title") or "")
+                )
             ):
                 _hold_back_prefix_write(
                     shell,
@@ -13414,34 +17206,10 @@ def _execute_selected_attack_path_impl(
                     "this path is excluded by the scan policy, so the change was not made."
                 )
                 return execution_started
-            # Run seam: settles the previous step's outcome and, in step mode,
-            # asks the operator before this one runs. A "stop here" ends the
-            # path here; the run records it as an operator decision, and the
-            # line printed comes from that decision (silence is never worded as
-            # an operator's stop).
-            _active_run = get_active_execution_run(shell)
-            if _active_run is not None and not _active_run.begin_step(idx):
-                print_info(_active_run.stop_line())
-                return execution_started
-            relation_support = classify_relation_support(key)
-            set_attack_path_step_context(
-                shell,
-                search_mode_label=search_mode_label,
-                step_index=idx,
-                last_executable_idx=last_executable_idx,
-                compromise_semantics=relation_support.compromise_semantics,
-                compromise_effort=relation_support.compromise_effort,
-                effective_target_basis_kind=str(
-                    summary.get("effective_target_basis_kind") or ""
-                ),
-                effective_target_basis_primary=(
-                    summary.get("effective_target_basis_primary")
-                    if isinstance(summary.get("effective_target_basis_primary"), dict)
-                    else None
-                ),
-                target_terminal_class=str(summary.get("target_terminal_class") or ""),
-                target_followup_status=str(summary.get("target_followup_status") or ""),
-            )
+            # Settle the previous step (and its follow-ups: a cracked password
+            # can make this step bypassable) before deciding this one.
+            if _active_run is not None:
+                _active_run.prepare_step(idx)
             details = (
                 step.get("details") if isinstance(step.get("details"), dict) else {}
             )
@@ -13487,30 +17255,41 @@ def _execute_selected_attack_path_impl(
                 context_username = carried_username
                 context_password = carried_password
 
+            # The walk SSOT decides this step from its status. A step already
+            # validated or attempted earlier is never asked about: one line and
+            # the walk moves on. Only a step that will execute reaches the gate.
             existing_step_decision = _decide_existing_step_handling(
                 step=step,
                 step_index=idx,
                 action=action,
                 from_label=from_label,
                 to_label=to_label,
+                step_mode=_step_mode,
             )
-            if existing_step_decision == "skip":
-                print_info_debug(
-                    "[attack_paths] skipping previously processed step: "
-                    f"index={idx} status={mark_sensitive(str(step.get('status') or ''), 'detail')} "
-                    f"action={mark_sensitive(action, 'detail')} "
-                    f"from={markup_object_label(from_label or 'N/A')} "
-                    f"to={markup_object_label(to_label or 'N/A')}"
-                )
+            if existing_step_decision.action == WALK_SKIP:
+                # A shared edge already proven by ANOTHER route (same source, relation
+                # and target) is NOT re-executed — that would be noise with no new
+                # proof. This skip stays exactly as it is: no status change, no new
+                # attribution text. The privilege the edge proves belongs to its SOURCE
+                # node (e.g. the Administrators group), and which account holds it is
+                # already visible in the route itself. Only a step of THIS route
+                # EXECUTED with another route's material (the borrowed-ticket case)
+                # downgrades the route, and that is handled on the execution path.
+                if _active_run is not None:
+                    _active_run.skip_step(idx, existing_step_decision.skip_kind)
+                else:
+                    print_info(skip_line(idx, existing_step_decision.skip_kind))
                 continue
-            if existing_step_decision == "cancel":
+            if existing_step_decision.action == WALK_STOP:
                 print_warning(_existing_step_cancel_message(idx, action))
                 print_info_debug(
-                    "[attack_paths] cancelling path execution because a previously processed "
+                    "[attack_paths] stopping the path because a previously processed "
                     "step cannot be bypassed with the current credentials: "
                     f"index={idx} action={mark_sensitive(action, 'detail')}"
                 )
                 return execution_started
+            # Before the gate: a step whose source principal is not controlled
+            # cannot execute, so it is never put to the operator.
             executable_step_position = 0
             if executable_indices:
                 try:
@@ -13599,6 +17378,56 @@ def _execute_selected_attack_path_impl(
                 )
                 return execution_started
 
+            # Run seam: in step mode, asks the operator before this step runs,
+            # with its card (what it does, what it changes and how that is
+            # undone). A "no" ends the path here; the run records it as an
+            # operator decision, and the line printed comes from that decision
+            # (silence is never worded as an operator's stop).
+            if _active_run is not None and not _active_run.begin_step(
+                idx,
+                rerun_reason=existing_step_decision.rerun_reason,
+                note=_held_back_card_note(_held_back) if _held_back_on_card else "",
+            ):
+                print_info(_active_run.stop_line())
+                # pwned SSOT: an operator who declines (or never answered) the
+                # DCSync step gate still leaves the domain proven compromised when
+                # the step's actor credential is held and verified replication-
+                # capable. Promote here with the gate's own reason, so the report
+                # says "Domain compromised; credential replication not performed".
+                _promote_pwned_for_settled_dcsync_step(
+                    shell,
+                    domain=domain,
+                    step=step,
+                    steps=steps,
+                    step_index=idx,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    replication_not_run=(
+                        _active_run.stop_decision_reason or "operator_required"
+                    ),
+                )
+                return execution_started
+            relation_support = classify_relation_support(key)
+            set_attack_path_step_context(
+                shell,
+                search_mode_label=search_mode_label,
+                step_index=idx,
+                last_executable_idx=last_executable_idx,
+                compromise_semantics=relation_support.compromise_semantics,
+                compromise_effort=relation_support.compromise_effort,
+                effective_target_basis_kind=str(
+                    summary.get("effective_target_basis_kind") or ""
+                ),
+                effective_target_basis_primary=(
+                    summary.get("effective_target_basis_primary")
+                    if isinstance(summary.get("effective_target_basis_primary"), dict)
+                    else None
+                ),
+                target_terminal_class=str(summary.get("target_terminal_class") or ""),
+                target_followup_status=str(summary.get("target_followup_status") or ""),
+            )
+
             # Step 0 — synthetic Unauthenticated entry source. The credential-read
             # was PROVEN over a credential-less SMB bind (null/guest) during
             # enrichment, so the derived credential for the read's owner is already
@@ -13659,6 +17488,269 @@ def _execute_selected_attack_path_impl(
                 )
                 break
 
+            if key == "gpoimmediatetask":
+                # The GPOImmediateTask step owns the ONE plant for a writable-GPO
+                # route: it plants an item-targeted local-admin task, waits for
+                # the target's next policy refresh, confirms the administrator,
+                # records the membership/credential only on a confirmed account,
+                # and reverts through the cleanup account. It then settles THIS
+                # step and back-sets the preceding control step onto the GPO.
+                _gpo_defer = getattr(shell, "_gpo_control_defer", None)
+                if not isinstance(_gpo_defer, dict):
+                    # Reached without the preceding control step deferring to us:
+                    # write access to the GPO was not proven in this run, so the
+                    # step is attempted, never success (never plant blind).
+                    _halt_path_after_failed_step(
+                        action=action,
+                        from_label=from_label,
+                        to_label=to_label,
+                        step_index=idx,
+                        executable_step_position=executable_step_position,
+                        actor=from_label,
+                        reason=(
+                            "the control step over the Group Policy object did not "
+                            "run before this step, so write access was not proven"
+                        ),
+                    )
+                    break
+                import types as _types  # noqa: PLC0415
+
+                _gpo_actor_ctx = _types.SimpleNamespace(
+                    target_domain=_gpo_defer.get("target_domain") or domain,
+                    domain=_gpo_defer.get("target_domain") or domain,
+                    exec_username=_gpo_defer.get("exec_username") or "",
+                    exec_password=_gpo_defer.get("exec_password") or "",
+                    to_label=_gpo_defer.get("gpo_label") or from_label,
+                    from_label=_gpo_defer.get("gpo_label") or from_label,
+                    target_sam_or_label=_gpo_defer.get("gpo_label") or from_label,
+                    # What THIS step targets: a member computer, or the domain's
+                    # Administrators when the task runs on a domain controller.
+                    step_target_label=to_label,
+                )
+                # The computer the task runs on. A member is the step's own
+                # target; a domain controller is named in the step's notes,
+                # because that step targets the domain's Administrators.
+                _gpo_host_label = gpo_plant_host_label(details, to_label)
+                # The plant creates a NEW administrator on the target computer: on a
+                # domain controller a temporary Tier 0 account, elsewhere a local
+                # administrator. Each is an "Accounts and privileges" switch of the
+                # scan policy, decided before the attack phase (both undo
+                # themselves: the created administrator removes the plant and is
+                # deleted last, so their Audit default is on). Off: neither step
+                # runs and nothing is planted.
+                from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+                    account_effect_permitted,
+                    effect_for_new_admin_account,
+                    host_is_domain_controller,
+                )
+
+                _gpo_target_domain = _gpo_actor_ctx.target_domain
+                _gpo_effect = effect_for_new_admin_account(
+                    is_domain_controller=bool(
+                        details.get("target_is_domain_controller")
+                        or host_is_domain_controller(
+                            shell,
+                            _gpo_target_domain,
+                            _gpo_host_label,
+                        )
+                    )
+                )
+                if not account_effect_permitted(
+                    shell,
+                    _gpo_effect,
+                    domain=_gpo_target_domain,
+                    target=_gpo_host_label,
+                    check_id=GROUP_POLICY_ABUSE_CHECK,
+                    mark_step=False,
+                ):
+                    from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+                        effect_reason,
+                    )
+
+                    _gpo_refusal = {
+                        "relation": action,
+                        "check_id": GROUP_POLICY_ABUSE_CHECK,
+                        "reason": effect_reason(_gpo_effect),
+                    }
+                    if "step_index" in _gpo_defer:
+                        _settle_step_not_executed_by_policy(
+                            shell,
+                            domain=domain,
+                            summary=summary,
+                            step_index=int(_gpo_defer["step_index"]) + 1,
+                            total_steps=total_executable_steps,
+                            executable_step_index=executable_step_position,
+                            last_executable_idx=last_executable_idx,
+                            action=action,
+                            from_label=from_label,
+                            to_label=to_label,
+                            pre_step_status="discovered",
+                            refusal=_gpo_refusal,
+                        )
+                    _settle_step_not_executed_by_policy(
+                        shell,
+                        domain=domain,
+                        summary=summary,
+                        step_index=idx,
+                        total_steps=total_executable_steps,
+                        executable_step_index=executable_step_position,
+                        last_executable_idx=last_executable_idx,
+                        action=action,
+                        from_label=from_label,
+                        to_label=to_label,
+                        pre_step_status="discovered",
+                        refusal=_gpo_refusal,
+                    )
+                    shell._gpo_control_defer = None  # noqa: SLF001
+                    break
+                gpo_result = shell.exploit_gpo_applies_to_step(
+                    _gpo_actor_ctx,
+                    target_dn=details.get("source_dn") or None,
+                    target_object_id=details.get("source_object_id") or None,
+                )
+                _gpo_reach_status = str(
+                    getattr(gpo_result, "reach_step_status", "") or "failed"
+                )
+                _gpo_control_status = str(
+                    getattr(gpo_result, "control_step_status", "") or "failed"
+                )
+                _gpo_notes = {
+                    "username": _gpo_actor_ctx.exec_username,
+                    "target": _gpo_host_label,
+                    "created_account": getattr(gpo_result, "created_username", "") or "",
+                    "reverted": bool(getattr(gpo_result, "reverted", False)),
+                }
+                _gpo_reason_code = str(getattr(gpo_result, "reason_code", "") or "")
+                _gpo_window = getattr(gpo_result, "window_detail", None)
+                if isinstance(_gpo_window, dict) and _gpo_window:
+                    _gpo_notes["gpo_refresh_window"] = _gpo_window
+                if _gpo_reach_status == "not_executed":
+                    # A pre-plant gate declined the step (window too long,
+                    # background refresh disabled, target unreachable): carry the
+                    # reason so the report/web render the window sentence.
+                    _gpo_notes["not_executed_reason"] = _gpo_reason_code
+                elif _gpo_reason_code:
+                    _gpo_notes["reason_code"] = _gpo_reason_code
+                _update_attack_path_step_status_at_index(
+                    shell,
+                    domain=domain,
+                    summary=summary,
+                    step_index=idx - 1,
+                    status=_gpo_reach_status,
+                    notes=_gpo_notes,
+                )
+                # Back-set the control step onto the GPO (write proven whenever the
+                # plant landed, attempted when it did not), via the deferred index.
+                if isinstance(_gpo_defer, dict) and "step_index" in _gpo_defer:
+                    _update_attack_path_step_status_at_index(
+                        shell,
+                        domain=domain,
+                        summary=summary,
+                        step_index=int(_gpo_defer["step_index"]),
+                        status=_gpo_control_status,
+                        notes={"username": _gpo_actor_ctx.exec_username},
+                    )
+                    shell._gpo_control_defer = None  # noqa: SLF001
+                _record_attack_path_execution_event(
+                    shell,
+                    domain=domain,
+                    summary=summary,
+                    event_stage=(
+                        "step_succeeded"
+                        if _gpo_reach_status == "success"
+                        else "step_attempted"
+                    ),
+                    message=(
+                        f"GPOImmediateTask on {_gpo_host_label}: {_gpo_reach_status}"
+                        + (
+                            f" ({getattr(gpo_result, 'reason', '') or ''})"
+                            if _gpo_reach_status != "success"
+                            else ""
+                        )
+                    ),
+                    step_index=idx,
+                    total_steps=total_executable_steps,
+                    executable_step_index=executable_step_position,
+                    last_executable_idx=last_executable_idx,
+                    action=action,
+                    from_label=from_label,
+                    to_label=to_label,
+                    step_status=_gpo_reach_status,
+                    actor=_gpo_actor_ctx.exec_username,
+                )
+                if _gpo_reach_status == "success":
+                    # The confirmed administrator is kept for the route's next
+                    # step (replication on a domain controller, where it is a
+                    # member of the domain's Administrators; the DumpLSA on a
+                    # member host); its deletion is owed at the
+                    # route's end (``route_deferred_reverts``). Hand it on with
+                    # its real scope: a domain account on a DC, a local account
+                    # on a member.
+                    _gpo_created_user = str(
+                        getattr(gpo_result, "created_username", "") or ""
+                    )
+                    _gpo_created_pwd = str(
+                        getattr(gpo_result, "created_password", "") or ""
+                    )
+                    if (
+                        getattr(gpo_result, "account_kept_for_route", False)
+                        and _gpo_created_user
+                        and _gpo_created_pwd
+                    ):
+                        _gpo_is_dc = bool(
+                            (_gpo_window or {}).get("target_is_dc")
+                            if isinstance(_gpo_window, dict)
+                            else False
+                        )
+                        _set_carried_execution_credential(
+                            username=_gpo_created_user,
+                            secret=_gpo_created_pwd,
+                            source_action="gpoimmediatetask",
+                            declared_scope=None if _gpo_is_dc else "local",
+                            declared_host=(
+                                None
+                                if _gpo_is_dc
+                                else str(getattr(gpo_result, "target_host", "") or to_label)
+                            ),
+                        )
+                    continue
+                if _gpo_reach_status == "not_executed":
+                    from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+                        gpo_refresh_window_sentence,
+                    )
+
+                    _halt_reason = gpo_refresh_window_sentence(
+                        _gpo_window if isinstance(_gpo_window, dict) else {},
+                        reason=_gpo_reason_code,
+                        computer_label=_gpo_host_label,
+                    )
+                else:
+                    # The one sentence the report and the web read for this
+                    # outcome (what was really checked), before any fallback.
+                    from adscan_core.reporting.route_execution_gap import (  # noqa: PLC0415
+                        gpo_refresh_window_sentence as _gpo_window_sentence,
+                    )
+
+                    _halt_reason = (
+                        _gpo_window_sentence(
+                            _gpo_window if isinstance(_gpo_window, dict) else {},
+                            reason=_gpo_reason_code,
+                            computer_label=_gpo_host_label,
+                        )
+                        or getattr(gpo_result, "reason", "")
+                        or "the GPOImmediateTask step did not confirm local-administrator access"
+                    )
+                _halt_path_after_failed_step(
+                    action=action,
+                    from_label=from_label,
+                    to_label=to_label,
+                    step_index=idx,
+                    executable_step_position=executable_step_position,
+                    actor=_gpo_actor_ctx.exec_username,
+                    reason=_halt_reason,
+                )
+                break
+
             if key in {"adminto", "sqlaccess", "sqladmin", "canrdp", "canpsremote"}:
                 if not to_label:
                     _record_attack_path_execution_event(
@@ -13680,30 +17772,26 @@ def _execute_selected_attack_path_impl(
                     print_warning(f"Cannot execute {action}: missing target host.")
                     return execution_started
 
-                # Prefer the credential context (e.g. from `ask_for_user_privs`). Otherwise,
-                # attempt to use the credential for the source node, and finally fall back
-                # to one of the "applies_to" usernames when available (owned/group paths).
-                exec_username = _resolve_execution_user(
-                    shell,
-                    domain=domain,
-                    context_username=context_username,
-                    summary=summary,
-                    from_label=from_label,
-                )
-
-                # Host-aware resolution: these relations authenticate to the
-                # TARGET machine, so an account that exists only in that host's
-                # SAM is a legitimate actor here — and its logon must name the
-                # host, not the domain.
-                password, access_islocal = _resolve_host_step_credential(
+                # One actor resolution path (the SSOT): material this route
+                # produced that can act as the source, then the source-owned
+                # principal (the carried credential when it is one). These
+                # relations authenticate to the TARGET machine, so an account
+                # that exists only in that host's SAM is a legitimate actor
+                # here, and its logon must name the host, not the domain:
+                # ``carried`` keeps the scope of a host-local credential the
+                # previous step handed over.
+                exec_username, password, access_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
                     relation=key,
-                    username=exec_username or "",
-                    target_host=to_label,
-                    carried=step_carried,
+                    from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
                     context_password=context_password,
-                    raw_principal_label=from_label,
+                    steps=steps,
+                    step_index=idx,
+                    carried=step_carried,
                 )
 
                 # SOURCE axis for THIS credential: the forest that owns the
@@ -14044,18 +18132,54 @@ def _execute_selected_attack_path_impl(
                     )
                     return execution_started
 
-                exec_username = _resolve_execution_user(
+                exec_username, password, _sql_blocker = _resolve_in_sql_step_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                if _sql_blocker:
+                    _record_attack_path_execution_event(
+                        shell,
+                        domain=domain,
+                        summary=summary,
+                        event_stage="step_blocked",
+                        message=f"Cannot execute {action}: {_sql_blocker}",
+                        step_index=idx,
+                        total_steps=total_executable_steps,
+                        executable_step_index=executable_step_position,
+                        last_executable_idx=last_executable_idx,
+                        action=action,
+                        from_label=from_label,
+                        to_label=to_label,
+                        step_status="blocked",
+                        reason="mssql_linked_server_not_executable",
+                    )
+                    print_warning(
+                        f"Cannot execute this step: {rich_markup_escape(_sql_blocker)}"
+                    )
+                    _mark_blocked_step(
+                        action,
+                        from_label,
+                        to_label,
+                        kind="unavailable",
+                        announce=False,  # the caller printed its own warning just above
+                        reason=_sql_blocker,
+                    )
+                    return execution_started
                 if not exec_username or not password:
-                    marked_user = mark_sensitive(exec_username or from_label, "user")
+                    _session_login = resolve_mssql_route_session(steps, idx)
+                    marked_user = mark_sensitive(
+                        exec_username
+                        or (_session_login.login_label if _session_login else from_label),
+                        "user",
+                    )
                     _record_attack_path_execution_event(
                         shell,
                         domain=domain,
@@ -14219,15 +18343,77 @@ def _execute_selected_attack_path_impl(
                             to_label=to_label,
                             xp_result=xp_result,
                             summary=summary,
+                            # The OS identity THIS route's arrival yields (the
+                            # service account or the proxy), so the technique
+                            # execution records is keyed to it.
+                            os_identity=str(
+                                details.get("xp_cmdshell_os_identity") or ""
+                            ),
                         )
+                        # This step is not always the route's last one: the route
+                        # can draw the elevation the follow-up just ran, and a
+                        # step after it. Returning here ended the walk and left
+                        # those steps with no outcome and no reason.
+                        _walk_on, _nested_done = _walk_after_in_sql_followup(
+                            shell,
+                            steps=steps,
+                            step_index=idx,
+                            executable_indices=executable_indices,
+                        )
+                        executed_inside_previous_step.update(_nested_done)
+                        if _walk_on:
+                            continue
                         return True
 
-                    # Not ok: classify WHY. An auth/credential/reachability issue
-                    # (or an operator-declined enable) is not an edge defect →
-                    # "attempted"; anything else is a real "failed".
+                    # Not ok: classify WHY. A declined enable and a linked server
+                    # outside the engagement scope ran nothing: the step is NOT
+                    # attempted, it carries its not-run reason. A refused enable
+                    # or a denied execution is attempted with that cause; an
+                    # auth/credential/reachability issue is "attempted", anything
+                    # else a real "failed" (the shared resolver classifies its
+                    # text).
                     reason = (
                         xp_result.reason if xp_result is not None else "execution_error"
                     )
+                    _xp_not_run = _xpcmdshell_not_run_notes(shell, reason)
+                    if _xp_not_run is not None:
+                        try:
+                            from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+                                settle_edge_not_run_by_labels,
+                            )
+
+                            settle_edge_not_run_by_labels(
+                                shell,
+                                domain,
+                                from_label=from_label,
+                                relation=action,
+                                to_label=to_label,
+                                notes={
+                                    "username": exec_username,
+                                    "target": source_host,
+                                    **_xp_not_run,
+                                },
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            telemetry.capture_exception(exc)
+                            print_exception(exception=exc)
+                        _record_attack_path_execution_event(
+                            shell,
+                            domain=domain,
+                            summary=summary,
+                            event_stage="step_blocked",
+                            message=f"{action} was not run on {to_label or source_host}.",
+                            step_index=idx,
+                            total_steps=total_executable_steps,
+                            executable_step_index=executable_step_position,
+                            last_executable_idx=last_executable_idx,
+                            action=action,
+                            from_label=from_label,
+                            to_label=to_label,
+                            step_status="not_executed",
+                            reason=str(_xp_not_run.get("not_executed_reason") or reason),
+                        )
+                        return True
                     lowered = reason.lower()
                     auth_or_unavailable = (
                         reason == "operator_declined_enable"
@@ -14259,6 +18445,7 @@ def _execute_selected_attack_path_impl(
                                 "username": exec_username,
                                 "target": source_host,
                                 "fail_reason": reason,
+                                **_xpcmdshell_failure_reason_code(reason),
                                 "enabled_by_us": bool(
                                     xp_result.enabled_by_us if xp_result else False
                                 ),
@@ -14289,274 +18476,6 @@ def _execute_selected_attack_path_impl(
                     )
                     print_warning(
                         f"xp_cmdshell did not confirm command execution on "
-                        f"{marked_target}. Reason: {reason}."
-                    )
-                return True
-
-            if key == "mssqlopenrowsetbulkread":
-                # Terminal MSSQL data-exposure step. The SOURCE instance (+
-                # optional linked server) was already reached by the earlier
-                # SQLAccess/SQLAdmin (+ MSSQLLinkedServerLateral) steps, so this
-                # step runs ONLY its own piece — live-confirm ADMINISTER BULK
-                # OPERATIONS, discover files via xp_dirtree, read their content
-                # via OPENROWSET(BULK ..., SINGLE_BLOB) — and records ITS OWN
-                # edge status. It must NOT re-verify the access already proven
-                # upstream. Unlike XpCmdshell this needs no enable/revert dance
-                # (OPENROWSET(BULK ...) requires no configuration change).
-                source_host, linked_server = _resolve_xpcmdshell_source_and_link(
-                    shell,
-                    domain=domain,
-                    steps=steps,
-                    current_step_index=idx,
-                    fallback_to_label=to_label,
-                )
-                if not source_host:
-                    _record_attack_path_execution_event(
-                        shell,
-                        domain=domain,
-                        summary=summary,
-                        event_stage="step_blocked",
-                        message=f"Cannot execute {action}: no source MSSQL instance resolved.",
-                        step_index=idx,
-                        total_steps=total_executable_steps,
-                        executable_step_index=executable_step_position,
-                        last_executable_idx=last_executable_idx,
-                        action=action,
-                        from_label=from_label,
-                        to_label=to_label,
-                        step_status="blocked",
-                        reason="mssql_source_host_unresolved",
-                    )
-                    print_warning(
-                        f"Cannot execute {action}: could not resolve the source MSSQL instance host."
-                    )
-                    _mark_blocked_step(
-                        action,
-                        from_label,
-                        to_label,
-                        kind="unavailable",
-                        announce=False,  # the caller printed its own warning just above
-                        reason="Source MSSQL instance host not resolvable",
-                    )
-                    return execution_started
-
-                exec_username = _resolve_execution_user(
-                    shell,
-                    domain=domain,
-                    context_username=context_username,
-                    summary=summary,
-                    from_label=from_label,
-                )
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
-                if not exec_username or not password:
-                    marked_user = mark_sensitive(exec_username or from_label, "user")
-                    _record_attack_path_execution_event(
-                        shell,
-                        domain=domain,
-                        summary=summary,
-                        event_stage="step_blocked",
-                        message=f"Cannot execute {action}: no usable credential context was available.",
-                        step_index=idx,
-                        total_steps=total_executable_steps,
-                        executable_step_index=executable_step_position,
-                        last_executable_idx=last_executable_idx,
-                        action=action,
-                        from_label=from_label,
-                        to_label=to_label,
-                        step_status="blocked",
-                        reason="missing_execution_credential",
-                    )
-                    print_warning(
-                        f"Cannot execute this step: no stored domain credential found for {marked_user}."
-                    )
-                    _mark_blocked_step(
-                        action,
-                        from_label,
-                        to_label,
-                        kind="unavailable",
-                        announce=False,  # the caller printed its own warning just above
-                        reason="Missing credential context for execution",
-                    )
-                    return execution_started
-
-                marked_user = mark_sensitive(exec_username, "user")
-                marked_target = mark_sensitive(source_host, "hostname")
-                _link_label = (
-                    f" AT [{mark_sensitive(linked_server, 'hostname')}]"
-                    if linked_server
-                    else ""
-                )
-                print_info_verbose(
-                    f"Reading files via OPENROWSET(BULK ...) on {marked_target}{_link_label} as {marked_user}."
-                )
-
-                execution_started = True
-                _record_attack_path_execution_event(
-                    shell,
-                    domain=domain,
-                    summary=summary,
-                    event_stage="step_attempting",
-                    message=f"Attempting {action} on {to_label or source_host}.",
-                    step_index=idx,
-                    total_steps=total_executable_steps,
-                    executable_step_index=executable_step_position,
-                    last_executable_idx=last_executable_idx,
-                    action=action,
-                    from_label=from_label,
-                    to_label=to_label,
-                    step_status="attempting",
-                    actor=exec_username,
-                    target_host=source_host,
-                )
-                with _active_step_context(
-                    action=action,
-                    from_label=from_label,
-                    to_label=to_label,
-                    notes={
-                        "username": exec_username,
-                        "target": source_host,
-                        "linked_server": linked_server or "",
-                    },
-                ):
-                    try:
-                        update_edge_status_by_labels(
-                            shell,
-                            domain,
-                            from_label=from_label,
-                            relation=action,
-                            to_label=to_label,
-                            status="attempted",
-                            notes={"username": exec_username, "target": source_host},
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        telemetry.capture_exception(exc)
-
-                    from adscan_internal.cli.mssql import (  # noqa: PLC0415
-                        run_openrowset_bulk_read_on_instance,
-                    )
-
-                    bulk_result = None
-                    try:
-                        bulk_result = run_openrowset_bulk_read_on_instance(
-                            shell,
-                            domain=domain,
-                            host=source_host,
-                            username=exec_username,
-                            password=password,
-                            linked_server=linked_server or None,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        telemetry.capture_exception(exc)
-                        print_warning(f"OPENROWSET(BULK ...) content read raised: {exc}.")
-
-                    if bulk_result is not None and bulk_result.ok:
-                        success_notes: dict[str, Any] = {
-                            "username": exec_username,
-                            "target": source_host,
-                            "entry_count": bulk_result.entry_count,
-                        }
-                        if linked_server:
-                            success_notes["linked_server"] = linked_server
-                        try:
-                            update_edge_status_by_labels(
-                                shell,
-                                domain,
-                                from_label=from_label,
-                                relation=action,
-                                to_label=to_label,
-                                status="success",
-                                notes=success_notes,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            telemetry.capture_exception(exc)
-                        _record_attack_path_execution_event(
-                            shell,
-                            domain=domain,
-                            summary=summary,
-                            event_stage="step_succeeded",
-                            message=f"{action} succeeded against {to_label or source_host}.",
-                            step_index=idx,
-                            total_steps=total_executable_steps,
-                            executable_step_index=executable_step_position,
-                            last_executable_idx=last_executable_idx,
-                            action=action,
-                            from_label=from_label,
-                            to_label=to_label,
-                            step_status="success",
-                            actor=exec_username,
-                            target_host=source_host,
-                        )
-                        print_info(
-                            f"OPENROWSET(BULK ...) content read completed on {marked_target}{_link_label}: "
-                            f"{bulk_result.entry_count} file(s) reviewed."
-                        )
-                        return True
-
-                    # Not ok: classify WHY. An auth/credential/reachability issue,
-                    # or the login lacking ADMINISTER BULK OPERATIONS, is not an
-                    # edge defect → "attempted"; anything else is a real "failed".
-                    reason = (
-                        bulk_result.reason if bulk_result is not None else "execution_error"
-                    )
-                    lowered = reason.lower()
-                    auth_or_unavailable = any(
-                        token in lowered
-                        for token in (
-                            "not_bulk_capable",
-                            "capability_probe_failed",
-                            "auth",
-                            "login failed",
-                            "credential",
-                            "logon",
-                            "unreachable",
-                            "timed out",
-                            "timeout",
-                            "connection",
-                            "refused",
-                        )
-                    )
-                    edge_status_on_fail = "attempted" if auth_or_unavailable else "failed"
-                    try:
-                        update_edge_status_by_labels(
-                            shell,
-                            domain,
-                            from_label=from_label,
-                            relation=action,
-                            to_label=to_label,
-                            status=edge_status_on_fail,
-                            notes={
-                                "username": exec_username,
-                                "target": source_host,
-                                "fail_reason": reason,
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        telemetry.capture_exception(exc)
-                    _record_attack_path_execution_event(
-                        shell,
-                        domain=domain,
-                        summary=summary,
-                        event_stage="step_failed",
-                        message=(
-                            f"{action} did not confirm content read on "
-                            f"{to_label or source_host}. Reason: {reason}."
-                        ),
-                        step_index=idx,
-                        total_steps=total_executable_steps,
-                        executable_step_index=executable_step_position,
-                        last_executable_idx=last_executable_idx,
-                        action=action,
-                        from_label=from_label,
-                        to_label=to_label,
-                        step_status=edge_status_on_fail,
-                        actor=exec_username,
-                        target_host=source_host,
-                        reason=reason,
-                    )
-                    print_warning(
-                        f"OPENROWSET(BULK ...) did not confirm content read on "
                         f"{marked_target}. Reason: {reason}."
                     )
                 return True
@@ -14607,6 +18526,8 @@ def _execute_selected_attack_path_impl(
                     details=details,
                     context_username=context_username,
                     context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 _update_attack_path_edge_status(
                     shell,
@@ -14725,75 +18646,64 @@ def _execute_selected_attack_path_impl(
                         f"When {mark_sensitive(to_label, 'user')} logs on, the payload should run and reset "
                         f"{mark_sensitive(str(strategy_notes.get('next_step_target_user') or ''), 'user')}."
                     )
-                    validation_policy = _get_writelogonscript_lockout_policy_state(
+                    # The reset is confirmed by the account's pwdLastSet moving
+                    # past the value recorded before staging (no sign-in while
+                    # waiting), then ONE sign-in with the staged password.
+                    wls_next_user = str(
+                        strategy_notes.get("next_step_target_user") or ""
+                    )
+                    wls_staged_password = str(
+                        strategy_notes.get("generated_password") or ""
+                    )
+                    wls_exec_user = str(strategy_notes.get("user") or "")
+                    # The secret of the actor the SSOT resolved for this step
+                    # (named on the step's notes): the carried secret only when
+                    # that actor is the carried principal.
+                    wls_exec_password = _resolve_attack_path_step_password(
                         shell,
                         domain=domain,
-                        username=str(strategy_notes.get("user") or ""),
-                        password=str(
-                            context_password
-                            or _resolve_domain_password(
-                                shell, domain, str(strategy_notes.get("user") or "")
-                            )
-                            or ""
+                        exec_username=wls_exec_user,
+                        context_username=context_username,
+                        context_password=context_password,
+                    )
+                    wls_baseline = PwdLastSetReading(
+                        ok=bool(strategy_notes.get("pwd_last_set_baseline_readable")),
+                        raw=str(strategy_notes.get("pwd_last_set_baseline") or ""),
+                        error=str(
+                            strategy_notes.get("pwd_last_set_baseline_error") or ""
                         ),
                     )
-                    final_notes["validation_policy"] = validation_policy
-                    if not bool(validation_policy.get("auto_validation_safe")):
-                        final_notes.update(
-                            {
-                                "verification_status": "manual_required",
-                                "manual_validation_required": True,
-                                "target_login_required": True,
-                            }
-                        )
-                        step["status"] = "success"
-                        step["details"] = final_notes
-                        _update_attack_path_edge_status(
-                            shell,
-                            domain,
-                            from_label=from_label,
-                            relation=action,
-                            to_label=to_label,
-                            status="success",
-                            notes=final_notes,
-                        )
-                        register_writelogonscript_manual_validation(
+                    if wls_baseline.ok:
+                        poll_notes = _await_writelogonscript_password_reset(
                             shell,
                             domain=domain,
-                            username=str(
-                                strategy_notes.get("next_step_target_user") or ""
+                            target_user=wls_next_user,
+                            target_password=wls_staged_password,
+                            baseline=wls_baseline,
+                            read=lambda: _read_writelogonscript_pwd_last_set(
+                                shell,
+                                domain=domain,
+                                target_user=wls_next_user,
+                                exec_username=wls_exec_user,
+                                password=wls_exec_password,
+                                use_kerberos=bool(
+                                    strategy_notes.get("pwd_last_set_read_kerberos")
+                                ),
+                                fallback_host=str(
+                                    strategy_notes.get("target_host") or ""
+                                ),
                             ),
-                            credential=str(
-                                strategy_notes.get("generated_password") or ""
-                            ),
-                            summary=summary,
-                            from_label=from_label,
-                            to_label=to_label,
                         )
-                        _render_writelogonscript_manual_validation_panel(
-                            domain=domain,
-                            target_user=str(
-                                strategy_notes.get("next_step_target_user") or ""
-                            ),
-                            credential=str(
-                                strategy_notes.get("generated_password") or ""
-                            ),
-                            policy_state=validation_policy,
-                        )
-                        return execution_started
-                    poll_notes = _poll_writelogonscript_followup_credential(
-                        shell,
-                        domain=domain,
-                        summary=summary,
-                        from_label=from_label,
-                        to_label=to_label,
-                        target_user=str(
-                            strategy_notes.get("next_step_target_user") or ""
-                        ),
-                        target_password=str(
-                            strategy_notes.get("generated_password") or ""
-                        ),
-                    )
+                    else:
+                        poll_notes = {
+                            "verification_status": "manual_required",
+                            "manual_validation_required": True,
+                            "manual_validation_reason": _WLS_MANUAL_REASON_UNREADABLE,
+                            "pwd_last_set_read_error": wls_baseline.error,
+                            "verification_attempts": 0,
+                            "verification_wait_seconds": 0,
+                            "target_login_required": True,
+                        }
                     final_notes.update(poll_notes)
                     step["status"] = "success"
                     step["details"] = final_notes
@@ -14806,6 +18716,40 @@ def _execute_selected_attack_path_impl(
                         status="success",
                         notes=final_notes,
                     )
+                    wls_verification = str(poll_notes.get("verification_status") or "")
+
+                    def _render_wls_manual_handoff() -> None:
+                        # The staged password was never sent, or never refused:
+                        # the operator can still confirm it once the user logs on.
+                        register_writelogonscript_manual_validation(
+                            shell,
+                            domain=domain,
+                            username=wls_next_user,
+                            credential=wls_staged_password,
+                            summary=summary,
+                            from_label=from_label,
+                            to_label=to_label,
+                        )
+                        _render_writelogonscript_manual_validation_panel(
+                            domain=domain,
+                            target_user=wls_next_user,
+                            credential=wls_staged_password,
+                            reason=(
+                                _WLS_MANUAL_REASON_UNREADABLE
+                                if wls_verification == "manual_required"
+                                else _WLS_MANUAL_REASON_NOT_OBSERVED
+                            ),
+                            waited_seconds=int(
+                                poll_notes.get("verification_wait_seconds") or 0
+                            ),
+                        )
+
+                    if wls_verification == "manual_required":
+                        # The operator is told why the route stops here (the panel).
+                        _render_wls_manual_handoff()
+                        return execution_started
+                    if wls_verification == "pending":
+                        _render_wls_manual_handoff()
                     if str(poll_notes.get("verification_status") or "") == "confirmed":
                         _confirm_writelogonscript_password_reset(
                             shell,
@@ -14906,7 +18850,12 @@ def _execute_selected_attack_path_impl(
                                 ),
                                 "status": "attempted",
                                 "notes": {
-                                    "verification_status": "pending",
+                                    "verification_status": (
+                                        wls_verification or "pending"
+                                    ),
+                                    "verification_outcome": str(
+                                        poll_notes.get("verification_outcome") or ""
+                                    ),
                                     "execution_origin_action": action,
                                     "execution_origin_from": from_label,
                                     "execution_origin_to": to_label,
@@ -14925,7 +18874,11 @@ def _execute_selected_attack_path_impl(
                                     ),
                                 },
                                 "actor": str(strategy_notes.get("user") or ""),
-                                "reason": "pending_via_writelogonscript",
+                                "reason": (
+                                    "writelogonscript_reset_not_confirmed"
+                                    if wls_verification == "reset_not_confirmed"
+                                    else "pending_via_writelogonscript"
+                                ),
                             },
                         )
                     return execution_started
@@ -15171,6 +19124,7 @@ def _execute_selected_attack_path_impl(
                 ace_result: bool | None = (
                     None  # sentinel — safe to check after try/except
                 )
+                ace_unproven: dict[str, str] | None = None
                 # The status before this step is marked attempted, so a step the
                 # scan policy kept from running can be put back; and no marker
                 # left by an earlier step may describe this one.
@@ -15238,11 +19192,27 @@ def _execute_selected_attack_path_impl(
                         # ALWAYS-False, so the ladder never fired for any real path
                         # (the WriteOwner-on-group → insufficientAccessRights bug).
                         _ctw_target_kind = str(exec_context.target_kind or "").strip().lower()
+                        # The account this assessment runs as is never taken over
+                        # (the one declared exception, refused by execute_ace_step
+                        # with ``assessment_start_credential``), so no ladder either.
+                        from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+                            is_assessment_start_account,
+                        )
+
+                        _ctw_start_account = (
+                            _ctw_target_kind == "user"
+                            and is_assessment_start_account(
+                                shell,
+                                exec_context.target_domain,
+                                exec_context.target_sam_or_label,
+                            )
+                        )
                         _ctw_will_fire = (
                             key in {"writeowner", "writedacl"}
                             and _ctw_intermediate
                             and _ctw_target_kind in {"user", "group", "computer"}
                             and isinstance(_ctw_next_edge, dict)
+                            and not _ctw_start_account
                         )
                         # Bracket-free marker (Rich-markup rule) so a future non-fire
                         # is greppable instead of silently falling to the legacy path.
@@ -15253,7 +19223,43 @@ def _execute_selected_attack_path_impl(
                             f"next_edge={'present' if isinstance(_ctw_next_edge, dict) else 'none'} "
                             f"will_fire={_ctw_will_fire}"
                         )
-                        if _ctw_will_fire:
+                        # GPO reach seam: when a GenericWrite/GenericAll onto a
+                        # GPO is followed by its GPOImmediateTask edge, the control
+                        # step does NOT plant — the GPOImmediateTask step owns the ONE
+                        # plant (no double plant by construction). Record that the
+                        # write right is present and which step to back-set, and
+                        # let the path reach the GPOImmediateTask step, which settles
+                        # both steps from its outcome.
+                        _gpo_applies_next = (
+                            key in {"genericwrite", "genericall"}
+                            and _ctw_target_kind == "gpo"
+                            and isinstance(_ctw_next_edge, dict)
+                            and str(
+                                _ctw_next_edge.get("action")
+                                or _ctw_next_edge.get("relation")
+                                or ""
+                            ).strip().lower()
+                            == "gpoimmediatetask"
+                        )
+                        # Group Policy abuse undoes itself (the created
+                        # administrator removes the plant and is deleted last),
+                        # so the control step defers the plant with no revert
+                        # gate; whether the plant runs is the GPOImmediateTask
+                        # step's account-effect switch, decided before the scan.
+                        if _gpo_applies_next:
+                            shell._gpo_control_defer = {  # noqa: SLF001
+                                "step_index": idx - 1,
+                                "exec_username": exec_context.exec_username,
+                                "exec_password": exec_context.exec_password,
+                                "gpo_label": exec_context.to_label,
+                                "target_domain": exec_context.target_domain or domain,
+                            }
+                            print_info_debug(
+                                "GPO reach seam: control step deferred to the "
+                                "GPOImmediateTask step (no plant here); write right present."
+                            )
+                            ace_result = True
+                        elif _ctw_will_fire:
                             _ctw = ensure_control_to_wield_next_edge(
                                 shell,
                                 exec_context=exec_context,
@@ -15323,6 +19329,67 @@ def _execute_selected_attack_path_impl(
                         ace_fail_reason = consume_ace_step_failure_reason(shell) or (
                             str(last_outcome.get("reason") or "").strip() or None
                         )
+                        # A replication the route's OWN actor was refused for a
+                        # credential-side cause runs ONCE more with the foreign
+                        # reserve (another route's ticket or machine account): the
+                        # read then succeeds as that identity and the route reads
+                        # partial. A target-side failure is never retried.
+                        if (
+                            key == "dcsync"
+                            and ace_result is False
+                            and _policy_not_executed is None
+                        ):
+
+                            def _dcsync_as(reserve: StepExecutionActor):
+                                reserve_context = dataclasses.replace(
+                                    exec_context,
+                                    exec_username=reserve.username,
+                                    exec_password=reserve.secret,
+                                    islocal=reserve.islocal,
+                                    actor_source=str(reserve.source or ""),
+                                )
+                                ok = execute_ace_step(shell, context=reserve_context) is True
+                                outcome = get_last_ace_execution_outcome(shell) or {}
+                                why = consume_ace_step_failure_reason(shell) or (
+                                    str(outcome.get("reason") or "").strip() or None
+                                )
+                                return ok, why
+
+                            _reserve_retry = retry_step_with_foreign_reserve(
+                                shell,
+                                domain=domain,
+                                relation=key,
+                                from_label=from_label,
+                                to_label=to_label,
+                                summary=summary,
+                                context_username=context_username,
+                                context_password=context_password,
+                                failed_username=exec_context.exec_username,
+                                failed_secret=exec_context.exec_password,
+                                failed_islocal=exec_context.islocal,
+                                failure_reason=ace_fail_reason,
+                                run=_dcsync_as,
+                            )
+                            if _reserve_retry.attempted:
+                                ace_fail_reason = _reserve_retry.reason
+                                last_outcome = get_last_ace_execution_outcome(shell) or {}
+                            if _reserve_retry.succeeded and _reserve_retry.actor is not None:
+                                ace_result = True
+                                ace_fail_reason = None
+                                exec_context = dataclasses.replace(
+                                    exec_context,
+                                    exec_username=_reserve_retry.actor.username,
+                                    exec_password=_reserve_retry.actor.secret,
+                                    islocal=_reserve_retry.actor.islocal,
+                                    actor_source=str(_reserve_retry.actor.source or ""),
+                                )
+                        # The step acted but its effect was not observed (the GPO
+                        # Immediate Task plant: write proven, execution not seen).
+                        # Always consumed so it never leaks into a later step; it
+                        # never overrides a proven result.
+                        ace_unproven = consume_ace_step_unproven_outcome(shell)
+                        if ace_result is True:
+                            ace_unproven = None
                         _apply_execution_outcome_context_handoff(last_outcome)
                         register_cleanup_from_outcome(
                             shell,
@@ -15361,6 +19428,9 @@ def _execute_selected_attack_path_impl(
                                 summary=summary,
                                 step_index=idx - 1,
                                 status="success",
+                                # Whether this ran with the route's own material
+                                # is stamped by the edge-status seam from the
+                                # actor the resolver recorded, for every branch.
                                 notes={"user": exec_context.exec_username},
                             )
                             _record_attack_path_execution_event(
@@ -15377,6 +19447,42 @@ def _execute_selected_attack_path_impl(
                                 from_label=from_label,
                                 to_label=to_label,
                                 step_status="success",
+                                actor=exec_context.exec_username,
+                            )
+                        elif ace_unproven is not None:
+                            from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                                REASON_CODE_KEY,
+                            )
+
+                            _unproven_reason = ace_unproven["reason"]
+                            _update_attack_path_step_status_at_index(
+                                shell,
+                                domain=domain,
+                                summary=summary,
+                                step_index=idx - 1,
+                                status="attempted",
+                                notes={
+                                    "user": exec_context.exec_username,
+                                    "reason": _unproven_reason,
+                                    OUTCOME_NOTE_KEY: _unproven_reason,
+                                    REASON_CODE_KEY: ace_unproven.get("reason_code") or "",
+                                },
+                            )
+                            _record_attack_path_execution_event(
+                                shell,
+                                domain=domain,
+                                summary=summary,
+                                event_stage="step_failed",
+                                message=f"{action} on {to_label}: {_unproven_reason}.",
+                                step_index=idx,
+                                total_steps=total_executable_steps,
+                                executable_step_index=executable_step_position,
+                                last_executable_idx=last_executable_idx,
+                                action=action,
+                                from_label=from_label,
+                                to_label=to_label,
+                                step_status="attempted",
+                                reason=_unproven_reason,
                                 actor=exec_context.exec_username,
                             )
                         elif ace_result is False:
@@ -15469,11 +19575,39 @@ def _execute_selected_attack_path_impl(
                     # Inside a run the step result already carries the policy
                     # explanation; outside one, say why the path stopped here.
                     if get_active_execution_run(shell) is None:
-                        print_info(
-                            f"Path stopped at {action}: the technique this step "
-                            "needs is excluded by the scan policy."
-                        )
+                        if (
+                            _policy_not_executed.get("reason")
+                            == REASON_ASSESSMENT_START_CREDENTIAL
+                        ):
+                            print_info(
+                                f"Path stopped at {action}: it would take over the "
+                                "account this assessment runs as."
+                            )
+                        elif _policy_not_executed.get("reason"):
+                            print_info(
+                                f"Path stopped at {action}: no account available to "
+                                "this scan could be confirmed to undo the change "
+                                "this step makes."
+                            )
+                        else:
+                            print_info(
+                                f"Path stopped at {action}: the technique this step "
+                                "needs is excluded by the scan policy."
+                            )
                     return execution_started
+
+                # The step acted but its effect was not observed: the route
+                # stops here as attempted, never as a rejected primitive. The
+                # state the next step needs (code running on the target) was
+                # not established, so nothing after it can run.
+                if ace_unproven is not None:
+                    print_info(
+                        f"[dim]Step {executable_step_position}/{total_executable_steps}[/dim] "
+                        f"[bold]{action}[/bold] on {markup_object_label(to_label or '')}: "
+                        + rich_markup_escape(ace_unproven["reason"])
+                        + ". Remaining path steps not run."
+                    )
+                    break
 
                 # Abort remaining path steps when this step definitively failed.
                 # A False result means the exploit ran and was rejected — the
@@ -15496,6 +19630,142 @@ def _execute_selected_attack_path_impl(
                     )
                     break
 
+                continue
+
+            if key in PRODUCER_PROVEN_RELATIONS:
+                # A step a discovery phase proves (a credential found in a share
+                # file, in Group Policy, in a directory attribute). There is no
+                # technique to run and the file is never read again: the secret
+                # the step recorded is verified (in memory against the material
+                # stored for the account, else ONE sign-in through the standard
+                # verification seam, which sits behind the lockout guard).
+                from adscan_internal.services.producer_proven_step import (  # noqa: PLC0415
+                    settle_producer_proven_step,
+                )
+
+                _producer = PRODUCER_PROVEN_RELATIONS[key]
+                _proven_user = _normalize_account(to_label)
+                if not _proven_user:
+                    print_warning(f"Cannot continue past {action}: missing target account.")
+                    _mark_blocked_step(
+                        action,
+                        from_label,
+                        to_label,
+                        kind="unavailable",
+                        announce=False,  # the warning above is this abort's visible line
+                        reason="Missing target account",
+                    )
+                    return execution_started
+
+                def _verify_recorded_secret(secret: str, _user: str = _proven_user) -> bool:
+                    verify = getattr(shell, "verify_domain_credentials", None)
+                    if not callable(verify):
+                        return False
+                    if not bool(verify(domain, _user, secret, ui_silent=True)):
+                        return False
+                    add = getattr(shell, "add_credential", None)
+                    if callable(add):
+                        add(
+                            domain,
+                            _user,
+                            secret,
+                            trusted_manual_validation=True,
+                            prompt_for_user_privs_after=False,
+                        )
+                    return True
+
+                _settled = settle_producer_proven_step(
+                    shell,
+                    domain=domain,
+                    username=_proven_user,
+                    details=details,
+                    producer=_producer,
+                    stored_credential=lambda _user=_proven_user: (
+                        _get_stored_domain_credential_for_user(
+                            shell, domain=domain, username=_user
+                        )
+                    ),
+                    verify_sign_in=_verify_recorded_secret,
+                )
+                marked_proven_user = mark_sensitive(_proven_user, "user")
+                if not _settled.proven:
+                    _record_attack_path_execution_event(
+                        shell,
+                        domain=domain,
+                        summary=summary,
+                        event_stage="step_failed",
+                        message=f"{action} could not be confirmed for {_proven_user}.",
+                        step_index=idx,
+                        total_steps=total_executable_steps,
+                        executable_step_index=executable_step_position,
+                        last_executable_idx=last_executable_idx,
+                        action=action,
+                        from_label=from_label,
+                        to_label=to_label,
+                        step_status="failed",
+                        reason=_settled.outcome,
+                    )
+                    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                        REASON_CODE_KEY,
+                        ReasonCode,
+                    )
+
+                    if hasattr(shell, "_update_active_attack_graph_step_status"):
+                        try:
+                            shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
+                                domain=domain,
+                                status="failed",
+                                notes={
+                                    "target_user": _proven_user,
+                                    "reason": _settled.reason,
+                                    REASON_CODE_KEY: ReasonCode.CREDENTIAL_NOT_RECOVERED.value,
+                                },
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            telemetry.capture_exception(exc)
+                            print_exception(exception=exc)
+                    print_warning(
+                        f"{rich_markup_escape(action)} for {marked_proven_user}: "
+                        f"{rich_markup_escape(_settled.reason)} Stopping this path."
+                    )
+                    return True
+
+                execution_started = True
+                print_info(
+                    f"{rich_markup_escape(action)} for {marked_proven_user}: proven by "
+                    f"{_producer}; "
+                    + (
+                        "the stored credential was verified with one sign-in."
+                        if _settled.sign_ins
+                        else "the stored credential was confirmed in memory, no sign-in."
+                    )
+                )
+                _handle_successful_credential_step(
+                    action,
+                    from_label,
+                    to_label,
+                    notes={"target_user": _proven_user, "settled_as": _settled.outcome},
+                    captured_principal=_proven_user,
+                    captured_credential=_settled.credential,
+                    credential_type=_settled.credential_type,
+                )
+                _record_attack_path_execution_event(
+                    shell,
+                    domain=domain,
+                    summary=summary,
+                    event_stage="step_succeeded",
+                    message=f"{action} confirmed for {_proven_user}.",
+                    step_index=idx,
+                    total_steps=total_executable_steps,
+                    executable_step_index=executable_step_position,
+                    last_executable_idx=last_executable_idx,
+                    action=action,
+                    from_label=from_label,
+                    to_label=to_label,
+                    step_status="success",
+                    # Nobody acted on the account: the credential was found, not taken.
+                    actor="",
+                )
                 continue
 
             if key in {"passwordspray", "useraspass", "blankpassword", "computerpre2k"}:
@@ -15593,6 +19863,22 @@ def _execute_selected_attack_path_impl(
                     except Exception as exc:  # noqa: BLE001
                         telemetry.capture_exception(exc)
 
+                    # The step's success is whether THIS spray recovered the
+                    # target's password, never whether a credential for the
+                    # account is already stored. A window around the spray
+                    # collects what it produced (``step_credential_products``):
+                    # after a DCSync the store already holds every account's
+                    # hash, so reading the store said "recovered" for a spray
+                    # that never landed (the same defect class the roast step's
+                    # fix removed). ``begin_step_products`` opens it; it collects
+                    # while referenced and needs no explicit close.
+                    from adscan_internal.services.step_credential_products import (
+                        SOURCE_STORE,
+                        begin_step_products,
+                    )
+
+                    _spray_products = begin_step_products(shell)
+
                     spray_runner = getattr(
                         shell, "execute_password_spray_attack_step", None
                     )
@@ -15651,10 +19937,21 @@ def _execute_selected_attack_path_impl(
                         )
                         return execution_started
 
-                    recovered_credential = _get_stored_domain_credential_for_user(
-                        shell,
-                        domain=domain,
-                        username=target_user,
+                    # Did THIS spray store a credential for the target? The
+                    # window answers it; the store only supplies the secret to
+                    # carry forward once the window has confirmed the spray
+                    # produced it.
+                    spray_produced_target = _spray_products.produced(
+                        domain, target_user, source=SOURCE_STORE
+                    )
+                    recovered_credential = (
+                        _get_stored_domain_credential_for_user(
+                            shell,
+                            domain=domain,
+                            username=target_user,
+                        )
+                        if spray_produced_target
+                        else ""
                     )
                     if not recovered_credential:
                         _record_attack_path_execution_event(
@@ -15673,6 +19970,14 @@ def _execute_selected_attack_path_impl(
                             step_status="failed",
                             reason="credential_not_recovered",
                         )
+                        # The spray ran and found no valid password. Carry that
+                        # specific cause on the edge through the reason-code SSOT
+                        # so both client surfaces read "recovered no credential".
+                        from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                            REASON_CODE_KEY,
+                            ReasonCode,
+                        )
+
                         if hasattr(shell, "_update_active_attack_graph_step_status"):
                             try:
                                 shell._update_active_attack_graph_step_status(  # type: ignore[attr-defined]
@@ -15681,6 +19986,9 @@ def _execute_selected_attack_path_impl(
                                     notes={
                                         "target_user": target_user,
                                         "spray_type": effective_spray_type or "",
+                                        REASON_CODE_KEY: (
+                                            ReasonCode.CREDENTIAL_NOT_RECOVERED.value
+                                        ),
                                     },
                                 )
                             except Exception as exc:  # noqa: BLE001
@@ -15875,6 +20183,7 @@ def _execute_selected_attack_path_impl(
                                 steps=steps,
                                 step_index=idx,
                                 interactive=False,
+                                executing=True,
                             )
                         except Exception as exc:  # noqa: BLE001 - fall back to the assessment account
                             telemetry.capture_exception(exc)
@@ -15967,12 +20276,17 @@ def _execute_selected_attack_path_impl(
                 # BloodHound models ESC1 as a direct edge to the Domain node. The actual
                 # exploit requires a vulnerable certificate template, so we enumerate
                 # templates via Certipy for the selected credential and pick one.
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     marked_user = mark_sensitive(from_label, "user")
@@ -16005,8 +20319,7 @@ def _execute_selected_attack_path_impl(
                         domain=domain,
                         exec_username=exec_username,
                         raw_principal_label=from_label,
-                        password=context_password
-                        or _resolve_domain_password(shell, domain, exec_username),
+                        password=_step_actor_secret,
                     )
                 )
                 if not password:
@@ -16081,11 +20394,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable template could not be "
-                            "resolved or reached — provide "
-                            "ADSCAN_HOST_IP_<HOST>=<ip> to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -16181,6 +20490,69 @@ def _execute_selected_attack_path_impl(
                         ca_host_override=esc_ca_host,
                         ca_fqdn_override=esc_ca_fqdn,
                     )
+                    # The actor the SSOT chose IS the account the enrollment would
+                    # impersonate (an owned Domain Admin picked as the source member
+                    # of Domain Users): enrolling as it proves nothing. A step is
+                    # never skipped because ADscan already holds the target, so the
+                    # actor is re-resolved through the SAME SSOT without that account
+                    # and the step runs with another owned member of the source.
+                    # Only when none exists does it end as mapped, not performed.
+                    rerun = _rerun_esc_without_impersonation_target(
+                        shell,
+                        domain=domain,
+                        relation=key,
+                        from_label=from_label,
+                        to_label=to_label,
+                        summary=summary,
+                        context_username=context_username,
+                        context_password=context_password,
+                        steps=steps,
+                        step_index=idx,
+                        esc_result=esc1_result,
+                    )
+                    if rerun is not None:
+                        exec_username, rerun_password = rerun
+                        (
+                            esc1_auth_domain,
+                            esc1_auth_kdc,
+                            esc1_password,
+                        ) = _resolve_esc_source_credential(
+                            shell,
+                            domain=domain,
+                            exec_username=exec_username,
+                            raw_principal_label=from_label,
+                            password=rerun_password,
+                        )
+                        try:
+                            update_edge_status_by_labels(
+                                shell,
+                                domain,
+                                from_label=from_label,
+                                relation="ADCSESC1",
+                                to_label=to_label,
+                                status="attempted",
+                                notes={
+                                    "username": exec_username,
+                                    "template_used_for_run": template,
+                                },
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            telemetry.capture_exception(exc)
+                        esc1_result = adcs_esc1(
+                            shell,
+                            domain=domain,
+                            username=exec_username,
+                            password=esc1_password,
+                            template=template,
+                            auth_domain=esc1_auth_domain,
+                            auth_kdc=esc1_auth_kdc,
+                            ca_name_override=esc_ca_name,
+                            ca_host_override=esc_ca_host,
+                            ca_fqdn_override=esc_ca_fqdn,
+                            target_user=str(
+                                esc1_result.evidence.get("impersonation_target") or ""
+                            ),
+                        )
                     if not esc1_result.success:
                         _handle_failed_adcs_step(
                             "ADCSESC1",
@@ -16215,12 +20587,17 @@ def _execute_selected_attack_path_impl(
                     print_warning("Cannot execute ADCSESC3: missing from/to details.")
                     return execution_started
 
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     marked_user = mark_sensitive(from_label, "user")
@@ -16245,8 +20622,7 @@ def _execute_selected_attack_path_impl(
                         domain=domain,
                         exec_username=exec_username,
                         raw_principal_label=from_label,
-                        password=context_password
-                        or _resolve_domain_password(shell, domain, exec_username),
+                        password=_step_actor_secret,
                     )
                 )
                 if not password:
@@ -16310,11 +20686,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable template could not be "
-                            "resolved or reached — provide "
-                            "ADSCAN_HOST_IP_<HOST>=<ip> to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -16503,12 +20875,17 @@ def _execute_selected_attack_path_impl(
                 # Prefer using the credential for the step source (the user that has
                 # the ESC4 relationship), then fall back to the context user and
                 # finally to an applies_to user (owned/group paths).
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     marked_user = mark_sensitive(from_label, "user")
@@ -16533,8 +20910,7 @@ def _execute_selected_attack_path_impl(
                         domain=domain,
                         exec_username=exec_username,
                         raw_principal_label=from_label,
-                        password=context_password
-                        or _resolve_domain_password(shell, domain, exec_username),
+                        password=_step_actor_secret,
                     )
                 )
                 if not password:
@@ -16599,11 +20975,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable template could not be "
-                            "resolved or reached — provide "
-                            "ADSCAN_HOST_IP_<HOST>=<ip> to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -16647,7 +21019,7 @@ def _execute_selected_attack_path_impl(
                     border_style="yellow",
                     expand=False,
                 )
-                if not Confirm.ask(
+                if not _step_approved_with_its_card(shell) and not Confirm.ask(
                     "Proceed with ESC4 template modification?",
                     default=True,
                 ):
@@ -16782,12 +21154,17 @@ def _execute_selected_attack_path_impl(
                     print_warning("Cannot execute ADCSESC13: missing from/to details.")
                     return execution_started
 
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     marked_user = mark_sensitive(from_label, "user")
@@ -16812,8 +21189,7 @@ def _execute_selected_attack_path_impl(
                         domain=domain,
                         exec_username=exec_username,
                         raw_principal_label=from_label,
-                        password=context_password
-                        or _resolve_domain_password(shell, domain, exec_username),
+                        password=_step_actor_secret,
                     )
                 )
                 if not password:
@@ -16877,11 +21253,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable template could not be "
-                            "resolved or reached — provide "
-                            "ADSCAN_HOST_IP_<HOST>=<ip> to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -17031,12 +21403,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC2: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -17047,9 +21424,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC2",
@@ -17084,11 +21459,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -17215,12 +21586,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC6: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -17231,9 +21607,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC6",
@@ -17268,11 +21642,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -17399,12 +21769,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC7: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -17415,9 +21790,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC7",
@@ -17452,11 +21825,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -17570,12 +21939,17 @@ def _execute_selected_attack_path_impl(
                         f"Cannot execute {action_name}: missing from/to details."
                     )
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -17586,9 +21960,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         action_name,
@@ -17847,6 +22219,31 @@ def _execute_selected_attack_path_impl(
                     return execution_started
                 from adscan_internal.cli.relay_rbcd import run_relay_ldap  # noqa: PLC0415
 
+                # The account that coerces, creates the delegate and reverts is
+                # the step's actor, resolved by the SSOT (and recorded for the
+                # route's lineage); the session account stays the answer when
+                # the route has nothing better.
+                relay_user, relay_secret = _resolve_relay_step_actor(
+                    shell,
+                    domain=domain,
+                    relation=key,
+                    from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
+                )
+                if not relay_user or not relay_secret:
+                    _mark_blocked_step(
+                        action_name,
+                        from_label,
+                        to_label,
+                        kind="unavailable",
+                        reason="No domain account is available to start the relay",
+                    )
+                    return execution_started
                 relay_args = build_relay_ldap_args_for_step(
                     victim_ip=victim_ip, domain=domain,
                 )
@@ -17857,9 +22254,25 @@ def _execute_selected_attack_path_impl(
                     to_label=to_label,
                     notes={"relay_method": relay_method, "victim_ip": victim_ip},
                 ):
+                    # The relay's S4U step picks who it impersonates through the
+                    # one selector; clear the last selection first so what is
+                    # recorded below is this relay's own choice, never a stale one
+                    # (the shadow-credentials method impersonates nobody).
+                    from adscan_internal.services.st_impersonation import (  # noqa: PLC0415
+                        LAST_SELECTION_ATTR as _RELAY_SELECTION_ATTR,
+                        last_selection as _relay_last_selection,
+                    )
+
+                    try:
+                        setattr(shell, _RELAY_SELECTION_ATTR, None)
+                    except Exception:  # noqa: BLE001
+                        pass
                     try:
                         relay_outcome = run_relay_ldap(
-                            shell, relay_args, forced_method=relay_method
+                            shell,
+                            relay_args,
+                            forced_method=relay_method,
+                            actor=(relay_user, relay_secret),
                         )
                     except Exception as exc:  # noqa: BLE001
                         telemetry.capture_exception(exc)
@@ -17917,6 +22330,7 @@ def _execute_selected_attack_path_impl(
                                 notes={
                                     "relay_method": relay_method,
                                     "relay_outcome": relay_outcome or "not_viable",
+                                    **_relay_ticket_rejection_notes(shell),
                                 },
                             )
                         except Exception as exc:  # noqa: BLE001
@@ -17924,6 +22338,13 @@ def _execute_selected_attack_path_impl(
                         return execution_started
                     # Relay landed: mark the relay edge success, promote the
                     # Ntlmv1Enabled surface marker, then continue to dependent steps.
+                    # The account the relay's S4U step impersonated is recorded
+                    # with the step, like every other service-ticket step, so
+                    # this route's record says who acted.
+                    _relay_selection = _relay_last_selection(shell)
+                    _relay_actor_notes = (
+                        _relay_selection.as_notes() if _relay_selection is not None else {}
+                    )
                     try:
                         update_edge_status_by_labels(
                             shell,
@@ -17932,7 +22353,7 @@ def _execute_selected_attack_path_impl(
                             relation=action_name,
                             to_label=to_label,
                             status="success",
-                            notes={"relay_method": relay_method},
+                            notes={"relay_method": relay_method, **_relay_actor_notes},
                         )
                     except Exception as exc:  # noqa: BLE001
                         telemetry.capture_exception(exc)
@@ -17997,12 +22418,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC9: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -18013,9 +22439,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC9",
@@ -18050,11 +22474,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -18207,12 +22627,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC14: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -18223,9 +22648,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC14",
@@ -18260,11 +22683,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -18495,12 +22914,17 @@ def _execute_selected_attack_path_impl(
                 if not from_label or not to_label:
                     print_warning("Cannot execute ADCSESC15: missing from/to details.")
                     return execution_started
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 if not exec_username:
                     _mark_blocked_step(
@@ -18511,9 +22935,7 @@ def _execute_selected_attack_path_impl(
                         reason="Missing execution user context",
                     )
                     return execution_started
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     _mark_blocked_step(
                         "ADCSESC15",
@@ -18548,11 +22970,7 @@ def _execute_selected_attack_path_impl(
                         from_label,
                         to_label,
                         kind="unavailable",
-                        reason=(
-                            "CA host for the vulnerable CA/template could not be "
-                            "resolved or reached — provide ADSCAN_HOST_IP_<HOST>=<ip> "
-                            "to validate."
-                        ),
+                        reason=esc_execution_ca_unavailable_reason(shell, domain, details),
                     )
                     return execution_started
                 esc_ca_name, esc_ca_host, esc_ca_fqdn = esc_ca_target
@@ -18754,16 +23172,19 @@ def _execute_selected_attack_path_impl(
                     )
                     return execution_started
 
-                exec_username = _resolve_golden_cert_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not exec_username or not password:
                     marked_user = mark_sensitive(exec_username or from_label, "user")
                     print_warning(
@@ -19295,6 +23716,7 @@ def _execute_selected_attack_path_impl(
                     step_index=idx,
                     strict_source=False,
                     interactive=True,
+                    step_labels=(from_label, to_label),
                 )
                 exec_username = task_actor.username if task_actor else ""
                 password = task_actor.secret if task_actor else ""
@@ -19361,8 +23783,8 @@ def _execute_selected_attack_path_impl(
                 if session_user_administers_domain is None:
                     unknown_reason = (
                         f"The group memberships of {session_user} could not be "
-                        "read, so ADscan created no account: whether that user "
-                        "can elevate one in the domain is unknown"
+                        "read, so ADscan created no account. Whether that user "
+                        "administers the domain is unknown"
                     )
                     print_warning(
                         "ScheduledTask not run: "
@@ -19479,6 +23901,45 @@ def _execute_selected_attack_path_impl(
                 create_new_user = plan.action is ProvisioningAction.CREATE_NEW
                 is_dc_target = plan.elevation.is_domain_wide
 
+                # Which "Accounts and privileges" switch this step is, from what it
+                # would write: a NEW account elevated domain-wide is a temporary
+                # Tier 0 account (removed and deleted afterwards); an EXISTING one
+                # added to Domain Admins keeps SDProp's mark once removed. Decided
+                # by the resolved policy before the attack phase.
+                from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+                    EFFECT_CREATE_LOCAL_ADMIN,
+                    EFFECT_CREATE_TIER0_ACCOUNT,
+                    EFFECT_GRANT_TIER0_TO_EXISTING,
+                )
+                from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+                    account_effect_permitted,
+                    note_step_not_executed,
+                )
+
+                if create_new_user:
+                    _hs_effect = (
+                        EFFECT_CREATE_TIER0_ACCOUNT if is_dc_target else EFFECT_CREATE_LOCAL_ADMIN
+                    )
+                else:
+                    _hs_effect = EFFECT_GRANT_TIER0_TO_EXISTING if is_dc_target else ""
+                if _hs_effect and not account_effect_permitted(
+                    shell,
+                    _hs_effect,
+                    domain=domain,
+                    target=target_host,
+                    check_id="step:hassession",
+                    mark_step=False,
+                ):
+                    note_step_not_executed(
+                        shell,
+                        domain,
+                        from_label=from_label,
+                        relation=action,
+                        to_label=to_label,
+                        effect=_hs_effect,
+                    )
+                    return execution_started
+
                 target_user = ""
                 target_password: str | None = None
                 if create_new_user:
@@ -19530,8 +23991,6 @@ def _execute_selected_attack_path_impl(
                     group_candidates = _resolve_domain_admin_group_candidates(
                         shell, domain
                     )
-                    if not group_candidates:
-                        group_candidates = ["Domain Admins", "Admins. del dominio"]
                 else:
                     # Non-DC target: the account is LOCAL to target_host, so the
                     # only reachable elevation is the host's own BUILTIN\Administrators
@@ -19569,9 +24028,13 @@ def _execute_selected_attack_path_impl(
                     expand=False,
                 )
 
-                if not non_interactive and not Confirm.ask(
-                    "Execute ScheduledTask exploitation now?",
-                    default=True,
+                if (
+                    not non_interactive
+                    and not _step_approved_with_its_card(shell)
+                    and not Confirm.ask(
+                        "Execute ScheduledTask exploitation now?",
+                        default=True,
+                    )
                 ):
                     return execution_started
 
@@ -19651,8 +24114,11 @@ def _execute_selected_attack_path_impl(
                     # appear on the re-read. Recorded on the step's edge.
                     failure_reason = ""
                     if create_new_user and target_password is not None:
-                        create_command = (
-                            f'net user "{target_user}" "{target_password}" /add{domain_flag}'
+                        create_command = net_user_add_command(
+                            target_user,
+                            target_password,
+                            quoted=True,
+                            domain=is_dc_target,
                         )
                         create_ok, create_output = _run_hassession_schtask_command(
                             shell,
@@ -19906,10 +24372,11 @@ def _execute_selected_attack_path_impl(
                                         cleanup_taxonomy as _hs_tax,
                                     )
 
-                                    _hs_group_name = selected_group or (
-                                        "Domain Admins"
-                                        if is_dc_target
-                                        else "Administrators"
+                                    _hs_group_name = _elevation_group_name(
+                                        shell,
+                                        domain,
+                                        is_dc_target=is_dc_target,
+                                        selected_group=selected_group,
                                     )
                                     _hs_group_change_id = _hs_ledger.register_change(
                                         kind="group_membership_added",
@@ -19919,6 +24386,16 @@ def _execute_selected_attack_path_impl(
                                             "target_domain": domain,
                                             "username": target_user,
                                             "group": _hs_group_name,
+                                            # The revert fields every reader
+                                            # takes (domain membership only).
+                                            **(
+                                                {
+                                                    "target_group": _hs_group_name,
+                                                    "added_user": target_user,
+                                                }
+                                                if is_dc_target
+                                                else {}
+                                            ),
                                             "is_dc_target": is_dc_target,
                                             "target_host": target_host,
                                             "exec_username": exec_username,
@@ -19951,7 +24428,12 @@ def _execute_selected_attack_path_impl(
                                         shell,
                                         domain,
                                         username=target_user,
-                                        group_name=selected_group or "Domain Admins",
+                                        group_name=_elevation_group_name(
+                                            shell,
+                                            domain,
+                                            is_dc_target=True,
+                                            selected_group=selected_group,
+                                        ),
                                         source="hassession_attack_step",
                                         evidence={
                                             "action": "add_member",
@@ -19987,6 +24469,22 @@ def _execute_selected_attack_path_impl(
                                     "target, but ADscan could not update the runtime "
                                     "membership snapshot."
                                 )
+                        elif _hs_user_added_to_da:
+                            # An EXISTING account ADscan added (``net group /add``
+                            # succeeded, so it was not a member before): the
+                            # membership is ADscan's change and is ledgered so its
+                            # removal is settled and disclosed. On the domain it is
+                            # a protected group, so what SDProp may leave on the
+                            # account is listed for manual cleanup too.
+                            _hs_group_change_id = _register_hassession_existing_membership(
+                                shell,
+                                domain=domain,
+                                target_user=target_user,
+                                target_host=target_host,
+                                exec_username=exec_username,
+                                is_dc_target=is_dc_target,
+                                selected_group=selected_group,
+                            )
 
                         if hasattr(shell, "add_credential"):
                             credential_to_register = target_password or (
@@ -20005,16 +24503,48 @@ def _execute_selected_attack_path_impl(
                                     # (matches the local_credentials store
                                     # contract; see CLAUDE.md § Credential
                                     # storage).
-                                    add_credential_fn(
-                                        domain,
-                                        target_user,
-                                        credential_to_register,
-                                        **(
-                                            {}
-                                            if is_dc_target
-                                            else {"host": target_host}
-                                        ),
-                                    )
+                                    if is_dc_target or not _hs_user_created_by_us:
+                                        # A domain controller's account, or an
+                                        # existing (domain) account promoted on
+                                        # a member: a domain credential.
+                                        add_credential_fn(
+                                            domain,
+                                            target_user,
+                                            credential_to_register,
+                                            scope="domain",
+                                            **(
+                                                {}
+                                                if is_dc_target
+                                                else {"host": target_host}
+                                            ),
+                                        )
+                                    else:
+                                        # An account ADscan created on a member
+                                        # exists only in that host's account
+                                        # database: a LOCAL credential of that
+                                        # host, confirmed by a local sign-in.
+                                        # With the host but no service it was
+                                        # filed as a domain credential and
+                                        # verified against a domain controller.
+                                        from adscan_internal.services.created_local_admin_credential import (  # noqa: PLC0415
+                                            store_created_local_admin_credential,
+                                        )
+
+                                        store_created_local_admin_credential(
+                                            shell,
+                                            domain=domain,
+                                            username=target_user,
+                                            password=credential_to_register,
+                                            host=target_host,
+                                            host_fqdn=(
+                                                target_host
+                                                if "." in str(target_host or "")
+                                                and not str(target_host)
+                                                .replace(".", "")
+                                                .isdigit()
+                                                else ""
+                                            ),
+                                        )
                             else:
                                 print_info_debug(
                                     "[hassession] Escalation verified but no stored credential "
@@ -20075,9 +24605,19 @@ def _execute_selected_attack_path_impl(
                         # otherwise manual_required naming the account, so the
                         # client cleanup checklist always carries a Domain Admin
                         # account ADscan could not prove it removed.
-                        _revert_hassession_changes(
+                        #
+                        # LIFETIME: the created/promoted account is the credential a
+                        # LATER step of this route authenticates as (DCSync / DumpLSA),
+                        # so on a VERIFIED escalation INSIDE a route it is reverted at
+                        # the END OF THE ROUTE, not here — the same rule the founder
+                        # set for GPOImmediateTask (2026-11-24). It is recorded as the
+                        # route's own material so the actor resolver prefers it over
+                        # another route's ticket. On a FAILED escalation, or outside a
+                        # route (no later consumer), it is reverted now at step end.
+                        _hs_revert_now = _schedule_hassession_route_revert(
                             shell,
                             domain=domain,
+                            summary=summary,
                             target_user=target_user,
                             target_password=target_password,
                             exec_username=exec_username,
@@ -20091,8 +24631,28 @@ def _execute_selected_attack_path_impl(
                             group_change_id=_hs_group_change_id,
                             selected_group=selected_group,
                             membership_verified=verified_da,
+                            step_index=idx,
+                            escalation_failed=hassession_step_failed,
                         )
-                        _clear_hassession_cleanup_checkpoint(shell, domain=domain)
+                        if _hs_revert_now:
+                            _revert_hassession_changes(
+                                shell,
+                                domain=domain,
+                                target_user=target_user,
+                                target_password=target_password,
+                                exec_username=exec_username,
+                                exec_password=password,
+                                is_dc_target=is_dc_target,
+                                target_host=target_host,
+                                session_user=session_user,
+                                group_candidates=group_candidates,
+                                user_created_by_us=_hs_user_created_by_us,
+                                user_change_id=_hs_user_change_id,
+                                group_change_id=_hs_group_change_id,
+                                selected_group=selected_group,
+                                membership_verified=verified_da,
+                            )
+                            _clear_hassession_cleanup_checkpoint(shell, domain=domain)
                 if hassession_step_failed:
                     # The privileged membership the downstream steps depend on
                     # was never established (and was rolled back) — halt instead
@@ -20120,14 +24680,31 @@ def _execute_selected_attack_path_impl(
                     )
                     return execution_started
 
+                # Protocol transition decides WHICH chain runs, and the branch is
+                # taken after the credential is resolved (both variants need it).
+                # The collector stamps ``protocol_transition`` on the edge from the
+                # account's userAccountControl, before any Kerberos exchange.
+                # ``True`` / ``None`` (present or unknown) take the plain
+                # S4U2Self + S4U2Proxy path below; ``False`` (no
+                # TrustedToAuthForDelegation) takes the Kerberos-only RBCD-to-self
+                # chain, because the plain chain cannot complete there (the
+                # S4U2Self ticket is non-forwardable and the KDC answers S4U2Proxy
+                # with KDC_ERR_BADOPTION). See the branch on
+                # ``delegation_protocol_transition`` below.
+
                 # Prefer running with the provided context credential. Otherwise try to use the
                 # credential for the source node when available.
-                exec_username = _resolve_execution_user(
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
                 # SOURCE axis: the credential's home forest can differ from
                 # ``domain`` in a forest-trust path (from_label's principal lives
@@ -20139,8 +24716,7 @@ def _execute_selected_attack_path_impl(
                         domain=domain,
                         exec_username=exec_username,
                         raw_principal_label=from_label,
-                        password=context_password
-                        or _resolve_domain_password(shell, domain, exec_username),
+                        password=_step_actor_secret,
                     )
                 )
                 if not password:
@@ -20157,6 +24733,56 @@ def _execute_selected_attack_path_impl(
                         reason="Missing stored credential for execution user",
                     )
                     return execution_started
+
+                if details.get("protocol_transition") is False:
+                    _kcd_spn = str(details.get("delegated_spn") or "").strip()
+                    if not _kcd_spn:
+                        print_warning(
+                            "AllowedToDelegate edge missing 'delegated_spn' in details — "
+                            "cannot dispatch S4U. Re-run the LDAP collector to refresh."
+                        )
+                        _mark_blocked_step(
+                            action,
+                            from_label,
+                            to_label,
+                            kind="unavailable",
+                            announce=False,  # the caller printed its own warning just above
+                            reason="Edge missing delegated_spn (stale graph?)",
+                        )
+                        return execution_started
+                    _kcd_outcome, _kcd_reason = _run_kerberos_only_delegation_step(
+                        shell,
+                        domain=domain,
+                        from_label=from_label,
+                        to_label=to_label,
+                        exec_username=exec_username,
+                        password=password,
+                        delegated_spn=_kcd_spn,
+                        source_domain=_delegation_source_domain,
+                        source_kdc=_delegation_source_kdc,
+                        step_context=_active_step_context,
+                    )
+                    if _kcd_outcome == KCD_STEP_NOT_RUN:
+                        continue
+                    execution_started = True
+                    if _kcd_outcome == KCD_STEP_FAILED:
+                        # The privileged service ticket the next step (DCSync)
+                        # needs was never minted: halt instead of offering it.
+                        _halt_path_after_failed_step(
+                            action=action,
+                            from_label=from_label,
+                            to_label=to_label,
+                            step_index=idx,
+                            executable_step_position=executable_step_position,
+                            actor=exec_username,
+                            reason=(
+                                "Kerberos-only constrained delegation did not mint the "
+                                "service ticket the next step depends on"
+                                + (f": {_kcd_reason}" if _kcd_reason else "")
+                            ),
+                        )
+                        break
+                    continue
 
                 execution_started = True
 
@@ -20185,10 +24811,21 @@ def _execute_selected_attack_path_impl(
                     # `to_label` is the target computer node (e.g.
                     # "WINTERFELL$@NORTH...") which is informational only —
                     # `exploit_delegation_constrained` needs the SPN.
-                    # The constrained delegation type (with/without protocol
-                    # transition) is auto-handled by kerbad's S4U2Self+
-                    # S4U2Proxy chain — no client-side branching needed.
+                    # The S4U2Self + S4U2Proxy chain only completes when the
+                    # delegation has protocol transition: a Kerberos-only
+                    # delegation gets a non-forwardable S4U2Self ticket and the
+                    # KDC refuses S4U2Proxy (KDC_ERR_BADOPTION). The chain is
+                    # still sent (the directory flag is an inference, the KDC
+                    # answer is the observation); the collector's
+                    # ``protocol_transition`` lets that refusal be recorded with
+                    # its real cause instead of "no cause recorded".
                     delegated_spn = str(details.get("delegated_spn") or "").strip()
+                    _raw_protocol_transition = details.get("protocol_transition")
+                    delegation_protocol_transition = (
+                        _raw_protocol_transition
+                        if isinstance(_raw_protocol_transition, bool)
+                        else None
+                    )
                     if not delegated_spn:
                         print_warning(
                             "AllowedToDelegate edge missing 'delegated_spn' in details — "
@@ -20213,6 +24850,7 @@ def _execute_selected_attack_path_impl(
                         username=exec_username,
                         password=password,
                         delegation_to=delegated_spn,
+                        protocol_transition=delegation_protocol_transition,
                         # Single-responsibility: this step ONLY mints the S4U
                         # service ticket. The path runner executes the DCSync
                         # edge as the next step (scoped-ticket-first), so never
@@ -20246,13 +24884,19 @@ def _execute_selected_attack_path_impl(
                     return execution_started
 
                 # P (the delegating principal that holds KCD + T2A4D) is the source.
-                exec_username = _resolve_execution_user(
-                    shell, domain=domain, context_username=context_username,
-                    summary=summary, from_label=from_label,
+                exec_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
+                    shell,
+                    domain=domain,
+                    relation=key,
+                    from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
-                password = context_password or _resolve_domain_password(
-                    shell, domain, exec_username
-                )
+                password = _step_actor_secret
                 if not password:
                     marked_user = mark_sensitive(exec_username or from_label, "user")
                     print_warning(
@@ -20286,26 +24930,52 @@ def _execute_selected_attack_path_impl(
                 except Exception:  # noqa: BLE001
                     posture_snapshot = None
 
-                # Impersonation target: let the operator choose (Domain Admin
-                # default), EXCLUDING Protected Users members and accounts flagged
-                # "sensitive and cannot be delegated" — S4U2Self cannot impersonate
-                # those, so offering them would mint a doomed ticket. Centralized
-                # helper reused across delegation/ADCS/RODC flows; auto-resolves to
-                # the default in non-interactive mode.
-                from adscan_internal.cli.privileged_target_selection import (  # noqa: PLC0415
-                    resolve_privileged_target_user,
+                # Impersonation target, through the ONE service-ticket selector:
+                # on a domain controller its own machine account first, when
+                # eligible, then the eligible Domain Admins; on a member the
+                # eligible Domain Admins. Protected Users members, accounts
+                # marked "sensitive and cannot be delegated", principals this
+                # host already denied a logon and the cleanup account are never
+                # offered. Nothing eligible stops the step with that reason:
+                # a ticket is never requested for a guessed name.
+                from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+                    logon_denied_principals_for_host,
                 )
-                impersonate_user = (
-                    resolve_privileged_target_user(
-                        shell,
-                        domain=domain,
-                        purpose="SPNJack impersonation (S4U2Self)",
-                        require_domain_admin=True,
-                        exclude_not_delegated=True,
-                        exclude_protected_users=True,
+                from adscan_internal.services.domain_controller_classifier import (  # noqa: PLC0415
+                    is_dc_host as _spnjack_is_dc_host,
+                )
+
+                impersonate_user = _select_st_impersonation_principal(
+                    shell,
+                    domain=domain,
+                    target_samname=target_samname,
+                    target_is_dc=bool(
+                        _spnjack_is_dc_host(
+                            host=target_fqdn,
+                            domains_data=shell.domains_data,
+                            domain=domain,
+                        )
+                    ),
+                    purpose="SPNJack impersonation (S4U2Self)",
+                    prompt_title=f"Impersonation target for SPNJack against {target_samname}",
+                    excluded=set(
+                        logon_denied_principals_for_host(
+                            shell.domains_data, domain, host=target_fqdn
+                        )
+                    ),
+                )
+                if not impersonate_user:
+                    _spnjack_reason = (
+                        _st_no_principal_reason(shell)
+                        or "no principal can be impersonated on this target"
                     )
-                    or "Administrator"
-                )
+                    print_warning(f"SPNJack did not run: {_spnjack_reason}.")
+                    _mark_blocked_step(
+                        action, from_label, to_label, kind="unavailable",
+                        announce=False,  # the warning above already said why
+                        reason=_spnjack_reason,
+                    )
+                    break
 
                 execution_started = True
                 with _active_step_context(
@@ -20341,10 +25011,16 @@ def _execute_selected_attack_path_impl(
                             status="success" if spnjack_result.success else "failed",
                             notes={
                                 "username": exec_username,
+                                **(
+                                    _st_actor_notes(shell, impersonate_user)
+                                    if spnjack_result.success
+                                    else {}
+                                ),
                                 "minted_spns": spnjack_result.minted_spns,
                                 "tickets_persisted": spnjack_result.tickets_persisted,
                                 "spn_reverted": spnjack_result.spn_reverted,
                                 "error": spnjack_result.error,
+                                **_minted_ticket_rejection_notes(spnjack_result),
                             },
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -20425,6 +25101,19 @@ def _execute_selected_attack_path_impl(
                     raw_principal_label=from_label,
                     password=_resolve_domain_password(shell, domain, member_user),
                 )
+                # The member is chosen under a constraint the actor ladder cannot
+                # express (it must carry an SPN), so the choice and its lineage
+                # are recorded here, by the ladder's own rule.
+                _record_constrained_step_actor(
+                    shell,
+                    domain=domain,
+                    relation=key,
+                    from_label=from_label,
+                    to_label=to_label,
+                    username=member_user,
+                    summary=summary,
+                    context_username=context_username,
+                )
                 _member_is_ccache_only = False
                 if member_secret:
                     try:
@@ -20492,7 +25181,6 @@ def _execute_selected_attack_path_impl(
                 # card + RE-SELECTS in place (denied excluded) — no full path
                 # re-run. Per-step specifics are the callbacks below.
                 from adscan_internal.cli.privileged_target_selection import (  # noqa: PLC0415
-                    resolve_privileged_target_candidates,
                     resolve_privileged_target_user,
                 )
                 from adscan_internal.services.domain_controller_classifier import (  # noqa: PLC0415
@@ -20510,58 +25198,16 @@ def _execute_selected_attack_path_impl(
                 )
 
                 def _select_impersonation(excluded: set[str]) -> str | None:
-                    # `excluded` = principals already denied a network logon on this
-                    # host (the loop recomputes it each iteration, so a just-denied
-                    # principal is gone). No hardcoded fallback: if nothing eligible
-                    # is resolved/entered (or the operator cancels), return None and
-                    # let the loop stop cleanly rather than guess a principal.
-                    if _target_is_dc:
-                        # ONE merged prompt: DC machine account (recommended — it
-                        # always network-logs-on to itself) + the eligible DAs.
-                        from adscan_core.output import (  # noqa: PLC0415
-                            questionary_select_index,
-                        )
-
-                        cands = resolve_privileged_target_candidates(
-                            shell,
-                            domain=domain,
-                            purpose="AllowedToAct impersonation (RBCD S4U)",
-                            require_domain_admin=True,
-                            exclude_not_delegated=True,
-                            exclude_protected_users=True,
-                            exclude_principals=excluded or None,
-                            exclude_principals_reason=(
-                                "target denied this principal a network logon (cached)"
-                            ),
-                        )
-                        options = [
-                            f"{target_samname}  (DC machine account — recommended: reliable DCSync, always network-logon)",
-                        ]
-                        options += [
-                            f"{c}  (Domain Admin — may be denied network logon on the DC)"
-                            for c in cands
-                        ]
-                        choice = questionary_select_index(
-                            title=(
-                                f"Impersonation target for RBCD against the DC {target_samname}"
-                            ),
-                            options=options,
-                            default_idx=0,
-                            shell=shell,
-                        )
-                        pick = choice or 0
-                        return target_samname if pick == 0 else cands[pick - 1]
-                    return resolve_privileged_target_user(
+                    return _select_st_impersonation_principal(
                         shell,
                         domain=domain,
+                        target_samname=target_samname,
+                        target_is_dc=_target_is_dc,
                         purpose="AllowedToAct impersonation (RBCD S4U)",
-                        require_domain_admin=True,
-                        exclude_not_delegated=True,
-                        exclude_protected_users=True,
-                        exclude_principals=excluded or None,
-                        exclude_principals_reason=(
-                            "target denied this principal a network logon (cached)"
+                        prompt_title=(
+                            f"Impersonation target for RBCD against {target_samname}"
                         ),
+                        excluded=excluded,
                     )
 
                 def _mint_rbcd(principal: str):
@@ -20619,6 +25265,7 @@ def _execute_selected_attack_path_impl(
                             notes={
                                 "member": member_user,
                                 "impersonated_user": impersonate_user,
+                                **_st_actor_notes(shell, impersonate_user),
                                 "minted_spns": getattr(rbcd_result, "minted_spns", []),
                                 "tickets_persisted": getattr(
                                     rbcd_result, "tickets_persisted", 0
@@ -20626,6 +25273,7 @@ def _execute_selected_attack_path_impl(
                                 "denied_principals": retry.denied_principals,
                                 "error": getattr(rbcd_result, "error", None)
                                 or retry.last_error,
+                                **_minted_ticket_rejection_notes(retry),
                             },
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -20653,7 +25301,10 @@ def _execute_selected_attack_path_impl(
                         _mark_blocked_step(
                             action, from_label, to_label, kind="unavailable",
                                                           announce=False,  # the caller printed its own warning just above
-                            reason="No impersonation target selected",
+                            reason=(
+                                _st_no_principal_reason(shell)
+                                or "No impersonation target selected"
+                            ),
                         )
                     else:
                         _halt_path_after_failed_step(
@@ -20676,7 +25327,11 @@ def _execute_selected_attack_path_impl(
                     break
                 continue
 
-            if key in {"dumplsa", "dumpdpapi"}:
+            # DumpSAM shares this arm. Its target is an account of the HOST's own
+            # SAM, so what it recovers is read from the host-local store and is
+            # handed on with that host's scope (never as a domain principal of
+            # the same name).
+            if key in {"dumplsa", "dumpdpapi", "dumpsam"}:
                 if not from_label:
                     print_warning(
                         f"Cannot execute {action}: missing source host details."
@@ -20733,6 +25388,7 @@ def _execute_selected_attack_path_impl(
                     step_index=idx,
                     strict_source=False,
                     interactive=True,
+                    carried=step_carried,
                 )
                 if dump_actor is not None:
                     exec_username = dump_actor.username
@@ -20775,8 +25431,27 @@ def _execute_selected_attack_path_impl(
 
                 if key == "dumplsa":
                     dump_handler = getattr(shell, "dump_lsa", None)
+                elif key == "dumpsam":
+                    dump_handler = getattr(shell, "dump_sam", None)
                 else:
                     dump_handler = getattr(shell, "dump_dpapi", None)
+
+                def _dump_recovered_secret(account: str) -> str | None:
+                    """The credential the dump recovered for the step's target."""
+                    if not account:
+                        return None
+                    if key != "dumpsam":
+                        return _resolve_domain_password(shell, domain, account)
+                    record = resolve_local_credential_for_host(
+                        shell,
+                        domain=domain,
+                        host=source_host,
+                        username=account,
+                        service=local_service_for_relation(key),
+                    ) or resolve_local_credential_for_host(
+                        shell, domain=domain, host=source_host, username=account
+                    )
+                    return record.secret if record is not None else None
                 if not callable(dump_handler):
                     print_warning(
                         f"Cannot execute {action}: dump executor is unavailable."
@@ -20825,42 +25500,114 @@ def _execute_selected_attack_path_impl(
                     dump_wants_machine_accounts = is_machine_account_name(
                         _normalize_account(to_label)
                     )
-                    try:
-                        dump_handler(
-                            domain,
-                            exec_username,
-                            password,
-                            source_host,
-                            dump_islocal,
-                            include_machine_accounts=dump_wants_machine_accounts,
-                        )
-                    except TypeError:
-                        # DumpDPAPI (and older shell shims) take no such flag.
-                        dump_handler(
-                            domain,
-                            exec_username,
-                            password,
-                            source_host,
-                            dump_islocal,
-                        )
+                    target_user = _normalize_account(to_label)
 
-                target_user = _normalize_account(to_label)
-                recovered_credential = (
-                    _resolve_domain_password(shell, domain, target_user)
-                    if target_user
-                    else None
-                )
+                    def _dump_as(as_user: str, as_secret: str, as_islocal: str) -> bool:
+                        """Run the dump as one identity; True when it recovered the target."""
+                        if key == "dumpsam":
+                            dump_handler(domain, as_user, as_secret, source_host, as_islocal)
+                            return bool(_dump_recovered_secret(target_user))
+                        try:
+                            dump_handler(
+                                domain,
+                                as_user,
+                                as_secret,
+                                source_host,
+                                as_islocal,
+                                include_machine_accounts=dump_wants_machine_accounts,
+                            )
+                        except TypeError:
+                            # DumpDPAPI (and older shell shims) take no such flag.
+                            dump_handler(domain, as_user, as_secret, source_host, as_islocal)
+                        return bool(_dump_recovered_secret(target_user))
+
+                    if not _dump_as(exec_username, password, dump_islocal) and target_user:
+                        # The route's own actor was refused for a credential-side
+                        # cause: one more run with the foreign reserve.
+                        _reserve_retry = retry_step_with_foreign_reserve(
+                            shell,
+                            domain=domain,
+                            relation=key,
+                            from_label=from_label,
+                            to_label=to_label,
+                            summary=summary,
+                            context_username=context_username,
+                            context_password=context_password,
+                            failed_username=exec_username,
+                            failed_secret=password,
+                            failed_islocal=dump_islocal,
+                            failure_reason=None,
+                            run=lambda reserve: (
+                                _dump_as(reserve.username, reserve.secret, reserve.islocal),
+                                None,
+                            ),
+                        )
+                        if _reserve_retry.succeeded and _reserve_retry.actor is not None:
+                            exec_username = _reserve_retry.actor.username
+                            password = _reserve_retry.actor.secret
+                            dump_islocal = _reserve_retry.actor.islocal
+
+                recovered_credential = _dump_recovered_secret(target_user)
                 if target_user and not recovered_credential:
                     marked_user = mark_sensitive(target_user, "user")
                     print_warning(
                         f"{action} did not recover a credential for {marked_user}. Stopping this path."
                     )
+                    # The dump ran and produced no usable credential for the
+                    # target. Record that specific cause through the reason-code
+                    # SSOT (not a free string) so the report and the web CTEM
+                    # read "recovered no credential", not a bare "attempted".
+                    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                        REASON_CODE_KEY,
+                        ReasonCode,
+                    )
+
+                    try:
+                        update_edge_status_by_labels(
+                            shell,
+                            domain,
+                            from_label=from_label,
+                            relation=action,
+                            to_label=to_label,
+                            status="attempted",
+                            notes={
+                                "username": exec_username,
+                                "target_host": source_host,
+                                REASON_CODE_KEY: (
+                                    ReasonCode.CREDENTIAL_NOT_RECOVERED.value
+                                ),
+                            },
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        telemetry.capture_exception(exc)
                     return True
                 # Centralised success transition + credential handoff: the dump
                 # executor wrote the to_label principal's credential into the
                 # store, so promote it into the in-path execution context (the
                 # next step runs as the dumped principal, not the executor).
-                if target_user and recovered_credential:
+                if key == "dumpsam" and target_user and recovered_credential:
+                    # A SAM account exists only on this host: the edge is proven
+                    # and the credential is handed on scoped to the host, so a
+                    # later step never signs in to the domain with its name.
+                    _handle_successful_credential_step(
+                        action,
+                        from_label,
+                        to_label,
+                        notes={"username": exec_username, "target_host": source_host},
+                    )
+                    _apply_execution_outcome_context_handoff(
+                        {
+                            "key": "user_credential_obtained",
+                            "compromised_user": target_user,
+                            "credential": recovered_credential,
+                            "credential_type": "nt_hash",
+                            "source_action": action,
+                            "credential_scope": SCOPE_LOCAL,
+                            "credential_host": source_host,
+                            "credential_service": local_service_for_relation(key),
+                        }
+                    )
+                elif target_user and recovered_credential:
                     _handle_successful_credential_step(
                         action,
                         from_label,
@@ -20935,6 +25682,7 @@ def _execute_selected_attack_path_impl(
                     step_index=idx,
                     strict_source=False,
                     interactive=True,
+                    step_labels=(from_label, to_label),
                 )
                 if lsass_actor is None or not lsass_actor.username or not lsass_actor.secret:
                     no_actor_reason = render_manufactured_followup_precondition_warning(
@@ -21008,6 +25756,41 @@ def _execute_selected_attack_path_impl(
                         password,
                         lsass_actor.islocal,
                     )
+                    if not _resolve_domain_password(shell, domain, session_user):
+                        # The route's own actor was refused for a credential-side
+                        # cause: one more run with the foreign reserve.
+                        def _lsass_as(reserve: StepExecutionActor):
+                            lsass_handler(
+                                domain,
+                                target_host,
+                                reserve.username,
+                                reserve.secret,
+                                reserve.islocal,
+                            )
+                            return bool(
+                                _resolve_domain_password(shell, domain, session_user)
+                            ), None
+
+                        _reserve_retry = retry_step_with_foreign_reserve(
+                            shell,
+                            domain=domain,
+                            relation=key,
+                            from_label=from_label,
+                            to_label=to_label,
+                            summary=summary,
+                            context_username=context_username,
+                            context_password=context_password,
+                            failed_username=exec_username,
+                            failed_secret=password,
+                            failed_islocal=lsass_actor.islocal,
+                            failure_reason=None,
+                            run=_lsass_as,
+                            actor_labels=(session_host_label, from_label),
+                        )
+                        if _reserve_retry.succeeded and _reserve_retry.actor is not None:
+                            exec_username = _reserve_retry.actor.username
+                            password = _reserve_retry.actor.secret
+                            lsass_notes = {**lsass_notes, "username": exec_username}
 
                 recovered_credential = _resolve_domain_password(
                     shell, domain, session_user
@@ -21021,6 +25804,31 @@ def _execute_selected_attack_path_impl(
                         f"{action} did not recover a credential for {marked_user}. "
                         "Stopping this path."
                     )
+                    # Record the specific cause (dump ran, no usable credential)
+                    # through the reason-code SSOT, so both client surfaces read
+                    # it instead of a bare "attempted" with no reason.
+                    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                        REASON_CODE_KEY,
+                        ReasonCode,
+                    )
+
+                    try:
+                        update_edge_status_by_labels(
+                            shell,
+                            domain,
+                            from_label=from_label,
+                            relation=action,
+                            to_label=to_label,
+                            status="attempted",
+                            notes={
+                                **lsass_notes,
+                                REASON_CODE_KEY: (
+                                    ReasonCode.CREDENTIAL_NOT_RECOVERED.value
+                                ),
+                            },
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        telemetry.capture_exception(exc)
                     return True
                 _handle_successful_credential_step(
                     action,
@@ -21037,16 +25845,19 @@ def _execute_selected_attack_path_impl(
                     offer_backup_operators_escalation,
                     read_backup_ops_exercised_notes,
                 )
-                bo_username = _resolve_execution_user(
+                bo_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
-                bo_password = context_password or _resolve_domain_password(
-                    shell, domain, bo_username
-                )
+                bo_password = _step_actor_secret
                 if not bo_username or not bo_password:
                     print_warning(
                         f"Cannot execute BackupOperatorEscalation: no credential available for {from_label}."
@@ -21132,18 +25943,19 @@ def _execute_selected_attack_path_impl(
                 # itself from the DNS suffix. The from_label is the child-domain
                 # node, so the actor is the child-domain admin the path just
                 # obtained.
-                rc_username = _resolve_execution_user(
+                rc_username, _step_actor_secret, _step_actor_islocal = _resolve_step_actor_identity(
                     shell,
                     domain=domain,
-                    context_username=context_username,
-                    summary=summary,
+                    relation=key,
                     from_label=from_label,
+                    to_label=to_label,
+                    summary=summary,
+                    context_username=context_username,
+                    context_password=context_password,
+                    steps=steps,
+                    step_index=idx,
                 )
-                rc_password = context_password or (
-                    _resolve_domain_password(shell, domain, rc_username)
-                    if rc_username
-                    else None
-                )
+                rc_password = _step_actor_secret
                 if not rc_username or not rc_password:
                     print_warning(
                         "Cannot execute RaiseChild without a child-domain admin "
@@ -21965,6 +26777,45 @@ def _apply_attack_path_policy(
     return summaries
 
 
+_STABLE_ROUTE_NUMBERS_ATTR = "_stable_route_numbers"
+
+
+def _stable_route_number_registry(shell: Any, domain: str) -> dict[str, int]:
+    """This scan's route-number registry for ``domain`` (held on the shell, in memory)."""
+    store = getattr(shell, _STABLE_ROUTE_NUMBERS_ATTR, None)
+    if not isinstance(store, dict):
+        store = {}
+        try:
+            setattr(shell, _STABLE_ROUTE_NUMBERS_ATTR, store)
+        except Exception:  # noqa: BLE001 - a shell that refuses attributes numbers per call
+            pass
+    registry = store.get(str(domain or "").lower())
+    if not isinstance(registry, dict):
+        registry = {}
+        store[str(domain or "").lower()] = registry
+    return registry
+
+
+def _order_and_number_routes(
+    shell: Any, domain: str, summaries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Canonical display order, each route stamped with its stable scan number.
+
+    The listing, the option labels, the typed selection, the relayed offer and
+    the route detail all print :func:`route_number`, so a route keeps one
+    number across every prompt of the scan however the list re-sorts.
+    """
+    ordered = order_attack_paths_for_display(summaries)
+    try:
+        stamp_stable_route_numbers(
+            ordered, _stable_route_number_registry(shell, domain), domain
+        )
+    except Exception as exc:  # noqa: BLE001 - numbering falls back to the position
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return ordered
+
+
 def _offer_attack_paths_for_execution_summaries_impl(
     shell: Any,
     domain: str,
@@ -21985,7 +26836,10 @@ def _offer_attack_paths_for_execution_summaries_impl(
     snapshot_target_mode: str = "object",
     auto_continue_theoretical_in_non_interactive: bool = True,
     reexecute_exploited_default: bool = False,
+    max_routes: int = 0,
+    routes_not_validated_sink: list[dict[str, Any]] | None = None,
     _refresh_deferred_sink: list[bool] | None = None,
+    _routes_step: Any = None,
 ) -> bool:
     """Shared UX loop for showing/executing already computed path summaries.
 
@@ -22048,9 +26902,6 @@ def _offer_attack_paths_for_execution_summaries_impl(
         f"summaries={len(summaries) if isinstance(summaries, list) else 0}"
     )
 
-    def _is_theoretical_status(value: object) -> bool:
-        return str(value or "").strip().lower() == "theoretical"
-
     def _confirm_or_default(prompt: str, *, default: bool) -> bool:
         """Return `default` in non-interactive contexts to avoid blocking for input."""
         if hasattr(shell, "_questionary_confirm"):
@@ -22100,7 +26951,14 @@ def _offer_attack_paths_for_execution_summaries_impl(
             context_username=context_username,
             context_password=context_password,
         )
-        return order_attack_paths_for_display(annotated)
+        _note_scope_refusal_on_unstartable_routes(
+            shell,
+            domain=domain,
+            summaries=annotated,
+            context_username=context_username,
+            context_password=context_password,
+        )
+        return _order_and_number_routes(shell, domain, annotated)
 
     def _domain_now_pwned() -> bool:
         domains_data = getattr(shell, "domains_data", None)
@@ -22137,6 +26995,26 @@ def _offer_attack_paths_for_execution_summaries_impl(
     else:
         desired_statuses_set = None
 
+    # The statuses the loop picks a route from ON ITS OWN (the default choice and
+    # the convergence test): ``theoretical``, plus ``partial`` when the caller
+    # asked for it (the post-compromise phase), and then only while the route
+    # still carries a never-run step (:func:`route_has_pending_step`).
+    auto_statuses: frozenset[str] = (
+        frozenset(desired_statuses_set) & _RESUMABLE_ROUTE_STATUSES
+        if desired_statuses_set
+        else frozenset({"theoretical"})
+    ) or frozenset({"theoretical"})
+
+    def _is_auto_candidate(summary: dict[str, Any]) -> bool:
+        return _route_is_resumable(summary, auto_statuses)
+
+    # Routes dispatched for execution in this offer, against ``max_routes`` (the
+    # scan policy's post-compromise route limit; 0 = no limit).
+    dispatched_routes = 0
+    # True while ``summaries`` carries patched step statuses but not the routes a
+    # recompute would add (see the large-route branch below).
+    listing_stale = False
+
     # Initial annotation: the summaries passed by the caller are already fresh
     # (just computed). Annotate them in-place without calling recompute_summaries,
     # which would trigger a redundant full recomputation (including any interactive
@@ -22152,14 +27030,23 @@ def _offer_attack_paths_for_execution_summaries_impl(
     # ORDER MATTERS: annotate FIRST so the canonical sort key sees the
     # populated ``meta["execution_target_viability_status"]`` and demotes
     # unreachable-target paths within their priority bucket.
-    summaries = order_attack_paths_for_display(
+    summaries = _order_and_number_routes(
+        shell,
+        domain,
         _annotate_execution_readiness(
             shell,
             domain=domain,
             summaries=summaries,
             context_username=context_username,
             context_password=context_password,
-        )
+        ),
+    )
+    _note_scope_refusal_on_unstartable_routes(
+        shell,
+        domain=domain,
+        summaries=summaries,
+        context_username=context_username,
+        context_password=context_password,
     )
     persist_attack_path_snapshot(
         shell,
@@ -22276,7 +27163,16 @@ def _offer_attack_paths_for_execution_summaries_impl(
     #   to surface "just attempted" badges so the operator sees the
     #   state explicitly instead of having a phantom default mysteriously
     #   land on a different path.
-    _attempted_signatures: set[Any] = set()
+    # * Progress-aware (2026-12-05): each signature maps to how many of the
+    #   route's steps had run once its own attempt was over
+    #   (:func:`route_settled_step_count`; ``None`` until that attempt is
+    #   settled at the top of the next loop pass). A route stays retired
+    #   until that count grows, which only another route can do by running
+    #   a step the two share. Retiring it for good left its later never-run
+    #   steps unrun and unexplained (release gate 15.1.0: a route held back
+    #   before a write that a later route then made never ran its read-only
+    #   steps, though their account was held).
+    _attempted_signatures: dict[Any, int | None] = {}
 
     def _mark_path_attempted(summary: dict[str, Any]) -> None:
         """Record this path as attempted in the current session.
@@ -22288,17 +27184,29 @@ def _offer_attack_paths_for_execution_summaries_impl(
         """
         sig = attack_path_session_signature(summary)
         if sig is not None:
-            _attempted_signatures.add(sig)
+            _attempted_signatures[sig] = None
+
+    def _settle_attempt_marks() -> None:
+        """Record what each just-attempted route's own attempt left (its progress mark)."""
+        for summary in summaries:
+            sig = attack_path_session_signature(summary)
+            if sig is not None and sig in _attempted_signatures and _attempted_signatures[sig] is None:
+                _attempted_signatures[sig] = route_settled_step_count(summary)
 
     def _path_was_attempted_this_session(summary: dict[str, Any]) -> bool:
         """Return ``True`` when this path has already been attempted.
 
         Used by the default-selection logic and the option renderer to
         avoid re-suggesting a path the operator (or CI) already tried,
-        regardless of what its ``status`` field claims.
+        regardless of what its ``status`` field claims. A route whose
+        steps progressed since its attempt (another route ran a step it
+        shares) reads as not attempted, so its remaining steps are offered.
         """
         sig = attack_path_session_signature(summary)
-        return sig is not None and sig in _attempted_signatures
+        if sig is None or sig not in _attempted_signatures:
+            return False
+        mark = _attempted_signatures[sig]
+        return mark is None or route_settled_step_count(summary) <= mark
 
     def _record_attempt(idx: int) -> None:
         """Mark a path index as attempted in both tracking layers.
@@ -22314,7 +27222,97 @@ def _offer_attack_paths_for_execution_summaries_impl(
         if 0 <= idx < len(summaries):
             _mark_path_attempted(summaries[idx])
 
+    not_offered_listed = False
+
+    def _route_left(summary: dict[str, Any]) -> bool:
+        """Whether this offer still counts the route as one to validate.
+
+        The ONE predicate behind the route progress ("N of M routes"), the
+        relayed ``routes_remaining`` and each offered entry's ``to_validate``,
+        so the console's offer and its progress state the same figure.
+        """
+        return (
+            _is_auto_candidate(summary)
+            and not _path_was_attempted_this_session(summary)
+            and _path_offerable_for_execution(summary)
+        )
+
+    def _routes_left() -> list[dict[str, Any]]:
+        """The routes this offer would still start (route limit and stops)."""
+        return [summary for summary in summaries if _route_left(summary)]
+
+    def _stop_routes(
+        decision: Any, *, phase_skipped: bool, operator_ended: bool = False
+    ) -> None:
+        """A stop (or the operator's "Run no more routes") kept the remaining routes from starting."""
+        from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+            announce_routes_not_started,
+            record_routes_not_started,
+        )
+
+        left = _routes_left()
+        record_routes_not_started(shell, domain=domain, routes=left, decision=decision)
+        announce_routes_not_started(
+            len(left), phase_skipped=phase_skipped, operator_ended=operator_ended
+        )
+        print_info_debug(
+            "[attack_paths] route offer stopped: "
+            f"domain={marked_domain} left={len(left)} phase_skipped={phase_skipped!r} "
+            f"operator_ended={operator_ended!r}"
+        )
+
     while True:
+        # The route dispatched on the previous pass has finished: record what
+        # its own attempt left, so only progress made by another route can
+        # offer it again.
+        _settle_attempt_marks()
+        # Scan control, between routes: a Skip phase (or a Skip step aimed at the
+        # route offer, or a Stop) starts no further route. The routes left carry
+        # the operator's reason; the route that was running already stopped at
+        # its own next step boundary (``route_step`` in the executor).
+        if _routes_step is not None:
+            from adscan_core.scan_control import ControlAction  # noqa: PLC0415
+            from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+                decision_for_stop,
+                stop_requested_for_routes,
+            )
+
+            if stop_requested_for_routes(_routes_step):
+                _stop_routes(
+                    decision_for_stop(_routes_step.stop_request),
+                    phase_skipped=_routes_step.stop_action != ControlAction.SKIP_STEP,
+                )
+                return executed
+            try:
+                _routes_step.progress(
+                    done=dispatched_routes,
+                    total=dispatched_routes + len(_routes_left()),
+                )
+            except Exception as exc:  # noqa: BLE001 - progress is decoration
+                telemetry.capture_exception(exc)
+        if max_routes and dispatched_routes >= max_routes:
+            # The scan policy caps how many routes this offer validates. The
+            # routes it still would have picked are handed back so the caller
+            # declares each one ("not validated: policy limit"), never dropped.
+            left_out = [
+                summary
+                for summary in summaries
+                if _is_auto_candidate(summary)
+                and not _path_was_attempted_this_session(summary)
+                and _path_offerable_for_execution(summary)
+            ]
+            if left_out:
+                print_info(
+                    f"{len(left_out)} more attack path(s) not validated: the scan policy "
+                    f"validates at most {max_routes} after the domain is compromised."
+                )
+                if routes_not_validated_sink is not None:
+                    routes_not_validated_sink.extend(left_out)
+            print_info_debug(
+                "[attack_paths] route limit reached: "
+                f"domain={marked_domain} limit={max_routes} left_out={len(left_out)}"
+            )
+            return executed
         # Option labels include a "just attempted" suffix for paths whose
         # logical signature was already recorded in this session — gives
         # the operator immediate feedback ("yes, this is the same path I
@@ -22347,29 +27345,50 @@ def _offer_attack_paths_for_execution_summaries_impl(
         not_offered = min(candidate_window, len(summaries)) - len(offer_indices)
         if not offer_indices:
             if not_offered:
-                print_info(
-                    f"{not_offered} mapped attack path(s) not offered for execution: "
-                    "their first step is excluded by your scan policy or outside "
-                    "the engagement scope."
-                )
+                print_info(not_offered_line(not_offered))
             print_info_debug(
                 "[attack_paths] no offerable path: "
                 f"domain={marked_domain} not_offered={not_offered}"
             )
             return executed
+        if not_offered and not non_interactive and not not_offered_listed:
+            # The routes in the listing that are not a choice, with why (the
+            # same entries a remote console receives as ``mapped_not_offered``).
+            not_offered_listed = True
+            print_info(not_offered_line(not_offered))
+            for entry in build_path_offer_context(
+                summaries,
+                offer_indices,
+                max_display=candidate_window,
+                offerable=_path_offerable_for_execution,
+                domain=domain,
+            )["mapped_not_offered"]:
+                if entry.get("reason"):
+                    print_info(
+                        f"  {entry['path_number']}. "
+                        f"{mark_sensitive(rich_markup_escape(str(entry['reason'])), 'detail')}"
+                    )
         options = []
         for idx in offer_indices:
             summary = summaries[idx]
             label = (
-                f"{idx + 1}. {summary.get('source')} -> "
+                f"{route_number(summary, idx)}. {summary.get('source')} -> "
                 f"{summary.get('target')} [{summary.get('status')}]"
             )
             if _path_was_attempted_this_session(summary):
                 label = f"{label} · just attempted"
+            _stop_label = _policy_stop_label(summary)
+            if _stop_label:
+                label = f"{label} · {_stop_label}"
             options.append(label)
         if allow_execute_all:
             options.append("Execute all remaining attack paths (recommended for CI)")
-        options.append("Skip attack path execution")
+        from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+            selector_skip_wording,
+        )
+
+        _skip_label, _skip_hint = selector_skip_wording()
+        options.append(_skip_label)
 
         execute_all_idx = len(options) - 2 if allow_execute_all else None
         skip_idx = len(options) - 1
@@ -22407,18 +27426,26 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 (
                     position
                     for position, idx in enumerate(offer_indices)
-                    if _is_theoretical_status(summaries[idx].get("status"))
+                    if _is_auto_candidate(summaries[idx])
                     and idx not in _tried_idx_set
                     and not _path_was_attempted_this_session(summaries[idx])
+                    # A route the policy stops at its first step is a choice,
+                    # never the preselected one: Enter runs a route that runs.
+                    and not _path_live_enable_offered(summaries[idx])
                 ),
                 skip_idx,
             )
 
         selected_idx = None
         if hasattr(shell, "_questionary_select"):
+            if _route_offer_reaches_an_operator(shell):
+                # The hint says what the operator's answer means; when the scan
+                # policy answers the offer itself it would read as a decision
+                # nobody made.
+                print_info(f"{_skip_label}: {_skip_hint}")
             try:
                 selected_idx = shell._questionary_select(
-                    "Select an attack path to view details:",
+                    ROUTE_OFFER_PROMPT,
                     options,
                     default_idx=default_idx,
                     context={
@@ -22436,12 +27463,29 @@ def _offer_attack_paths_for_execution_summaries_impl(
                             max_display=candidate_window,
                             offerable=_path_offerable_for_execution,
                             domain=domain,
+                            reach_label=_offer_reach_label,
+                            relation_label=_offer_relation_label,
+                            to_validate=_route_left,
                         ),
+                        # Where this offer stands, so the console can say what
+                        # "Skip" ends: in the post-compromise phase it ends the
+                        # validation of the routes still to run (additive).
+                        **_offer_phase_context(
+                            max_routes=max_routes,
+                            routes_validated=dispatched_routes,
+                            routes_remaining=len(_routes_left()),
+                        ),
+                        # What the skip option does, worded once here so the
+                        # console shows the engine's text; the index is a stable
+                        # marker (older consoles match the label text instead).
+                        "skip_option_index": skip_idx,
+                        "skip_label": _skip_label,
+                        "skip_hint": _skip_hint,
                     },
                 )
             except TypeError:
                 selected_idx = shell._questionary_select(
-                    "Select an attack path to view details:",
+                    ROUTE_OFFER_PROMPT,
                     options,
                     default_idx=default_idx,
                 )
@@ -22451,7 +27495,13 @@ def _offer_attack_paths_for_execution_summaries_impl(
             # Typed numbers follow the listing's numbering; map them back to the
             # offered option (a number that is not offered reads as "skip").
             prompt_default = (
-                "0" if default_idx >= len(offer_indices) else str(offer_indices[default_idx] + 1)
+                "0"
+                if default_idx >= len(offer_indices)
+                else str(
+                    route_number(
+                        summaries[offer_indices[default_idx]], offer_indices[default_idx]
+                    )
+                )
             )
             selection = Prompt.ask(
                 "Select an attack path index (or 0 to skip)", default=prompt_default
@@ -22460,8 +27510,11 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 selection_idx = int(selection)
             except ValueError:
                 selection_idx = 0
-            if selection_idx - 1 in offer_indices:
-                selected_idx = offer_indices.index(selection_idx - 1)
+            offered_numbers = [
+                route_number(summaries[idx], idx) for idx in offer_indices
+            ]
+            if selection_idx in offered_numbers:
+                selected_idx = offered_numbers.index(selection_idx)
             else:
                 selected_idx = skip_idx
 
@@ -22469,12 +27522,78 @@ def _offer_attack_paths_for_execution_summaries_impl(
             print_info_debug(
                 f"[attack_paths] selection cancelled: domain={marked_domain}"
             )
+            # A relayed route choice nobody answered: the offered routes stay
+            # mapped and unexecuted, recorded as such so the report and the
+            # console say no route ran for want of an answer (not a decision).
+            _record_unanswered_route_choice(
+                shell,
+                domain=domain,
+                offered=[summaries[idx] for idx in offer_indices],
+            )
             return executed
 
         if selected_idx >= skip_idx:
-            print_info_debug(
-                f"[attack_paths] user skipped execution: domain={marked_domain}"
-            )
+            if offer_exit_reason(
+                non_interactive=non_interactive,
+                selected_idx=selected_idx,
+                default_idx=default_idx,
+                skip_idx=skip_idx,
+            ) == OFFER_EXIT_CONVERGED:
+                print_info_debug(
+                    "[attack_paths] execution loop converged: no route left to "
+                    f"execute in this offer: domain={marked_domain} "
+                    f"executed={executed!r}"
+                )
+            else:
+                print_info_debug(
+                    f"[attack_paths] user skipped execution: domain={marked_domain}"
+                )
+                # In the post-compromise route phase, "Run no more routes" ends
+                # the route validation: the routes left carry the operator's
+                # reason (who, when) and the rest of the phase still runs. It is
+                # the operator's answer to this offer, never a "Skip phase":
+                # that would also skip the work after the route loop and declare
+                # the phase cut short. The platform's "Skip phase" keeps that
+                # meaning (it reaches the loop through ``_routes_step``).
+                from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+                    decision_for_stop,
+                    selector_skip_ends_route_validation,
+                )
+
+                if selector_skip_ends_route_validation():
+                    from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+                        resolve_negative_decision,
+                    )
+
+                    try:
+                        _decision = resolve_negative_decision(shell)
+                    except Exception as exc:  # noqa: BLE001 - a name is best-effort
+                        telemetry.capture_exception(exc)
+                        _decision = decision_for_stop(None)
+                    from adscan_core.scan_policy.execution import (  # noqa: PLC0415
+                        REASON_OPERATOR_DECLINED,
+                    )
+
+                    _stop_routes(
+                        _decision,
+                        phase_skipped=False,
+                        operator_ended=getattr(_decision, "reason", "") == REASON_OPERATOR_DECLINED,
+                    )
+                else:
+                    # Any other phase: the operator's "Skip" is still the
+                    # operator's decision on the routes they were offered, so
+                    # they read "the operator chose not to run it" (who, when),
+                    # never "no operator was present to decide".
+                    _record_selector_skip_decision(
+                        shell,
+                        domain=domain,
+                        offered=[
+                            summaries[idx]
+                            for idx in offer_indices
+                            if 0 <= idx < len(summaries)
+                            and not _path_was_attempted_this_session(summaries[idx])
+                        ],
+                    )
             return executed
 
         selected_is_execute_all = (
@@ -22602,7 +27721,37 @@ def _offer_attack_paths_for_execution_summaries_impl(
             ):
                 continue
 
+            # Exposure Validation is the dominant phase of a full assessment:
+            # it walks every route of the canonical listing (plus the long GPO
+            # waits, cracking and sweeps each route drives). The batch reports
+            # its own countable progress ("route N of M") through the offer's
+            # long step (``route_execution_control.routes_step``, opened by the
+            # public seam), the same plumbing the share-hunt / sweep steps use,
+            # and checks a stop between routes.
+            from adscan_core.scan_control import ControlAction  # noqa: PLC0415
+            from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+                announce_routes_not_started,
+                decision_for_stop,
+                record_routes_not_started,
+                stop_requested_for_routes,
+            )
+
             for idx, summary in enumerate(candidates, start=1):
+                if stop_requested_for_routes(_routes_step):
+                    left = candidates[idx - 1 :]
+                    record_routes_not_started(
+                        shell,
+                        domain=domain,
+                        routes=left,
+                        decision=decision_for_stop(_routes_step.stop_request),
+                    )
+                    announce_routes_not_started(
+                        len(left),
+                        phase_skipped=_routes_step.stop_action != ControlAction.SKIP_STEP,
+                    )
+                    break
+                if _routes_step is not None:
+                    _routes_step.progress(done=idx, total=len(candidates))
                 try:
                     print_info_debug(
                         f"[batch] Executing attack path {idx}/{len(candidates)}: "
@@ -22629,6 +27778,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
                         return executed
                 except Exception as exc:  # noqa: BLE001
                     telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
                     # Keep going; execution is best-effort.
                     continue
             return executed
@@ -22642,7 +27792,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
         print_attack_path_detail(
             domain,
             selected,
-            index=selected_idx + 1,
+            index=route_number(selected, selected_idx),
             search_mode_label=selected_search_mode_label,
         )
 
@@ -22659,7 +27809,10 @@ def _offer_attack_paths_for_execution_summaries_impl(
             if isinstance(selected_meta, dict)
             else ""
         )
-        if execution_support_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED:
+        if (
+            execution_support_status == scan_policy_enforcement.EXECUTION_STATUS_EXCLUDED
+            and not _path_live_enable_offered(selected)
+        ):
             _refuse_path_for_scan_policy(shell, domain=domain, summary=selected)
             if single_pass:
                 return executed
@@ -22845,6 +27998,11 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 "[attack_paths] execution pre-check blocked: "
                 f"domain={marked_domain} action={marked_action} reason={marked_reason}"
             )
+            from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+                record_no_source_credential,
+            )
+
+            record_no_source_credential(shell, domain=domain, summary=selected)
             if single_pass:
                 return executed
             _record_attempt(selected_idx)
@@ -22868,6 +28026,19 @@ def _offer_attack_paths_for_execution_summaries_impl(
         # ``reexecute_exploited_default`` is the recheck walk: re-executing a
         # proven path is exactly what the operator asked for, so the default
         # (and the unattended answer) is yes. Every other caller keeps "no".
+        if status == "exploited" and not reexecute_exploited_default and (
+            resolve_route_walk_mode(shell) == MODE_STEP
+        ):
+            # Walked one step at a time, every step of an exploited route is
+            # already validated and would be skipped: there is nothing to ask.
+            print_info(
+                "This path is already validated end to end; there is no step left "
+                "to run. To run a step again, start the path from that step."
+            )
+            if single_pass:
+                return executed
+            _record_attempt(selected_idx)
+            continue
         if status == "exploited" and not _confirm_or_default(
             "This path is already exploited. Execute again?",
             default=reexecute_exploited_default,
@@ -22894,18 +28065,12 @@ def _offer_attack_paths_for_execution_summaries_impl(
             _record_attempt(selected_idx)
             continue
 
-        # One decision for how to run the path: continuously (default), step
-        # through, or not now. It travels through the shared remote-capable
-        # select, so the web renders it with the plan and an unattended run
-        # resolves it to the default without blocking.
+        # No "how to run it" question (founder, 2026-11-27): where a person
+        # decides, the route runs one step at a time and the first step that
+        # will execute is the first question; an unattended run runs
+        # continuously. ``None``: nobody can answer, so nothing runs.
         selected_run_id = new_run_id()
-        selected_execution_mode = prompt_execution_mode(
-            shell,
-            domain=domain,
-            summary=selected,
-            run_id=selected_run_id,
-            default_mode=resolve_default_execution_mode(shell),
-        )
+        selected_execution_mode = resolve_route_walk_mode(shell)
         if selected_execution_mode is None:
             print_info_debug(
                 f"[attack_paths] execution skipped: domain={marked_domain} reason=user_declined"
@@ -22938,7 +28103,17 @@ def _offer_attack_paths_for_execution_summaries_impl(
         # the refusal branches above — see ``_record_attempt`` and
         # ``attack_path_session_signature`` for the full rationale.
         _record_attempt(selected_idx)
-        executed = execute_selected_attack_path(
+        dispatched_routes += 1
+        if _routes_step is not None:
+            # "Route N of M": the route about to run is number N.
+            try:
+                _routes_step.progress(
+                    done=dispatched_routes,
+                    total=dispatched_routes + len(_routes_left()),
+                )
+            except Exception as exc:  # noqa: BLE001 - progress is decoration
+                telemetry.capture_exception(exc)
+        attempted = execute_selected_attack_path(
             shell,
             domain,
             summary=selected,
@@ -22948,7 +28123,10 @@ def _offer_attack_paths_for_execution_summaries_impl(
             execution_mode=selected_execution_mode,
             run_id=selected_run_id,
         )
-        if executed:
+        # A later route that did not start must not erase that an earlier one
+        # ran: the seam wrapper regenerates the snapshot only when one did.
+        executed = executed or attempted
+        if attempted:
             if not was_pwned_at_start and _domain_now_pwned():
                 print_info_debug(
                     "[attack_paths] stopping after compromise: "
@@ -22963,36 +28141,46 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 and _AUTO_REFRESH_AFFECTED_USERS_THRESHOLD > 0
                 and affected_count >= _AUTO_REFRESH_AFFECTED_USERS_THRESHOLD
             ):
-                print_info(
-                    "Execution completed. Skipping automatic attack-path refresh "
-                    f"(affected principals={affected_count}, threshold={_AUTO_REFRESH_AFFECTED_USERS_THRESHOLD}). "
-                    "All attack steps are already persisted; only the live list refresh is deferred. "
-                    "Run `attack_paths <domain> owned` when you want a fresh recomputation."
-                )
+                # A route walkable by a broad population (Authenticated Users,
+                # Domain Users: 150+ principals) is exactly where a full
+                # recompute of the listing is slow on a large domain. This used
+                # to END the loop here, so one such route stopped the whole
+                # post-compromise phase on any real domain. Now the listing is
+                # kept and only its step statuses are patched from the graph (a
+                # step this route proved reads ``success`` on every route that
+                # shares it, and is not re-run); the full recompute runs once,
+                # when the patched listing has nothing left to offer.
                 print_info_debug(
-                    "[attack_paths] auto-refresh skipped after execution: "
+                    "[attack_paths] full refresh deferred after a broad route: "
                     f"domain={marked_domain} affected_users={affected_count} "
                     f"threshold={_AUTO_REFRESH_AFFECTED_USERS_THRESHOLD}"
                 )
-                # Signal the seam wrapper that the post-execution refresh was
-                # DELIBERATELY deferred for perf on this large-affected-set
-                # domain, so its correctness ``finally`` skips the snapshot
-                # regeneration too (regenerating would force the exact
-                # expensive ``get_attack_path_summaries`` recompute this
-                # threshold exists to avoid). The steps are already persisted to
-                # the graph; the operator re-runs ``attack_paths`` to refresh,
-                # and scan-end re-materializes for ci/start.
-                if _refresh_deferred_sink is not None:
+                from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+                    refresh_listing_step_statuses,
+                )
+
+                summaries = _order_and_number_routes(
+                    shell, domain, refresh_listing_step_statuses(shell, domain, summaries)
+                )
+                listing_stale = True
+                if not non_interactive and _refresh_deferred_sink is not None:
+                    # An operator is waiting on the prompt: if they stop here,
+                    # the seam wrapper keeps the patched snapshot instead of
+                    # paying the recompute this branch avoided (scan end
+                    # re-materializes for ci/start).
                     _refresh_deferred_sink.append(True)
-                return True
-            print_info_verbose(
-                "Refreshing attack-path summaries after execution "
-                "(this can take longer on large domains)."
-            )
-            # _refresh_summaries already returns canonical UX order via
-            # order_attack_paths_for_display, so no secondary regroup is
-            # needed even when show_sections=True.
-            summaries = _refresh_summaries()
+            else:
+                print_info_verbose(
+                    "Refreshing attack-path summaries after execution "
+                    "(this can take longer on large domains)."
+                )
+                # _refresh_summaries already returns canonical UX order via
+                # order_attack_paths_for_display, so no secondary regroup is
+                # needed even when show_sections=True.
+                summaries = _refresh_summaries()
+                listing_stale = False
+                if _refresh_deferred_sink is not None:
+                    _refresh_deferred_sink.clear()
             # Indices in _tried_idx_set were relative to the previous
             # summaries list. After a refresh the ordering may have changed
             # (e.g., a step transitioning to ``success`` reranks paths), so
@@ -23029,11 +28217,9 @@ def _offer_attack_paths_for_execution_summaries_impl(
             # either every theoretical path made progress OR every
             # theoretical path has already had its turn — whichever
             # happens first.
-            if (
-                non_interactive
-                and auto_continue_theoretical_in_non_interactive
-                and not any(
-                    _is_theoretical_status(summary.get("status"))
+            def _untried_candidates_remain() -> bool:
+                return any(
+                    _is_auto_candidate(summary)
                     and _status_allowed_by_filter(
                         str(summary.get("status") or "theoretical").strip().lower(),
                         desired_statuses_set,
@@ -23045,10 +28231,37 @@ def _offer_attack_paths_for_execution_summaries_impl(
                     and _path_offerable_for_execution(summary)
                     for summary in summaries
                 )
+
+            if (
+                non_interactive
+                and auto_continue_theoretical_in_non_interactive
+                and not _untried_candidates_remain()
+                and listing_stale
+            ):
+                # The patched listing is exhausted: recompute once, so a route
+                # an execution created is still offered before converging.
+                summaries = _refresh_summaries()
+                listing_stale = False
+                _tried_idx_set.clear()
+                if _refresh_deferred_sink is not None:
+                    _refresh_deferred_sink.clear()
+                persist_attack_path_snapshot(
+                    shell,
+                    domain,
+                    summaries=summaries,
+                    scope=snapshot_scope,
+                    target=snapshot_target,
+                    target_mode=snapshot_target_mode,
+                    search_mode_label=search_mode_label,
+                )
+            if (
+                non_interactive
+                and auto_continue_theoretical_in_non_interactive
+                and not _untried_candidates_remain()
             ):
                 print_info_debug(
                     "[attack_paths] auto-continue converged: "
-                    f"domain={marked_domain} no untried theoretical "
+                    f"domain={marked_domain} no untried resumable "
                     "summaries remain"
                 )
                 return True
@@ -23207,6 +28420,27 @@ def _print_cleanup_capability_once(shell: Any) -> None:
         print_exception(exception=exc)
 
 
+def _offer_phase_context(
+    *, max_routes: int, routes_validated: int, routes_remaining: int
+) -> dict[str, Any]:
+    """The route offer's position for a remote console (phase, limit, counts)."""
+    from adscan_core.scan_control import scan_control  # noqa: PLC0415
+    from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+        POST_COMPROMISE_PHASE_ID,
+    )
+
+    phase = scan_control().phase_id if scan_control().in_scan() else ""
+    return {
+        "phase": phase or None,
+        "route_limit": max(0, int(max_routes or 0)),
+        "routes_validated": max(0, int(routes_validated or 0)),
+        "routes_remaining": max(0, int(routes_remaining or 0)),
+        # The skip option ends the route validation (never the phase): the
+        # operator's decision on the routes left, the rest of the phase runs.
+        "skip_ends_route_validation": phase == POST_COMPROMISE_PHASE_ID,
+    }
+
+
 def offer_attack_paths_for_execution_summaries(
     shell: Any,
     domain: str,
@@ -23227,6 +28461,8 @@ def offer_attack_paths_for_execution_summaries(
     snapshot_target_mode: str = "object",
     auto_continue_theoretical_in_non_interactive: bool = True,
     reexecute_exploited_default: bool = False,
+    max_routes: int = 0,
+    routes_not_validated_sink: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Shared execution seam for showing/executing computed attack-path summaries.
 
@@ -23262,30 +28498,41 @@ def offer_attack_paths_for_execution_summaries(
     # recompute the deferral avoided.
     refresh_deferred: list[bool] = []
     _print_cleanup_capability_once(shell)
+    from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+        routes_step,
+    )
+
     try:
-        executed = _offer_attack_paths_for_execution_summaries_impl(
-            shell,
-            domain,
-            summaries=summaries,
-            max_display=max_display,
-            search_mode_label=search_mode_label,
-            show_sections=show_sections,
-            context_username=context_username,
-            context_password=context_password,
-            allow_execute_all=allow_execute_all,
-            default_execute_all=default_execute_all,
-            execute_only_statuses=execute_only_statuses,
-            retry_attempted=retry_attempted,
-            recompute_summaries=recompute_summaries,
-            snapshot_scope=snapshot_scope,
-            snapshot_target=snapshot_target,
-            snapshot_target_mode=snapshot_target_mode,
-            auto_continue_theoretical_in_non_interactive=(
-                auto_continue_theoretical_in_non_interactive
-            ),
-            reexecute_exploited_default=reexecute_exploited_default,
-            _refresh_deferred_sink=refresh_deferred,
-        )
+        # One long scan_control step around the whole offer (unit "routes"): the
+        # console names it ("Validating remaining routes: 7 of 23 routes") and a
+        # Skip phase / Skip step / Stop is checked between routes.
+        with routes_step(domain=domain, total=None) as _routes_scope:
+            executed = _offer_attack_paths_for_execution_summaries_impl(
+                shell,
+                domain,
+                summaries=summaries,
+                max_display=max_display,
+                search_mode_label=search_mode_label,
+                show_sections=show_sections,
+                context_username=context_username,
+                context_password=context_password,
+                allow_execute_all=allow_execute_all,
+                default_execute_all=default_execute_all,
+                execute_only_statuses=execute_only_statuses,
+                retry_attempted=retry_attempted,
+                recompute_summaries=recompute_summaries,
+                snapshot_scope=snapshot_scope,
+                snapshot_target=snapshot_target,
+                snapshot_target_mode=snapshot_target_mode,
+                auto_continue_theoretical_in_non_interactive=(
+                    auto_continue_theoretical_in_non_interactive
+                ),
+                reexecute_exploited_default=reexecute_exploited_default,
+                max_routes=max_routes,
+                routes_not_validated_sink=routes_not_validated_sink,
+                _refresh_deferred_sink=refresh_deferred,
+                _routes_step=_routes_scope,
+            )
         return executed
     except Exception:
         # An exception at this seam means the execution loop aborted mid-flight
@@ -23307,3 +28554,103 @@ def offer_attack_paths_for_execution_summaries(
                 search_mode_label=search_mode_label,
                 recompute_summaries=recompute_summaries,
             )
+
+def _offer_relation_label(relation: str) -> str:
+    """The technical label of one relation of an offered route (the label SSOT)."""
+    from adscan_internal.services.attack_relation_labels import (  # noqa: PLC0415
+        format_relation_label,
+    )
+
+    return format_relation_label(relation)
+
+
+def _offer_reach_label(summary: Mapping[str, Any]) -> str:
+    """The short Compromise Reach label of an offered route (the label SSOT), or ``""``."""
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        CompromiseClass,
+        compromise_reach_label_short,
+    )
+
+    raw = str(summary.get("compromise_class") or "").strip()
+    if not raw:
+        return ""
+    try:
+        return compromise_reach_label_short(CompromiseClass(raw))
+    except ValueError:
+        return ""
+
+
+def _record_selector_skip_decision(
+    shell: Any, *, domain: str, offered: Sequence[Mapping[str, Any]]
+) -> int:
+    """Record the operator's skip choice on the offered routes.
+
+    Outside the post-compromise phase (where the skip is a ``skip_phase`` and
+    is recorded through the control plane), the answer is still a decision by
+    the person who gave it: each offered route's first unrun step is recorded
+    as declined by that operator (who and when, through the operator-decision
+    SSOT) and every later step as depending on it. An unattended default with
+    nobody present resolves to "awaiting approval", never to a decision.
+    Best-effort; returns the edges written.
+    """
+    from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+        resolve_negative_decision,
+    )
+    from adscan_internal.services.route_execution_control import (  # noqa: PLC0415
+        record_routes_not_started,
+    )
+
+    try:
+        routes = [route for route in offered if isinstance(route, Mapping)]
+        if not routes:
+            return 0
+        from adscan_core.scan_policy.annotate import QUESTION_ROUTE_CHOICE  # noqa: PLC0415
+
+        decision = resolve_negative_decision(shell).for_question(QUESTION_ROUTE_CHOICE)
+        written = record_routes_not_started(
+            shell, domain=domain, routes=routes, decision=decision
+        )
+        print_info_debug(
+            "[attack_paths] route offer skipped by the operator: "
+            f"routes={len(routes)} edges={written} reason={decision.reason}"
+        )
+        return written
+    except Exception as exc:  # noqa: BLE001 - the record never breaks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0
+
+
+def _record_unanswered_route_choice(
+    shell: Any, *, domain: str, offered: Sequence[Mapping[str, Any]]
+) -> int:
+    """Record that a relayed route choice timed out, on every offered route.
+
+    Only a remote request that timed out is recorded (``awaiting approval`` with
+    the wait): a local prompt is always answered, and an unreadable answer is not
+    a wait the client can be told about. Best-effort; returns the steps written.
+    """
+    from adscan_internal import interactive_requests  # noqa: PLC0415
+    from adscan_internal.services.operator_decisions import (  # noqa: PLC0415
+        record_operator_decision,
+        resolve_negative_decision,
+    )
+
+    try:
+        if not interactive_requests.is_remote_interaction_enabled():
+            return 0
+        if interactive_requests.last_resolution() != "timeout":
+            return 0
+        from adscan_core.scan_policy.annotate import QUESTION_ROUTE_CHOICE  # noqa: PLC0415
+
+        decision = resolve_negative_decision(shell).for_question(QUESTION_ROUTE_CHOICE)
+        written = 0
+        for summary in offered:
+            written += record_operator_decision(
+                shell, domain=domain, summary=summary, decision=decision
+            )
+        return written
+    except Exception as exc:  # noqa: BLE001 - the record never breaks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return 0

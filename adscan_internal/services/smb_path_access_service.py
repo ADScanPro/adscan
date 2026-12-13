@@ -40,6 +40,9 @@ from adscan_internal.services.smb_transport import (
     run_smb_operation,
 )
 from adscan_core.rich_output import print_exception
+from adscan_core.reporting.share_credential_verification import (
+    VERIFICATION_FOLDER_ACL_ONLY,
+)
 
 
 def _looks_like_ntlm_hash(value: str | None) -> bool:
@@ -306,7 +309,17 @@ class SMBFileDeleteResult:
 
 @dataclass(frozen=True, slots=True)
 class SMBPathSecuritySnapshot:
-    """Security descriptor snapshot for one SMB share/path pair."""
+    """Security descriptor snapshot for one SMB share/path pair.
+
+    ``share_security_descriptor`` is, despite its historical name, the share
+    root FOLDER's NTFS DACL: it is read with an SMB2 QueryInfo on the share
+    root, which opens the root directory and returns its file-system DACL. No
+    SMB2 operation returns the share's own permissions (only SRVSVC level 502
+    does, with local administrator rights), so this snapshot never holds them.
+    ``verification`` says so in the shared tier vocabulary
+    (``folder_acl_only``), and every write verdict built from the snapshot is a
+    folder-level lead, never a share ∩ NTFS intersection.
+    """
 
     success: bool
     share_name: str
@@ -322,11 +335,17 @@ class SMBPathSecuritySnapshot:
     status_code: str | None = None
     auth_username: str = ""
     auth_domain: str = ""
+    verification: str = VERIFICATION_FOLDER_ACL_ONLY
 
 
 @dataclass(frozen=True, slots=True)
 class SMBPathAccessEvaluationResult:
-    """Theoretical ACL evaluation result for one SMB share/path principal pair."""
+    """Theoretical ACL evaluation result for one SMB share/path principal pair.
+
+    ``share_allows_write`` is the verdict of the share root FOLDER's NTFS DACL
+    (see :class:`SMBPathSecuritySnapshot`), not of the share permissions, which
+    were not read; ``verification`` carries that tier.
+    """
 
     success: bool
     principal_sid: str
@@ -345,6 +364,7 @@ class SMBPathAccessEvaluationResult:
     status_code: str | None = None
     auth_username: str = ""
     auth_domain: str = ""
+    verification: str = VERIFICATION_FOLDER_ACL_ONLY
 
 
 class SMBPathAccessService(BaseService):
@@ -360,12 +380,13 @@ class SMBPathAccessService(BaseService):
         smb_connection: Any,
         share_name: str,
     ) -> tuple[bytes, str]:
-        """Return the share security descriptor bytes and backing path for one SMB share.
+        """Return the share root FOLDER's NTFS DACL and backing path for one share.
 
-        Uses SMBShare.get_security_descriptor() which issues an SMB2 QueryInfo
-        (INFO_TYPE_SECURITY) on the share root tree — more reliable than
-        hNetrShareGetInfo(502) which returns rpc_x_bad_stub_data on many Windows
-        versions when ServerName is NULL.
+        Uses SMBShare.get_security_descriptor(), which issues an SMB2 QueryInfo
+        (INFO_TYPE_SECURITY) on the share root. That opens the root directory
+        and returns its file-system DACL: it is NOT the share's own permissions
+        (only hNetrShareGetInfo level 502 returns those, with local
+        administrator rights), so the snapshot tags it ``folder_acl_only``.
 
         Returns (sd_bytes, backing_path).  backing_path is empty because the
         SMB2 SD query does not carry the filesystem path; callers that need the
@@ -1086,6 +1107,7 @@ class SMBPathAccessService(BaseService):
             status_code=snapshot.status_code,
             auth_username=snapshot.auth_username,
             auth_domain=snapshot.auth_domain,
+            verification=snapshot.verification,
         )
 
     def probe_write_access(

@@ -70,7 +70,17 @@ _LIMITS_TEXT = (
 )
 
 #: Persisted format of the ``asset_scope`` block's entry lists.
-ASSET_SCOPE_FORMAT = 1
+#:
+#: Format 1 had an allow-list, a deny-list and ``dc_access``. Format 2 adds the
+#: engagement DOMAIN list (``domains``): the domains the scan is authorised to
+#: act against. A scope that names NO domain is byte-identical to a format-1
+#: scope and is written (and digested) as format 1, so existing digests and
+#: agreed-policy comparisons never move; a scope that names at least one domain
+#: is format 2. This build reads both (:data:`ASSET_SCOPE_FORMATS_READABLE`).
+ASSET_SCOPE_FORMAT_LEGACY = 1
+ASSET_SCOPE_FORMAT = 2
+#: Every ``asset_scope`` format this build can read.
+ASSET_SCOPE_FORMATS_READABLE = (ASSET_SCOPE_FORMAT_LEGACY, ASSET_SCOPE_FORMAT)
 
 #: ``dc_access`` values: the domain controllers of in-scope domains are used for
 #: directory reads only, or assessed as hosts like any other.
@@ -248,6 +258,53 @@ def _fqdn(text: str) -> str:
             f"'{text}' is neither a valid IP address nor a valid host name"
         )
     return name
+
+
+def _scope_domain(text: str) -> str:
+    """Normalise one engagement-scope domain name (lower-case, no trailing dot).
+
+    A domain is a DNS name: dotted (``north.sevenkingdoms.local``) or a single
+    label (a NetBIOS-style name). Internationalised labels are encoded to their
+    ASCII-compatible form, the same as a host name.
+
+    Raises:
+        ValueError: ``text`` is not a valid domain name.
+    """
+    name = _normalise_name(text)
+    if not name or len(name) > 253:
+        raise ValueError(f"'{text}' is not a valid domain name")
+    for label in name.split("."):
+        if not _LABEL_RE.match(label):
+            raise ValueError(f"'{text}' is not a valid domain name")
+    return name
+
+
+def normalise_scope_domains(values: Iterable[str]) -> tuple[str, ...]:
+    """Normalise and de-duplicate a list of engagement-scope domains.
+
+    Each value may be a single domain or a comma-separated list of them (a comma
+    is never valid in a domain name, so splitting is unambiguous). Order of first
+    appearance is kept (the digest sorts, so order never changes identity). An
+    empty or whitespace value is dropped.
+
+    Raises:
+        ScopeSyntaxError: A value that is not a valid domain name.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values or ():
+        for token in str(raw or "").split(","):
+            text = token.strip()
+            if not text:
+                continue
+            try:
+                name = _scope_domain(text)
+            except ValueError as exc:
+                raise _err("domains", 0, str(exc)) from exc
+            if name not in seen:
+                seen.add(name)
+                out.append(name)
+    return tuple(out)
 
 
 def _short_host(text: str) -> str:
@@ -767,12 +824,14 @@ def widening_changes(old: "AssetScope | None", new: "AssetScope") -> list[str]:
     """What in ``new`` lets ADscan touch more than ``old`` did (empty: it does not).
 
     Widening: a deny entry removed, an allow entry added to an existing
-    allow-list, the allow-list removed, or domain controllers opened to host
-    assessment while an allow-list applies. Starting an allow-list, adding a
-    deny entry or removing an allow entry only narrow. Shared by the REPL
-    ``scope`` command and the web platform, which both ask before widening.
+    allow-list, the allow-list removed, a domain added to an existing domain
+    list, the domain list removed, or domain controllers opened to host
+    assessment while an allow-list applies. Starting an allow-list or a domain
+    list, adding a deny entry, or removing an allow entry or a domain only
+    narrow. Shared by the REPL ``scope`` command and the web platform, which
+    both ask before widening.
     """
-    if old is None or old.empty:
+    if old is None or old.restricts_nothing:
         return []
 
     def _keys(entries: Iterable[ScopeEntry]) -> set[tuple[str, str, str]]:
@@ -790,6 +849,15 @@ def widening_changes(old: "AssetScope | None", new: "AssetScope") -> list[str]:
         added = _keys(new.allow) - _keys(old.allow)
         if added:
             changes.append(f"{len(added)} allow entr{'y' if len(added) == 1 else 'ies'} added")
+    if old.domains and not new.domains:
+        changes.append("the domain list removed (every in-scope domain becomes eligible)")
+    elif old.domains:
+        added_domains = set(new.domains) - set(old.domains)
+        if added_domains:
+            changes.append(
+                f"{len(added_domains)} domain{'' if len(added_domains) == 1 else 's'} "
+                "added to the engagement scope"
+            )
     if (
         old.dc_access == DC_ACCESS_DIRECTORY_ONLY
         and new.dc_access == DC_ACCESS_FULL
@@ -803,11 +871,12 @@ def narrowing_changes(old: "AssetScope | None", new: "AssetScope | None") -> lis
     """What in ``new`` keeps ADscan from something ``old`` let it touch (empty: nothing).
 
     The mirror of :func:`widening_changes`: a deny entry added, an allow-list
-    started, an allow entry removed from an allow-list that stays, or domain
+    started, an allow entry removed from an allow-list that stays, a domain list
+    started, a domain removed from a domain list that stays, or domain
     controllers kept to directory reads while an allow-list applies. Entry
     counts only, never an entry's value.
     """
-    if new is None or new.empty:
+    if new is None or new.restricts_nothing:
         return []
 
     def _keys(entries: Iterable[ScopeEntry]) -> set[tuple[str, str, str]]:
@@ -815,6 +884,7 @@ def narrowing_changes(old: "AssetScope | None", new: "AssetScope | None") -> lis
 
     old_allow = tuple(old.allow) if old is not None else ()
     old_deny = tuple(old.deny) if old is not None else ()
+    old_domains = tuple(old.domains) if old is not None else ()
     changes: list[str] = []
     added_deny = _keys(new.deny) - _keys(old_deny)
     if added_deny:
@@ -825,6 +895,15 @@ def narrowing_changes(old: "AssetScope | None", new: "AssetScope | None") -> lis
         removed = _keys(old_allow) - _keys(new.allow)
         if removed:
             changes.append(f"{len(removed)} allow entr{'y' if len(removed) == 1 else 'ies'} removed")
+    if new.domains and not old_domains:
+        changes.append("a domain list started (only the listed domains are assessed)")
+    elif new.domains:
+        removed_domains = set(old_domains) - set(new.domains)
+        if removed_domains:
+            changes.append(
+                f"{len(removed_domains)} domain{'' if len(removed_domains) == 1 else 's'} "
+                "removed from the engagement scope"
+            )
     if (
         old is not None
         and old.dc_access == DC_ACCESS_FULL
@@ -932,11 +1011,18 @@ def _with_ids(entries: Iterable[ScopeEntry], prefix: str) -> tuple[ScopeEntry, .
 
 @dataclass(frozen=True)
 class AssetScope:
-    """An allow-list and a deny-list, and how domain controllers are treated."""
+    """The engagement scope: domains, an allow-list and a deny-list of assets.
+
+    ``domains`` names the domains the scan is authorised to act against (an
+    allow-list of domains; empty means the domain scope is settled elsewhere, by
+    the origin, the trust decision or the policy). ``allow``/``deny`` narrow the
+    domain scope to specific hosts and accounts, deny winning.
+    """
 
     allow: tuple[ScopeEntry, ...] = ()
     deny: tuple[ScopeEntry, ...] = ()
     dc_access: str = DC_ACCESS_DIRECTORY_ONLY
+    domains: tuple[str, ...] = ()
 
     @classmethod
     def create(
@@ -945,18 +1031,54 @@ class AssetScope:
         allow: Iterable[ScopeEntry] = (),
         deny: Iterable[ScopeEntry] = (),
         dc_access: Any = DC_ACCESS_DIRECTORY_ONLY,
+        domains: Iterable[str] = (),
     ) -> "AssetScope":
         """Build a scope, merging duplicates and numbering entries per list."""
         return cls(
             allow=_with_ids(allow, "a"),
             deny=_with_ids(deny, "d"),
             dc_access=normalise_dc_access(dc_access),
+            domains=normalise_scope_domains(domains),
+        )
+
+    def evolve(
+        self,
+        *,
+        allow: Iterable[ScopeEntry] | None = None,
+        deny: Iterable[ScopeEntry] | None = None,
+        dc_access: Any = None,
+        domains: Iterable[str] | None = None,
+    ) -> "AssetScope":
+        """A copy with the given axes replaced and every other axis KEPT.
+
+        THE way to change one part of a recorded scope (an allow entry added, a
+        deny entry removed, the domain-controller rule, the domain list). An
+        axis left as ``None`` keeps this scope's value, so a change to the host
+        lists can never silently drop the domain list, or the reverse. Entries
+        are renumbered per list, as :meth:`create` does.
+        """
+        return AssetScope.create(
+            allow=self.allow if allow is None else allow,
+            deny=self.deny if deny is None else deny,
+            dc_access=self.dc_access if dc_access is None else dc_access,
+            domains=self.domains if domains is None else domains,
         )
 
     @property
     def empty(self) -> bool:
-        """True when neither list names anything."""
+        """True when neither asset list names anything (domains aside).
+
+        This is the ASSET-matcher question, kept unchanged: a scope that names
+        only domains has nothing for the host/account matcher. Use
+        :attr:`restricts_nothing` to ask whether the scope restricts anything at
+        all (domains included).
+        """
         return not self.allow and not self.deny
+
+    @property
+    def restricts_nothing(self) -> bool:
+        """True when the scope names nothing at all: no domain, host or account."""
+        return self.empty and not self.domains
 
     def entry(self, entry_id: str) -> ScopeEntry | None:
         """The entry with ``entry_id`` (``a1``, ``d2``), or ``None``."""
@@ -970,26 +1092,45 @@ class AssetScope:
         allowed = {e.key for e in self.allow}
         return tuple(e.value for e in self.deny if e.key in allowed)
 
+    @property
+    def _format(self) -> int:
+        """The format this scope is written and digested as (1 without domains).
+
+        A scope with no domain list is byte-identical to a format-1 scope, so it
+        keeps format 1 and its digest never moves.
+        """
+        return ASSET_SCOPE_FORMAT if self.domains else ASSET_SCOPE_FORMAT_LEGACY
+
     def digest(self) -> str:
-        """``sha256:<hex>`` over the canonical, order-independent entry lists."""
-        canonical = {
-            "format": ASSET_SCOPE_FORMAT,
+        """``sha256:<hex>`` over the canonical, order-independent scope.
+
+        The ``domains`` list enters the canonical form ONLY when it is non-empty
+        (and the format reads 1 without it), so a scope that names no domain
+        digests exactly as it did before domains existed.
+        """
+        canonical: dict[str, Any] = {
+            "format": self._format,
             "dc_access": self.dc_access,
             "allow": sorted(list(e.key) for e in self.allow),
             "deny": sorted(list(e.key) for e in self.deny),
         }
+        if self.domains:
+            canonical["domains"] = sorted(self.domains)
         blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
         return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         """The scope part of the persisted ``asset_scope`` block."""
-        return {
-            "format": ASSET_SCOPE_FORMAT,
+        out: dict[str, Any] = {
+            "format": self._format,
             "digest": self.digest(),
             "dc_access": self.dc_access,
             "allow": [e.to_dict() for e in self.allow],
             "deny": [e.to_dict() for e in self.deny],
         }
+        if self.domains:
+            out["domains"] = list(self.domains)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> "AssetScope":
@@ -1001,9 +1142,10 @@ class AssetScope:
         """
         if not isinstance(data, Mapping):
             return cls()
-        fmt = data.get("format", ASSET_SCOPE_FORMAT)
-        if fmt != ASSET_SCOPE_FORMAT:
+        fmt = data.get("format", ASSET_SCOPE_FORMAT_LEGACY)
+        if fmt not in ASSET_SCOPE_FORMATS_READABLE:
             raise _err("scope.json", 0, f"asset_scope format {fmt!r} is not readable")
+        domains = normalise_scope_domains(data.get("domains") or ())
 
         def _rows(name: str) -> list[ScopeEntry]:
             out: list[ScopeEntry] = []
@@ -1061,6 +1203,7 @@ class AssetScope:
                 allow=tuple(allow),
                 deny=tuple(deny),
                 dc_access=normalise_dc_access(data.get("dc_access")),
+                domains=domains,
             )
         # A deny row stored as ``a1`` would project its identities into the
         # ALLOW index: renumber both lists (the caller drops the resolution).
@@ -1068,6 +1211,7 @@ class AssetScope:
             allow=_with_ids(allow, "a"),
             deny=_with_ids(deny, "d"),
             dc_access=normalise_dc_access(data.get("dc_access")),
+            domains=domains,
         )
 
     @staticmethod
@@ -1897,6 +2041,8 @@ class AssetMatcher:
 __all__ = (
     "ADDRESS_TYPES",
     "ASSET_SCOPE_FORMAT",
+    "ASSET_SCOPE_FORMAT_LEGACY",
+    "ASSET_SCOPE_FORMATS_READABLE",
     "AssetIdentity",
     "AssetMatcher",
     "AssetScope",
@@ -1924,6 +2070,7 @@ __all__ = (
     "canonical_dn",
     "unmap_address",
     "normalise_dc_access",
+    "normalise_scope_domains",
     "parse_entry",
     "parse_scope_entries",
     "parse_scope_text",

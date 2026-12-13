@@ -38,6 +38,11 @@ PRO_ONLY_COMMANDS: frozenset[str] = frozenset({
     # Re-verification of findings, attack steps and paths from the ledger is
     # PRO (on demand) and Enterprise (on demand and scheduled), decision D12b.
     "recheck",
+    # The remediation planner's simulation of a set of fixes (spec 2026-11-28
+    # remediation planning, decision Q5): an unattended entry point.
+    "remediation",
+    # The PRO web console on this machine (`adscan web`, design § 6.1).
+    "web",
 })
 
 # Commands the container dispatcher runs NON-INTERACTIVELY (it sets
@@ -45,11 +50,26 @@ PRO_ONLY_COMMANDS: frozenset[str] = frozenset({
 # is listed in ``NON_INTERACTIVE_EXEMPT`` with the reason; a structural test
 # (``tests/unit/launcher/test_non_interactive_commands_are_pro.py``) fails CI
 # otherwise, so a new unattended entry point cannot ship in LITE by accident.
-NON_INTERACTIVE_COMMANDS: tuple[str, ...] = ("ci", "run", "execute", "doctor")
+NON_INTERACTIVE_COMMANDS: tuple[str, ...] = ("ci", "run", "execute", "doctor", "remediation")
 NON_INTERACTIVE_EXEMPT: dict[str, str] = {
     "doctor": "a read-only health check of the install and the lab connection",
     "run": "a plan wrapper whose planned command (ci, deliver, doctor) is gated on its own",
 }
+
+# Commands that only READ a workspace, so the launcher runs them without the
+# exclusive per-workspace lock (which exists so two WRITERS never share a
+# workspace). A command listed here must freeze the workspace it reads ALONGSIDE
+# WRITERS (``adscan_core.workspace_freeze.freeze_workspace(root,
+# alongside_writers=True)``) before it loads anything: the freeze makes every
+# scan-artifact writer decline, the store is read through WAL snapshots, and the
+# sealed secret directories stay the writer's. It writes only its own outputs
+# (``deliverables/``, ``logs/``) and stamps them with the scan basis it read, so
+# a result taken while the scan record changed is never served for the new one.
+# ``remediation`` (plan and simulate) is the case that needed it: the platform's
+# "Generate plan" failed for the 25-30 minutes a password-recovery continuation
+# and its report regeneration held the lock after a scan. Locked by
+# ``tests/unit/launcher/test_workspace_reader_commands.py``.
+WORKSPACE_READER_COMMANDS: frozenset[str] = frozenset({"remediation"})
 
 # Commands that ship in LITE (operator-facing desk references and the
 # free entry points). Used purely for help-listing classification.
@@ -87,6 +107,7 @@ __all__ = (
     "PRO_ONLY_COMMANDS",
     "NON_INTERACTIVE_COMMANDS",
     "NON_INTERACTIVE_EXEMPT",
+    "WORKSPACE_READER_COMMANDS",
     "LITE_DELIVERABLE_COMMANDS",
     "DELIVERABLE_COMMAND_ORDER",
     "tier_for_command",

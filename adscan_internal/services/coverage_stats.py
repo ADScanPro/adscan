@@ -188,6 +188,7 @@ DISPLAY_NAME_OVERRIDES: dict[str, str] = {
     "getchanges": "DS-Replication-Get-Changes",
     "getchangesall": "DS-Replication-Get-Changes-All",
     "getchangesinfilteredset": "DS-Replication-Get-Changes-In-Filtered-Set",
+    "gpoimmediatetask": "Group Policy Code Execution",
     "gpppassword": "Group Policy Preferences Password",
     "guestsession": "Guest Session",
     "hasshadowcredentials": "Shadow Credentials Present",
@@ -641,10 +642,12 @@ def build_finding_inventory() -> list[dict[str, Any]]:
     # module must stay importable where the ``pro`` package is not installed.
     from adscan_internal.pro.reporting.vuln_catalog import (  # noqa: PLC0415
         VULN_CATALOG,
+        localized_vuln_entry,
     )
 
     rows: list[dict[str, Any]] = []
-    for key, entry in VULN_CATALOG.items():
+    for key in VULN_CATALOG:
+        entry = localized_vuln_entry(key)
         severity = str(entry.get("severity") or "").strip().lower()
         vector, vector_score = _base_vector_for_finding(key)
         rows.append(

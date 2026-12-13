@@ -28,6 +28,11 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Literal
 
+from adscan_core.reporting.adscan_severity import (
+    authored_adscan_rating,
+    recorded_baseline_severity,
+)
+
 STATE_FINDINGS = "findings"
 STATE_NONE = "none"
 STATE_NO_READING = "no_reading"
@@ -122,9 +127,15 @@ def build_hygiene_view(
             continue
         details = item.get("details") if isinstance(item.get("details"), dict) else {}
         count = details.get("count")
-        severity = str(
-            details.get("severity_summary") or item.get("severity") or ""
-        ).lower().strip()
+        # The band the deliverable rates the finding under (the authored
+        # contextual one), then the collector's own worst-item summary, then the
+        # recorded baseline for an artifact written before the rating existed.
+        rating = authored_adscan_rating(item)
+        severity = (
+            (rating.band if rating is not None else "")
+            or str(details.get("severity_summary") or "").lower().strip()
+            or recorded_baseline_severity(item)
+        )
         if unit_singular == unit_plural:
             # Policy-level finding: the count is 1 by construction and reads as noise.
             value_text = unit_singular

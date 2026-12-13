@@ -26,10 +26,18 @@ module:
   :func:`restore_workspace_state` without looking inside, so the at-rest format
   (an encrypted vault, for instance) can change here without touching a caller.
   The telemetry sanitizer also learns the secret, only to mask it.
-* Exactly ONE function returns the secret: :func:`get_for_revert`, and exactly
-  one module calls it: :mod:`adscan_internal.services.revert_credentials`, the
-  cascade every revert executor goes through. Both facts are locked by
-  structural tests (``tests/unit/services/test_cleanup_credential_separation.py``).
+* Two functions return the secret, each with exactly one caller:
+  :func:`get_for_revert`, read by :mod:`adscan_internal.services.revert_credentials`
+  (the cascade every revert executor goes through), and
+  :func:`get_for_verification`, read by
+  :mod:`adscan_internal.services.cleanup_account_verification` (the one sign-in
+  that checks the account works before a revert needs it). Both facts are
+  locked by structural tests (``tests/unit/services/test_cleanup_credential_separation.py``).
+* An account that check finds unusable (wrong password, disabled, locked,
+  expired, missing) is marked with :func:`mark_unusable` and is not returned by
+  any lookup for the rest of the process, so the run behaves exactly as if it
+  had not been supplied. The mark is keyed on the credential itself: entering a
+  new secret makes a new credential, which is checked afresh.
 
 Everything else in this module returns non-secret facts (the principal, where it
 came from), which the report and the ledger may carry.
@@ -84,6 +92,10 @@ __all__ = [
     "configured_domains",
     "run_provided_principals",
     "get_for_revert",
+    "supplied_secret_matches",
+    "get_for_verification",
+    "mark_unusable",
+    "unusable_for",
     "load_from_reference",
     "load_from_environment",
     "parse_reference",
@@ -131,6 +143,8 @@ _STORE: dict[str, ClientCleanupCredential] = {}
 _SAVED: dict[str, ClientCleanupCredential] = {}
 #: The operator answered No to the ``start`` question in this workspace.
 _PROMPT_DECLINED = False
+#: Credentials the up-front check found unusable (never returned by a lookup).
+_UNUSABLE: set[ClientCleanupCredential] = set()
 
 
 def _domain_key(domain: str) -> str:
@@ -251,6 +265,7 @@ def clear_cleanup_credentials() -> None:
     with _LOCK:
         _STORE.clear()
         _SAVED.clear()
+        _UNUSABLE.clear()
         _PROMPT_DECLINED = False
 
 
@@ -351,16 +366,22 @@ def _lookup(domain: str) -> Optional[ClientCleanupCredential]:
     for the forest root is the one a child domain uses unless the child has its
     own. An account of another forest is never reached this way.
     """
+    return _lookup_any(domain, include_unusable=False)
+
+
+def _lookup_any(domain: str, *, include_unusable: bool) -> Optional[ClientCleanupCredential]:
     key = _domain_key(domain)
     forest = _forest_key(domain)
     with _LOCK:
-        return (
-            _STORE.get(key)
-            or _SAVED.get(key)
-            or (forest and (_STORE.get(forest) or _SAVED.get(forest)))
-            or _STORE.get(ANY_DOMAIN)
-            or _SAVED.get(ANY_DOMAIN)
-        ) or None
+        slots = [(_STORE, key), (_SAVED, key)]
+        if forest:
+            slots += [(_STORE, forest), (_SAVED, forest)]
+        slots += [(_STORE, ANY_DOMAIN), (_SAVED, ANY_DOMAIN)]
+        for table, slot in slots:
+            found = table.get(slot)
+            if found is not None and (include_unusable or found not in _UNUSABLE):
+                return found
+        return None
 
 
 def has_cleanup_credential(domain: str) -> bool:
@@ -393,9 +414,19 @@ def cleanup_source(domain: str) -> Optional[str]:
 
 
 def configured_domains() -> list[str]:
-    """Domains a cleanup account is available for (``*`` = any)."""
+    """Domains a usable cleanup account is available for (``*`` = any)."""
     with _LOCK:
-        return sorted(set(_STORE) | set(_SAVED))
+        keys = {k for k, cred in _STORE.items() if cred not in _UNUSABLE}
+        keys |= {k for k, cred in _SAVED.items() if cred not in _UNUSABLE}
+        return sorted(keys)
+
+
+def unusable_for(domain: str) -> bool:
+    """Whether the account supplied for ``domain`` was found unusable and none other serves it."""
+    if _lookup(domain) is not None:
+        return False
+    found = _lookup_any(domain, include_unusable=True)
+    return found is not None
 
 
 def get_for_revert(*, domain: str, purpose: str) -> Optional[ClientCleanupCredential]:
@@ -411,6 +442,71 @@ def get_for_revert(*, domain: str, purpose: str) -> Optional[ClientCleanupCreden
     """
     del purpose  # recorded by the caller in the ledger attempt log
     return _lookup(domain)
+
+
+def _nt_form(secret: str) -> str:
+    """The NT hash a secret stands for: itself when hash-shaped, else derived."""
+    from adscan_internal.services.credential_routing import (  # noqa: PLC0415
+        nt_hash_of_password,
+    )
+
+    text = str(secret or "").strip()
+    if ":" in text and len(text) == 65:
+        text = text.split(":", 1)[1]
+    if len(text) == 32 and all(c in "0123456789abcdefABCDEF" for c in text):
+        return text.lower()
+    return nt_hash_of_password(str(secret or ""))
+
+
+def supplied_secret_matches(*, domain: str, username: str, secret: str) -> Optional[bool]:
+    """Whether ``secret`` is the cleanup account's supplied secret, compared in memory.
+
+    The proof that a recovered secret (cracked or replicated) belongs to the
+    cleanup account WITHOUT signing in as it. Returns ``None`` when no cleanup
+    account is held for ``domain``, or ``username`` is not that account, or the
+    comparison cannot be decided; ``True`` on a match; ``False`` when the
+    supplied secret differs (it is stale). The supplied secret never leaves this
+    module: only the verdict does.
+
+    An account the up-front check found unusable still counts here: a
+    recovered secret is compared with what the client supplied, whatever the
+    check concluded (``False`` then confirms the supplied secret is stale).
+    """
+    found = _lookup_any(domain, include_unusable=True)
+    if found is None or not str(secret or "").strip():
+        return None
+
+    def _bare(name: str) -> str:
+        text = str(name or "").strip()
+        text = text.split("\\", 1)[-1] if "\\" in text else text
+        return text.split("@", 1)[0].strip().casefold()
+
+    if _bare(found.username) != _bare(username):
+        return None
+    if str(secret) == found.secret:
+        return True
+    supplied_nt = _nt_form(found.secret)
+    candidate_nt = _nt_form(str(secret))
+    if not supplied_nt or not candidate_nt:
+        return None
+    return supplied_nt == candidate_nt
+
+
+def get_for_verification(*, domain: str) -> Optional[ClientCleanupCredential]:
+    """Return the cleanup account to check it works. The second, and last, reader of the secret.
+
+    Only :mod:`adscan_internal.services.cleanup_account_verification` may call
+    this (structural test): it signs in as the account ONCE, through the lockout
+    guard, to tell the operator before the scan whether the account can be used.
+    """
+    return _lookup(domain)
+
+
+def mark_unusable(credential: ClientCleanupCredential) -> None:
+    """Never return ``credential`` again in this process (the check found it unusable)."""
+    if isinstance(credential, ClientCleanupCredential):
+        with _LOCK:
+            _UNUSABLE.add(credential)
 
 
 def load_from_reference(

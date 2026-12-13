@@ -356,6 +356,46 @@ def _ldap_filter_escape(value: str) -> str:
     )
 
 
+async def _relay_default_computers_dn(*, client: object, base_dn: str) -> str:
+    """The domain's default computers container, read from ``wellKnownObjects``.
+
+    The container's name follows the language the domain was created in, and
+    an administrator can redirect it (``redircmp``); the domain head's
+    ``wellKnownObjects`` names it either way. ``CN=Computers`` is used only when
+    the attribute cannot be read over the relayed session.
+    """
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        COMPUTERS_CONTAINER_WKGUID,
+        parse_well_known_object_dn,
+    )
+
+    fallback = f"CN=Computers,{base_dn}"
+    try:
+        async for item, err in client.pagedsearch(  # type: ignore[attr-defined]
+            f"(distinguishedName={_ldap_filter_escape(base_dn)})",
+            ["wellKnownObjects"],
+            tree=base_dn,
+            raw=True,
+        ):
+            if err is not None:
+                break
+            attrs = dict(item.get("attributes", {}) or {})
+            dn = parse_well_known_object_dn(
+                attrs.get("wellKnownObjects"), COMPUTERS_CONTAINER_WKGUID
+            )
+            if dn:
+                return dn
+            break
+    except Exception as exc:  # noqa: BLE001 - the default container still applies
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    print_info_debug(
+        "[ldap-add-computer] wellKnownObjects unreadable; using the default "
+        "computers container."
+    )
+    return fallback
+
+
 async def _add_computer_relay(
     *,
     client: object,
@@ -379,7 +419,8 @@ async def _add_computer_relay(
 
     domain = base_dn.replace("DC=", "").replace("=", "").replace(",", ".")
     cn = computer_name.rstrip("$")
-    dn = f"CN={cn},CN=Computers,{base_dn}"
+    container_dn = await _relay_default_computers_dn(client=client, base_dn=base_dn)
+    dn = f"CN={cn},{container_dn}"
 
     attributes = build_machine_account_attributes(
         computer_name=computer_name,

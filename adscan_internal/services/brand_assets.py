@@ -51,7 +51,7 @@ BRAND_WORDMARK_FILENAMES: dict[str, str] = {
 }
 
 #: Master logo SVGs — for inline embedding in a self-contained HTML file.
-#: ``logo-master-dark.svg`` is white ink + the bright teal accent (#1AA0AE),
+#: ``logo-master-dark.svg`` is white ink + the bright teal accent (#1B97A1),
 #: which is the variant that reads correctly on the deep-teal brand cover.
 #: ``logo-master-light.svg`` is charcoal ink + #0E6E78 for light backgrounds.
 BRAND_MASTER_SVG_FILENAMES: dict[str, str] = {
@@ -61,7 +61,7 @@ BRAND_MASTER_SVG_FILENAMES: dict[str, str] = {
 
 #: Favicon SVGs — the browser-tab mark for an HTML deliverable. Same
 #: background-naming: ``"light"`` is the charcoal + #0E6E78 mark for a light
-#: tab strip, ``"dark"`` is the white + #1AA0AE mark for a dark one.
+#: tab strip, ``"dark"`` is the white + #1B97A1 mark for a dark one.
 BRAND_FAVICON_FILENAMES: dict[str, str] = {
     "light": "logo-favicon-light.svg",
     "dark": "logo-favicon-dark.svg",
@@ -144,14 +144,31 @@ def brand_logo_svg_markup(variant: str = "dark") -> str:
     raw = _read_brand_asset(filename)
     if raw is None:
         return ""
+    return _svg_element(raw)
+
+
+def _svg_element(raw: bytes) -> str:
+    """Return an SVG asset from its ``<svg>`` element on, or ``""``.
+
+    The logo files are generated copies of the shared design-system library and
+    open with a provenance comment (``scripts/sync_design_system.py``); an XML
+    prolog may precede it. Neither belongs inside a deliverable: an inline SVG in
+    an HTML body must start at the ``<svg>`` element, and a data URI should carry
+    the mark, not repository notes.
+    """
     try:
         markup = raw.decode("utf-8").strip()
     except UnicodeDecodeError:
         return ""
-    # Drop an XML prolog / doctype if the asset ever gains one: an inline SVG
-    # inside an HTML body must start at the <svg> element.
     start = markup.find("<svg")
     return markup[start:] if start > 0 else markup
+
+
+def _svg_data_uri(raw: bytes) -> str:
+    element = _svg_element(raw)
+    if not element:
+        return ""
+    return f"data:image/svg+xml;base64,{base64.b64encode(element.encode('utf-8')).decode('ascii')}"
 
 
 def brand_variant_for_theme(theme_name: str | None) -> str:
@@ -200,7 +217,7 @@ def brand_logo_svg_data_uri(variant: str = "light") -> str:
     raw = _read_brand_asset(filename)
     if raw is None:
         return ""
-    return f"data:image/svg+xml;base64,{base64.b64encode(raw).decode('ascii')}"
+    return _svg_data_uri(raw)
 
 
 def brand_logo_data_uri(variant: str = "light") -> str:
@@ -232,7 +249,7 @@ def brand_favicon_data_uri(variant: str = "light") -> str:
 
     Args:
         variant: ``"light"`` (charcoal + #0E6E78, for a light tab strip — the
-            default) or ``"dark"`` (white + #1AA0AE).
+            default) or ``"dark"`` (white + #1B97A1).
 
     Returns:
         ``data:image/svg+xml;base64,…``, or ``""`` when unavailable (the caller
@@ -242,7 +259,7 @@ def brand_favicon_data_uri(variant: str = "light") -> str:
     raw = _read_brand_asset(filename)
     if raw is None:
         return ""
-    return f"data:image/svg+xml;base64,{base64.b64encode(raw).decode('ascii')}"
+    return _svg_data_uri(raw)
 
 
 __all__ = (

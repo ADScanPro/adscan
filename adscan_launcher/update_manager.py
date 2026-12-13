@@ -1530,6 +1530,21 @@ def run_update_command(ctx: UpdateContext) -> bool:
     else:
         ctx.print_info("Docker image already up-to-date.")
 
+    # A PRO console installed on this machine gets its images for this launcher
+    # version, so the CLI and its console never drift (design § 6.6). Skipped
+    # when the launcher was just upgraded: the restarted, newer launcher runs
+    # this step for ITS version.
+    if not (updated_launcher and launcher_restart_ready):
+        from adscan_launcher.web_command import update_console_images
+
+        console_ok = update_console_images()
+        if console_ok is not None:
+            if console_ok:
+                ctx.print_info("Web console images ready for this version. Switch to them with: adscan web up")
+            else:
+                ctx.print_warning("The web console images for this version could not be pulled.")
+            ok = ok and console_ok
+
     _record_update_health(
         ctx,
         ok=ok,

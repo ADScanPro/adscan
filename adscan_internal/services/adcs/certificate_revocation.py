@@ -24,11 +24,11 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from adscan_core import telemetry
-from adscan_core.rich_output import mark_sensitive, print_exception, print_info, print_success
+from adscan_core.rich_output import mark_sensitive, print_info, print_success
 
 __all__ = [
     "VERIFY_CERTIFICATE_REVOKED",
+    "certificate_authority_domain",
     "revoked_certificate_note",
     "revoke_ledger_certificate",
     "smb_config_for_candidate",
@@ -53,30 +53,22 @@ def revoked_certificate_note(*, ca_config: str) -> str:
     )
 
 
-def smb_config_for_candidate(
-    candidate: Any, *, ca_host: str, dc_ip: Optional[str], posture: Any
-) -> Any:
-    """An SMB config that signs in to the CA as ``candidate`` (None for an AES key)."""
-    from adscan_internal.services.adcs.ca_admin import _build_ca_smb_config  # noqa: PLC0415
-    from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
-        KIND_AES128,
-        KIND_AES256,
-        KIND_CCACHE,
-        KIND_NT_HASH,
+def certificate_authority_domain(shell: Any, entry: dict[str, Any]) -> str:
+    """The domain that owns the CA of a certificate entry (``ca_connection.ca_change_domain``)."""
+    from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+        ca_change_domain,
     )
 
-    if candidate.kind in (KIND_AES128, KIND_AES256):
-        return None  # the CA admin seam takes password, hash or ticket
-    return _build_ca_smb_config(
-        ca_host=ca_host,
-        domain=candidate.domain,
-        username=candidate.username,
-        password=candidate.secret if candidate.kind == "password" else None,
-        nt_hash=candidate.secret if candidate.kind == KIND_NT_HASH else None,
-        ccache_path=candidate.secret if candidate.kind == KIND_CCACHE else None,
-        dc_ip=dc_ip,
-        posture_snapshot=posture,
+    return ca_change_domain(shell, entry)
+
+
+def smb_config_for_candidate(candidate: Any, **kwargs: Any) -> Any:
+    """Kept name; the CA-admin connection SSOT is ``ca_connection``."""
+    from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+        smb_config_for_candidate as _for_candidate,
     )
+
+    return _for_candidate(candidate, **kwargs)
 
 
 def _revoke_once(smb_config: Any, *, ca_name: str, serial: str) -> tuple[bool, str]:
@@ -101,17 +93,24 @@ def _revoke_once(smb_config: Any, *, ca_name: str, serial: str) -> tuple[bool, s
 def revoke_ledger_certificate(
     shell: Any, *, ledger: Any, entry: dict[str, Any], exclude: tuple[str, ...] = ()
 ) -> bool:
-    """Revoke one ledger ``issued_certificate`` with the shared revert precedence.
+    """Revoke one ledger ``issued_certificate`` as an account its CA establishes.
+
+    Through ``ca_connection.run_ca_revert`` with the registry token
+    ``revoke_certificate``: candidates from the domain that owns the CA host,
+    then from the domain whose run issued the certificate, each used only when
+    the CA itself establishes the right for it, over a two-realm connection.
+    When none is established nothing is attempted and the entry stays
+    ``manual_required`` with ``missing_credential`` naming the CA and the
+    permission.
 
     Returns True when the CA database shows the certificate revoked. Any other
-    outcome leaves the entry as it was: ``manual_required`` with the native
-    procedure, which is exactly what the client still has to do.
+    outcome leaves the native procedure, which is exactly what the client still
+    has to do.
     """
-    from adscan_internal.models.domain import resolve_dc_ip  # noqa: PLC0415
-    from adscan_internal.services.domain_posture import get_posture  # noqa: PLC0415
-    from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
-        revert_candidates,
-        run_revert_cascade,
+    from adscan_core.scan_policy.model import REVERT_RIGHT_REVOKE_CERTIFICATE  # noqa: PLC0415
+    from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+        ca_change_domain,
+        run_ca_revert,
     )
 
     detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
@@ -125,46 +124,40 @@ def revoke_ledger_certificate(
     change_id = str(entry.get("change_id") or "") or None
     if not (serial and ca_name and ca_host and change_id):
         return False
-    dc_ip = resolve_dc_ip(domain_data) if domain_data else None
-    try:
-        posture = get_posture(getattr(shell, "domains_data", {}) or {}, domain=domain)
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        posture = None
-    candidates = revert_candidates(
-        shell, domain=domain, purpose="issued_certificate", exclude=exclude
-    )
-    if not candidates:
-        return False
     ca_config = f"{ca_host}\\{ca_name}"
-
-    def _attempt(candidate: Any, attempt_ledger: Any, _final: bool) -> None:
-        smb_config = smb_config_for_candidate(
-            candidate, ca_host=ca_host, dc_ip=dc_ip, posture=posture
-        )
-        if smb_config is None:
-            raise RuntimeError("credential kind not usable against the CA")
-        ok, error = _revoke_once(smb_config, ca_name=ca_name, serial=serial)
-        if not ok:
-            raise RuntimeError(error or "revocation failed")
-        attempt_ledger.set_revert_metadata(
-            change_id, remediation_command=revoked_certificate_note(ca_config=ca_config)
-        )
-        attempt_ledger.mark_reverted_confirmed(
-            change_id, verification_method=VERIFY_CERTIFICATE_REVOKED
-        )
-
     print_info(
         f"Revoking certificate serial {mark_sensitive(serial, 'text')} on "
         f"{mark_sensitive(ca_name, 'hostname')}…"
     )
-    result = run_revert_cascade(
+
+    def _revoke(candidate: Any, smb_config: Any) -> tuple[bool, Optional[str]]:
+        if smb_config is None:
+            return False, "credential kind not usable against the CA"
+        ok, error = _revoke_once(smb_config, ca_name=ca_name, serial=serial)
+        if not ok:
+            return False, error or "revocation failed"
+        if ledger is not None:
+            ledger.set_revert_metadata(
+                change_id, remediation_command=revoked_certificate_note(ca_config=ca_config)
+            )
+        return True, None
+
+    result = run_ca_revert(
+        shell,
         ledger=ledger,
         change_id=change_id,
-        candidates=candidates,
-        attempt=_attempt,
-        on_exhausted=lambda _error: None,  # stays manual with its procedure
+        token=REVERT_RIGHT_REVOKE_CERTIFICATE,
+        ca_name=ca_name,
+        ca_host=ca_host,
+        origin_domain=domain,
+        ca_domain=ca_change_domain(shell, entry),
+        purpose="issued_certificate",
+        revert_and_confirm=_revoke,
+        verification_method=VERIFY_CERTIFICATE_REVOKED,
+        remediation_command=str(entry.get("remediation_command") or ""),
+        remediation_object_dn=str(entry.get("remediation_object_dn") or ""),
+        exclude=exclude,
+        description="Certificate revocation",
     )
     if result.confirmed:
         print_success(

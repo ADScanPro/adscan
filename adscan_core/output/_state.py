@@ -680,14 +680,23 @@ def flush_deferred_background_console() -> int:
 # centralized prompt helper on another thread waits for the release. Same
 # single interception point as the background-thread silence above.
 
-_HOLD_LOCK = threading.Lock()
+# Both locks below are REENTRANT on purpose. The SIGINT handler
+# (``adscan_core.scan_control.interrupts.handle_sigint``) runs on the main
+# thread at any bytecode boundary of whatever the main thread was doing, and
+# one Ctrl+C reaches the engine twice (the terminal plus a signal-forwarding
+# onefile bootloader), so the handler can also interrupt ITSELF. A plain
+# ``threading.Lock`` held by the interrupted code is then acquired again by the
+# same thread and the main thread waits on itself forever: the 15.1.0 release
+# gate saw ``adscan ci`` ignore a Ctrl+C for 30 s, mid-LDAP-bind, exactly so.
+# Locked by ``tests/unit/core/test_sigint_handler_reentrancy.py``.
+_HOLD_LOCK = threading.RLock()
 _HOLD_OWNER: Optional[int] = None
 _HOLD_RELEASED = threading.Event()
 _HOLD_RELEASED.set()
 _HOLD_BUFFER: list[tuple[tuple[Any, ...], Dict[str, Any]]] = []
 
 # Thread ident -> depth of centralized prompts currently waiting for input.
-_PROMPT_DEPTH_LOCK = threading.Lock()
+_PROMPT_DEPTH_LOCK = threading.RLock()
 _PROMPT_DEPTH: Dict[int, int] = {}
 
 
@@ -763,28 +772,37 @@ def centralized_prompt_active():
     never read stdin at once. Read by the scan-control SIGINT handler: a Ctrl+C
     while the MAIN thread sits in a (cooked-mode) prompt keeps its old meaning,
     cancelling that prompt.
+
+    The whole block, the wait for another thread's hold included, is operator
+    time: it is recorded on the operator-wait clock so a speed figure (time
+    to domain compromise) never counts a person's thinking time.
     """
-    wait_for_visible_console()
-    ident = threading.get_ident()
-    with _PROMPT_DEPTH_LOCK:
-        _PROMPT_DEPTH[ident] = _PROMPT_DEPTH.get(ident, 0) + 1
-    try:
-        yield
-    finally:
+    from adscan_core.operator_wait import operator_waiting  # noqa: PLC0415
+
+    with operator_waiting():
+        wait_for_visible_console()
+        ident = threading.get_ident()
         with _PROMPT_DEPTH_LOCK:
-            depth = _PROMPT_DEPTH.get(ident, 1) - 1
-            if depth <= 0:
-                _PROMPT_DEPTH.pop(ident, None)
-            else:
-                _PROMPT_DEPTH[ident] = depth
+            _PROMPT_DEPTH[ident] = _PROMPT_DEPTH.get(ident, 0) + 1
+        try:
+            yield
+        finally:
+            with _PROMPT_DEPTH_LOCK:
+                depth = _PROMPT_DEPTH.get(ident, 1) - 1
+                if depth <= 0:
+                    _PROMPT_DEPTH.pop(ident, None)
+                else:
+                    _PROMPT_DEPTH[ident] = depth
 
 
 def prompt_active_on_thread(ident: Optional[int]) -> bool:
     """Whether thread ``ident`` is currently inside a centralized prompt."""
     if ident is None:
         return False
-    with _PROMPT_DEPTH_LOCK:
-        return _PROMPT_DEPTH.get(ident, 0) > 0
+    # Lock-free on purpose: the SIGINT handler calls this, and a handler must
+    # never wait on a lock the code it interrupted may hold. One ``dict.get``
+    # is atomic under the GIL; the writers still serialise on the lock.
+    return _PROMPT_DEPTH.get(ident, 0) > 0
 
 
 class _TeeConsole(Console):
@@ -799,15 +817,65 @@ class _TeeConsole(Console):
     """
 
     def print(self, *args: Any, **kwargs: Any) -> None:
+        # Console transcript (``adscan_core.output._transcript``): a deferred
+        # print carries the render state it was printed with, so its replay is
+        # written to the same transcript levels. The private keyword is consumed
+        # here and never reaches Rich or the telemetry console.
+        from adscan_core.output import _transcript  # noqa: PLC0415
+
+        carried_state = kwargs.pop(_transcript.TRANSCRIPT_STATE_KW, None)
+        with _transcript.applied_state(carried_state):
+            self._print_routed(_transcript, args, kwargs)
+
+    def begin_capture(self) -> None:
+        # ``console.capture()`` renders into a string for the caller, not onto
+        # the terminal: nothing printed inside it belongs in the transcript.
+        # Per thread, like Rich's own capture buffer: a Live digest captured on
+        # a ticker thread must not hide the main thread's lines from the
+        # transcript.
+        depths = self._capture_depths()
+        depths.value = getattr(depths, "value", 0) + 1
+        super().begin_capture()
+
+    def end_capture(self) -> str:
+        try:
+            return super().end_capture()
+        finally:
+            depths = self._capture_depths()
+            depths.value = max(0, getattr(depths, "value", 1) - 1)
+
+    def _capture_depths(self) -> threading.local:
+        depths = self.__dict__.get("_adscan_capture_depths")
+        if depths is None:
+            depths = self.__dict__.setdefault("_adscan_capture_depths", threading.local())
+        return depths
+
+    def _capturing_to_string(self) -> bool:
+        return bool(getattr(self._capture_depths(), "value", 0))
+
+    def _print_routed(self, transcript: Any, args: tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+        # Transcript-only render (``print_for_level`` below the operator's level,
+        # or a shadow of what another level shows): never on screen, never in
+        # telemetry, written straight to the transcript files.
+        if transcript.shadow_active():
+            transcript.capture_print(args, kwargs, width=self.width)
+            return
+
+        state = transcript.current_state()
+        stored_kwargs = dict(kwargs)
+        if state is not None:
+            stored_kwargs[transcript.TRANSCRIPT_STATE_KW] = state
+
         # Background worker thread: NEVER paint the live visible console —
         # it would interleave with the foreground sequential scan flow or
         # corrupt a live interactive prompt. Instead route the renderable to
         # telemetry (as usual) + a shared deferred buffer the foreground
         # drains + renders at a safe breakpoint. This is the single
         # enforcement point for the background-job "never prints" invariant,
-        # applied to ALL background threads at once.
+        # applied to ALL background threads at once. The transcript records
+        # it when the foreground replays it (that is when the screen shows it).
         if _is_background_console_thread():
-            _capture_background_console(_current_background_label(), args, kwargs)
+            _capture_background_console(_current_background_label(), args, stored_kwargs)
             if not _skip_auto_mirror.get():
                 self._mirror_to_telemetry(args, kwargs)
             return
@@ -815,7 +883,7 @@ class _TeeConsole(Console):
         # Operator hold: another thread (the Ctrl+C menu) owns the terminal.
         # Capture, keep the telemetry record, and replay on release.
         if _HOLD_OWNER is not None and threading.get_ident() != _HOLD_OWNER:
-            _capture_held_output(args, kwargs)
+            _capture_held_output(args, stored_kwargs)
             if not _skip_auto_mirror.get():
                 self._mirror_to_telemetry(args, kwargs)
             return
@@ -831,12 +899,15 @@ class _TeeConsole(Console):
         # the alt-screen pops. This never replaces or short-circuits the
         # visible print above or the telemetry mirror below — it is purely
         # an ADDITIONAL sink, and any failure here is swallowed so it can
-        # never break the user-visible flow.
+        # never break the user-visible flow. The transcript records the
+        # replay (after the alt-screen pops), not this alt-screen render.
         if _DEFERRED_LIVE_BUFFERS:
             try:
-                _DEFERRED_LIVE_BUFFERS[-1].append((args, dict(kwargs)))
+                _DEFERRED_LIVE_BUFFERS[-1].append((args, stored_kwargs))
             except Exception:  # noqa: BLE001
                 pass
+        elif not self._capturing_to_string():
+            transcript.capture_print(args, kwargs, width=self.width)
 
         # Opt-out for canonical helpers that already mirror manually
         # (see the module docstring for the rationale).
@@ -857,6 +928,66 @@ class _TeeConsole(Console):
             # user-visible flow. The recording loses one frame; the
             # operator's terminal is unaffected.
             pass
+
+
+@contextmanager
+def isolated_render_state():
+    """Run the block's output as if nothing else were rendering on this thread.
+
+    For output produced by a signal handler (the Ctrl+C acknowledgement, the
+    shutdown notice). CPython runs the handler on the main thread in the middle
+    of whatever that thread was doing, with its context variables and its
+    thread-local render state, so a print from the handler would otherwise land
+    wherever the interrupted render was going: into a debug-only transcript
+    shadow, into a ``console.capture()`` string, or nowhere (the transcript's
+    reentrancy guard). The 15.1.0 gate lost "Stopping the scan cleanly" exactly
+    this way when Ctrl+C landed during a vendor debug line.
+
+    Saves and clears, for this thread only, the transcript render state, the
+    telemetry-mirror opt-out and Rich's per-thread buffer of every console the
+    output stack renders with; everything is restored on exit, so the
+    interrupted render resumes untouched. Never raises on entry or exit.
+    """
+    from adscan_core.output import _transcript  # noqa: PLC0415
+
+    saved_buffers: list[tuple[Any, Any, int]] = []
+    seen: set[int] = set()
+    for console in (
+        _console,
+        _fallback_console,
+        _telemetry_console,
+        getattr(_transcript, "_render_console", None),
+    ):
+        if console is None or id(console) in seen:
+            continue
+        seen.add(id(console))
+        try:
+            locals_ = console._thread_locals  # noqa: SLF001 - Rich's per-thread buffer
+            saved_buffers.append((locals_, locals_.buffer, locals_.buffer_index))
+            locals_.buffer = []
+            locals_.buffer_index = 0
+        except Exception:  # noqa: BLE001 - an unexpected console shape is left as is
+            continue
+    saved_depths: list[tuple[Any, int]] = []
+    for console in (_console, _fallback_console):
+        if isinstance(console, _TeeConsole):
+            depths = console._capture_depths()  # noqa: SLF001
+            saved_depths.append((depths, getattr(depths, "value", 0)))
+            depths.value = 0
+    mirror_token = _skip_auto_mirror.set(False)
+    try:
+        with _transcript.isolated_render():
+            yield
+    finally:
+        _skip_auto_mirror.reset(mirror_token)
+        for depths, value in saved_depths:
+            depths.value = value
+        for locals_, buffer, index in saved_buffers:
+            try:
+                locals_.buffer = buffer
+                locals_.buffer_index = index
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @contextmanager
@@ -1050,6 +1181,51 @@ def update_modes(
         )
     except ImportError:
         pass  # logging_config not available, skip
+
+
+def operator_output_tier() -> int:
+    """The output level the operator's terminal shows (normal, verbose or debug)."""
+    from adscan_core.output._transcript import (  # noqa: PLC0415
+        TIER_DEBUG,
+        TIER_NORMAL,
+        TIER_VERBOSE,
+    )
+
+    if is_debug_mode():
+        return TIER_DEBUG
+    if is_verbose_mode():
+        return TIER_VERBOSE
+    return TIER_NORMAL
+
+
+def print_for_level(level: str, *args: Any, include_trace: bool = True, **kwargs: Any) -> None:
+    """Print a renderable that belongs to the ``verbose`` or ``debug`` output level.
+
+    It shows on the terminal only when the operator's level includes it, and it
+    is ALWAYS written to the console transcript of that level
+    (``adscan.verbose.log`` / ``adscan.debug.log``). Use it instead of
+    ``if is_debug_mode(): console.print(...)``, which loses the render from the
+    debug transcript of a default run.
+
+    Args:
+        level: ``"verbose"`` (verbose and debug) or ``"debug"`` (debug only).
+        *args: Renderables, as for ``Console.print``.
+        include_trace: False keeps the render out of the agent trace
+            (``adscan.trace.log``) when the trace already gets the same content
+            in a better form (``print_exception``'s traceback).
+        **kwargs: ``Console.print`` keyword arguments.
+    """
+    from adscan_core.output import _transcript  # noqa: PLC0415
+
+    tiers = _transcript.DEBUG_TIERS if level == "debug" else _transcript.VERBOSE_TIERS
+    if not include_trace:
+        tiers = tiers | _transcript.NO_TRACE_TIERS
+    if operator_output_tier() in tiers:
+        with _transcript.render_tiers(tiers):
+            get_console().print(*args, **kwargs)
+        return
+    with _transcript.shadow(tiers):
+        _get_console().print(*args, **kwargs)
 
 
 def _get_console() -> Console:
@@ -1264,6 +1440,7 @@ __all__ = [
     "update_modes",
     "is_debug_mode",
     "is_verbose_mode",
+    "isolated_render_state",
     # prompt-mode helpers
     "configure_prompt_behavior",
     "set_prompt_auto_mode",
@@ -1274,6 +1451,9 @@ __all__ = [
     "mark_sensitive",
     "markup_object_label",
     "mark_dict_values",
+    # console transcript levels
+    "operator_output_tier",
+    "print_for_level",
     # deferred live-log capture
     "push_deferred_live_buffer",
     "pop_deferred_live_buffer",

@@ -79,8 +79,10 @@ def observe_registry_check(
     check_id: str,
     assessment: CheckAssessment,
     found: bool,
+    scope_kind: str = "host",
 ) -> None:
-    """Record one check's observation for one CA. Never raises.
+    """Record one check's observation for one CA (or, ``scope_kind="domain"``,
+    one domain-wide read such as ESC10's DC binding setting). Never raises.
 
     ``found`` is meaningful only for an assessed check: a finding when the
     detector emitted an edge for this CA, a clear reading otherwise. An
@@ -106,7 +108,7 @@ def observe_registry_check(
             check_id,
             outcome,
             domain=domain,
-            scope_kind="host",
+            scope_kind=scope_kind,
             complete=ran,
             examined=1 if ran else 0,
             total=1,

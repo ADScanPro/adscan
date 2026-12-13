@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
+
 #: ``edge.notes["origin"]`` of a step the engine added.
 ENGINE_FOLLOWUP_ORIGIN = "engine_followup"
 #: Note keys of that provenance.
@@ -24,7 +26,7 @@ ENGINE_FOLLOWUP_ORIGIN_KEY = "origin"
 ENGINE_FOLLOWUP_PARENT_KEY = "parent_edge"
 
 #: The client sentence for such a step (web edge detail, report evidence line).
-ENGINE_FOLLOWUP_LABEL = (
+ENGINE_FOLLOWUP_LABEL = gettext_noop(
     "ADscan adds this step after the access it depends on; "
     "it was not read from the directory."
 )
@@ -45,6 +47,6 @@ def engine_followup_view(notes: Mapping[str, Any] | None) -> dict[str, str] | No
     assert isinstance(notes, Mapping)
     return {
         "origin": ENGINE_FOLLOWUP_ORIGIN,
-        "label": ENGINE_FOLLOWUP_LABEL,
+        "label": gettext(ENGINE_FOLLOWUP_LABEL),
         "parent_edge": str(notes.get(ENGINE_FOLLOWUP_PARENT_KEY) or ""),
     }

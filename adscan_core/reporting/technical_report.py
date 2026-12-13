@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -73,6 +74,11 @@ from adscan_core.reporting.adscan_severity import (
     reported_finding_severity,
 )
 from adscan_core.reporting.engagement_timeline import ENGAGEMENT_TIMELINE_KEY
+from adscan_core.reporting.finding_enablement import stamp_finding_enablement
+from adscan_core.reporting.finding_confidence import (
+    SEVERITY_ONCE_CONFIRMED_FIELD,
+    confirmation_pending_grade,
+)
 from adscan_core.reporting.finding_aliases import (
     collapse_finding_aliases,
     normalize_technical_report,
@@ -80,9 +86,11 @@ from adscan_core.reporting.finding_aliases import (
 from adscan_core.reporting.finding_vuln_map import is_reportable_finding
 from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META
 from adscan_core.engagement.output_formats import SCHEMA_VERSION_KEY, output_marker
+from adscan_core.reporting.i18n.runtime import active_report_language, persists_in_source_language
 from adscan_core.rich_output import (
     print_error,
     print_exception,
+    print_info_debug,
     print_warning,
 )
 
@@ -527,9 +535,13 @@ def stamp_adscan_severity(finding: dict[str, Any]) -> bool:
     if not key or band not in ADSCAN_SEVERITY_BANDS:
         return False
 
+    details = finding.get("details")
+    grade_changed, band, ceiling = _apply_confirmation_pending_grade(
+        finding, key, band, details
+    )
+
     try:
         baseline = _baseline_score_for_band(key, band)
-        details = finding.get("details")
         context = extract_context_from_details(
             key, dict(details) if isinstance(details, dict) else None
         )
@@ -540,18 +552,83 @@ def stamp_adscan_severity(finding: dict[str, Any]) -> bool:
         # surface cannot tell a fabricated rating from a real one.
         telemetry.capture_exception(exc)
         print_exception(show_locals=False, exception=exc)
-        return False
+        return grade_changed
 
+    score = float(result.adscan.score)
+    contextual_band = result.adscan.severity
+    elevated = bool(result.adscan.is_elevated)
+    if ceiling and _BAND_WORST_FIRST.index(contextual_band) < _BAND_WORST_FIRST.index(ceiling):
+        # A pending finding is never lifted past the grade its evidence supports:
+        # the context raising it further is exactly what "once confirmed" names.
+        contextual_band = ceiling
+        score = _band_ceiling_score(ceiling)
+        elevated = score > float(baseline)
     stamped = {
-        ADSCAN_SEVERITY_FIELD: result.adscan.severity,
-        ADSCAN_PRIORITY_SCORE_FIELD: round(float(result.adscan.score), 1),
+        ADSCAN_SEVERITY_FIELD: contextual_band,
+        ADSCAN_PRIORITY_SCORE_FIELD: round(score, 1),
         ADSCAN_BASELINE_SCORE_FIELD: round(float(baseline), 1),
-        ADSCAN_SEVERITY_ELEVATED_FIELD: bool(result.adscan.is_elevated),
+        ADSCAN_SEVERITY_ELEVATED_FIELD: elevated,
     }
     if all(finding.get(field) == value for field, value in stamped.items()):
-        return False
+        return grade_changed
     finding.update(stamped)
     return True
+
+
+#: Severity bands, worst first, for the confirmation-pending cap.
+_BAND_WORST_FIRST = ("critical", "high", "medium", "low", "info")
+
+
+def _band_ceiling_score(band: str) -> float:
+    """Return the highest score that still reads as *band* (one step under the next band)."""
+    index = _BAND_WORST_FIRST.index(band)
+    if index == 0:
+        return 10.0
+    return round(baseline_score_for_band(_BAND_WORST_FIRST[index - 1]) - 0.1, 1)
+
+
+def _apply_confirmation_pending_grade(
+    finding: dict[str, Any], key: str, band: str, details: Any
+) -> tuple[bool, str, str]:
+    """Hold a confirmation-pending finding at the grade its evidence supports.
+
+    SSOT: :func:`adscan_core.reporting.finding_confidence.confirmation_pending_grade`.
+    While the instance awaits the client's fact, the recorded band is capped at
+    the evidence grade and the grade it takes once confirmed is recorded beside
+    it (``severity_once_confirmed``), so every surface states the escalation
+    from the record instead of asserting the confirmed grade as fact. When a
+    later pass resolves the instance, the confirmed grade is restored and the
+    field removed.
+
+    Returns:
+        ``(changed, band_to_rate, ceiling)``: whether the record changed, the
+        band the overlay builds on, and the band the contextual rating may not
+        exceed (``""`` when uncapped).
+    """
+    grade = confirmation_pending_grade(key, details)
+    changed = False
+    if grade is not None:
+        evidence, confirmed = grade
+        if _BAND_WORST_FIRST.index(band) < _BAND_WORST_FIRST.index(evidence):
+            # ``band`` is the recorded band the stamper was handed; hold it at
+            # the grade the evidence supports.
+            band = evidence
+            finding["severity"] = band
+            changed = True
+        if finding.get(SEVERITY_ONCE_CONFIRMED_FIELD) != confirmed:
+            finding[SEVERITY_ONCE_CONFIRMED_FIELD] = confirmed
+            changed = True
+        return changed, band, evidence
+    once = str(finding.get(SEVERITY_ONCE_CONFIRMED_FIELD) or "").strip().lower()
+    if once:
+        finding.pop(SEVERITY_ONCE_CONFIRMED_FIELD, None)
+        changed = True
+        if once in ADSCAN_SEVERITY_BANDS and (
+            _BAND_WORST_FIRST.index(once) < _BAND_WORST_FIRST.index(band)
+        ):
+            band = once
+            finding["severity"] = band
+    return changed, band, ""
 
 
 def stamp_adscan_severity_report(report: dict[str, Any]) -> bool:
@@ -581,6 +658,10 @@ def stamp_adscan_severity_report(report: dict[str, Any]) -> bool:
         findings = domain_entry.get("findings")
         if not isinstance(findings, list):
             continue
+        # A cross-finding fact the per-finding overlay cannot see: which
+        # findings are the precondition of another one in this domain.
+        if stamp_finding_enablement(findings):
+            changed = True
         for finding in findings:
             if isinstance(finding, dict) and stamp_adscan_severity(finding):
                 changed = True
@@ -641,6 +722,18 @@ def _save_technical_report(shell: ReportShell, report: dict[str, Any]) -> None:
         # The file did not fit in memory and was never read: writing the
         # placeholder would replace every finding with nothing.
         return
+    if not persists_in_source_language():
+        # A translated render recomputes report-time blocks in its own language
+        # for the document it is drawing. Those values are not the contract:
+        # the file is read by the web platform and integrators in English, and
+        # every render translates it on read. The same derivation is persisted
+        # by a source-language pass (``ensure_report_attack_paths``, the LITE
+        # stamp phase), so refusing here loses nothing.
+        print_info_debug(
+            "[technical_report] save refused inside a translated render scope "
+            f"(language={active_report_language()})"
+        )
+        return
     _stamp_coverage_run_id(shell, report)
     # The writer states the format it writes: a report an earlier build created
     # and this one re-saves is in this build's format now.
@@ -670,14 +763,33 @@ def _save_technical_report(shell: ReportShell, report: dict[str, Any]) -> None:
 
 
 def _write_report_atomically(report_path: Path, report: dict[str, Any]) -> None:
-    """Write *report* to *report_path* via a sibling temp file + ``os.replace``."""
+    """Write *report* to *report_path* via a UNIQUE sibling temp file + ``os.replace``.
+
+    The temp name is unique per write (``mkstemp``), never a fixed
+    ``technical_report.json.tmp``: two processes write the logical workspace's
+    report after a scan (password recovery, the deliverable kit), and with one
+    shared temp name the second ``open("w")`` truncated the first one's file
+    mid-write, so the first ``os.replace`` published a half-written report that a
+    reader then failed to parse. Each writer now replaces the report with its
+    own complete file; the last one wins, and no reader sees a partial one.
+    """
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = report_path.with_name(report_path.name + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{report_path.name}.", suffix=".tmp", dir=str(report_path.parent)
+    )
+    tmp_path = Path(tmp_name)
     try:
-        with tmp_path.open("w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        # mkstemp creates the file 0600: keep the report's existing mode (the
+        # web backend and the worker read it as another user on the appliance).
+        try:
+            mode = report_path.stat().st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, report_path)
     except Exception:
         try:
@@ -1015,7 +1127,16 @@ def record_technical_event(
         "timestamp": _utc_now_iso(),
     }
     domain_entry["events"].append(event)
+    if event_type in _REPLICATION_STAMP_EVENT_TYPES:
+        # The verdict's "replication not run" reason is read from these events;
+        # restamp it now so a KPI block stamped earlier never keeps a stale one.
+        _stamp_phase_gaps(domain_entry)
     _save_technical_report(shell, report)
+
+
+#: Event types the ``replication_not_run`` KPI stamp derives from
+#: (``compromise_verdict.COMPROMISE_EVENT_TYPE`` / ``REPLICATION_EVENT_TYPE``).
+_REPLICATION_STAMP_EVENT_TYPES = frozenset({"domain_compromise", "credential_replication"})
 
 
 #: Callables told about every control-evidence write, as
@@ -1162,6 +1283,37 @@ def record_cracking_coverage(
     _save_technical_report(shell, report)
 
 
+def record_credential_testing(
+    shell: ReportShell,
+    domain: str,
+    *,
+    block: dict[str, Any],
+) -> None:
+    """Persist the credential-testing block for *domain*.
+
+    Write-side single source of truth for what ADscan tried against the
+    domain's passwords and did NOT get: per account, the offline crack passes
+    that ran (and whether a time budget cut one short) and the spray categories
+    sent, plus the accounts the spray left out by reason. Built by
+    :func:`adscan_core.reporting.credential_testing.build_credential_testing`,
+    which owns the wording rules and never carries a password, a candidate or
+    a hash. Stamped on ``domains[<domain>]["credential_testing"]`` so the PDF
+    report and ``adscan_web`` read the SAME block. The engine rebuilds it from
+    its own state after each crack and spray, so the last write is current.
+
+    Best-effort: ignores a missing or invalid payload and never raises into the
+    caller. Mirrors :func:`record_cracking_coverage`.
+    """
+    if not domain or not isinstance(block, dict) or "accounts" not in block:
+        return
+    from adscan_core.reporting.credential_testing import CREDENTIAL_TESTING_KEY  # noqa: PLC0415
+
+    report = _load_technical_report(shell)
+    domain_entry = _ensure_technical_domain(report, domain)
+    domain_entry[CREDENTIAL_TESTING_KEY] = block
+    _save_technical_report(shell, report)
+
+
 def record_endpoint_defense(
     shell: ReportShell,
     domain: str,
@@ -1303,6 +1455,54 @@ def read_resource_coverage(
         return None
 
 
+def record_poisoning_coverage(
+    shell: ReportShell,
+    domain: str,
+    *,
+    block: dict[str, Any],
+) -> None:
+    """Persist the broadcast-poisoning coverage block for *domain*.
+
+    Where poisoning listened, for how long, which hosts broadcast and which
+    names they looked up, where each capture came from, and the segments with
+    AD assets it did not run on (``adscan_core.reporting.poisoning_coverage``).
+    Stamped under ``domains[<domain>]["poisoning_coverage"]`` so the PDF reports
+    and ``adscan_web`` render one statement. Best-effort; never raises.
+    """
+    if not domain or not isinstance(block, dict):
+        return
+    from adscan_core.reporting.poisoning_coverage import POISONING_COVERAGE_KEY
+
+    report = _load_technical_report(shell)
+    domain_entry = _ensure_technical_domain(report, domain)
+    domain_entry[POISONING_COVERAGE_KEY] = block
+    _save_technical_report(shell, report)
+
+
+def read_poisoning_coverage(
+    shell: ReportShell,
+    domain: str,
+) -> dict[str, Any] | None:
+    """Return the PERSISTED broadcast-poisoning coverage block for *domain*, or ``None``.
+
+    The read-side twin of :func:`record_poisoning_coverage`, for a later fold of
+    passwords recovered after the block was stamped. Best-effort.
+    """
+    if not domain:
+        return None
+    try:
+        from adscan_core.reporting.poisoning_coverage import POISONING_COVERAGE_KEY
+
+        report = _load_technical_report(shell)
+        domains = report.get("domains")
+        entry = domains.get(domain) if isinstance(domains, dict) else None
+        block = entry.get(POISONING_COVERAGE_KEY) if isinstance(entry, dict) else None
+        return block if isinstance(block, dict) else None
+    except Exception as exc:  # noqa: BLE001 - a coverage read is best-effort
+        telemetry.capture_exception(exc)
+        return None
+
+
 def read_cracking_coverage(
     shell: ReportShell,
     domain: str,
@@ -1436,6 +1636,36 @@ def read_password_hygiene_details(
         return None
 
 
+def read_technical_finding_details(
+    shell: ReportShell,
+    domain: str,
+    key: str,
+) -> dict[str, Any]:
+    """The persisted ``details`` of the *key* finding for *domain* (``{}`` when none).
+
+    :func:`record_technical_finding` MERGES a call's details into the finding by
+    replacing each key, so a producer that records the same finding from
+    several batches (one per share-content review batch, say) and carries a
+    LIST in its details must read what is on record and merge it, or the last
+    batch's list silently replaces every earlier one. Best-effort.
+    """
+    if not domain or not key:
+        return {}
+    try:
+        report = _load_technical_report(shell)
+        entry = (report.get("domains") or {}).get(domain)
+        if not isinstance(entry, dict):
+            return {}
+        for item in entry.get("findings") or ():
+            if isinstance(item, dict) and item.get("key") == key:
+                details = item.get("details")
+                return dict(details) if isinstance(details, dict) else {}
+        return {}
+    except Exception as exc:  # noqa: BLE001 - a finding read is best-effort
+        telemetry.capture_exception(exc)
+        return {}
+
+
 def record_host_enrichment_coverage(
     shell: ReportShell,
     domain: str,
@@ -1498,6 +1728,7 @@ def record_operator_stop(
     domain_entry[OPERATOR_STOP_COVERAGE_KEY] = append_operator_stop(
         domain_entry.get(OPERATOR_STOP_COVERAGE_KEY), entry
     )
+    _stamp_phase_gaps(domain_entry)
     _save_technical_report(shell, report)
 
 
@@ -1522,6 +1753,39 @@ def record_guest_access_coverage(
     report = _load_technical_report(shell)
     domain_entry = _ensure_technical_domain(report, domain)
     domain_entry[GUEST_ACCESS_COVERAGE_KEY] = coverage
+    _save_technical_report(shell, report)
+
+
+def record_mssql_rce_coverage(
+    shell: ReportShell,
+    domain: str,
+    *,
+    coverage: dict[str, Any],
+) -> None:
+    """Persist which SQL Server accounts were not checked for OS-command execution.
+
+    Write-side SSOT for the gap of :mod:`adscan_core.reporting.mssql_rce_coverage`:
+    an account whose ``xp_cmdshell`` permissions the assessment could not read is
+    neither a route nor a verified control, and the deliverable says so. The block
+    is derived from the MSSQL stage's STORED units (the richest view per
+    instance), so it REPLACES any earlier one, and an EMPTY block REMOVES it: a
+    later pass that could read every account (the post-compromise collection as a
+    held sysadmin) must not leave a stale gap behind. Stamped onto
+    ``domains[<domain>]["mssql_rce_coverage"]`` so the PDF report, the LITE report
+    and ``adscan_web`` render the same statement. Best-effort.
+    """
+    if not domain or not isinstance(coverage, dict):
+        return
+    from adscan_core.reporting.mssql_rce_coverage import MSSQL_RCE_COVERAGE_KEY
+
+    report = _load_technical_report(shell)
+    domain_entry = _ensure_technical_domain(report, domain)
+    if coverage.get("statement"):
+        domain_entry[MSSQL_RCE_COVERAGE_KEY] = coverage
+    elif MSSQL_RCE_COVERAGE_KEY in domain_entry:
+        del domain_entry[MSSQL_RCE_COVERAGE_KEY]
+    else:
+        return
     _save_technical_report(shell, report)
 
 
@@ -1681,6 +1945,35 @@ def read_vantage_coverage(
         return None
 
 
+def record_forest_dns_name(
+    shell: ReportShell,
+    domain: str,
+    *,
+    forest: str,
+) -> None:
+    """Persist the forest root of *domain* (``domains[<d>]["forest_dns_name"]``).
+
+    The scope block every deliverable prints names the forest of each assessed
+    domain (``adscan_core.reporting.assessment_scope_block``). The value comes
+    from the engine's forest SSOT (``forest_topology.known_forest_root``:
+    recorded CLDAP answer or WITHIN_FOREST trusts, never guessed from a name);
+    an unknown forest is not written, so a reader states "not recorded".
+    Best-effort; never raises into the caller.
+    """
+    value = str(forest or "").strip().rstrip(".").lower()
+    if not domain or not value:
+        return
+    try:
+        report = _load_technical_report(shell)
+        domain_entry = _ensure_technical_domain(report, domain)
+        if domain_entry.get("forest_dns_name") == value:
+            return
+        domain_entry["forest_dns_name"] = value
+        _save_technical_report(shell, report)
+    except Exception as exc:  # noqa: BLE001 - a scope fact never breaks the scan
+        telemetry.capture_exception(exc)
+
+
 def record_scan_policy_coverage(
     shell: ReportShell,
     domain: str,
@@ -1710,6 +2003,29 @@ def record_scan_policy_coverage(
     domain_entry = _ensure_technical_domain(report, domain)
     domain_entry[SCAN_POLICY_COVERAGE_KEY] = block
     _save_technical_report(shell, report)
+
+
+def read_scan_policy_coverage(shell: ReportShell, domain: str) -> dict[str, Any] | None:
+    """Return the PERSISTED scan-policy coverage block for *domain*, or ``None``.
+
+    The read-side twin of :func:`record_scan_policy_coverage`. A process that
+    runs after the scan (a post-scan continuation) reads the scan's own record
+    through it instead of re-resolving the policy in a context the scan did not
+    run in. Best-effort: ``None`` when the report, the domain or the block is
+    absent or unreadable.
+    """
+    if not domain:
+        return None
+    try:
+        from adscan_core.scan_policy.coverage import SCAN_POLICY_COVERAGE_KEY
+
+        domains = _load_technical_report(shell).get("domains")
+        entry = domains.get(domain) if isinstance(domains, dict) else None
+        block = entry.get(SCAN_POLICY_COVERAGE_KEY) if isinstance(entry, dict) else None
+        return block if isinstance(block, dict) and "statement" in block else None
+    except Exception as exc:  # noqa: BLE001 - a coverage read is best-effort
+        telemetry.capture_exception(exc)
+        return None
 
 
 def record_scan_pacing(
@@ -1858,7 +2174,61 @@ def record_assessment_integrity(
     if marker == previous or (not marker and previous is None):
         return
     domain_entry["assessment"] = marker
+    _stamp_phase_gaps(domain_entry)
     _save_technical_report(shell, report)
+
+
+def _stamp_phase_gaps(domain_entry: dict[str, Any]) -> None:
+    """Carry the incomplete core phases into the stamped figure blocks.
+
+    The web reads ``exposure_kpis`` and ``exposure_score`` verbatim, without the
+    ``assessment`` block beside them, so each carries what it rests on:
+    ``exposure_kpis["incomplete_core_phases"]`` (read by
+    ``compromise_verdict.verdict_from_kpis``, so a domain the scan stopped short
+    of reads "cannot say whether it held") and ``exposure_score["partial"]``
+    with the sentence (the figure is stated as partial, never as complete).
+    Re-run by every writer of those blocks and of the assessment record, so
+    the stamps cannot fall out of step. In place, never raises.
+    """
+    try:
+        from adscan_core.reporting.compromise_verdict import (  # noqa: PLC0415
+            INCOMPLETE_CORE_PHASES_KEY,
+            REPLICATION_NOT_RUN_KEY,
+            replication_not_run_from_events,
+        )
+        from adscan_core.reporting.phase_section_coverage import (  # noqa: PLC0415
+            SECTION_EXPOSURE_SCORE,
+            section_gap,
+            verdict_missing_phases,
+        )
+
+        missing = list(verdict_missing_phases(domain_entry))
+        kpis = domain_entry.get("exposure_kpis")
+        if isinstance(kpis, dict):
+            if missing:
+                kpis[INCOMPLETE_CORE_PHASES_KEY] = missing
+            else:
+                kpis.pop(INCOMPLETE_CORE_PHASES_KEY, None)
+            # Why a domain proven compromised was not replicated, from its own
+            # events, so the web (which reads this block verbatim) words it too.
+            replication_not_run = replication_not_run_from_events(domain_entry.get("events"))
+            if replication_not_run:
+                kpis[REPLICATION_NOT_RUN_KEY] = replication_not_run
+            else:
+                kpis.pop(REPLICATION_NOT_RUN_KEY, None)
+        score = domain_entry.get("exposure_score")
+        if isinstance(score, dict):
+            gap = section_gap(domain_entry, SECTION_EXPOSURE_SCORE)
+            if gap is not None or missing:
+                score["partial"] = True
+                score["partial_statement"] = (
+                    gap["statement"] if gap is not None else ""
+                )
+            else:
+                score.pop("partial", None)
+                score.pop("partial_statement", None)
+    except Exception:  # noqa: BLE001 - a stamp never breaks the report write
+        return
 
 
 def record_exposure_score(
@@ -1882,6 +2252,30 @@ def record_exposure_score(
     report = _load_technical_report(shell)
     domain_entry = _ensure_technical_domain(report, domain)
     domain_entry["exposure_score"] = exposure
+    _stamp_phase_gaps(domain_entry)
+    _save_technical_report(shell, report)
+
+
+def record_remediation_plan(
+    shell: ReportShell,
+    domain: str,
+    *,
+    block: dict[str, Any],
+) -> None:
+    """Persist the measured remediation plan for *domain* into ``technical_report.json``.
+
+    Write-side single source of truth for ``domains[<domain>]["remediation_plan"]``
+    (spec § 9.1): the per-action measured impact and the domain minimum set, basis
+    ``graph_recompute``, so the deliverables and ``adscan_web`` read the engine's
+    graph-recomputed figures instead of static attribution. ``block`` is the dict
+    ``remediation_plan.build_remediation_plan_block`` returns. Best-effort: ignores
+    a missing/invalid payload and never raises into the caller.
+    """
+    if not domain or not isinstance(block, dict) or "basis" not in block:
+        return
+    report = _load_technical_report(shell)
+    domain_entry = _ensure_technical_domain(report, domain)
+    domain_entry["remediation_plan"] = block
     _save_technical_report(shell, report)
 
 
@@ -1893,6 +2287,7 @@ ROUTE_DERIVED_DOMAIN_BLOCKS: tuple[str, ...] = (
     "exposure_score",
     "exposure_kpis",
     "chokepoint_cardinality",
+    "remediation_plan",
 )
 
 
@@ -2157,6 +2552,7 @@ def record_exposure_kpis(
     report = _load_technical_report(shell)
     domain_entry = _ensure_technical_domain(report, domain)
     domain_entry["exposure_kpis"] = kpis
+    _stamp_phase_gaps(domain_entry)
     _save_technical_report(shell, report)
 
 
@@ -2340,3 +2736,53 @@ def summarize_findings(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return FindingsSummary()
+
+
+def domain_user_count(shell: ReportShell, domain: str) -> int | None:
+    """The account population the report states for ``domain``, or ``None``.
+
+    The stamped ``exposure_kpis.domain_user_count`` (the account-population
+    SSOT's figure), read so another surface quotes the SAME number and never
+    counts accounts itself. ``None`` when the scan stamped none.
+    """
+    try:
+        domains = _load_technical_report(shell).get("domains")
+        entry = domains.get(domain) if isinstance(domains, dict) else None
+        kpis = entry.get("exposure_kpis") if isinstance(entry, dict) else None
+        value = kpis.get("domain_user_count") if isinstance(kpis, dict) else None
+        return (
+            int(value)
+            if isinstance(value, int) and not isinstance(value, bool)
+            else None
+        )
+    except Exception as exc:  # noqa: BLE001 - best-effort reader
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
+def open_finding_keys(shell: ReportShell, domain: str) -> list[str]:
+    """The catalog keys of the findings ``domain`` carries in the report, each once.
+
+    The set a client surface counts as the domain's findings, through the same two
+    gates as :func:`summarize_findings` (an alias family is one finding, legacy
+    metric residue is none). Best-effort: ``[]`` on a read error, never raises.
+    """
+    try:
+        domains = _load_technical_report(shell).get("domains")
+        entry = domains.get(domain) if isinstance(domains, dict) else None
+        findings = entry.get("findings") if isinstance(entry, dict) else None
+        if not isinstance(findings, list):
+            return []
+        keys: list[str] = []
+        for finding in collapse_finding_aliases(findings):
+            if not isinstance(finding, dict) or not is_reportable_finding(finding):
+                continue
+            key = str(finding.get("key") or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        return keys
+    except Exception as exc:  # noqa: BLE001 - best-effort reader
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []

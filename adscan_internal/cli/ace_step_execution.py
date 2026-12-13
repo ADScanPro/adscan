@@ -12,7 +12,7 @@ It is intentionally shared by multiple interactive flows:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from rich.prompt import Confirm, Prompt
 from rich.text import Text
@@ -38,10 +38,15 @@ from adscan_internal.services.directory_change_consent import (
     CHANGE_CLASS_OBJECT_RESTORED,
     confirm_directory_change,
 )
+from adscan_internal.services.user_takeover_ladder import (
+    relation_grants_key_credential_write,
+    relation_grants_spn_write,
+)
 from adscan_internal.services.password_reset_target import (
     relation_grants_password_reset,
 )
 from adscan_core.rich_output import print_exception
+from adscan_core.scan_policy.execution import REASON_ASSESSMENT_START_CREDENTIAL
 
 
 def set_last_execution_outcome(shell: Any, outcome: dict[str, Any] | None) -> None:
@@ -96,6 +101,36 @@ def consume_ace_step_failure_reason(shell: Any) -> str | None:
     reason = getattr(shell, "_last_ace_failure_reason", None)
     setattr(shell, "_last_ace_failure_reason", None)
     return reason if isinstance(reason, str) and reason.strip() else None
+
+
+def record_ace_step_unproven_outcome(
+    shell: Any, *, reason: str, reason_code: str
+) -> None:
+    """Record that the ACE step acted but did not prove its effect.
+
+    The third outcome between ``True`` (proven, ``success``) and a failure
+    (``False``, the primitive was rejected): the step DID what it could (for
+    the GPO Immediate Task plant, the write to the GPO took) yet the effect the
+    route depends on was not observed. The executor reads it after
+    ``execute_ace_step`` and settles the step at ``attempted`` with this cause
+    instead of ``failed``, so the report says what was proven and what was not.
+    """
+    cleaned = (reason or "").strip()
+    if not cleaned:
+        setattr(shell, "_last_ace_unproven_outcome", None)
+        return
+    setattr(
+        shell,
+        "_last_ace_unproven_outcome",
+        {"reason": cleaned, "reason_code": str(reason_code or "").strip()},
+    )
+
+
+def consume_ace_step_unproven_outcome(shell: Any) -> dict[str, str] | None:
+    """Return and clear the last recorded unproven-effect outcome."""
+    outcome = getattr(shell, "_last_ace_unproven_outcome", None)
+    setattr(shell, "_last_ace_unproven_outcome", None)
+    return dict(outcome) if isinstance(outcome, dict) and outcome.get("reason") else None
 
 
 def _ace_step_failed(shell: Any, reason: str) -> bool:
@@ -157,6 +192,290 @@ def _chained_technique_refused(
     # Every caller returns before performing anything, so the step ran nothing:
     # the executor represents it as a step the policy excluded.
     mark_step_not_executed(shell, technique)
+    return True
+
+
+def _technique_refused(
+    shell: Any, check_id: str, context: "AceStepContext", *, writes: bool = True
+) -> bool:
+    """True when the step must not run technique ``check_id`` (refusal recorded).
+
+    Two questions, both answered by the shared SSOTs from the resolved policy
+    (decided before the attack phase, never re-verified here): whether the scan
+    policy enables the technique (``gate_chained_check``), and, for a technique
+    that writes, whether its change was known before the scan to be undoable
+    or the user turned the technique on themselves
+    (``technique_revert_permitted``: the technique's registry revert rights,
+    plus the right to undo a directory change on an AdminSDHolder-protected
+    target). The caller returns ``None``: nothing was performed.
+    """
+    from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
+        gate_chained_check,
+        mark_step_not_executed,
+        technique_revert_permitted,
+    )
+
+    if not gate_chained_check(
+        shell, check_id, via_relation=context.relation, target=context.to_label
+    ):
+        mark_step_not_executed(shell, check_id=check_id)
+        return True
+    if writes and not technique_revert_permitted(
+        shell,
+        check_id,
+        domain=context.target_domain or context.domain,
+        target=context.to_label,
+        protected_target=context.target_protected,
+    ):
+        return True
+    return False
+
+
+def _add_member_refused(shell: Any, context: "AceStepContext") -> bool:
+    """The "Add members to groups" gate: technique, revert, then the account effect.
+
+    Adding an account that already exists to a Tier 0 group (stamped privilege
+    tier or ``adminCount``, directory data) is the "Add an existing account to a
+    protected (Tier 0) group" switch: its Audit default is off, because removing
+    the member later leaves SDProp's mark on the account.
+    """
+    from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+        EFFECT_GRANT_TIER0_TO_EXISTING,
+    )
+    from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+        account_effect_permitted,
+    )
+    from adscan_internal.services.acl_technique_model import ADD_MEMBER  # noqa: PLC0415
+
+    if _technique_refused(shell, ADD_MEMBER, context):
+        return True
+    if context.target_tier0 and not account_effect_permitted(
+        shell,
+        EFFECT_GRANT_TIER0_TO_EXISTING,
+        domain=context.target_domain or context.domain,
+        target=context.to_label,
+        check_id=ADD_MEMBER,
+    ):
+        return True
+    return False
+
+
+def _replication_grant_refused(shell: Any, context: "AceStepContext") -> bool:
+    """Refuse the replication grant on the domain unless both techniques run.
+
+    The grant is "Grant replication rights on the domain (DCSync)"; it exists
+    only to serve DCSync, so it is refused before the DACL is touched when the
+    policy excludes either.
+    """
+    from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+        GRANT_REPLICATION_RIGHTS,
+    )
+
+    if _technique_refused(shell, GRANT_REPLICATION_RIGHTS, context):
+        return True
+    return _chained_technique_refused(shell, "dcsync", context)
+
+
+def _grant_ou_inheritance(shell: Any, context: "AceStepContext") -> Any:
+    """Write the inheritable full-control ACE on the OU (directory DN)."""
+    return shell.exploit_generic_all_ou(
+        context.domain,
+        context.exec_username,
+        context.exec_password,
+        context.target_sam_or_label,
+        context.target_domain,
+        followup_after=False,
+        target_dn=context.target_dn,
+    )
+
+
+def _exploit_ou_inheritance(shell: Any, context: "AceStepContext") -> Any:
+    """OU inheritance abuse: technique gate, then the inheritable ACE."""
+    from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+        OU_INHERITANCE_ABUSE,
+    )
+
+    if _technique_refused(shell, OU_INHERITANCE_ABUSE, context):
+        return None
+    return _grant_ou_inheritance(shell, context)
+
+
+def _protected_target_refused(shell: Any, context: "AceStepContext") -> bool:
+    """On an AdminSDHolder-protected target, the revert gate for this right.
+
+    The user and computer helpers choose among several techniques; each is
+    gated by its own switch inside them. What the protection adds is the same
+    for all of them: undoing a change on the object needs an account that
+    holds the right on its own. The refusal names the first enabled technique.
+    """
+    if not context.target_protected:
+        return False
+    from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+        candidate_techniques,
+    )
+    from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
+        check_excluded,
+        technique_revert_permitted,
+    )
+
+    candidates = candidate_techniques(context.relation, context.target_kind)
+    enabled = [cid for cid in candidates if not check_excluded(shell, cid)]
+    if not enabled:
+        return False  # the helper refuses by policy and names them
+    return not technique_revert_permitted(
+        shell,
+        enabled[0],
+        domain=context.target_domain or context.domain,
+        target=context.to_label,
+        protected_target=True,
+    )
+
+
+def _technique_explicitly_enabled(shell: Any, check_id: str) -> bool:
+    """Whether the active policy turns ``check_id`` on explicitly (by id or family)."""
+    from adscan_core.scan_policy import gate  # noqa: PLC0415
+
+    policy = gate.active_policy(shell)
+    return check_id in (getattr(policy, "explicit_on_ids", None) or ())
+
+
+def _owner_change_refused(shell: Any, context: "AceStepContext") -> bool:
+    """The revert gate for taking ownership of an object (the WriteOwner rung).
+
+    The account that takes ownership cannot give it back: WriteOwner only lets
+    an account make itself the owner, and assigning the original owner again
+    needs SeRestorePrivilege on the domain controllers (revert right
+    ``restore_object_owner``, declared for the ``owner_changed`` kind in
+    ``safeguard_profile.CLEANUP_ACCOUNT_REVERT_RIGHTS``). So, exactly like every
+    other change only a cleanup account can undo, the ownership change runs when
+    the cleanup account was verified, before the attack phase, to hold that
+    right in every in-scope domain, when the policy lists such changes for
+    manual cleanup, when the user turned a technique it serves on themselves,
+    or when no policy is in force; then it runs and is reported for manual
+    removal if nobody can undo it. Nothing is re-verified here (a
+    definition-time answer). A refusal marks the step not executed with
+    the ``revert_not_permitted`` reason, naming the technique the ownership
+    would have served.
+    """
+    from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+        NOT_EXECUTED_REVERT_NOT_PERMITTED,
+    )
+    from adscan_internal.services import cleanup_taxonomy as _tax  # noqa: PLC0415
+    from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+        candidate_techniques,
+    )
+    from adscan_internal.services.revert_permission import (  # noqa: PLC0415
+        cleanup_write_permitted,
+    )
+    from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
+        mark_step_not_executed,
+    )
+
+    techniques = candidate_techniques(context.relation, context.target_kind)
+    if cleanup_write_permitted(
+        shell,
+        domain=context.target_domain or context.domain,
+        kinds=(_tax.KIND_OWNER_CHANGED,),
+        surface="attack_path",
+        target=context.to_label,
+        # An explicit "on" for a technique the ownership serves always runs.
+        check_id=next(
+            (t for t in techniques if _technique_explicitly_enabled(shell, t)),
+            "",
+        ),
+    ):
+        return False
+    mark_step_not_executed(
+        shell,
+        check_id=techniques[0] if techniques else "step:writeowner",
+        reason=NOT_EXECUTED_REVERT_NOT_PERMITTED,
+    )
+    return True
+
+
+#: Relations that, on a USER target, obtain that account: a password reset
+#: (ForceChangePassword, and AllExtendedRights / GenericAll / Owns through it),
+#: shadow credentials (AddKeyCredentialLink, GenericWrite, GenericAll), a
+#: targeted roast (WriteSPN, GenericWrite) and the owner / DACL grants that end
+#: in one of those. On the account the assessment runs as, every one of them is
+#: refused: a reset changes the operator's own password mid-scan, and shadow
+#: credentials or an SPN add a way to sign in as, or roast, an account the
+#: client handed over. The step validates nothing the hand-over did not already
+#: give, so how an attacker would obtain it is mapped, not performed.
+_START_ACCOUNT_REFUSED_RELATIONS: frozenset[str] = frozenset(
+    {
+        "genericall",
+        "genericwrite",
+        "addkeycredentiallink",
+        "writespn",
+        "forcechangepassword",
+        "allextendedrights",
+        "owns",
+        "writeowner",
+        "writedacl",
+    }
+)
+
+
+def _refuse_takeover_of_start_account(
+    shell: Any, *, relation: str, context: "AceStepContext"
+) -> bool:
+    """Refuse a takeover of the account the assessment runs as. True when refused.
+
+    The decision reads the start-principal SSOT
+    (:func:`post_compromise_validation.is_assessment_start_account`), the same
+    one the annotation labels the step from. The step is NOT executed: the
+    outcome ``assessment_start_credential`` lets the executor settle it with that
+    reason and continue the route as the starting account (the assessment's own
+    material), so the route reads partial with the reason on the step.
+    """
+    if str(relation or "").strip().lower() not in _START_ACCOUNT_REFUSED_RELATIONS:
+        return False
+    if str(context.target_kind or "").strip().lower() != "user":
+        return False
+    from adscan_internal.services.post_compromise_validation import (  # noqa: PLC0415
+        is_assessment_start_account,
+    )
+    from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
+        relation_excluded,
+    )
+
+    # Policy first: when the policy excludes the relation, its own gate refuses
+    # the step with the policy reason, which wins.
+    if relation_excluded(shell, str(relation or "").strip().lower()):
+        return False
+
+    if not is_assessment_start_account(
+        shell, context.target_domain, context.target_sam_or_label
+    ):
+        return False
+    from adscan_internal.services.password_reset_target import (  # noqa: PLC0415
+        held_secret_for_account,
+    )
+
+    target_user = _normalize_account(context.target_sam_or_label)
+    print_info(
+        f"{context.relation} not executed: {mark_sensitive(target_user, 'user')} is the "
+        "account this assessment runs as, so how an attacker would obtain it is "
+        "mapped, not performed."
+    )
+    start_secret = held_secret_for_account(
+        shell, domain=context.target_domain, account=target_user
+    )
+    set_last_execution_outcome(
+        shell,
+        {
+            "key": REASON_ASSESSMENT_START_CREDENTIAL,
+            "relation": relation,
+            "domain": context.domain,
+            "target_domain": context.target_domain,
+            "compromised_user": target_user,
+            "credential": start_secret.secret if start_secret else "",
+            "credential_type": (
+                "hash" if start_secret is not None and start_secret.is_hash else "password"
+            ),
+        },
+    )
     return True
 
 
@@ -369,23 +688,81 @@ _BROAD_DOMAIN_SOURCE_STEMS: frozenset[str] = _WELLKNOWN_ALL_PRINCIPALS_STEMS | f
 )
 
 
-def is_wellknown_all_principals_source(from_label: str | None) -> bool:
+def _source_identity_sid(
+    from_label: str | None,
+    *,
+    sid: str | None,
+    shell: Any,
+    domain: str | None,
+) -> str:
+    """The source's SID: the one supplied, else the snapshot's for the label."""
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        label_sid,
+        normalize_sid,
+    )
+
+    resolved = normalize_sid(sid)
+    if resolved:
+        return resolved
+    if shell is not None and domain:
+        try:
+            return label_sid(shell, domain, from_label)
+        except Exception:  # noqa: BLE001 - the name stem still applies
+            return ""
+    return normalize_sid(str(from_label or "").split("@", 1)[0])
+
+
+def is_wellknown_all_principals_source(
+    from_label: str | None,
+    *,
+    sid: str | None = None,
+    shell: Any = None,
+    domain: str | None = None,
+) -> bool:
     """Return whether ``from_label`` is a well-known "all principals" SID group.
 
     These (Everyone / Authenticated Users / BUILTIN Users) are not enumerable
     member-list groups: every authenticated principal is a member, so any owned
     principal legitimately acts as the source.
+
+    Decided by SID first (``sid``, or the membership snapshot's SID for the
+    label when ``shell``/``domain`` are given), because BUILTIN Users carries a
+    localized name on a domain created in another language. The English name
+    stem is kept as an addition for graphs that carry no SID.
     """
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        is_all_principals_sid,
+    )
+
+    if is_all_principals_sid(
+        _source_identity_sid(from_label, sid=sid, shell=shell, domain=domain)
+    ):
+        return True
     return _source_label_stem(from_label) in _WELLKNOWN_ALL_PRINCIPALS_STEMS
 
 
-def is_broad_domain_source(from_label: str | None) -> bool:
+def is_broad_domain_source(
+    from_label: str | None,
+    *,
+    sid: str | None = None,
+    shell: Any = None,
+    domain: str | None = None,
+) -> bool:
     """Return whether ``from_label`` is a broad domain-wide group.
 
-    The well-known "all principals" SIDs PLUS Domain Users / Domain Computers.
-    Used only as an INDETERMINATE-membership fallback: any owned principal is a
-    member of one of these, so a missing snapshot must not over-block it.
+    The well-known "all principals" SIDs PLUS Domain Users / Domain Computers
+    (RID 513 / 515). Used only as an INDETERMINATE-membership fallback: any
+    owned principal is a member of one of these, so a missing snapshot must not
+    over-block it. Decided by SID first, the English name stem as an addition.
     """
+    from adscan_internal.services.builtin_principal_identity import (  # noqa: PLC0415
+        is_broad_domain_sid,
+    )
+
+    if is_broad_domain_sid(
+        _source_identity_sid(from_label, sid=sid, shell=shell, domain=domain)
+    ):
+        return True
     return _source_label_stem(from_label) in _BROAD_DOMAIN_SOURCE_STEMS
 
 
@@ -463,7 +840,6 @@ def _group_member_sams(shell: Any, domain: str, from_label: str | None) -> set[s
         user_members, computer_members, has_principals = build_group_member_index(
             snapshot,
             domain,
-            exclude_tier0=False,
             include_computers=True,
         )
         if not has_principals:
@@ -650,7 +1026,6 @@ def _principal_group_closures(shell: Any, domain: str) -> dict[str, set[str]]:
         user_members, computer_members, has_principals = build_group_member_index(
             snapshot,
             domain,
-            exclude_tier0=False,
             include_computers=True,
         )
         if not has_principals:
@@ -786,6 +1161,7 @@ def resolve_execution_candidates(
     host: str | None = None,
     strict_source: bool = False,
     relation: str | None = None,
+    exclude_principals: Iterable[str] | None = None,
 ) -> tuple[list[str], str]:
     """The owned principals that could run a step, minus the ones that cannot sign in.
 
@@ -799,7 +1175,15 @@ def resolve_execution_candidates(
     When every candidate is unusable the step has no actor: the list is empty
     and the tag is :data:`UNUSABLE_PRINCIPALS_ONLY_TAG`, which the executor
     reports honestly instead of trying a principal it knows will be refused.
+
+    ``exclude_principals`` names accounts this ONE step must not run as (an ESC
+    enrollment never runs as the account it impersonates: that proves nothing).
+    They are removed like the reserved cleanup account; when nothing else is
+    left the list is empty and the tag is :data:`EXCLUDED_PRINCIPALS_ONLY_TAG`.
     """
+    excluded_keys = frozenset(
+        _normalize_account(name) for name in exclude_principals or () if _normalize_account(name)
+    )
     candidates, source_tag = _resolve_execution_candidates_unfiltered(
         shell,
         domain=domain,
@@ -813,6 +1197,50 @@ def resolve_execution_candidates(
     )
     if not candidates:
         return candidates, source_tag
+    # The client's cleanup account is reserved for undoing ADscan's changes: a
+    # recovered copy of its secret is evidence, never an acting identity.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        RESERVED_PRINCIPALS_ONLY_TAG,
+        drop_reserved_principals,
+    )
+
+    unreserved = drop_reserved_principals(
+        shell, domain, candidates, context=f"step actor for {from_label or '?'}"
+    )
+    if len(unreserved) != len(candidates):
+        if not unreserved:
+            if source_tag == "context_username" and context_username:
+                # The carried credential is the cleanup account: treated as not
+                # held, the step is resolved again from its own source.
+                return resolve_execution_candidates(
+                    shell,
+                    domain=domain,
+                    context_username=None,
+                    summary=summary,
+                    from_label=from_label,
+                    from_node_kind=from_node_kind,
+                    host=host,
+                    strict_source=strict_source,
+                    relation=relation,
+                    exclude_principals=excluded_keys,
+                )
+            return [], RESERVED_PRINCIPALS_ONLY_TAG
+        candidates = unreserved
+    if excluded_keys:
+        kept = [c for c in candidates if _normalize_account(c) not in excluded_keys]
+        if len(kept) != len(candidates):
+            print_info_debug(
+                f"[exec-user] step actor for {markup_object_label(from_label or '?')}: left out "
+                + ", ".join(
+                    mark_sensitive(c, "user")
+                    for c in candidates
+                    if _normalize_account(c) in excluded_keys
+                )
+                + " (excluded for this step)"
+            )
+        if not kept:
+            return [], EXCLUDED_PRINCIPALS_ONLY_TAG
+        candidates = kept
     from adscan_internal.services.account_usability import (  # noqa: PLC0415
         partition_usable_principals,
     )
@@ -858,6 +1286,7 @@ def resolve_execution_candidates(
             host=host,
             strict_source=strict_source,
             relation=relation,
+            exclude_principals=excluded_keys,
         )
     return in_scope, scoped_tag
 
@@ -869,6 +1298,10 @@ _UNUSABLE_CANDIDATES_BY_SOURCE: dict[tuple[str, str], dict[str, str]] = {}
 #: Source tag returned when the engagement scope excludes every candidate that
 #: could run the step: the step has no actor, and that is a scope refusal.
 SCOPE_EXCLUDED_PRINCIPALS_ONLY_TAG = "scope_excluded_principals_only"
+
+#: Source tag returned when every candidate that could run the step is one the
+#: caller excluded for this step (``exclude_principals``).
+EXCLUDED_PRINCIPALS_ONLY_TAG = "excluded_principals_only"
 
 
 def _drop_candidates_outside_engagement_scope(
@@ -1003,7 +1436,9 @@ def _resolve_execution_candidates_unfiltered(
     # Users / Domain Computers may arrive with an unresolved node kind in
     # degraded/partial graphs — we still need the real None-vs-set distinction so
     # the indeterminate-membership fallback can fire).
-    _resolve_membership = node_kind_lower == "group" or is_broad_domain_source(from_label)
+    _resolve_membership = node_kind_lower == "group" or is_broad_domain_source(
+        from_label, shell=shell, domain=domain
+    )
 
     # Membership of the source group (SSOT; merges the implicit primary-group
     # [Domain Users] and well-known nesting). ``None`` = indeterminate (no
@@ -1036,7 +1471,9 @@ def _resolve_execution_candidates_unfiltered(
             )
             return [exec_username], "context_username"
         keep_context = True
-        if bucket != "carry_forward" and not is_broad_domain_source(from_label):
+        if bucket != "carry_forward" and not is_broad_domain_source(
+            from_label, shell=shell, domain=domain
+        ):
             if node_kind_lower == "user":
                 keep_context = False
             elif node_kind_lower == "computer":
@@ -1090,7 +1527,10 @@ def _resolve_execution_candidates_unfiltered(
     group_members_resolved = False
     if _resolve_membership and isinstance(creds, dict) and creds:
         matched_via_membership: list[str] = []
-        for sam in member_sams:
+        # Sorted: the member set has no order, and the head of this list is who a
+        # non-interactive run executes as. Without it the actor among equally
+        # ranked members changed from one process to the next.
+        for sam in sorted(member_sams):
             stored_key = cred_keys.get(sam)
             if stored_key:
                 matched_via_membership.append(stored_key)
@@ -1147,8 +1587,11 @@ def _resolve_execution_candidates_unfiltered(
     #     KNOWN, the real member intersection above is authoritative and this
     #     fallback does not fire. A NON-broad group (Administrators, Domain Admins)
     #     stays unresolved -> locked even when membership is indeterminate.
-    broad_any_owned = is_wellknown_all_principals_source(from_label) or (
-        is_broad_domain_source(from_label) and member_sams_raw is None
+    broad_any_owned = is_wellknown_all_principals_source(
+        from_label, shell=shell, domain=domain
+    ) or (
+        is_broad_domain_source(from_label, shell=shell, domain=domain)
+        and member_sams_raw is None
     )
     if not candidate_users and broad_any_owned and cred_keys:
         candidate_users = [str(stored_user) for stored_user in creds.keys()]
@@ -1328,6 +1771,18 @@ def select_execution_user(
                 f"{markup_object_label(from_label or '?')} is excluded from the "
                 "engagement scope. The step is not executed."
             )
+        else:
+            from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+                RESERVED_PRINCIPALS_ONLY_TAG,
+            )
+
+            if source_tag == RESERVED_PRINCIPALS_ONLY_TAG:
+                print_info(
+                    "No account can run this step: the only account that controls "
+                    f"{markup_object_label(from_label or '?')} is the cleanup account, "
+                    "which ADscan keeps to undo its own changes and never acts as. "
+                    "The step is not executed."
+                )
         return None, source_tag
 
     if len(candidates) == 1:
@@ -1446,6 +1901,7 @@ def _resolve_execution_user_with_source(
     max_options: int = 20,
     strict_source: bool = False,
     relation: str | None = None,
+    exclude_principals: Iterable[str] | None = None,
 ) -> tuple[str | None, str]:
     """Resolve AND interactively select the execution user for a step to EXECUTE.
 
@@ -1467,6 +1923,7 @@ def _resolve_execution_user_with_source(
         host=host,
         strict_source=strict_source,
         relation=relation,
+        exclude_principals=exclude_principals,
     )
     return select_execution_user(
         shell,
@@ -1491,6 +1948,7 @@ def resolve_execution_user(
     max_options: int = 20,
     strict_source: bool = False,
     relation: str | None = None,
+    exclude_principals: Iterable[str] | None = None,
 ) -> str | None:
     """Resolve an execution user for a step to EXECUTE (interactive selection).
 
@@ -1514,6 +1972,7 @@ def resolve_execution_user(
         max_options=max_options,
         strict_source=strict_source,
         relation=relation,
+        exclude_principals=exclude_principals,
     )
     return exec_username
 
@@ -1558,6 +2017,11 @@ class AceStepContext:
     # name — carried verbatim from the step-execution actor SSOT so a host-read
     # step (DCSync/DumpLSA) logs on with the correct authority.
     islocal: str = "false"
+    # Which material source the step-execution actor SSOT resolved this actor from
+    # (an ``ACTOR_SOURCE_*`` token). Carried so the executor can record, per route,
+    # whether the step ran with the route's own lineage or borrowed material (a route
+    # never proves itself with another route's ticket or machine account).
+    actor_source: str = ""
     # RBCD chain coordination: when an AddMember/write-to-group step feeds a
     # downstream AllowedToAct whose trustee is this group, the member to add must
     # be an owned SPN-bearing account (the one the AllowedToAct will mint as) —
@@ -1575,6 +2039,16 @@ class AceStepContext:
     # is absent (cached/merged graph node). msDS-LastKnownRDN is the clean RDN.
     target_sid: str | None = None
     target_last_known_rdn: str | None = None
+    # ``adminCount=1``: the object is protected by AdminSDHolder. SDProp
+    # rewrites its DACL from AdminSDHolder within the hour, removing a delegated
+    # right the author used, so undoing a change on it needs an account that
+    # holds the right on its own (the cleanup account).
+    target_protected: bool = False
+    # Tier 0 from directory data: the stamped privilege tier, or ``adminCount``.
+    # Decides which account effect a membership change on a group produces.
+    target_tier0: bool = False
+    # The object's distinguished name from directory data (OU, container).
+    target_dn: str | None = None
 
 
 ACL_ACE_RELATIONS: set[str] = {
@@ -1644,8 +2118,21 @@ def describe_ace_relation_support(
         # scope: writing the SYSVOL Machine half plus the versionNumber /
         # gPCMachineExtensionNames attributes is enough to plant an Immediate
         # Scheduled Task (no DACL modification needed).
-        if target_kind_norm in {"user", "computer", "ou", "group", "gpo"}:
+        if target_kind_norm in {"user", "computer", "group", "gpo"}:
             return True, None
+        if target_kind_norm == "ou":
+            # GenericWrite is READ_CONTROL + WRITE_PROPERTY + validated writes:
+            # no WRITE_DAC, so it cannot add the inheritable ACE OU inheritance
+            # abuse needs. On an OU it can write gPLink (link a Group Policy
+            # object), a technique ADscan does not implement.
+            return (
+                False,
+                (
+                    "GenericWrite on an organizational unit does not grant DACL "
+                    "modification; linking a Group Policy object to it (gPLink) is "
+                    "not automated."
+                ),
+            )
         if target_kind_norm == "domain":
             return (
                 False,
@@ -1675,9 +2162,43 @@ def describe_ace_relation_support(
             f"WriteAccountRestrictions exploitation is only implemented for Computer targets (got {target_kind}).",
         )
 
+    if relation == "writedacl":
+        if target_kind_norm == "gpo":
+            # WriteDACL on a GPO only lets the holder grant itself write; it must
+            # then edit the GPO to plant the task, a grant-then-edit chain that
+            # is not automated. Declaring it unsupported (consistent with
+            # WriteOwner on a GPO) is honest: granting the ACE alone proves no
+            # control of the policy. The GenericAll / GenericWrite edge to the
+            # same GPO is the executed path.
+            return (
+                False,
+                (
+                    "WriteDACL on a Group Policy object needs a grant-then-edit chain "
+                    "(grant write, then plant the task) that is not automated; the "
+                    "GenericAll or GenericWrite edge to the same GPO is executed instead."
+                ),
+            )
+        if target_kind_norm in {"user", "group", "domain", "computer", "ou"}:
+            return True, None
+        # A container, a certificate object or any other kind: a self-grant
+        # there proves no control ADscan then exercises.
+        return (
+            False,
+            f"WriteDACL exploitation is not implemented for target type {target_kind}.",
+        )
+
     if relation == "writeowner":
         if target_kind_norm in {"user", "group"}:
             return True, None
+        if target_kind_norm == "gpo":
+            return (
+                False,
+                (
+                    "WriteOwner on a Group Policy object needs an ownership-then-grant-then-edit "
+                    "chain that is not automated; the GenericAll or GenericWrite edge to the same "
+                    "GPO is executed instead."
+                ),
+            )
         return (
             False,
             f"WriteOwner exploitation is only implemented for User/Group targets (got {target_kind}).",
@@ -1797,6 +2318,13 @@ def build_ace_step_context(
     target_last_known_rdn = (
         str(_target_props.get("last_known_rdn") or "").strip() or None
     )
+    target_protected = bool(_target_props.get("admincount"))
+    from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+        node_is_tier0 as _node_is_tier0,
+    )
+
+    target_tier0 = _node_is_tier0(to_node)
+    target_dn = str(_target_props.get("distinguishedname") or "").strip() or None
     marked_domain = mark_sensitive(domain, "domain")
     marked_from = markup_object_label(from_label)
     marked_to = markup_object_label(to_label)
@@ -1825,11 +2353,15 @@ def build_ace_step_context(
         target_enabled=target_enabled,
         target_sam_or_label=target_sam_or_label,
         islocal=exec_islocal,
+        actor_source=str(actor.source or ""),
         member_to_add=member_to_add,
         target_tombstoned=target_tombstoned,
         target_deleted_dn=target_deleted_dn,
         target_sid=target_sid,
         target_last_known_rdn=target_last_known_rdn,
+        target_protected=target_protected,
+        target_tier0=target_tier0,
+        target_dn=target_dn,
     )
 
 
@@ -1973,6 +2505,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
     relation = context.relation.strip().lower()
     set_last_execution_outcome(shell, None)
     record_ace_step_failure_reason(shell, None)
+    setattr(shell, "_last_ace_unproven_outcome", None)
     if relation not in ACL_ACE_RELATIONS:
         return None
 
@@ -2020,6 +2553,14 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
     ):
         return None
 
+    # The one declared exception to "a step runs even when its material is
+    # held" (founder decision 2026-11-26): a step whose purpose is to obtain the
+    # account this assessment runs as is refused with
+    # ``assessment_start_credential`` (mapped, not performed). Checked after the
+    # policy refusals, so a policy exclusion stays the reason when it applies.
+    if _refuse_takeover_of_start_account(shell, relation=relation, context=context):
+        return None
+
     if relation == "dcsync":
         # The acting principal + secret arrive PRE-RESOLVED from the step-execution
         # actor SSOT (build_ace_step_context). DCSync is a host-execution READ
@@ -2056,12 +2597,80 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
             # cause is what gets recorded against the step. The client-facing
             # declaration is persisted by the dump seam that observed the
             # silence (SSOT: adscan_core.reporting.vantage_coverage).
+            #
+            # Record the cause as a NETWORK/vantage gap through the reason-code
+            # SSOT, so the report and the web CTEM read "not reachable from this
+            # vantage point" rather than "rejected" (Exposure-Validation: a
+            # filtered dynamic-RPC range is never a defensive control). Stamped
+            # on the active step's edge; the caller's later status write merges
+            # these notes, keeping the reason.
+            from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                REASON_CODE_KEY,
+                ReasonCode,
+            )
+            from adscan_internal.services.attack_graph_runtime_service import (  # noqa: PLC0415
+                update_active_step_status,
+            )
+
+            update_active_step_status(
+                shell,
+                domain=context.domain,
+                status="attempted",
+                notes={
+                    REASON_CODE_KEY: ReasonCode.TARGET_UNREACHABLE.value,
+                    "reason": "drsuapi_dynamic_rpc_unreachable",
+                },
+            )
             return _ace_step_failed(
                 shell,
                 "DCSync could not be exercised from this network position: the "
                 "DRSUAPI dynamic RPC range (49152-65535) did not answer. The "
                 "replication rights themselves were read from the directory and "
                 "stand; only the attempt was impossible from here",
+            )
+        if result.get("auth_rejected"):
+            # The domain controller refused the sign-in before the replication
+            # interface was bound (a ticket it could not accept, a rejected
+            # secret). No replication was requested, so the acting principal's
+            # replication rights were never tested: recording "lacks replication
+            # rights" here would state the opposite of what was observed. The
+            # cause is an authentication failure, with the status the domain
+            # controller returned.
+            from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+                REASON_CODE_KEY,
+                ReasonCode,
+            )
+            from adscan_internal.services.attack_graph_runtime_service import (  # noqa: PLC0415
+                update_active_step_status,
+            )
+
+            detail = str(result.get("auth_rejection_detail") or "").strip()
+            update_active_step_status(
+                shell,
+                domain=context.domain,
+                status="attempted",
+                notes={
+                    REASON_CODE_KEY: ReasonCode.AUTH_FAILED.value,
+                    "reason": "dcsync_sign_in_rejected",
+                    "auth_rejection_detail": detail,
+                },
+            )
+            return _ace_step_failed(
+                shell,
+                "DCSync did not run: the domain controller rejected the sign-in as "
+                f"{context.exec_username}"
+                + (f" ({detail})" if detail else "")
+                + " before any replication was requested. The acting principal's "
+                "replication rights were not tested",
+            )
+        if int(result.get("total", 0) or 0) == 0 and result.get("failure_class") != "access_denied":
+            # Nothing came back and the domain controller did not answer
+            # "replication denied": the cause is not established, so the step
+            # must not assert a rights problem either.
+            return _ace_step_failed(
+                shell,
+                "DCSync returned no account and the cause was not determined: the "
+                "domain controller did not report a replication-rights refusal",
             )
         return _ace_step_failed(
             shell,
@@ -2184,52 +2793,62 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
             held_secret_for_account,
         )
 
-        # The credential is already held: the choke point skips the reset (the
-        # one gate every entry point shares), so the disruptive-change warning
-        # would describe a reset that is not going to happen.
-        reset_needed = (
+        # The reset runs even when the session already holds the target's
+        # credential: the step validates the avenue, and a held previous secret
+        # only makes the reset undoable (the choke point records it so the exit
+        # cleanup puts the previous password back).
+        previous_secret_held = (
             held_secret_for_account(
                 shell,
                 domain=context.target_domain,
                 account=context.target_sam_or_label,
             )
-            is None
+            is not None
         )
         # The policy gate lives at the choke point too; asking here first keeps
         # a refused reset from being reported as a failed step, and keeps the
         # disruptive-change warning from describing a reset that will not run.
-        if reset_needed and _chained_technique_refused(
-            shell, "forcechangepassword", context
-        ):
+        if _chained_technique_refused(shell, "forcechangepassword", context):
             return None
         audit_context = (
             ""
             if directory_change_consent_default(shell, check_id="step:forcechangepassword")
             else " This is particularly disruptive on a real environment."
         )
-        if reset_needed:
-            print_system_change_warning(
-                title="[bold yellow]Disruptive Operation: ForceChangePassword[/bold yellow]",
-                summary=(
-                    f"Execution user: {marked_from}\nTarget user: {marked_to}"
-                    f"{audit_context}"
-                ),
-                planned_changes=[
-                    "Reset the target user's domain password immediately.",
-                    "Store the new credential in ADscan for follow-up path execution.",
-                ],
-                impact_notes=[
-                    "This invalidates the target user's current password immediately.",
-                    "Active sessions and services using this account will lose access.",
-                    "Password reset is irreversible: the original password cannot be recovered.",
-                ],
-                cleanup_notes=[
-                    "Coordinate with the client to reset the password to a known value after the engagement.",
-                ],
-                authorization_note=(
-                    "Only continue if you are explicitly authorized to reset this credential during the engagement."
-                ),
+        if previous_secret_held:
+            reset_impact = (
+                "The previous password is held, so ADscan puts it back during cleanup."
             )
+            reset_cleanup = (
+                "ADscan restores the previous password at cleanup and confirms it by signing in with it."
+            )
+        else:
+            reset_impact = (
+                "Password reset is irreversible: the original password cannot be recovered."
+            )
+            reset_cleanup = (
+                "Coordinate with the client to reset the password to a known value after the engagement."
+            )
+        print_system_change_warning(
+            title="[bold yellow]Disruptive Operation: ForceChangePassword[/bold yellow]",
+            summary=(
+                f"Execution user: {marked_from}\nTarget user: {marked_to}"
+                f"{audit_context}"
+            ),
+            planned_changes=[
+                "Reset the target user's domain password immediately.",
+                "Store the new credential in ADscan for follow-up path execution.",
+            ],
+            impact_notes=[
+                "This invalidates the target user's current password immediately.",
+                "Active sessions and services using this account will lose access.",
+                reset_impact,
+            ],
+            cleanup_notes=[reset_cleanup],
+            authorization_note=(
+                "Only continue if you are explicitly authorized to reset this credential during the engagement."
+            ),
+        )
         # The consent gate lives in the ForceChangePassword choke point
         # (``run_exploit_force_change_password`` in ``exploits.py``), which every
         # entry point funnels through and which owns the mode-dependent default
@@ -2253,15 +2872,6 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
             target_kind=effective_target_kind,
         )
         if not fcp_success:
-            held_outcome = getattr(shell, "_last_ace_execution_outcome", None)
-            if (
-                isinstance(held_outcome, dict)
-                and held_outcome.get("key") == "credential_already_held"
-            ):
-                # Not run because not needed: neither a success (no reset
-                # happened) nor a failure (the path continues with the held
-                # credential, which the executor carries forward).
-                return None
             print_warning(
                 "ForceChangePassword did not complete; the target password was not "
                 "changed. No cleanup obligation was recorded."
@@ -2321,6 +2931,8 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 prompt_for_user_privs_after=False,
                 prompt_for_method_choice=True,
                 allow_force_change_password=False,
+                # The edge grants only msDS-KeyCredentialLink, never the SPN.
+                allow_write_spn=False,
             )
         print_warning(
             f"AddKeyCredentialLink exploitation requires a user or computer target "
@@ -2341,8 +2953,16 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
             # exploitation service (recording the change + undo in the session
             # ledger like every other executed step). (container is a distinct,
             # unimplemented technique and is intentionally left unsupported.)
+            from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+                GROUP_POLICY_ABUSE,
+            )
+
+            if _technique_refused(shell, GROUP_POLICY_ABUSE, context):
+                return None
             return _dispatch_gpo_immediate_task(shell, context)
         if target_kind in {"user", "computer"}:
+            if _protected_target_refused(shell, context):
+                return None
             if context.target_tombstoned and target_kind == "user":
                 print_warning(f"Target {marked_to} is a deleted (tombstoned) object.")
                 if confirm_directory_change(
@@ -2471,14 +3091,17 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                         context.exec_password,
                         context.target_sam_or_label,
                         context.target_domain,
-                        prompt_for_password_fallback=False,
+                        # The user-takeover ladder: shadow credentials, a targeted
+                        # Kerberoast, then the reset last, each as the relation grants
+                        # it and the policy allows it (decided inside the helper).
+                        prompt_for_password_fallback=True,
                         prompt_for_user_privs_after=False,
                         prompt_for_method_choice=True,
-                        # The reset right comes from the relation (never GenericWrite);
-                        # the policy and the account are decided inside the helper.
-                        allow_force_change_password=relation_grants_password_reset(
+                        allow_force_change_password=relation_grants_password_reset(relation),
+                        allow_shadow_credentials=relation_grants_key_credential_write(
                             relation
                         ),
+                        allow_write_spn=relation_grants_spn_write(relation),
                     )
                 print_warning(
                     "Computer-object control exploitation helper is unavailable in this shell context."
@@ -2499,23 +3122,30 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 context.exec_password,
                 context.target_sam_or_label,
                 context.target_domain,
-                prompt_for_password_fallback=False,
+                # The user-takeover ladder: shadow credentials, a targeted
+                # Kerberoast, then the reset last, each as the relation grants
+                # it and the policy allows it (decided inside the helper).
+                prompt_for_password_fallback=True,
                 prompt_for_user_privs_after=False,
                 prompt_for_method_choice=True,
-                # The reset right comes from the relation (never GenericWrite);
-                # the policy and the account are decided inside the helper.
                 allow_force_change_password=relation_grants_password_reset(relation),
+                allow_shadow_credentials=relation_grants_key_credential_write(
+                    relation
+                ),
+                allow_write_spn=relation_grants_spn_write(relation),
             )
 
         if target_kind == "ou":
-            return shell.exploit_generic_all_ou(
-                context.domain,
-                context.exec_username,
-                context.exec_password,
-                context.target_sam_or_label,
-                context.target_domain,
-                followup_after=False,
-            )
+            if relation != "genericall":
+                # GenericWrite (and WriteAccountRestrictions) carry no WRITE_DAC:
+                # they cannot add the inheritable ACE.
+                return _ace_step_failed(
+                    shell,
+                    "GenericWrite on an organizational unit does not grant DACL "
+                    "modification; linking a Group Policy object to it (gPLink) is "
+                    "not automated",
+                )
+            return _exploit_ou_inheritance(shell, context)
 
         if target_kind == "domain":
             if relation != "genericall":
@@ -2531,15 +3161,16 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     "DCSync is not reachable through this edge",
                 )
             # The replication grant exists only to serve DCSync: refused before
-            # the DACL is touched when the policy excludes DCSync.
-            if _chained_technique_refused(shell, "dcsync", context):
+            # the DACL is touched when the policy excludes either.
+            if _replication_grant_refused(shell, context):
                 return None
             return _execute_genericall_domain_dcsync(shell, context)
 
         if target_kind == "group":
             # AddMember is its own check: the GenericAll / Owns switch never adds
-            # a member when the policy excludes AddMember.
-            if _chained_technique_refused(shell, "addmember", context):
+            # a member when the policy excludes AddMember, nor on a protected
+            # group whose change no available account could undo.
+            if _add_member_refused(shell, context):
                 return None
             # RBCD coordination: a downstream AllowedToAct on this group needs an
             # owned SPN-bearing member (S4U requires an SPN). When the look-ahead
@@ -2608,6 +3239,8 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
         )
 
     if relation == "addself":
+        if _add_member_refused(shell, context):
+            return None
         print_info(
             f"[dim]Add self:[/dim] adding {mark_sensitive(context.exec_username, 'user')}"
             f" to group {marked_to}."
@@ -2646,6 +3279,8 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
         return result
 
     if relation == "addmember":
+        if _add_member_refused(shell, context):
+            return None
         # RBCD coordination (see the genericall/genericwrite group branch): a
         # downstream AllowedToAct on this group needs an SPN-bearing member.
         add_default = context.member_to_add or context.exec_username
@@ -2703,8 +3338,20 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
         # The technique Phase 2 performs on a group / domain is its own check;
         # ask before Phase 1 writes the FullControl ACE, so a chain the policy
         # refuses leaves the directory untouched.
-        owns_chained = {"group": "addmember", "domain": "dcsync"}.get(target_kind)
-        if owns_chained and _chained_technique_refused(shell, owns_chained, context):
+        if target_kind == "group" and _add_member_refused(shell, context):
+            return None
+        if target_kind == "domain" and _replication_grant_refused(shell, context):
+            return None
+        if target_kind == "ou":
+            from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+                OU_INHERITANCE_ABUSE,
+            )
+
+            if _technique_refused(shell, OU_INHERITANCE_ABUSE, context):
+                return None
+        if target_kind in {"user", "computer"} and _protected_target_refused(
+            shell, context
+        ):
             return None
         # Phase 1: leverage ownership to write FullControl DACL entry (no owneredit needed).
         owns_ok = shell.exploit_owns(
@@ -2763,12 +3410,17 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     context.exec_password,
                     context.target_sam_or_label,
                     context.target_domain,
-                    prompt_for_password_fallback=False,
+                    # The user-takeover ladder: shadow credentials, a targeted
+                    # Kerberoast, then the reset last, each as the relation grants
+                    # it and the policy allows it (decided inside the helper).
+                    prompt_for_password_fallback=True,
                     prompt_for_user_privs_after=False,
                     prompt_for_method_choice=True,
-                    allow_force_change_password=relation_grants_password_reset(
+                    allow_force_change_password=relation_grants_password_reset(relation),
+                    allow_shadow_credentials=relation_grants_key_credential_write(
                         relation
                     ),
+                    allow_write_spn=relation_grants_spn_write(relation),
                 )
             # Ownership grants FullControl, so the reset right is there; the
             # policy and the account are decided inside the helper.
@@ -2778,26 +3430,28 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 context.exec_password,
                 context.target_sam_or_label,
                 context.target_domain,
-                prompt_for_password_fallback=False,
+                # The user-takeover ladder: shadow credentials, a targeted
+                # Kerberoast, then the reset last, each as the relation grants
+                # it and the policy allows it (decided inside the helper).
+                prompt_for_password_fallback=True,
                 prompt_for_user_privs_after=False,
                 prompt_for_method_choice=True,
                 allow_force_change_password=relation_grants_password_reset(relation),
+                allow_shadow_credentials=relation_grants_key_credential_write(
+                    relation
+                ),
+                allow_write_spn=relation_grants_spn_write(relation),
             )
 
         if target_kind == "ou":
-            return shell.exploit_generic_all_ou(
-                context.domain,
-                context.exec_username,
-                context.exec_password,
-                context.target_sam_or_label,
-                context.target_domain,
-                followup_after=False,
-            )
+            # Phase 1 already gave full control; the technique gate ran before it.
+            return _grant_ou_inheritance(shell, context)
 
         if target_kind == "group":
             # AddMember is its own check: the GenericAll / Owns switch never adds
-            # a member when the policy excludes AddMember.
-            if _chained_technique_refused(shell, "addmember", context):
+            # a member when the policy excludes AddMember, nor on a protected
+            # group whose change no available account could undo.
+            if _add_member_refused(shell, context):
                 return None
             # RBCD coordination: a downstream AllowedToAct on this group needs an
             # owned SPN-bearing member (S4U requires an SPN). When the look-ahead
@@ -2871,6 +3525,26 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
         return False
 
     if relation == "writedacl":
+        if (target_kind or "").strip().lower() == "gpo":
+            # Grant-then-edit on a GPO is not automated: granting the ACE alone
+            # proves no control of the policy, so never report success for it
+            # (consistent with the support gate). The GenericAll / GenericWrite
+            # edge to the same GPO is the executed path.
+            return _ace_step_failed(
+                shell,
+                "WriteDACL on a Group Policy object needs a grant-then-edit chain that "
+                "is not automated; the GenericAll or GenericWrite edge to the same GPO "
+                "is executed instead.",
+            )
+        if target_kind == "ou":
+            # WriteDACL can add the inheritable ACE itself.
+            return _exploit_ou_inheritance(shell, context)
+        if target_kind == "domain" and _replication_grant_refused(shell, context):
+            return None
+        if target_kind in {"user", "group", "computer"} and _protected_target_refused(
+            shell, context
+        ):
+            return None
         target_type = (
             target_kind if target_kind in {"user", "group", "domain"} else target_kind
         )
@@ -2891,6 +3565,10 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 f"WriteOwner exploitation is only implemented for User/Group targets (got {context.target_kind})."
             )
             return False
+        if _protected_target_refused(shell, context):
+            return None
+        if _owner_change_refused(shell, context):
+            return None
         # Recorded by the seam (``run_exploit_write_owner``), with the prior owner
         # read from the security descriptor the write replaced.
         return shell.exploit_write_owner(

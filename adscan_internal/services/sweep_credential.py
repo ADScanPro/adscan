@@ -207,6 +207,22 @@ def resolve_sweep_credential(
     masked_user = mark_sensitive(username, "user")
     notes: list[str] = []
 
+    # 0. The client's cleanup account never runs a sweep: it is reserved for
+    #    undoing ADscan's changes, even when the assessment recovered its secret.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(shell, auth_domain or domain, username):
+        return SweepCredential(
+            aborted=True,
+            abort_reason=(
+                f"{masked_user} is the cleanup account, reserved for undoing ADscan's "
+                "changes; no sweep runs as it."
+            ),
+            notes=("reserved cleanup account",),
+        )
+
     # 1. Explicit ccache (incl. capability-bearing ESC13 PAC-TGT and scoped
     #    S4U/RBCD/silver service tickets) → use as-is, NEVER re-mint.
     explicit_ccache = (ccache_path or "").strip()

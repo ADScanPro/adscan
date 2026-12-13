@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.remediation_profile/1",
+  "title": "ADscan remediation constraints profile v1",
+  "description": "The reusable, scan-independent set of remediation changes a client cannot (or will not) make, authored once and honoured by every generated plan. The CLI passes it as the --constraints file; the platform exports it from its remediation_profile row. When a plan is generated, each entry becomes part of the engine's cannot_change set (a per-capability entry expands to that lever family's action ids at generation time) and the residual open routes the profile leaves are the explicitly accepted risk. Keyed by the durable object id (adscan_core.engagement.identity.object_id_from_node), so an instance constraint binds across re-scans even when graph node ids change. Spec: docs/superpowers/specs/2026-11-28-remediation-plan-on-demand.md § 2.1. Names AD object ids, so it is client data. Declared objects may gain fields within the major; do not reject unknown keys.",
+  "type": "object",
+  "required": ["schema", "entries"],
+  "properties": {
+    "schema": {"const": "adscan.remediation_profile/1"},
+    "profile_id": {"type": ["string", "null"], "$comment": "The platform record id; a name on the CLI; null when unnamed."},
+    "name": {"type": ["string", "null"], "$comment": "Human-facing name the client gave the profile."},
+    "created_at": {"type": ["string", "null"], "minLength": 10, "maxLength": 64},
+    "updated_at": {"type": ["string", "null"], "minLength": 10, "maxLength": 64},
+    "entries": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/entry"},
+      "$comment": "What the client cannot or will not change; each entry doubles as an accepted-risk record (engine spec § 8.2)."
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "required": ["scope", "reason"],
+      "properties": {
+        "scope": {"enum": ["instance", "capability"], "$comment": "instance: a specific object, keyed by object_id. capability: a lever family the client cannot deploy, keyed by lever_family."},
+        "object_id": {"type": "string", "$comment": "For scope instance: the durable object id (identity.object_id_from_node / instance_id). The writer requires it for an instance entry."},
+        "lever_family": {"type": "string", "$comment": "For scope capability: the stable lever-family id from remediation_levers.py (e.g. no_edr, no_gpo). The writer requires it for a capability entry, and expands it to the family's action ids at plan-generation time."},
+        "reason": {"type": "string", "$comment": "Why the client cannot or will not change it (audited; shown in the plan's accepted-risk section)."},
+        "by": {"type": ["string", "null"], "$comment": "Who recorded the entry."},
+        "at": {"type": ["string", "null"], "minLength": 10, "maxLength": 64, "$comment": "When the entry was recorded."}
+      }
+    }
+  }
+}

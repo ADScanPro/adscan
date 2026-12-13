@@ -546,16 +546,33 @@ def _try_next_block(model: ScanRecapModel) -> list[RenderableType]:
     if not model.try_next:
         return []
     out: list[RenderableType] = [Text("Try next", style="bold")]
-    verb_width = max(len(verb) for verb, _ in model.try_next)
-    for verb, desc in model.try_next:
-        out.append(
-            Text.assemble(
-                Text("  " + verb.ljust(verb_width), style=f"bold {ADSCAN_PRIMARY_BRIGHT}"),
-                Text("    "),
-                Text(desc, style="dim"),
-            )
-        )
+    out.append(command_description_grid(model.try_next))
     return out
+
+
+def command_description_grid(
+    rows: "list[tuple[str, str]] | tuple[tuple[str, str], ...]",
+    *,
+    indent: int = 2,
+    verb_style: str | None = None,
+    desc_style: str = "dim",
+) -> Table:
+    """The ONE renderer of a command / description table in the end-of-run recap.
+
+    A two-column grid: the command never wraps and the description wraps inside
+    its own column, so a narrow terminal (80 columns) cannot push a description
+    under the command. Every command list of the recap family ("Try next",
+    "Generate the client deliverable", the legacy "Next" panel) goes through
+    here; a hand-padded ``verb.ljust(width) + description`` line wraps into the
+    command column, which is the defect this replaced (15.1.0 gate, terminal-ux).
+    """
+    grid = Table.grid(padding=(0, 4), expand=False)
+    grid.add_column(no_wrap=True, overflow="ignore")
+    grid.add_column(ratio=1, overflow="fold")
+    style = verb_style or f"bold {ADSCAN_PRIMARY_BRIGHT}"
+    for verb, desc in rows:
+        grid.add_row(Text(" " * indent + str(verb), style=style), Text(str(desc), style=desc_style))
+    return grid
 
 
 def _report_line(model: ScanRecapModel) -> Text | None:

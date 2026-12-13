@@ -145,14 +145,15 @@ def choose_poisoning_interfaces(
             return (chosen,) if chosen else ()
         listing = "; ".join(_segment_option_label(s) for s in segments)
         options = [
-            f"Launch on all {len(names)}: {listing}",
-            "Choose one interface...",
+            f"Automatic (recommended). Start now on all {len(names)} ({listing}), "
+            "and add any segment where collection finds Active Directory hosts",
+            "Choose one interface (it is never widened)...",
             "Skip poisoning",
         ]
         idx = questionary_select_index(
             title=(
                 f"{len(names)} interfaces have an AD segment behind them. "
-                "Start background poisoning on each?"
+                "Where should background poisoning listen?"
             ),
             options=options,
             default_idx=0 if default_launch else 2,

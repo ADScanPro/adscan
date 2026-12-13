@@ -17,7 +17,10 @@ from typing import Any, Callable, Optional
 
 from adscan_core import telemetry
 from adscan_core.rich_output import print_info_debug
-from adscan_internal.services.background_jobs.registry import BackgroundJobRegistry
+from adscan_internal.services.background_jobs.registry import (
+    YIELDED_STATE,
+    BackgroundJobRegistry,
+)
 from adscan_core.rich_output import print_exception
 
 
@@ -40,6 +43,28 @@ class JobResult:
     summary: str
     detail: dict[str, Any] = field(default_factory=dict)
     terminal: bool = False
+    #: The registry state this result moves the job to, when the job knows it
+    #: better than the default. A live result may say ``"yielded"`` (the job
+    #: handed a shared resource back to the scan flow and will resume) or
+    #: ``"running"``; a terminal one may say ``"stopped"`` (it ended before
+    #: finishing its work) or ``"failed"``. ``None`` keeps the default:
+    #: ``"done"`` for a terminal result, ``"running"`` for a live one. A value
+    #: that does not match ``terminal`` is ignored.
+    state: Optional[str] = None
+
+
+#: States a live (non-terminal) result may move its job to.
+_LIVE_RESULT_STATES: frozenset[str] = frozenset({"running", YIELDED_STATE})
+#: States a terminal result may move its job to.
+_TERMINAL_RESULT_STATES: frozenset[str] = frozenset({"done", "stopped", "failed"})
+
+
+def result_target_state(result: "JobResult") -> str:
+    """The registry state ``result`` moves its job to (see ``JobResult.state``)."""
+    requested = str(result.state or "").strip().lower()
+    if result.terminal:
+        return requested if requested in _TERMINAL_RESULT_STATES else "done"
+    return requested if requested in _LIVE_RESULT_STATES else "running"
 
 
 JobResultSink = Callable[[JobResult], None]
@@ -75,7 +100,7 @@ def make_registry_result_sink(
             # preserved on the record so ``jobs`` shows the correct final state.
             registry.mark(
                 result.job_id,
-                state="done" if result.terminal else "running",
+                state=result_target_state(result),  # type: ignore[arg-type]
                 result_summary=dict(result.detail),
             )
         except Exception as exc:  # noqa: BLE001 — persistence is best-effort

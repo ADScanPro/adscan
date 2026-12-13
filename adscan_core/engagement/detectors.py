@@ -53,6 +53,7 @@ from adscan_core.engagement.sources import (
     SOURCE_CA_SECURITY,
     SOURCE_CA_WEB_ENROLLMENT,
     SOURCE_DC_PROBE,
+    SOURCE_DC_REGISTRY,
     SOURCE_DIRECTORY,
     SOURCE_EXECUTION,
     SOURCE_HOST_MSSQL,
@@ -173,9 +174,20 @@ _ESC_NUMBERS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17)
 #: InterfaceFlags), not from the collected directory. They record their own
 #: outcome per CA, so a collected CA never marks them clear by absence.
 _ESC_CA_HOST_READS = frozenset({6, 11})
+#: ESC families decided from a registry value read on the domain controllers
+#: (ESC10: StrongCertificateBindingEnforcement / CertificateMappingMethods). The
+#: collector records every outcome, a read it could not obtain as not assessed.
+_ESC_DC_REGISTRY_READS = frozenset({10})
 #: The read each CA-host ESC family is decided from (the rest are decided
-#: from the collected directory).
-_ESC_SOURCES = {6: SOURCE_CA_REGISTRY, 7: SOURCE_CA_SECURITY, 11: SOURCE_CA_REGISTRY}
+#: from the collected directory). ESC8 is decided from the CA's web enrollment
+#: probe: without a probe that found a relayable endpoint no edge is emitted.
+_ESC_SOURCES = {
+    6: SOURCE_CA_REGISTRY,
+    7: SOURCE_CA_SECURITY,
+    8: SOURCE_CA_WEB_ENROLLMENT,
+    10: SOURCE_DC_REGISTRY,
+    11: SOURCE_CA_REGISTRY,
+}
 _ESC_POSITIVES = {
     9: "esc9_implicit_mapping_mitigated",
     14: "esc14_weak_explicit_mapping_mitigated",
@@ -200,6 +212,9 @@ def _build() -> tuple[Detector, ...]:
            "forcechangepassword addmember addself addkeycredentiallink "
            "writeaccountrestrictions writespn writelogonscript",
            "delegated_object_rights_absent", reobserve=REOBSERVE_OBJECT, src=d_dir),
+        # Control over a GPO that applies to nobody: latent, never an attack step.
+        _d("ldap.gpo_latent_control", C_COLLECTION, "gpo_latent_control",
+           reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("ldap.replication_rights", C_COLLECTION,
            "dcsync unauthorized_external_tenant_replication",
            "dcsync getchanges getchangesall getchangesinfilteredset",
@@ -220,6 +235,10 @@ def _build() -> tuple[Detector, ...]:
            "stale_enabled_computers stale_enabled_users stale_passwords "
            "obsolete_computers duplicate_computer_dns krbtgt_password_age",
            "computerpre2k", reobserve=REOBSERVE_OBJECT, src=d_dir),
+        # Each account's key version read at collection, against the dates the
+        # workspace's credential testing ledger holds (adscan_core.credential_ledger).
+        _d("ldap.known_unrotated_passwords", C_COLLECTION, "password_known_not_rotated",
+           reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("ldap.attribute_secrets", C_COLLECTION,
            "credential_in_ldap_attribute ldap_user_description_password_leak "
            "user_description_credential_leak", "userdescription",
@@ -228,7 +247,7 @@ def _build() -> tuple[Detector, ...]:
            "raisechild", reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("ldap.membership", C_COLLECTION, "",
            "memberof privilegedgroupcontrol backupoperatorescalation printoperatorabuse "
-           "dnsadminabuse managerodcprp preparerodccredentialcaching",
+           "dnsadminabuse managerodcprp preparerodccredentialcaching gplink gpoimmediatetask",
            reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("graph.tier0_exposure", C_PATHS,
            "tier0_access_exposure tier0_highvalue_sprawl mssql_bulk_operations_overprivilege",
@@ -237,8 +256,12 @@ def _build() -> tuple[Detector, ...]:
         *(
             _d(f"adcs.esc{n}", C_ADCS, f"adcs_esc{n}", f"adcsesc{n}",
                _ESC_POSITIVES.get(n, ""),
-               reobserve=REOBSERVE_PROBE if n in _ESC_CA_HOST_READS else REOBSERVE_OBJECT,
-               instrumented=n in _ESC_CA_HOST_READS,
+               reobserve=(
+                   REOBSERVE_PROBE
+                   if n in _ESC_CA_HOST_READS | _ESC_DC_REGISTRY_READS
+                   else REOBSERVE_OBJECT
+               ),
+               instrumented=n in _ESC_CA_HOST_READS | _ESC_DC_REGISTRY_READS,
                src=_ESC_SOURCES.get(n, d_dir))
             for n in _ESC_NUMBERS
         ),
@@ -250,6 +273,10 @@ def _build() -> tuple[Detector, ...]:
            reobserve=REOBSERVE_PROBE, instrumented=True, src=SOURCE_CA_REGISTRY),
         _d("adcs.ntauth", C_ADCS, "adcs_orphaned_ca_ntauth", reobserve=REOBSERVE_OBJECT,
            src=d_dir),
+        _d("adcs.orphaned_ca", C_ADCS, "adcs_orphaned_ca", reobserve=REOBSERVE_OBJECT,
+           src=d_dir),
+        _d("adcs.unpublished_template_write", C_ADCS, "adcs_unpublished_template_write_acl",
+           reobserve=REOBSERVE_OBJECT, src=d_dir),
         # Segregation of duties on each CA (role separation, read from the CA
         # over CSRA with its role holders). Governance evidence with no finding
         # of its own, so it observes only its positive.
@@ -300,8 +327,12 @@ def _build() -> tuple[Detector, ...]:
            reobserve=REOBSERVE_PROBE, src=SOURCE_DC_PROBE),
         _d("probe.smb_null_session", C_ANALYSIS, "smb_null_domain", reobserve=REOBSERVE_PROBE,
            src=SOURCE_DC_PROBE),
-        _d("probe.http_relay_surface", C_ANALYSIS, "http_spn_relay_surface",
-           reobserve=REOBSERVE_PROBE, src=SOURCE_HOST_PROBE),
+        # Despite its id (persisted, so never renamed), this family is decided
+        # from the directory: the HTTP/* service principal names every account
+        # publishes, read by the collector (``collect_http_spn_findings``). No
+        # host is probed.
+        _d("probe.http_relay_surface", C_COLLECTION, "http_spn_relay_surface",
+           reobserve=REOBSERVE_PROBE, src=d_dir),
         # -- per-host reads -------------------------------------------------
         # SMBv1 and the registry controls are read per host by the host sweep,
         # which records every outcome per family (read, finding, or not read on
@@ -338,6 +369,7 @@ def _build() -> tuple[Detector, ...]:
            reobserve=REOBSERVE_CONDITION, instrumented=True, src=SOURCE_HOST_SHARE_ACL),
         _d("mssql.access", C_COLLECTION_MSSQL, "",
            "sqlaccess sqladmin mssql_impersonate_login mssql_linked_server_lateral",
+           "mssql_os_command_execution_restricted",
            reobserve=REOBSERVE_CONDITION, src=SOURCE_HOST_MSSQL),
         # -- CVE and coercion probes (every outcome recorded) ----------------
         _d("cve.zerologon", C_AUDIT, "zerologon", "zerologon", "zerologon_not_vulnerable",
@@ -382,8 +414,13 @@ def _build() -> tuple[Detector, ...]:
         # -- capture, crack and execution outcomes (never closed by absence) --
         _d("credential.recovered", C_CRACKING,
            "recovered_account_passwords krbtgt_pass ntlmv1_crack timeroast",
-           "timeroasting crackntlmv1 poisoncapturentlmv2crack",
+           "timeroasting crackntlmv1",
            reobserve=REOBSERVE_EXECUTE_ONLY, src=SOURCE_EXECUTION),
+        # Broadcast name-resolution poisoning: the finding is the capture itself
+        # (an account's authentication answered from the segment), the step the
+        # route it opens; both exist only where a capture happened.
+        _d("capture.name_resolution_poisoning", C_CRACKING, "llmnr_nbtns_poisoning",
+           "poisoncapturentlmv2crack", reobserve=REOBSERVE_EXECUTE_ONLY, src=SOURCE_EXECUTION),
         _d("credential.spray", C_SPRAY, "", "blankpassword useraspass passwordspray",
            reobserve=REOBSERVE_EXECUTE_ONLY, src=SOURCE_EXECUTION),
         _d("credential.reuse", C_PRIV_EXERCISE, "",

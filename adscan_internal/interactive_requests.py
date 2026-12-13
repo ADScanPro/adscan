@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from typing import Any
 
 import logging
 
+from adscan_core.operator_wait import operator_waiting
 from adscan_internal.cli.ci_events import emit_event
 
 _LOGGER = logging.getLogger("adscan.interactive")
@@ -36,8 +38,17 @@ _REDIS_URL = str(
     or os.environ.get("REDIS_URL")
     or ""
 ).strip()
+#: How long one relayed operator question waits by default. The engine is held
+#: while it waits, so the appliance keeps it short (founder decision,
+#: 2026-12-03: 15 minutes). Every surface that names the wait (the console's
+#: "N min left", the notification deadline, the report's "no answer within N
+#: minutes") reads the value the request carries, never a literal.
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 900
 _REQUEST_TIMEOUT_SECONDS = int(
-    str(os.environ.get("ADSCAN_INTERACTIVE_TIMEOUT_SECONDS", "3600") or "3600")
+    str(
+        os.environ.get("ADSCAN_INTERACTIVE_TIMEOUT_SECONDS", "")
+        or DEFAULT_REQUEST_TIMEOUT_SECONDS
+    )
 )
 _POLL_INTERVAL_SECONDS = float(
     str(os.environ.get("ADSCAN_INTERACTIVE_POLL_INTERVAL_SECONDS", "1.0") or "1.0")
@@ -74,6 +85,89 @@ def last_responder() -> str | None:
 def request_timeout_seconds() -> int:
     """How long one relayed request waits for an answer before it times out."""
     return _REQUEST_TIMEOUT_SECONDS
+
+
+# ── Absent operator (founder decision, 2026-12-03) ───────────────────────────
+# The first relayed question that times out marks the operator as absent for
+# the rest of THIS scan: every later question is still shown in the console,
+# with a notice that an earlier one went unanswered, but waits only
+# ABSENT_OPERATOR_TIMEOUT_SECONDS before it is recorded as undecided. Any
+# answer ends the absence, and the questions after it wait the full time again.
+#
+# State lives in this engine process, which runs one scan (``ADSCAN_SCAN_ID``),
+# and is keyed by that scan id. It is a plain value behind a ``threading.Lock``:
+# nothing here is bound to an event loop, so a new loop per call is safe.
+
+#: How long a question waits while the operator is absent.
+ABSENT_OPERATOR_TIMEOUT_SECONDS = 60
+#: Request payload key: when the operator first left a question unanswered
+#: (ISO-8601 UTC, the created_at of that question). Absent while not absent.
+OPERATOR_ABSENT_SINCE_KEY = "operator_absent_since"
+
+_ABSENCE_LOCK = threading.Lock()
+_ABSENT_SINCE: dict[str, str] = {}
+# How long the most recent request actually waited, and whether it was put
+# while the operator was absent (read by the decision recorder).
+_LAST_WAIT_SECONDS: int = 0
+_LAST_ABSENT_SINCE: str | None = None
+
+
+def operator_absent_since() -> str | None:
+    """When this scan's operator first left a relayed question unanswered, or ``None``."""
+    with _ABSENCE_LOCK:
+        return _ABSENT_SINCE.get(_SCAN_ID)
+
+
+def last_wait_seconds() -> int:
+    """How long the most recent relayed request waited before it resolved or timed out."""
+    return _LAST_WAIT_SECONDS
+
+
+def last_request_absent_since() -> str | None:
+    """The absence the most recent request was put under, or ``None`` (a full wait)."""
+    return _LAST_ABSENT_SINCE
+
+
+def _effective_timeout_seconds(absent_since: str | None) -> int:
+    """The wait of the next question: short while the operator is absent."""
+    if absent_since:
+        return min(_REQUEST_TIMEOUT_SECONDS, ABSENT_OPERATOR_TIMEOUT_SECONDS)
+    return _REQUEST_TIMEOUT_SECONDS
+
+
+def _mark_operator_absent(created_at: str) -> None:
+    """Latch the absence on the first question nobody answered (kept on later ones)."""
+    with _ABSENCE_LOCK:
+        _ABSENT_SINCE.setdefault(_SCAN_ID, created_at or datetime.now(timezone.utc).isoformat())
+
+
+def _mark_operator_present() -> None:
+    """An answer arrived: the operator is back, later questions wait the full time."""
+    with _ABSENCE_LOCK:
+        _ABSENT_SINCE.pop(_SCAN_ID, None)
+
+
+def _prepare_wait(request_payload: dict[str, Any]) -> int:
+    """Stamp the request with its real wait (and the absence notice); return the wait."""
+    global _LAST_WAIT_SECONDS, _LAST_ABSENT_SINCE  # noqa: PLW0603
+    absent_since = operator_absent_since()
+    wait = _effective_timeout_seconds(absent_since)
+    request_payload["timeout_seconds"] = wait
+    if absent_since:
+        request_payload[OPERATOR_ABSENT_SINCE_KEY] = absent_since
+    else:
+        request_payload.pop(OPERATOR_ABSENT_SINCE_KEY, None)
+    _LAST_WAIT_SECONDS = wait
+    _LAST_ABSENT_SINCE = absent_since
+    return wait
+
+
+def _settle_absence(resolution: str, request_payload: dict[str, Any]) -> None:
+    """Update the absence latch from how a request ended."""
+    if resolution == "timeout":
+        _mark_operator_absent(str(request_payload.get("created_at") or ""))
+    elif resolution in ("answered", "declined"):
+        _mark_operator_present()
 
 
 def _record_responder(payload: dict[str, Any] | None) -> None:
@@ -124,6 +218,8 @@ def request_select(
         ],
         "context": dict(context or {}),
         "created_at": datetime.now(timezone.utc).isoformat(),
+        # How long the engine waits before it takes the default (the console says so).
+        "timeout_seconds": _REQUEST_TIMEOUT_SECONDS,
     }
     response = _dispatch_request(
         request_payload=request_payload,
@@ -185,6 +281,8 @@ def request_multiselect(
         ],
         "context": dict(context or {}),
         "created_at": datetime.now(timezone.utc).isoformat(),
+        # How long the engine waits before it takes the default (the console says so).
+        "timeout_seconds": _REQUEST_TIMEOUT_SECONDS,
     }
     response = _dispatch_request(
         request_payload=request_payload,
@@ -227,6 +325,8 @@ def request_confirm(
         ],
         "context": dict(context or {}),
         "created_at": datetime.now(timezone.utc).isoformat(),
+        # How long the engine waits before it takes the default (the console says so).
+        "timeout_seconds": _REQUEST_TIMEOUT_SECONDS,
     }
     response = _dispatch_request(
         request_payload=request_payload,
@@ -243,10 +343,28 @@ def _dispatch_request(
     request_payload: dict[str, Any],
     timeout_result: dict[str, Any],
 ) -> dict[str, Any]:
+    """Publish one interactive request and wait for one response payload.
+
+    The engine is held while the question waits, and that hold is operator
+    time: it goes on the operator-wait clock (``adscan_core.operator_wait``),
+    so time to domain compromise never counts it.
+    """
+    with operator_waiting():
+        return _publish_and_wait(
+            request_payload=request_payload, timeout_result=timeout_result
+        )
+
+
+def _publish_and_wait(
+    *,
+    request_payload: dict[str, Any],
+    timeout_result: dict[str, Any],
+) -> dict[str, Any]:
     """Publish one interactive request and wait for one response payload."""
     global _LAST_RESOLUTION  # noqa: PLW0603
     _LAST_RESOLUTION = None
     _record_responder(None)
+    wait_seconds = _prepare_wait(request_payload)
     if _INTERACTION_SINK == "file":
         return _dispatch_request_via_files(
             request_payload=request_payload, timeout_result=timeout_result
@@ -270,10 +388,12 @@ def _dispatch_request(
         return timeout_result
 
     emit_event("interactive_request", **request_payload)
+    # Wake the console's notification bell: a person is needed now.
+    _nudge_notifications()
 
     started = time.monotonic()
     try:
-        while time.monotonic() - started < _REQUEST_TIMEOUT_SECONDS:
+        while time.monotonic() - started < wait_seconds:
             try:
                 raw_response = redis_client.get(response_key)
             except Exception:
@@ -284,7 +404,9 @@ def _dispatch_request(
                 response_payload.setdefault("request_id", request_id)
                 _LAST_RESOLUTION = _clamp_resolution(response_payload.get("resolution"))
                 _record_responder(response_payload)
+                _settle_absence(_LAST_RESOLUTION, request_payload)
                 _emit_resolution(request_id, _LAST_RESOLUTION, response_payload)
+                _record_outcome(redis_client, request_id, _LAST_RESOLUTION, response_payload)
                 return response_payload
             time.sleep(_POLL_INTERVAL_SECONDS)
     finally:
@@ -299,8 +421,46 @@ def _dispatch_request(
             )
 
     _LAST_RESOLUTION = "timeout"
+    _settle_absence("timeout", request_payload)
     _emit_resolution(request_id, "timeout", timeout_result)
+    _record_outcome(redis_client, request_id, "timeout", {})
     return timeout_result
+
+
+#: How long the outcome of a relayed request stays readable by the console.
+_OUTCOME_TTL_SECONDS = 24 * 3600
+
+
+def _outcome_key(scan_id: str, request_id: str) -> str:
+    """Redis key of how one relayed request ended (read by the notification bell)."""
+    return f"adscan:scan:interaction:{scan_id}:outcome:{request_id}"
+
+
+def _record_outcome(redis_client: Any, request_id: str, resolution: str, payload: dict[str, Any]) -> None:
+    """Record how a request ended (answered by whom, or timed out), then wake the bell.
+
+    The request and response keys are cleared when the wait ends, so this is the
+    one place the console learns the outcome. Best effort: a lost record only
+    words the resolved notification generically.
+    """
+    by = payload.get("responded_by") if isinstance(payload, dict) else None
+    record = {"resolution": _clamp_resolution(resolution)}
+    if isinstance(by, str) and by.strip():
+        record["responded_by"] = by.strip()[:_RESPONDER_MAX_LENGTH]
+    try:
+        redis_client.set(_outcome_key(_SCAN_ID, request_id), json.dumps(record), ex=_OUTCOME_TTL_SECONDS)
+    except Exception:  # noqa: BLE001 - the bell words it generically
+        _LOGGER.debug("Failed to record the interactive outcome", exc_info=True)
+    _nudge_notifications()
+
+
+def _nudge_notifications() -> None:
+    try:
+        from adscan_core.notification_channels import nudge  # noqa: PLC0415
+
+        nudge(_REDIS_URL, _SCAN_ID)
+    except Exception:  # noqa: BLE001 - the bell reconciles on its timer anyway
+        pass
 
 
 #: Resolution tokens an ``interactive_resolution`` event may carry. A relay is a
@@ -396,6 +556,10 @@ def _dispatch_request_via_files(
     sink's. Both files are removed once the request resolves.
     """
     global _LAST_RESOLUTION  # noqa: PLW0603
+    # The wait ``_prepare_wait`` stamped on the request (short while the
+    # operator is absent); the configured wait for a request built elsewhere.
+    raw_wait = request_payload.get("timeout_seconds")
+    wait_seconds = int(raw_wait) if isinstance(raw_wait, int) else _REQUEST_TIMEOUT_SECONDS
     request_id = str(request_payload["request_id"])
     request_path = _request_file(request_id)
     response_path = _response_file(request_id)
@@ -411,12 +575,13 @@ def _dispatch_request_via_files(
 
     started = time.monotonic()
     try:
-        while time.monotonic() - started < _REQUEST_TIMEOUT_SECONDS:
+        while time.monotonic() - started < wait_seconds:
             response_payload = _read_response_file(response_path)
             if response_payload is not None:
                 response_payload.setdefault("request_id", request_id)
                 _LAST_RESOLUTION = _clamp_resolution(response_payload.get("resolution"))
                 _record_responder(response_payload)
+                _settle_absence(_LAST_RESOLUTION, request_payload)
                 _emit_resolution(request_id, _LAST_RESOLUTION, response_payload)
                 return response_payload
             time.sleep(_POLL_INTERVAL_SECONDS)
@@ -428,6 +593,7 @@ def _dispatch_request_via_files(
                 _LOGGER.debug("Failed to remove interactive file %s", path, exc_info=True)
 
     _LAST_RESOLUTION = "timeout"
+    _settle_absence("timeout", request_payload)
     _emit_resolution(request_id, "timeout", timeout_result)
     return timeout_result
 

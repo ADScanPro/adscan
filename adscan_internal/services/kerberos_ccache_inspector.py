@@ -253,6 +253,23 @@ def inspect_ccache(path: str | Path) -> CCacheInfo:
     )
 
 
+def scoped_ticket_client_name(path: str | Path) -> Optional[str]:
+    """The principal a scoped service-ticket ccache authenticates AS, or ``None``.
+
+    A delegation ccache (S4U2Proxy, RBCD, constrained delegation) holds the
+    service ticket of the IMPERSONATED principal and often the delegator's TGT as
+    well, so the ccache's default principal is the delegator, not the account the
+    ticket signs in as. The answer is the client of the first service ticket.
+    ``None`` when the file is unreadable or holds no service ticket.
+    """
+    try:
+        ticket = inspect_ccache(path).first_service_ticket()
+    except Exception:  # noqa: BLE001 - inspect_ccache is documented not to raise
+        return None
+    name = str(getattr(ticket, "client_name", "") or "").strip()
+    return name or None
+
+
 def validate_tgt_for_user(
     path: str | Path,
     *,

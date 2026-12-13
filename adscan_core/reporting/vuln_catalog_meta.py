@@ -25,7 +25,7 @@ no technique cell for them.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 VULN_CATALOG_META: dict[str, dict[str, Any]] = {'kerberoast': {'severity': 'medium',
                 'title': 'Kerberoasting',
@@ -74,6 +74,11 @@ VULN_CATALOG_META: dict[str, dict[str, Any]] = {'kerberoast': {'severity': 'medi
                            'mitre': [{'id': 'T1078.002',
                                       'name': 'Valid Accounts: Domain Accounts'},
                                      {'id': 'T1021', 'name': 'Remote Services'}]},
+ 'llmnr_nbtns_poisoning': {'severity': 'medium',
+                           'title': 'Broadcast Name-Resolution Poisoning (LLMNR, NBT-NS, mDNS)',
+                           'mitre': [{'id': 'T1557.001',
+                                      'name': 'Adversary-in-the-Middle: LLMNR/NBT-NS Poisoning and '
+                                              'SMB Relay'}]},
  'smb_relay_targets': {'severity': 'medium',
                        'title': 'Unsigned SMB Relay Targets Detected',
                        'mitre': [{'id': 'T1557.001',
@@ -124,6 +129,10 @@ VULN_CATALOG_META: dict[str, dict[str, Any]] = {'kerberoast': {'severity': 'medi
      'severity': 'high',
      'title': 'Account Passwords Recovered in This Assessment',
      'mitre': [{'id': 'T1110.002', 'name': 'Brute Force: Password Cracking'}]},
+ 'password_known_not_rotated': {
+     'severity': 'high',
+     'title': 'Passwords Recovered Earlier and Never Changed',
+     'mitre': [{'id': 'T1078.002', 'name': 'Valid Accounts: Domain Accounts'}]},
  'unauthorized_external_tenant_replication': {
      'severity': 'high',
      'title': 'Possible Unauthorized Directory Replication to an External Tenant',
@@ -180,11 +189,26 @@ VULN_CATALOG_META: dict[str, dict[str, Any]] = {'kerberoast': {'severity': 'medi
  'certighost': {'severity': 'high',
                 'title': 'Certighost - AD CS Chase-Fallback Domain Controller Impersonation',
                 'mitre': [{'id': 'T1649', 'name': 'Steal or Forge Authentication Certificates'}]},
- 'adcs_orphaned_ca_ntauth': {'severity': 'high',
+ 'adcs_orphaned_ca_ntauth': {'severity': 'medium',
                              'title': 'Decommissioned Certificate Authority Still Trusted for '
                                       'Authentication',
                              'mitre': [{'id': 'T1649',
                                         'name': 'Steal or Forge Authentication Certificates'}]},
+ 'adcs_unpublished_template_write_acl': {'severity': 'low',
+                                         'title': 'Writable Certificate Template Not '
+                                                  'Currently Published',
+                                         'mitre': [{'id': 'T1649',
+                                                    'name': 'Steal or Forge Authentication '
+                                                            'Certificates'}]},
+ 'adcs_orphaned_ca': {'severity': 'low',
+                      'title': 'Decommissioned Certificate Authority Still Registered in '
+                               'Active Directory',
+                      'mitre': []},
+ 'gpo_latent_control': {'severity': 'low',
+                        'title': 'Control Over a Group Policy Object That Applies to Nobody',
+                        'mitre': [{'id': 'T1484.001',
+                                   'name': 'Domain or Tenant Policy Modification: Group Policy '
+                                           'Modification'}]},
  'nopac': {'severity': 'high',
            'title': 'noPac/sAMAccountName Spoofing (CVE-2021-42278 + CVE-2021-42287)',
            'mitre': [{'id': 'T1068', 'name': 'Exploitation for Privilege Escalation'},
@@ -392,6 +416,7 @@ VULN_CATALOG_STEP_RELATIONS: dict[str, str] = {
     "kerberoast": "kerberoasting",
     "asreproast": "asreproasting",
     "timeroast": "timeroasting",
+    "llmnr_nbtns_poisoning": "poisoncapturentlmv2crack",
     "smb_guest_shares": "guestsession",
     "ldap_anonymous": "ldapanonymousbind",
     "smb_share_secrets": "passwordinshare",
@@ -434,6 +459,116 @@ VULN_CATALOG_STEP_RELATIONS: dict[str, str] = {
     "shadow_credentials_present": "hasshadowcredentials",
 }
 
+#: The family each finding is filed under, as the catalog words it. One line of
+#: client-visible text per finding, shown under its title on the card of every
+#: report, so it belongs in the LITE-safe slice beside the title: without it the
+#: free report reads the value the SCAN stored (always English) while the paid
+#: report reads the translated catalog, and the same scan renders two different
+#: categories. Read it through :func:`vuln_category`, never from the artifact.
+#: Drift-guarded against the PRO catalog by
+#: ``tests/unit/test_vuln_catalog_meta_drift.py``.
+VULN_CATALOG_CATEGORIES: dict[str, str] = {
+    "adcs_esc1": "ADCS",
+    "adcs_esc10": "ADCS",
+    "adcs_esc11": "ADCS",
+    "adcs_esc12": "ADCS",
+    "adcs_esc13": "ADCS",
+    "adcs_esc14": "ADCS",
+    "adcs_esc15": "ADCS",
+    "adcs_esc16": "ADCS",
+    "adcs_esc17": "ADCS",
+    "adcs_esc2": "ADCS",
+    "adcs_esc3": "ADCS",
+    "adcs_esc4": "ADCS",
+    "adcs_esc5": "ADCS",
+    "adcs_esc6": "ADCS",
+    "adcs_esc7": "ADCS",
+    "adcs_esc8": "ADCS",
+    "adcs_esc9": "ADCS",
+    "adcs_orphaned_ca": "ADCS",
+    "adcs_unpublished_template_write_acl": "ADCS",
+    "adcs_orphaned_ca_ntauth": "ADCS",
+    "asreproast": "Kerberos",
+    "certighost": "ADCS",
+    "constrained_delegation": "Delegation",
+    "credential_in_ldap_attribute": "Credential Exposure",
+    "da_sessions": "Privilege",
+    "dcsync": "Active Directory",
+    "dfscoerce": "Coercion",
+    "duplicate_computer_dns": "Asset Hygiene",
+    "excessive_cross_tier_rights": "Permissions",
+    "gpo_latent_control": "Permissions",
+    "gmsa_readable": "GMSA",
+    "gpp_autologin": "GPP",
+    "gpp_passwords": "GPP",
+    "http_spn_relay_surface": "Kerberos",
+    "kerberoast": "Kerberos",
+    "kerberos_aes_not_forced": "Kerberos Security",
+    "kerberos_rc4_domain_accepted": "Kerberos Security",
+    "krbtgt_pass": "Privilege",
+    "krbtgt_password_age": "Kerberos Security",
+    "laps": "Posture/Hygiene",
+    "laps_readable": "LAPS",
+    "ldap_anonymous": "LDAP",
+    "ldap_security_posture": "LDAP",
+    "ldap_user_description_password_leak": "Credential Exposure",
+    "ldaps_unavailable": "LDAP",
+    "lm_hash_storage_enabled": "Credential Protection",
+    "lsa_protection_disabled": "Credential Protection",
+    "lsass_custom_ssp_allowed": "Credential Protection",
+    "machine_account_quota_risk": "Domain Configuration",
+    "machine_password_rotation_disabled": "Active Directory",
+    "machine_password_rotation_relaxed": "Active Directory",
+    "ms17-010": "CVE",
+    "mseven": "Coercion",
+    "mssql_bulk_operations_overprivilege": "Excessive Privilege",
+    "nopac": "CVE",
+    "ntlm_authentication_accepted": "Authentication",
+    "ntlm_min_session_security_weak": "Credential Protection",
+    "ntlmv1_crack": "Authentication",
+    "ntlmv1_enabled": "Authentication",
+    "ntlmv1_relay_rbcd": "Authentication",
+    "ntlmv1_relay_shadowcreds": "Authentication",
+    "obsolete_computers": "Asset Hygiene",
+    "password_never_expires": "Policy",
+    "password_not_req": "Policy",
+    "password_not_required": "Policy",
+    "petitpotam": "Coercion",
+    "printerbug": "Coercion",
+    "printnightmare": "CVE",
+    "raise_child_forest_root": "Trust",
+    "rbcd_configured": "Delegation",
+    "rc4_only_accounts": "Kerberos Security",
+    "recovered_account_passwords": "Credential Access",
+    "password_known_not_rotated": "Credential Access",
+    "reversible_encryption_enabled": "Domain Configuration",
+    "shadow_credentials_present": "Persistence",
+    "smb_guest_shares": "SMB",
+    "smb_null_domain": "SMB",
+    "llmnr_nbtns_poisoning": "Network Security",
+    "smb_relay_targets": "SMB",
+    "smb_share_secrets": "SMB",
+    "smb_signing_disabled": "Network Security",
+    "smb_v1_enabled": "Network Security",
+    "smbv1_enabled": "SMB",
+    "stale_enabled_computers": "Asset Hygiene",
+    "stale_enabled_users": "Identity Hygiene",
+    "stale_passwords": "Identity Hygiene",
+    "tier0_access_exposure": "Privileged Access",
+    "tier0_highvalue_sprawl": "Identity Hygiene",
+    "timeroast": "Kerberos",
+    "trust_sid_filtering_disabled": "Trust",
+    "trust_tgt_delegation_enabled": "Trust",
+    "unauthorized_external_tenant_replication": "Active Directory",
+    "unconstrained_delegation": "Delegation",
+    "user_description_credential_leak": "Credential Exposure",
+    "wdigest_enabled": "Credential Protection",
+    "weak_lm_compatibility_level": "Credential Protection",
+    "weak_password_policy": "Domain Configuration",
+    "webdav": "CVE",
+    "zerologon": "CVE",
+}
+
 
 # ── Scan-policy declarations (docs/superpowers/specs/2026-11-04-scan-policy-
 # checks-by-family-design.md § 4.4.5 and § 5.5) ──────────────────────────────
@@ -464,6 +599,7 @@ FINDING_FAMILY: dict[str, str] = {
             "coercion_relay",
             (
                 "ntlmv1_relay_rbcd", "ntlmv1_relay_shadowcreds", "ntlmv1_crack",
+                "llmnr_nbtns_poisoning",
                 "http_spn_relay_surface", "webdav", "dfscoerce", "mseven",
                 "petitpotam", "printerbug",
             ),
@@ -496,7 +632,7 @@ FINDING_FAMILY: dict[str, str] = {
                 "shadow_credentials_present", "unauthorized_external_tenant_replication",
             ),
         ),
-        ("password_attacks", ("recovered_account_passwords",)),
+        ("password_attacks", ("recovered_account_passwords", "password_known_not_rotated")),
         (
             "delegation_trusts",
             (
@@ -505,12 +641,13 @@ FINDING_FAMILY: dict[str, str] = {
                 "trust_sid_filtering_disabled",
             ),
         ),
-        ("acl_abuse", ("excessive_cross_tier_rights",)),
+        ("acl_abuse", ("excessive_cross_tier_rights", "gpo_latent_control")),
         (
             "adcs",
             (
                 "adcs_esc1", "adcs_esc2", "adcs_esc3", "adcs_esc4", "adcs_esc5",
-                "adcs_orphaned_ca_ntauth", "adcs_esc6", "adcs_esc7", "adcs_esc8",
+                "adcs_orphaned_ca_ntauth", "adcs_orphaned_ca",
+                "adcs_unpublished_template_write_acl", "adcs_esc6", "adcs_esc7", "adcs_esc8",
                 "certighost", "adcs_esc9", "adcs_esc10", "adcs_esc11", "adcs_esc12",
                 "adcs_esc13",
                 "adcs_esc14", "adcs_esc15", "adcs_esc16", "adcs_esc17",
@@ -558,8 +695,11 @@ FINDING_EVIDENCE: dict[str, tuple[str, ...]] = {
         )
     },
     "recovered_account_passwords": ("technique_outcome",),
+    "password_known_not_rotated": ("technique_outcome",),
     "krbtgt_pass": ("technique_outcome",),
     "timeroast": ("step:timeroasting",),
+    # Produced by the background poisoning module's captures, not by the step.
+    "llmnr_nbtns_poisoning": ("module:poisoning",),
     "da_sessions": ("module:domain_collection.samr",),
     "mssql_bulk_operations_overprivilege": ("module:domain_collection.mssql",),
     "zerologon": ("probe:cve-2020-1472",),
@@ -577,10 +717,99 @@ FINDING_EVIDENCE: dict[str, tuple[str, ...]] = {
     "mseven": ("probe:adscan-coercion-msevencoerce", "module:domain_analysis.ntlm_auth_type_sweep"),
 }
 
+def title_tables() -> dict[str, Mapping[str, str]]:
+    """Language code to its finding-title table (``vuln_catalog_meta_<suffix>``).
+
+    Static imports inside the function, so every build carries the tables and
+    importing this module stays cheap. A new language adds one line here.
+    """
+    from adscan_core.reporting import vuln_catalog_meta_es, vuln_catalog_meta_zh_tw  # noqa: PLC0415
+
+    return {"es": vuln_catalog_meta_es.TITLES, "zh-TW": vuln_catalog_meta_zh_tw.TITLES}
+
+
+def category_tables() -> dict[str, Mapping[str, str]]:
+    """Language code to its finding-category table, keyed by the ENGLISH category.
+
+    The category is a controlled vocabulary of a couple of dozen values shared
+    by many findings, not per-finding prose, so each language translates the
+    VALUE once. Drift-locked to the PRO overlays by
+    ``tests/unit/i18n/test_catalog_completeness.py``, which also fails when an
+    overlay words the same English category two different ways.
+    """
+    from adscan_core.reporting import vuln_catalog_meta_es, vuln_catalog_meta_zh_tw  # noqa: PLC0415
+
+    return {"es": vuln_catalog_meta_es.CATEGORIES, "zh-TW": vuln_catalog_meta_zh_tw.CATEGORIES}
+
+
+def vuln_title(key: str, lang: str | None = None) -> str:
+    """The finding's title in ``lang`` (default: the active report language).
+
+    Falls back to the English title and records the gap, like every other
+    translation; an unknown key returns ``""`` so the caller keeps its own
+    fallback.
+
+    Raises:
+        ValueError: ``lang`` is not a registered report language.
+    """
+    from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE, resolve_language_code  # noqa: PLC0415
+    from adscan_core.reporting.i18n.runtime import (  # noqa: PLC0415
+        active_report_language,
+        record_translation_gap,
+    )
+
+    english = str((VULN_CATALOG_META.get(key) or {}).get("title") or "")
+    code = active_report_language() if lang is None else resolve_language_code(lang)
+    if code == SOURCE_LANGUAGE or not english:
+        return english
+    translated = title_tables().get(code, {}).get(key)
+    if translated:
+        return translated
+    record_translation_gap(f"catalog:vuln_catalog_meta:{key}")
+    return english
+
+
+def vuln_category(key: str, lang: str | None = None) -> str:
+    """The finding's category in ``lang`` (default: the active report language).
+
+    The counterpart of :func:`vuln_title` for the family line under a finding's
+    title, and the reason it exists: a scan stores the English category inside
+    its artifact, so a renderer that printed the stored value showed English in
+    a translated report, and the paid report (which reads the translated
+    catalog) and the free one disagreed on the same scan. Both tiers read this.
+
+    Falls back to the English category and records the gap; an unknown key
+    returns ``""`` so the caller keeps its own fallback.
+
+    Raises:
+        ValueError: ``lang`` is not a registered report language.
+    """
+    from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE, resolve_language_code  # noqa: PLC0415
+    from adscan_core.reporting.i18n.runtime import (  # noqa: PLC0415
+        active_report_language,
+        record_translation_gap,
+    )
+
+    english = VULN_CATALOG_CATEGORIES.get(key, "")
+    code = active_report_language() if lang is None else resolve_language_code(lang)
+    if code == SOURCE_LANGUAGE or not english:
+        return english
+    translated = category_tables().get(code, {}).get(english)
+    if translated:
+        return translated
+    record_translation_gap(f"catalog:vuln_catalog_meta:category:{english}")
+    return english
+
+
 __all__ = (
     "EVIDENCE_MANDATORY_SOURCES",
     "FINDING_EVIDENCE",
     "FINDING_FAMILY",
+    "VULN_CATALOG_CATEGORIES",
     "VULN_CATALOG_META",
     "VULN_CATALOG_STEP_RELATIONS",
+    "category_tables",
+    "title_tables",
+    "vuln_category",
+    "vuln_title",
 )

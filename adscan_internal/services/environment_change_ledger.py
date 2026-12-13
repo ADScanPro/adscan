@@ -19,6 +19,10 @@ from adscan_internal.cli.ci_events import emit_event
 from adscan_internal.rich_output import mark_sensitive
 from adscan_internal.services import cleanup_taxonomy as _tax
 from adscan_internal.workspaces.io import read_json_file, write_json_file
+from adscan_core.reporting.i18n import active_report_language
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.stored import localized_stored_text
+from adscan_core.reporting.cleanup_commands import change_object_label
 from adscan_core.reporting.cleanup_disclosures import still_in_place_count
 from adscan_core.reporting.cleanup_remediation import (
     remediation_steps as _split_remediation_steps,
@@ -39,6 +43,12 @@ _LEDGER_FILENAME = "environment_changes.json"
 # output_formats.py, schema environment_changes.v1.json): bump it there.
 _SCHEMA_VERSION = output_marker("environment_changes")
 
+#: Ids of the changes this ledger WITHDREW (``discard_change``): registered
+#: before the write and never applied. A reader that finds a record of one of
+#: them (an earlier copy of the ledger, a platform row) drops it; a change merely
+#: absent from this ledger is never treated as withdrawn.
+WITHDRAWN_CHANGE_IDS_KEY = "withdrawn_change_ids"
+
 
 # Re-exported taxonomy constants (the ledger module is the historical import
 # point; cleanup_taxonomy is the SSOT). New code may import either.
@@ -57,6 +67,9 @@ cleanup_bucket = _tax.cleanup_bucket
 #: Entry key: when a revert that has not run yet is scheduled (absent or null
 #: when none is). Additive in ``environment_changes`` 1.2.
 _REVERT_SCHEDULED_KEY = "revert_scheduled"
+#: Entry key: who the scheduled revert runs as (a role token, never a name or a
+#: secret). Written and removed with ``revert_scheduled``; additive in 1.6.
+_REVERT_SCHEDULED_BY_KEY = "revert_scheduled_by"
 #: The revert runs in the final pass of this run.
 REVERT_SCHEDULED_END_OF_RUN = "end_of_run"
 
@@ -78,6 +91,22 @@ MAX_REVERT_ATTEMPTS = 3
 CHANGE_CLASS_AUTO_REVERT = "auto_revert"
 CHANGE_CLASS_OPERATOR_CONFIRMED = "operator_confirmed"
 _VALID_CHANGE_CLASSES = (CHANGE_CLASS_AUTO_REVERT, CHANGE_CLASS_OPERATOR_CONFIRMED)
+
+
+#: Write-ahead state of a record (``environment_changes`` 1.3, additive).
+#: ``intent``: registered durably BEFORE the write, whose outcome is not known
+#: yet (the write is running, or the session died during it). ``applied``: the
+#: write happened. A record without the key predates write-ahead and is applied.
+WRITE_STATE_KEY = "write_state"
+WRITE_STATE_INTENT = "intent"
+WRITE_STATE_APPLIED = "applied"
+#: Entry key: True when the change was left by a session that ended before
+#: undoing it, and a later session (or nobody yet) resolves it.
+INTERRUPTED_RUN_KEY = "interrupted_run"
+
+
+class LedgerNotDurable(RuntimeError):
+    """A write-ahead intent could not be persisted: the write must not run."""
 
 
 #: Change ids registered by THIS process. A record whose id is not here was
@@ -138,12 +167,60 @@ class EnvironmentChangeLedger:
     def __init__(self, workspace_dir: str) -> None:
         self._path = os.path.join(workspace_dir, _LEDGER_FILENAME)
         self._state: dict[str, Any] = self._load()
+        # Changes announced and then withdrawn in THIS process because they were
+        # never applied. Not persisted (the record is gone by design); kept so
+        # the operator-facing run result can say what happened to a change it
+        # saw announced.
+        self._withdrawn: list[dict[str, str]] = []
+        # Held for the whole process: tells the launcher and the platform this
+        # workspace's session is live, so its unsettled records are not
+        # announced as left by an interrupted run.
+        try:
+            from adscan_core.reporting.interrupted_changes import (  # noqa: PLC0415
+                hold_session_lock,
+            )
+
+            if os.path.isdir(workspace_dir) and hold_session_lock(workspace_dir):
+                self._stamp_records_of_unfinished_sessions()
+        except Exception:  # noqa: BLE001 - the lock only refines a notice
+            pass
         if not os.path.exists(self._path):
             # Materialize the empty ledger the moment the workspace is
             # activated, so an ABSENT file means "no ledger ever ran here" and
             # never "the scan wrote nothing". The client disclosure separates
             # those two states (see resolve_environment_changes) and a clean run
             # must be provable, not inferred from a missing file.
+            self.flush()
+
+    def finalized_at(self) -> str | None:
+        """When the last session finalized this ledger (``None``: never)."""
+        value = self._state.get("scan_completed_at")
+        return str(value) if value else None
+
+    def _stamp_records_of_unfinished_sessions(self) -> None:
+        """Stamp the records a session that never finalized left behind.
+
+        Called by the session that now owns the workspace (it holds the lock, so
+        no other session is writing). A record newer than the last finalize was
+        written by a session that was killed or crashed; the stamp is what the
+        platform and the start review read to say "interrupted run" for it.
+        """
+        from adscan_core.reporting.interrupted_changes import (  # noqa: PLC0415
+            entry_outlived_ledger_finalize,
+        )
+
+        finalized = self.finalized_at()
+        stamped = False
+        for entry in self._state.get("changes", []):
+            if (
+                isinstance(entry, dict)
+                and change_is_inherited(entry)
+                and entry.get(INTERRUPTED_RUN_KEY) is not True
+                and entry_outlived_ledger_finalize(entry, finalized)
+            ):
+                entry[INTERRUPTED_RUN_KEY] = True
+                stamped = True
+        if stamped:
             self.flush()
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -157,8 +234,15 @@ class EnvironmentChangeLedger:
         detail: dict[str, Any],
         method: str,
         change_class: str = CHANGE_CLASS_AUTO_REVERT,
+        write_intent: bool = False,
     ) -> str:
         """Register a new environment change. Returns change_id. Flushes to disk.
+
+        ``write_intent=True`` registers the change BEFORE the write (write-ahead):
+        the record is ``write_state="intent"`` and is persisted durably (file and
+        directory fsync'd); if that cannot be done the record is dropped and
+        :class:`LedgerNotDurable` is raised, so the caller does not write. The
+        write's outcome then calls :meth:`confirm_write` or :meth:`discard_change`.
 
         Args:
             kind: Change category (e.g. "group_membership_added", "file_uploaded").
@@ -201,10 +285,34 @@ class EnvironmentChangeLedger:
             "remediation_object_dn": None,
             "revert_attempts": 0,
             "min_credential_principal": None,
+            WRITE_STATE_KEY: WRITE_STATE_INTENT if write_intent else WRITE_STATE_APPLIED,
         }
         self._state["changes"].append(entry)
         self._recompute_summary()
+        if write_intent:
+            try:
+                self.flush(durable=True)
+            except Exception as exc:  # noqa: BLE001 - fail closed: no write without a record
+                self._state["changes"] = [
+                    c for c in self._state["changes"] if c.get("change_id") != change_id
+                ]
+                self._recompute_summary()
+                _REGISTERED_IN_PROCESS.discard(change_id)
+                raise LedgerNotDurable(str(exc)) from exc
+            print_info_debug(
+                f"Environment change intent recorded · {kind} · {mark_sensitive(target, 'text')}"
+            )
+            return change_id
         self.flush()
+        self._announce_registered(entry)
+        return change_id
+
+    def _announce_registered(self, entry: dict[str, Any]) -> None:
+        change_id = str(entry.get("change_id") or "")
+        kind = str(entry.get("kind") or "")
+        domain = str(entry.get("domain") or "")
+        target = str(entry.get("target") or "")
+        normalized_class = str(entry.get("change_class") or CHANGE_CLASS_AUTO_REVERT)
         emit_event(
             "environment_change_registered",
             change_id=change_id,
@@ -217,7 +325,46 @@ class EnvironmentChangeLedger:
         print_info(
             f"Environment change registered · {kind} · {mark_sensitive(target, 'text')}"
         )
-        return change_id
+
+    def confirm_write(self, change_id: str, *, detail: dict[str, Any] | None = None) -> None:
+        """The write of an intent happened: mark it applied, merge ``detail``, flush.
+
+        ``detail`` carries what the write itself learned (the exact entries it
+        appended, the owner it replaced). A record that is already applied only
+        gets the detail merged. Never raises.
+        """
+        entry = self._find(change_id)
+        if entry is None:
+            return
+        if detail:
+            current = entry.get("detail")
+            if not isinstance(current, dict):
+                current = {}
+                entry["detail"] = current
+            current.update(detail)
+        was_intent = entry.get(WRITE_STATE_KEY) == WRITE_STATE_INTENT
+        entry[WRITE_STATE_KEY] = WRITE_STATE_APPLIED
+        self.flush()
+        if was_intent:
+            self._announce_registered(entry)
+
+    def set_change_class(self, change_id: str, change_class: str, *, method: str | None = None) -> None:
+        """Set a record's lifecycle class (and method), learned after its write-ahead intent."""
+        entry = self._find(change_id)
+        if entry is None or change_class not in _VALID_CHANGE_CLASSES:
+            return
+        entry["change_class"] = change_class
+        if method:
+            entry["method"] = str(method)
+        self.flush()
+
+    def mark_interrupted_run(self, change_id: str) -> None:
+        """Stamp a record as left by a session that ended before undoing it."""
+        entry = self._find(change_id)
+        if entry is None or entry.get(INTERRUPTED_RUN_KEY) is True:
+            return
+        entry[INTERRUPTED_RUN_KEY] = True
+        self.flush()
 
     def mark_reverted(self, change_id: str, *, reverted_at: str | None = None) -> None:
         """DEPRECATED — prefer :meth:`mark_reverted_confirmed` after a verify re-read.
@@ -313,6 +460,7 @@ class EnvironmentChangeLedger:
             entry["remediation_command"] = None
         entry["manual_cleanup_instructions"] = None
         entry.pop(_REVERT_SCHEDULED_KEY, None)
+        entry.pop(_REVERT_SCHEDULED_BY_KEY, None)
         self._recompute_summary()
         self.flush()
         emit_event(
@@ -440,8 +588,10 @@ class EnvironmentChangeLedger:
             change_id: ID returned by register_change.
             remediation_command: Client-safe native command (the floor).
             remediation_object_dn: The exact object the client would act on.
-            reverted_by: Who is expected to undo it, in operator words (for
-                example ``"the cleanup account"``).
+            reverted_by: Who is expected to undo it: a role token
+                (``cleanup_outcome.SCHEDULED_BY_*``) or its operator words (for
+                example ``"the cleanup account"``). The role is stored as
+                ``revert_scheduled_by`` so a later reader says who.
             scheduled_for: When (``REVERT_SCHEDULED_*``).
         """
         entry = self._find(change_id)
@@ -455,6 +605,15 @@ class EnvironmentChangeLedger:
         if remediation_object_dn:
             entry["remediation_object_dn"] = str(remediation_object_dn)
         entry[_REVERT_SCHEDULED_KEY] = str(scheduled_for)
+        from adscan_core.reporting.cleanup_outcome import (  # noqa: PLC0415
+            scheduled_reverter_role,
+        )
+
+        role = scheduled_reverter_role(reverted_by)
+        if role:
+            entry[_REVERT_SCHEDULED_BY_KEY] = role
+        else:
+            entry.pop(_REVERT_SCHEDULED_BY_KEY, None)
         self._recompute_summary()
         self.flush()
         emit_event(
@@ -482,6 +641,7 @@ class EnvironmentChangeLedger:
             if not entry.get(_REVERT_SCHEDULED_KEY):
                 continue
             entry.pop(_REVERT_SCHEDULED_KEY, None)
+            entry.pop(_REVERT_SCHEDULED_BY_KEY, None)
             if _tax.cleanup_bucket(entry.get("revert_status")) != CLEANUP_BUCKET_MANUAL:
                 continue
             announced += 1
@@ -601,6 +761,39 @@ class EnvironmentChangeLedger:
             entry["revert_principal"] = str(principal or "")
             entry["revert_principal_role"] = str(role or "")
             entry["min_credential_principal"] = _tax.revert_performed_as(role, principal)
+        self.flush()
+
+    def set_revert_plan(self, change_id: str, plan: dict[str, Any] | None) -> None:
+        """Stamp who ADscan would revert this change as NOW, or clear it.
+
+        environment_changes 1.4 (additive). Written by the operator review
+        (``interrupted_change_review.refresh_revert_plans``) so the CLI and the
+        platform show the same account, or say exactly what is missing. Never
+        holds a secret: account names and role labels only.
+        """
+        entry = self._find(change_id)
+        if entry is None:
+            return
+        if plan is None:
+            entry.pop("revert_plan", None)
+        else:
+            entry["revert_plan"] = dict(plan)
+        self.flush()
+
+    def record_presence_check(self, change_id: str, *, result: str, reason: str = "") -> None:
+        """Record the last read-only check of whether a change is still in place.
+
+        environment_changes 1.4 (additive). ``result`` is ``present``, ``absent``
+        or ``unknown``; an ``absent`` change is also settled through
+        :meth:`mark_reverted_confirmed` by the caller.
+        """
+        entry = self._find(change_id)
+        if entry is None:
+            return
+        check: dict[str, Any] = {"at": _utc_now_iso(), "result": str(result)}
+        if reason:
+            check["reason"] = str(reason)
+        entry["last_check"] = check
         self.flush()
 
     def update_detail(self, change_id: str, **values: Any) -> None:
@@ -723,6 +916,19 @@ class EnvironmentChangeLedger:
         self._state["changes"] = [
             c for c in self._state["changes"] if c.get("change_id") != change_id
         ]
+        # Persisted, so every reader (the platform's ingest, a later run, the
+        # fold of an unpromoted run) can tell a change the engine withdrew
+        # because it was never applied from one this ledger simply does not hold.
+        withdrawn_ids = self._state.setdefault(WITHDRAWN_CHANGE_IDS_KEY, [])
+        if str(change_id) not in withdrawn_ids:
+            withdrawn_ids.append(str(change_id))
+        self._withdrawn.append(
+            {
+                "change_id": str(change_id),
+                "kind": str(entry.get("kind") or ""),
+                "target": str(entry.get("target") or ""),
+            }
+        )
         self._recompute_summary()
         self.flush()
         emit_event(
@@ -730,8 +936,10 @@ class EnvironmentChangeLedger:
             change_id=change_id,
             kind=str(entry.get("kind") or ""),
         )
-        print_info_debug(
-            f"Environment change discarded (never applied) · {entry.get('kind')} · "
+        # Visible, like the registration it answers: the operator saw the change
+        # announced and must not be left to assume it was made.
+        print_info(
+            f"Environment change not applied, nothing to undo · {entry.get('kind')} · "
             f"{mark_sensitive(str(entry.get('target') or ''), 'text')}"
         )
 
@@ -949,6 +1157,15 @@ class EnvironmentChangeLedger:
             self._state.get("changes") or [], self.get_summary()
         )
 
+    def get_withdrawn_changes(self) -> list[dict[str, str]]:
+        """Changes announced and then withdrawn in this process (never applied).
+
+        Each is ``{"change_id", "kind", "target"}``. They are in no report and no
+        count: the environment was left untouched. The run result reads them so
+        "nothing was changed" is stated with what was announced, not instead of it.
+        """
+        return [dict(entry) for entry in self._withdrawn]
+
     def get_changes(self) -> list[dict[str, Any]]:
         """Return all change entries (shallow copy of the list, deep copy of each entry).
 
@@ -957,14 +1174,34 @@ class EnvironmentChangeLedger:
         """
         return [dict(entry) for entry in self._state["changes"]]
 
-    def flush(self) -> None:
-        """Write current state to disk. Called automatically by mutating methods."""
+    def flush(self, *, durable: bool = False) -> None:
+        """Write current state to disk. Called automatically by mutating methods.
+
+        ``durable=True`` (a write-ahead intent) also fsyncs the directory through
+        the PAL, so the rename survives a power cut, and RAISES on failure
+        instead of logging it: the caller must not touch the directory then.
+        """
+        from adscan_core.workspace_freeze import workspace_retired  # noqa: PLC0415
+
+        if workspace_retired(self._path):
+            # The run deleted its own workspace; the shutdown's finalize must
+            # not write the directory back (adscan_core.workspace_freeze).
+            if durable:
+                raise LedgerNotDurable("the workspace was retired by this run")
+            return
         try:
             self._state[SCHEMA_VERSION_KEY] = _SCHEMA_VERSION
             # The ledger can be the first file of a new workspace.
-            os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
+            directory = os.path.dirname(os.path.abspath(self._path))
+            os.makedirs(directory, exist_ok=True)
             write_json_file(self._path, self._state)
+            if durable:
+                from adscan_core.pal import fs as _pal_fs  # noqa: PLC0415
+
+                _pal_fs.fsync_directory(directory)
         except Exception as exc:  # pylint: disable=broad-except
+            if durable:
+                raise
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
 
@@ -980,6 +1217,8 @@ class EnvironmentChangeLedger:
                     "environment_changes", data.get(SCHEMA_VERSION_KEY)
                 ):
                     _backfill_schema_1_1(data)
+                    if not isinstance(data.get(WITHDRAWN_CHANGE_IDS_KEY), list):
+                        data[WITHDRAWN_CHANGE_IDS_KEY] = []
                     self._state = data
                     self._recompute_summary()
                     return data
@@ -992,6 +1231,7 @@ class EnvironmentChangeLedger:
             "scan_started_at": _utc_now_iso(),
             "scan_completed_at": None,
             "changes": [],
+            WITHDRAWN_CHANGE_IDS_KEY: [],
             "summary": _empty_summary(),
         }
 
@@ -1183,7 +1423,15 @@ def _normalize_change(entry: dict[str, Any]) -> dict[str, Any]:
         revert_attempt_rows,
     )
 
-    outcome = cleanup_outcome({"bucket": bucket, "manual_reason": entry.get("manual_reason")})
+    outcome = cleanup_outcome(
+        {
+            "bucket": bucket,
+            "manual_reason": entry.get("manual_reason"),
+            # A change removed outside ADscan (verified) or attested by the
+            # operator (not verified) reads differently from ADscan's own revert.
+            "verification_method": entry.get("verification_method"),
+        }
+    )
     # A remediation is either a single command or a whole procedure, and the
     # two want different composition: a one-liner reads fine beside its object,
     # a procedure has to be printed at the document's full width or its long
@@ -1205,6 +1453,20 @@ def _normalize_change(entry: dict[str, Any]) -> dict[str, Any]:
         # "Still in place" is the same predicate that counts it in the figure,
         # so the count and the instruction can never answer differently.
         remediation_command = _tax.remediation_for_entry(entry)
+    elif remediation_command.strip() and active_report_language() != SOURCE_LANGUAGE:
+        # A stored instruction is in the language of the scan that wrote it, the
+        # source language. Rebuilt from the record in the document's language
+        # when the record's own values reproduce it exactly, and kept as stored
+        # (declared as a translation gap) when they do not. An English render
+        # never enters this branch, so it prints the stored text byte for byte.
+        record = {
+            key: value
+            for key, value in dict(entry).items()
+            if key not in ("remediation_command", "manual_cleanup_instructions")
+        }
+        remediation_command = localized_stored_text(
+            remediation_command, lambda: _tax.remediation_for_entry(record)
+        )
     remediation_lines = _remediation_lines(remediation_command)
     # The same instruction as prose-before-command steps. ``remediation_lines``
     # prints every line in one monospace box, so an older stored string that
@@ -1219,6 +1481,12 @@ def _normalize_change(entry: dict[str, Any]) -> dict[str, Any]:
         "domain": str(entry.get("domain") or ""),
         "target": str(entry.get("target") or ""),
         "object_dn": object_dn,
+        # What the client reads in the Object column, from the one shared
+        # derivation the web uses too (a group membership names the member AND
+        # the group, never one of them).
+        "object_label": change_object_label(
+            entry.get("kind"), target=entry.get("target"), object_dn=object_dn, detail=detail
+        ),
         "method": str(entry.get("method") or ""),
         "registered_at": entry.get("registered_at"),
         "reverted_at": entry.get("reverted_at"),
@@ -1235,7 +1503,7 @@ def _normalize_change(entry: dict[str, Any]) -> dict[str, Any]:
         "remediation_lines": remediation_lines,
         "remediation_steps": remediation_steps,
         "remediation_is_procedure": len(remediation_lines) > 1,
-        "performed_as": entry.get("min_credential_principal"),
+        "performed_as": _performed_as(entry),
         # Why a kept change stays: only the client-safe retained-account wording,
         # never the internal technique label the ledger ``method`` carries.
         "kept_reason": _kept_reason(entry),
@@ -1247,7 +1515,28 @@ def _normalize_change(entry: dict[str, Any]) -> dict[str, Any]:
         if bucket == _tax.CLEANUP_BUCKET_MANUAL
         else "",
         "revert_attempts": revert_attempt_rows(entry.get("revert_credential_attempts")),
+        # environment_changes 1.3: a session that ended left this change in
+        # place (the report states that origin), and its write-ahead state.
+        "interrupted_run": entry.get(INTERRUPTED_RUN_KEY) is True,
+        "write_state": str(entry.get(WRITE_STATE_KEY) or "") or None,
     }
+
+
+def _performed_as(entry: dict[str, Any]) -> str | None:
+    """Who undid the change, in the report language.
+
+    The ledger stores the sentence in English; it is rebuilt from the role and
+    the account recorded beside it, and an older wording is kept as written.
+    """
+    stored = entry.get("min_credential_principal")
+    if not stored:
+        return stored
+    role = entry.get("revert_principal_role")
+    principal = entry.get("revert_principal")
+    if role is None:
+        # Recorded by a caller that named the account only: nothing to word.
+        return stored
+    return localized_stored_text(stored, lambda: _tax.revert_performed_as(role, principal))
 
 
 def _kept_reason(entry: dict[str, Any]) -> str | None:

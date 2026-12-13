@@ -36,6 +36,7 @@ from adscan_core.branding import (
 from adscan_core.posture_score import PostureScore
 from adscan_core.rich_output import _get_console
 from adscan_core.theme import ADSCAN_PRIMARY, ADSCAN_PRIMARY_DIM
+from adscan_core.welcome_host import render_posture_line
 from adscan_core.rich_output import print_exception
 
 
@@ -190,8 +191,8 @@ def print_welcome(
     out.print(Padding(_render_pro_kit_strip(license_mode=license_mode), (0, 2)))
 
     # 5. Posture badge (only when the host has prior workspace data).
-    if latest_posture is not None:
-        out.print(_render_posture_line(
+    if latest_posture is not None or workspace_name:
+        out.print(render_posture_line(
             latest_posture,
             workspace_name=workspace_name,
             last_scan_age_days=last_scan_age_days,
@@ -250,8 +251,10 @@ def load_latest_posture() -> tuple[PostureScore | None, str | None, int | None]:
             best_mtime = mtime
             best_summary = summary
 
-    if best_summary is None or best_summary.posture is None:
+    if best_summary is None or best_mtime <= 0:
         return None, None, None
+    # A workspace with a report but no assessed domain is shown as "not
+    # assessed" (posture ``None``), never dropped and never scored as clean.
 
     age_days: int | None = None
     if best_mtime > 0:
@@ -326,31 +329,6 @@ def _render_pro_kit_strip(*, license_mode: str) -> Group:
         items.append(name, style="dim")
 
     return Group(Text(""), rule, items)
-
-
-def _render_posture_line(
-    posture: PostureScore,
-    *,
-    workspace_name: str | None,
-    last_scan_age_days: int | None,
-) -> Text:
-    label_upper = str(posture.label or "Unknown").upper()
-    pieces: list[str] = []
-    if workspace_name:
-        pieces.append(f"workspace [bold]{workspace_name}[/bold]")
-    pieces.append(f"posture [bold {ADSCAN_PRIMARY}]{posture.score}/100[/]")
-    pieces.append(f"[bold]{label_upper}[/bold]")
-    if last_scan_age_days is not None:
-        if last_scan_age_days <= 0:
-            pieces.append("scanned today")
-        elif last_scan_age_days == 1:
-            pieces.append("scanned 1 day ago")
-        else:
-            pieces.append(f"scanned {last_scan_age_days} days ago")
-    pieces.append(f"refresh with [bold {ADSCAN_PRIMARY}]adscan ci[/]")
-
-    line = Text.from_markup("  Latest · " + " · ".join(pieces), style="dim")
-    return line
 
 
 def _render_links_strip(*, version_tag: str | None) -> Text:

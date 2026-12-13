@@ -623,6 +623,7 @@ class SqliteGraphStore:
         read_only: bool = False,
         create: bool = True,
         frozen: bool = False,
+        writers_possible: bool = False,
     ) -> None:
         """Open the store in ``store_dir``. Use :func:`open_graph_store` instead.
 
@@ -632,6 +633,11 @@ class SqliteGraphStore:
             read_only: Open for reads only.
             create: Create the store when absent (ignored when ``read_only``).
             frozen: The workspace is frozen: open read-only and create no file.
+            writers_possible: Another process may write the store while this
+                one reads it (a frozen workspace read without the workspace
+                lock). The read then goes through WAL snapshots: an immutable
+                read would let SQLite assume the file never changes and return
+                a torn result the moment the writer commits.
         """
         self._dir = Path(store_dir)
         self._db = _database_path(self._dir)
@@ -650,7 +656,11 @@ class SqliteGraphStore:
                 raise GraphStoreError(f"no graph store for {domain} at {self._dir}")
         if self._read_only:
             wal = self._db.with_name(STORE_FILENAME + "-wal")
-            immutable = frozen and (not wal.exists() or wal.stat().st_size == 0)
+            immutable = (
+                frozen
+                and not writers_possible
+                and (not wal.exists() or wal.stat().st_size == 0)
+            )
             self._readers = _ReaderPool(_read_only_uri(self._db, immutable=immutable))
             try:
                 with self._readers.connection() as conn:

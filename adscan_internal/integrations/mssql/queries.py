@@ -493,6 +493,81 @@ WHERE permission_name = 'EXECUTE'
 
 
 # ---------------------------------------------------------------------------
+# xp_cmdshell reachability — READ-ONLY facts behind the three-state verdict
+# (adscan_core.reporting.mssql_rce_reach). Every query is a SELECT: none enables
+# the option, configures a proxy or runs an OS command.
+# ---------------------------------------------------------------------------
+
+#: Instance facts. ``sys.configurations`` is readable by any login (public), so
+#: the run-state is always observed. The proxy credential is only trusted when the
+#: connecting login can certainly see ``sys.credentials`` (sysadmin, or
+#: ``ALTER ANY CREDENTIAL``); the caller reads ``alter_any_credential`` for that.
+#: An unreadable ``sys.credentials`` returns no row, which must never be taken as
+#: "no proxy configured".
+XP_CMDSHELL_INSTANCE_PROBE = """
+SELECT
+    (SELECT CAST(value_in_use AS INT) FROM sys.configurations
+     WHERE name = 'xp_cmdshell')                                      AS [xp_cmdshell_run_value],
+    HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY CREDENTIAL')             AS [alter_any_credential],
+    (SELECT COUNT(*) FROM sys.credentials
+     WHERE name = N'##xp_cmdshell_proxy_account##')                    AS [proxy_credentials],
+    (SELECT TOP 1 CAST(credential_identity AS NVARCHAR(256)) FROM sys.credentials
+     WHERE name = N'##xp_cmdshell_proxy_account##')                    AS [proxy_identity]
+""".strip()
+
+
+#: The CONNECTING login's own rights, resolved by ``fn_my_permissions`` (role
+#: membership and chained grants included). Mirrors
+#: :data:`XP_DIRTREE_CAPABILITY_PROBE`. Holding EXECUTE on ``xp_cmdshell`` also
+#: grants visibility of the object, so an empty answer is a real "no".
+XP_CMDSHELL_SELF_PROBE = """
+USE master;
+SELECT
+    (SELECT COUNT(*) FROM fn_my_permissions(N'xp_cmdshell', 'OBJECT')
+     WHERE permission_name = 'EXECUTE')                                AS [self_execute],
+    (SELECT COUNT(*) FROM fn_my_permissions(NULL, 'SERVER')
+     WHERE permission_name = 'ALTER SETTINGS')                         AS [self_alter_settings]
+""".strip()
+
+
+#: Every principal of ``master`` (users map to logins by SID; roles carry the
+#: grants). Run only when the connecting login is sysadmin, so the catalog is
+#: complete; a partial view would read a hidden grant as absent.
+XP_CMDSHELL_MASTER_PRINCIPALS = """
+USE master;
+SELECT
+    dp.principal_id                     AS [principal_id],
+    CAST(dp.name AS NVARCHAR(256))      AS [name],
+    CAST(dp.type AS NVARCHAR(4))        AS [type],
+    CONVERT(VARCHAR(85), dp.sid, 1)     AS [sid]
+FROM sys.database_principals dp
+""".strip()
+
+
+#: Database-role membership in ``master`` (nested roles included by the caller).
+XP_CMDSHELL_MASTER_ROLE_MEMBERS = """
+USE master;
+SELECT
+    drm.role_principal_id               AS [role_principal_id],
+    drm.member_principal_id             AS [member_principal_id]
+FROM sys.database_role_members drm
+""".strip()
+
+
+#: Explicit EXECUTE grants and denies on ``master.sys.xp_cmdshell``.
+XP_CMDSHELL_MASTER_EXECUTE = """
+USE master;
+SELECT
+    p.grantee_principal_id              AS [grantee_principal_id],
+    CAST(p.state_desc AS NVARCHAR(64))  AS [state_desc]
+FROM sys.database_permissions p
+WHERE p.class = 1
+  AND p.major_id = OBJECT_ID(N'master.sys.xp_cmdshell')
+  AND p.permission_name = 'EXECUTE'
+""".strip()
+
+
+# ---------------------------------------------------------------------------
 # Authorization collector — read-only server-scope authorization facts
 # ---------------------------------------------------------------------------
 #
@@ -554,6 +629,33 @@ ORDER BY p.grantee_principal_id
 """.strip()
 
 
+def resolve_hidden_role_members(member_ids: list[int]) -> str:
+    """Resolve role-member ids a login cannot see in ``sys.server_principals``.
+
+    ``COLLECT_SERVER_ROLE_MEMBERS`` returns every ``sys.server_role_members`` row,
+    but a login with limited catalog visibility sees only its own row in
+    ``sys.server_principals`` — so member ids that map to no visible principal row
+    are otherwise dropped, and an AD-backed login that really is a member of the
+    fixed ``sysadmin`` role gets no edge. ``SUSER_NAME(id)`` resolves the login
+    name, ``SUSER_SID`` its binary SID (the AD SID for a Windows principal, which
+    the collector correlates to a graph node), and
+    ``IS_SRVROLEMEMBER('sysadmin', name)`` confirms sysadmin — all read-only and
+    available to any login. One round-trip for the whole id set via a ``VALUES``
+    table constructor. ``member_ids`` are validated as ints by the caller, so the
+    interpolation carries no untrusted text.
+    """
+    values = ", ".join(f"({int(mid)})" for mid in member_ids)
+    return f"""
+SELECT
+    v.id                                                    AS [principal_id],
+    SUSER_NAME(v.id)                                        AS [name],
+    CONVERT(VARCHAR(85), SUSER_SID(SUSER_NAME(v.id)), 1)    AS [sid],
+    IS_SRVROLEMEMBER('sysadmin', SUSER_NAME(v.id))          AS [is_sysadmin]
+FROM (VALUES {values}) AS v(id)
+WHERE SUSER_NAME(v.id) IS NOT NULL
+""".strip()
+
+
 __all__ = [
     "IDENTITY_FINGERPRINT",
     "IS_SYSADMIN",
@@ -581,10 +683,16 @@ __all__ = [
     "xp_dirtree_unc",
     "xp_dirtree_local",
     "XP_DIRTREE_CAPABILITY_PROBE",
+    "XP_CMDSHELL_INSTANCE_PROBE",
+    "XP_CMDSHELL_SELF_PROBE",
+    "XP_CMDSHELL_MASTER_PRINCIPALS",
+    "XP_CMDSHELL_MASTER_ROLE_MEMBERS",
+    "XP_CMDSHELL_MASTER_EXECUTE",
     "ENUM_SERVER_LOGINS",
     "SERVER_LEVEL_IMPERSONATION_MAP",
     "database_level_impersonation_map",
     "COLLECT_SERVER_PRINCIPALS",
     "COLLECT_SERVER_ROLE_MEMBERS",
     "COLLECT_SERVER_PERMISSIONS",
+    "resolve_hidden_role_members",
 ]

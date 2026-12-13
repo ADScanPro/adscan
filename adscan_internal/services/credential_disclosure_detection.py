@@ -66,12 +66,26 @@ Localisation
 Both halves of this detector are locale-aware, because a Spanish or German
 domain is not a rounding error:
 
-* The keyword list carries the unambiguous non-English spellings of
-  "password" (``contraseña``, ``Kennwort``, ``wachtwoord``, ``senha``,
-  ``mot de passe``, ``hasło``, ``lösenord``, ``salasana``). Deliberately
-  absent: the words meaning *key* (``clave``, ``clé``, ``Schlüssel``) — those
-  appear verbatim in the localised krbtgt description, which is the exact
-  false positive this module exists to kill.
+* The non-English words for "password" come from the directory-locale
+  registry (``adscan_core/directory_locale/locales/``), one data module per
+  language: ``contraseña``, ``Kennwort``, ``wachtwoord``, ``senha``,
+  ``mot de passe``, ``hasło``, ``lösenord``, ``salasana``, ``密碼``/``密码``,
+  ``パスワード``, ``비밀번호``, ``пароль``, ``كلمة المرور``, ``पासवर्ड`` and the rest.
+  This module holds none itself; a new language is a data module, not an edit
+  here. Deliberately absent in every language: the words meaning *key*
+  (``clave``, ``clé``, ``Schlüssel``, ``金鑰``) — those appear verbatim in the
+  localised krbtgt description, which is the exact false positive this module
+  exists to kill.
+* The registry also supplies the full-width separators (``：``/``＝``), the
+  connectors that join a label to its value (``為``, ``は``, ``는``, ``ist``,
+  ``هي``), each label's word boundaries (German compounds join on the left,
+  Chinese needs none), and the scripts' rules: Python's ``\b`` treats a Han
+  character as a word character, so every Latin keyword is bounded by a
+  script-aware boundary instead (``管理員pwd:X`` used to be missed). A value
+  stops at the first letter of a script that runs into Latin text, so
+  ``密碼是否過期`` is prose, not a leak; a value made only of letters of
+  another registered script (``пароль: истекает``) is prose too; and the
+  invisible bidirectional marks of right-to-left text are removed first.
 * Built-in accounts are recognised by **RID**, never by description text. The
   krbtgt description is localised in every install; its RID is 502 everywhere.
   ``Administrator`` (500) and ``Guest`` (501) can also be renamed by policy, so
@@ -91,7 +105,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Mapping
+
+from adscan_core.directory_locale import registry_generation, vocabulary
 
 __all__ = [
     "CredentialDisclosure",
@@ -126,57 +143,126 @@ _BUILTIN_NAMES: frozenset[str] = frozenset(
 # Keyword vocabulary
 # ---------------------------------------------------------------------------
 
-_KEYWORD_PATTERNS: tuple[str, ...] = (
+#: English keywords. ``{L}`` / ``{R}`` are word boundaries that also hold next
+#: to a letter of a script that runs into Latin text (``管理員pwd:X``,
+#: "administrator pwd", has no ``\b`` before ``pwd`` because Python counts a Han
+#: character as a word character). Every other language comes from the
+#: directory-locale registry: this module holds no word of its own outside
+#: English (``adscan_core/directory_locale/locales/``).
+_ENGLISH_KEYWORD_PATTERNS: tuple[str, ...] = (
     # password / passwords / passwd / Passwort / Passw0rd / passwörter
-    r"\bpassw",
-    r"\bpass[\s\-_]?phrase\b",
-    r"\bpwd(?:s)?\b",
-    r"\bpw\b",
+    r"{L}passw",
+    r"{L}pass[\s\-_]?phrase{R}",
+    r"{L}pwd(?:s)?{R}",
+    r"{L}pw{R}",
     # Explicit leet spellings. Listed literally rather than as a character
     # class so that plain "pass" can never re-enter through the back door.
-    r"\bp@ss",
-    r"\bp4ss",
-    r"\bpa\$\$",
-    r"\bp@\$\$",
-    r"\bpa55",
-    r"\bp4\$\$",
+    r"{L}p@ss",
+    r"{L}p4ss",
+    r"{L}pa\$\$",
+    r"{L}p@\$\$",
+    r"{L}pa55",
+    r"{L}p4\$\$",
     # Anchored on the right so "Secretary" / "Secretaría" do not match.
-    r"\bsecrets?\b",
-    r"\bcredentials?\b",
+    r"{L}secrets?{R}",
+    r"{L}credentials?{R}",
     # "key" only in the compounds that actually name a secret.
-    r"\b(?:api|ssh|gpg|pgp|secret|private|access|licen[sc]e|master|recovery|"
-    r"pre[\s\-]?shared|shared)[\s\-_]?keys?\b",
-    r"\bkeypass\b",
-    # Non-English spellings of "password". No word meaning "key" is listed —
-    # those appear in the localised krbtgt description.
-    r"\bcontrase(?:ñ|n)as?\b",
-    r"\bkennw(?:ort|örter)\b",
-    r"\bwachtwoord(?:en)?\b",
-    r"\bsenhas?\b",
-    r"\bmots? de passe\b",
-    r"\bhas(?:ł|l)os?\b",
-    r"\bl(?:ö|o)senord\b",
-    r"\bsalasana\b",
+    r"{L}(?:api|ssh|gpg|pgp|secret|private|access|licen[sc]e|master|recovery|"
+    r"pre[\s\-]?shared|shared)[\s\-_]?keys?{R}",
+    r"{L}keypass{R}",
 )
 
-_KEYWORD_RE = re.compile("|".join(_KEYWORD_PATTERNS), re.IGNORECASE | re.UNICODE)
+#: English words joining a label to its value in a sentence. The registry adds
+#: each language's own (``es``, ``ist``, ``هي``) and the particles that attach
+#: to the label (``為``, ``は``, ``는``).
+_ENGLISH_CONNECTORS: tuple[str, ...] = ("is", "are")
 
-# ---------------------------------------------------------------------------
-# Evidence that a value travels with the keyword
-# ---------------------------------------------------------------------------
-
-#: Separators an operator actually types between the label and the secret.
-#: A bare hyphen is only accepted when surrounded by whitespace, so
-#: "Password-Reset-Portal" is not read as an assignment.
-_SEPARATOR = (
-    r"(?:\s*(?:[:=]+|->|=>|\|)\s*|\s*/\s*|\s+(?:is|are|es|ist|sind)\s*[:=]?\s+"
-    r"|\s+[-–—]\s+)"
+#: The English keyword words, so a keyword cannot serve as its own evidence.
+#: Every registered label (and each long word of a multi-word label) joins
+#: them from the registry.
+_ENGLISH_BARE_WORDS: frozenset[str] = frozenset(
+    {
+        "credential", "credentials", "key", "keys", "pass", "passphrase",
+        "passwd", "password", "passwords", "pw", "pwd", "pwds", "secret",
+        "secrets",
+    }
 )
 
-_ASSIGNMENT_RE = re.compile(
-    "(?:" + "|".join(_KEYWORD_PATTERNS) + r")\w*" + _SEPARATOR + r"(?P<value>\S+)",
-    re.IGNORECASE | re.UNICODE,
-)
+
+@dataclass(frozen=True)
+class _Patterns:
+    """The detector's patterns compiled for one set of directory locales."""
+
+    keyword_re: "re.Pattern[str]"
+    assignment_re: "re.Pattern[str]"
+    token_split_re: "re.Pattern[str]"
+    bare_words: frozenset[str]
+    value_trim: str
+    token_trim: str
+
+
+@lru_cache(maxsize=4)
+def _patterns_for(generation: int) -> _Patterns:
+    """Compile the detector for the registry generation (the cache key)."""
+    del generation
+    vocab = vocabulary()
+    english = tuple(
+        pattern.replace("{L}", vocab.left_boundary).replace("{R}", vocab.right_boundary)
+        for pattern in _ENGLISH_KEYWORD_PATTERNS
+    )
+    # Every registered word for "password", each with the boundaries its
+    # script and its data call for. Account words are deliberately NOT
+    # keywords, for the same reason ``username`` is not one in English: naming
+    # an account discloses no secret.
+    keywords = "|".join(part for part in (*english, vocab.password_pattern) if part)
+    marks = vocab.assignment_mark_class
+    spaced = "|".join(
+        re.escape(word) for word in (*_ENGLISH_CONNECTORS, *vocab.spaced_connectors)
+    )
+    glued = vocab.glued_connector_pattern
+    # Separators an operator actually types between the label and the secret.
+    # A bare hyphen is only accepted when surrounded by whitespace, so
+    # "Password-Reset-Portal" is not read as an assignment. A glued connector
+    # (預設密碼為P@ssw0rd) joins with or without spaces.
+    separator = (
+        rf"(?:\s*(?:[{marks}]+|->|=>|\|)\s*|\s*/\s*|\s+(?:{spaced})\s*[:=]?\s+"
+        + (rf"|\s*(?:{glued})\s*[{marks}]?\s*" if glued else "")
+        + r"|\s+[-\u2013\u2014]\s+)"
+    )
+    # A value ends at whitespace, and also at the first letter of a script that
+    # runs into Latin text or a punctuation mark of the sentence around it:
+    # ``密碼：Qz7!kLm2Rx9，請登入後變更`` yields ``Qz7!kLm2Rx9``. A secret is
+    # typed on an ASCII layout in practice, and this is what stops
+    # ``密碼是否過期`` ("whether the password expires") from reading ``否過期``
+    # as a value.
+    value = rf"(?P<value>[^\s{vocab.value_stop_class}]+)"
+    assignment = "(?:" + keywords + r")\w*?" + separator + value
+    token_split = (
+        rf"[\s,;|{vocab.value_stop_class}"
+        + "".join(re.escape(char) for char in vocab.equals_marks)
+        + "]+"
+    )
+    return _Patterns(
+        keyword_re=re.compile(keywords, re.IGNORECASE | re.UNICODE),
+        assignment_re=re.compile(assignment, re.IGNORECASE | re.UNICODE),
+        token_split_re=re.compile(token_split),
+        bare_words=_ENGLISH_BARE_WORDS | vocab.bare_words,
+        value_trim=_ASCII_VALUE_TRIM + vocab.value_delimiters + vocab.opening_delimiters,
+        # A token also loses the assignment mark glued to it: "Password:" is
+        # the keyword, not a secret-shaped token ("Password: expires" used to
+        # fire on the colon alone).
+        token_trim=_ASCII_VALUE_TRIM
+        + vocab.value_delimiters
+        + vocab.opening_delimiters
+        + ":="
+        + vocab.colon_marks
+        + vocab.equals_marks,
+    )
+
+
+def _patterns() -> _Patterns:
+    return _patterns_for(registry_generation())
+
 
 #: Words that commonly follow "password:" in prose without being a secret.
 #: Deliberately absent: "default", "changeme", "welcome" and friends — those
@@ -196,31 +282,24 @@ _NON_SECRET_VALUES: frozenset[str] = frozenset(
     }
 )
 
-#: The keyword words themselves, so a keyword cannot serve as its own evidence
-#: ("Password never expires" must not read ``Password`` as the leaked secret).
-#: Matching is on the WHOLE token, never a substring: ``P@ssw0rd`` and
-#: ``Password123`` are among the most common passwords an admin writes into a
-#: description, and rejecting any value that merely contains "pass" would drop
-#: exactly those.
-_BARE_KEYWORD_WORDS: frozenset[str] = frozenset(
-    {
-        "contraseña", "contrasena", "contraseñas", "contrasenas", "credential",
-        "credentials", "hasło", "haslo", "kennwort", "kennwörter", "key", "keys",
-        "lösenord", "losenord", "pass", "passe", "passphrase", "passwd",
-        "password", "passwords", "passwort", "passwörter", "pw", "pwd", "pwds",
-        "salasana", "secret", "secrets", "senha", "senhas", "wachtwoord",
-    }
-)
-
-#: Trimmed from both ends of a candidate value before it is judged.
-_VALUE_TRIM = " \t\"'`()[]{}<>,;.!?*«»“”"
+#: Trimmed from both ends of a candidate value before it is judged. The
+#: registry adds each language's sentence punctuation (full-width comma,
+#: corner brackets, the Arabic comma, the Devanagari danda).
+_ASCII_VALUE_TRIM = " \t\"'`()[]{}<>,;.!?*\u00ab\u00bb\u201c\u201d"
 
 _HIGH_ENTROPY_BLOB_RE = re.compile(r"\A[A-Za-z0-9+/=_\-]{16,}\Z")
 
 
 def _is_bare_keyword(token: str) -> bool:
-    """Return ``True`` when the token is the keyword word and nothing more."""
-    return token.strip(_VALUE_TRIM).lower() in _BARE_KEYWORD_WORDS
+    """Return ``True`` when the token is the keyword word and nothing more.
+
+    Matching is on the WHOLE token, never a substring: ``P@ssw0rd`` and
+    ``Password123`` are among the most common passwords an admin writes into a
+    description, and rejecting any value that merely contains "pass" would drop
+    exactly those.
+    """
+    patterns = _patterns()
+    return token.strip(patterns.value_trim).casefold() in patterns.bare_words
 
 
 @dataclass(frozen=True)
@@ -336,7 +415,7 @@ def looks_like_secret_token(token: str) -> bool:
     here — it qualifies through the assignment form instead, where the
     surrounding ``Password :`` supplies the missing signal.
     """
-    token = token.strip(_VALUE_TRIM)
+    token = token.strip(_patterns().value_trim)
     if len(token) < 6:
         return False
     if _is_bare_keyword(token):
@@ -358,9 +437,16 @@ def looks_like_secret_token(token: str) -> bool:
 
 
 def _find_secret_token(text: str) -> str:
-    """Return the first secret-shaped token in the text, or ``""``."""
-    for raw in re.split(r"[\s,;|]+", text):
-        token = raw.strip(_VALUE_TRIM)
+    """Return the first secret-shaped token in the text, or ``""``.
+
+    Tokens split on whitespace and ASCII list punctuation, and also on a letter
+    of a script that runs into Latin text and on sentence punctuation, so
+    ``預設密碼為P@ssw0rd`` yields ``P@ssw0rd`` rather than one token glued to the
+    Chinese around it.
+    """
+    patterns = _patterns()
+    for raw in patterns.token_split_re.split(text):
+        token = raw.strip(patterns.token_trim)
         if token and looks_like_secret_token(token):
             return token
     return ""
@@ -373,13 +459,18 @@ def _find_assignment_value(text: str) -> str:
     ``Password Reset Portal`` yields nothing, because no separator stands
     between the keyword and the following word.
     """
-    for match in _ASSIGNMENT_RE.finditer(text):
-        value = (match.group("value") or "").strip(_VALUE_TRIM)
+    patterns = _patterns()
+    for match in patterns.assignment_re.finditer(text):
+        value = (match.group("value") or "").strip(patterns.value_trim)
         if len(value) < 4:
             continue
         if value.lower() in _NON_SECRET_VALUES:
             continue
         if _is_bare_keyword(value):
+            continue
+        # A word in the estate's own script (``пароль: истекает``, "expires")
+        # is prose, never a secret typed on a keyboard.
+        if vocabulary().value_is_prose(value):
             continue
         return value
     return ""
@@ -405,19 +496,22 @@ def detect_credential_disclosure(
     if str(field or "").strip().lower().replace("_", "-") in PASSWORD_ATTRIBUTES:
         return CredentialDisclosure(field=field, value=text, reason="password_attribute")
 
-    keyword_match = _KEYWORD_RE.search(text)
+    # Right-to-left text wraps a Latin password in invisible bidirectional
+    # marks; they are never part of the secret.
+    scan_text = vocabulary().strip_ignorable(text)
+    keyword_match = _patterns().keyword_re.search(scan_text)
     if not keyword_match:
         return None
     keyword = keyword_match.group(0)
 
-    token = _find_secret_token(text)
+    token = _find_secret_token(scan_text)
     if token:
         return CredentialDisclosure(
             field=field, value=text, reason="secret_token", keyword=keyword
         )
     if builtin:
         return None
-    if _find_assignment_value(text):
+    if _find_assignment_value(scan_text):
         return CredentialDisclosure(
             field=field, value=text, reason="assignment", keyword=keyword
         )

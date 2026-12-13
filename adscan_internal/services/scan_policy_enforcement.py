@@ -28,7 +28,8 @@ Design: docs/superpowers/specs/2026-11-04-scan-policy-checks-by-family-design.md
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Iterable
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Sequence
 
 from rich.markup import escape as rich_markup_escape
 
@@ -50,6 +51,9 @@ NOT_EXECUTED_REASON = "excluded_by_scan_policy"
 #: Edge / step note keys written on a refused step.
 NOTE_REASON_KEY = "not_executed_reason"
 NOTE_CHECK_KEY = "scan_policy_check_id"
+#: Every check that kept the step from running, comma-joined, when more than
+#: one did (an ACL right whose techniques are all off).
+NOTE_CHECKS_KEY = "scan_policy_check_ids"
 #: ``meta.execution_support_status`` of a path the policy keeps from starting.
 EXECUTION_STATUS_EXCLUDED = NOT_EXECUTED_REASON
 #: Operator-facing suffix shared by every refusal line.
@@ -116,24 +120,151 @@ def check_for_relation(shell: Any, relation: str) -> CheckDefinition | None:
     return _registry(shell).check_for_relation(canonical_relation(shell, relation))
 
 
-def relation_excluded(shell: Any, relation: str) -> bool:
-    """True when the active policy refuses to execute ``relation``.
+@dataclass(frozen=True)
+class StepPolicyVerdict:
+    """Whether the policy lets one step run, and which checks decided it.
 
-    ``False`` without a policy (today's behaviour) and for a hard-blocked
-    technique, which the safety policy refuses and labels on its own. With a
-    policy, a relation the registry does not know is refused (fail closed).
+    Attributes:
+        excluded: True when the step must not run.
+        check_ids: The checks to name: the step's own check, or, for an ACL
+            right, every technique it could run through on this target kind
+            (all of them off when ``excluded``).
+        legacy_right: The right itself is switched off by a rule saved before
+            techniques were the switches.
+    """
+
+    excluded: bool
+    check_ids: tuple[str, ...] = ()
+    legacy_right: bool = False
+
+
+_ALLOWED = StepPolicyVerdict(False)
+
+
+def step_policy_verdict(
+    shell: Any, relation: str, *, target_kind: str | None = None
+) -> StepPolicyVerdict:
+    """The policy's answer for ``relation`` executed on a ``target_kind`` object.
+
+    An ACL right (GenericAll, GenericWrite, WriteDacl, ...) is not a switch: it
+    runs when at least one technique it is executed through on that target kind
+    (``acl_technique_model.RIGHT_TECHNIQUES``, carried on the registry record)
+    is enabled, and is excluded naming every technique that is off. A right
+    with no technique for that kind is not the policy's decision: the support
+    gate declares it unsupported. An unknown kind considers every technique of
+    the right and refuses only when all are off.
+
+    Any other relation is its own check (aliases folded). A hard-blocked
+    technique is never claimed (the safety policy labels it). With a policy, a
+    relation the registry does not know is refused (fail closed).
     """
     if not policy_active(shell):
-        return False
+        return _ALLOWED
     try:
         canonical = canonical_relation(shell, relation)
         check = _registry(shell).check_for_relation(canonical)
         if check is not None and check.locked_state == LOCKED_NEVER_EXECUTED:
-            return False
-        return not gate.relation_allowed(shell, canonical)
+            return _ALLOWED
+        if check is not None and check.is_derived_right:
+            policy = gate.active_policy(shell)
+            if check.check_id in tuple(getattr(policy, "legacy_right_rules", ()) or ()):
+                return StepPolicyVerdict(True, (check.check_id,), legacy_right=True)
+            candidates = check.techniques_for(target_kind)
+            if not candidates:
+                return _ALLOWED
+            if any(gate.check_allowed(shell, cid) for cid in candidates):
+                return _ALLOWED
+            return StepPolicyVerdict(True, tuple(candidates))
+        if gate.relation_allowed(shell, canonical):
+            return _ALLOWED
+        return StepPolicyVerdict(
+            True, (check.check_id,) if check is not None else (f"step:{canonical}",)
+        )
     except Exception as exc:  # noqa: BLE001 - a broken policy fails closed
         telemetry.capture_exception(exc)
-        return True
+        return StepPolicyVerdict(True, ())
+
+
+def relation_excluded(
+    shell: Any, relation: str, *, target_kind: str | None = None
+) -> bool:
+    """True when the active policy refuses to execute ``relation``.
+
+    ``False`` without a policy (today's behaviour) and for a hard-blocked
+    technique, which the safety policy refuses and labels on its own. For an
+    ACL right, ``target_kind`` selects the techniques that decide it (see
+    :func:`step_policy_verdict`).
+    """
+    return step_policy_verdict(shell, relation, target_kind=target_kind).excluded
+
+
+def step_target_kind(shell: Any, step: Any, *, domain: str = "") -> str | None:
+    """The kind of the object a path step acts on, from directory data.
+
+    Read from the attack graph node the step's ``to`` label names (never from
+    the label's shape). ``None`` when it cannot be resolved; the gate then
+    considers every technique of a right.
+    """
+    if not isinstance(step, dict):
+        return None
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    from adscan_internal.services.acl_technique_model import (  # noqa: PLC0415
+        normalize_target_kind,
+    )
+
+    # The display pipeline stamps the target node's kind on every step
+    # (``step_identity.stamp_step_identity``); a graph read is the fallback.
+    stamped = normalize_target_kind(details.get("target_kind"))
+    if stamped and stamped != "unknown":
+        return stamped
+    label = str(details.get("to") or "").strip()
+    if not label:
+        return None
+    dom = str(domain or details.get("domain") or "").strip()
+    if not dom and "@" in label:
+        dom = label.rsplit("@", 1)[-1]
+    dom = dom or str(getattr(shell, "current_domain", "") or "")
+    if not dom:
+        return None
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            get_node_by_label,
+        )
+
+        node = get_node_by_label(shell, dom, label=label)
+    except Exception as exc:  # noqa: BLE001 - unknown kind: every technique counts
+        telemetry.capture_exception(exc)
+        return None
+    if not isinstance(node, dict):
+        return None
+    kind = node.get("kind") or node.get("labels") or node.get("type")
+    if isinstance(kind, list):
+        kind = kind[0] if kind else ""
+    return normalize_target_kind(kind) or None
+
+
+def step_verdict(shell: Any, step: Any, *, domain: str = "") -> StepPolicyVerdict:
+    """:func:`step_policy_verdict` for a path step (its target kind resolved)."""
+    if not isinstance(step, dict) or not policy_active(shell):
+        return _ALLOWED
+    action = str(step.get("action") or "").strip()
+    if not action:
+        return _ALLOWED
+    kind: str | None = None
+    check = check_for_relation(shell, action)
+    if check is not None and check.is_derived_right:
+        kind = step_target_kind(shell, step, domain=domain)
+    return step_policy_verdict(shell, action, target_kind=kind)
+
+
+def titles_for(shell: Any, check_ids: Sequence[str]) -> str:
+    """The client titles of ``check_ids`` as one phrase ("A, B and C")."""
+    titles = [check_title(shell, cid) for cid in check_ids if cid]
+    if not titles:
+        return ""
+    if len(titles) == 1:
+        return titles[0]
+    return f"{', '.join(titles[:-1])} and {titles[-1]}"
 
 
 def check_excluded(shell: Any, check_id: str) -> bool:
@@ -157,11 +288,11 @@ def job_excluded(shell: Any, kind: str) -> bool:
     return not gate.job_allowed(shell, kind)
 
 
-def step_excluded(shell: Any, step: dict[str, Any]) -> bool:
-    """True when the path step's relation is excluded by the active policy."""
+def step_excluded(shell: Any, step: dict[str, Any], *, domain: str = "") -> bool:
+    """True when the active policy excludes the path step (target kind aware)."""
     if not isinstance(step, dict):
         return False
-    return relation_excluded(shell, str(step.get("action") or ""))
+    return step_verdict(shell, step, domain=domain).excluded
 
 
 def step_already_processed(step: dict[str, Any]) -> bool:
@@ -172,7 +303,7 @@ def step_already_processed(step: dict[str, Any]) -> bool:
 
 
 def pending_excluded_steps(
-    shell: Any, steps: Iterable[Any], *, counts: Callable[[str], bool]
+    shell: Any, steps: Iterable[Any], *, counts: Callable[[str], bool], domain: str = ""
 ) -> list[tuple[int, dict[str, Any]]]:
     """Every pending executable step of a path the active policy excludes.
 
@@ -193,7 +324,7 @@ def pending_excluded_steps(
             continue
         if step_already_processed(step):
             continue
-        if relation_excluded(shell, action):
+        if step_verdict(shell, step, domain=domain).excluded:
             found.append((idx, step))
     return found
 
@@ -215,12 +346,23 @@ def relation_writes_directory(shell: Any, relation: str) -> bool:
         return True
     if check is None:
         return False
+    if check.is_derived_right:
+        # Decided by the technique the step runs through; any of them may write.
+        reg = _registry(shell)
+        return any(
+            (t := reg.get(cid)) is not None
+            and (
+                str(t.environment_change or "") in WRITING_ENVIRONMENT_CHANGES
+                or str(t.environment_change or "") == UNDECLARED
+            )
+            for cid in check.techniques_for(None)
+        )
     change = str(check.environment_change or "")
     return change in WRITING_ENVIRONMENT_CHANGES or change == UNDECLARED
 
 
 def first_pending_excluded_step(
-    shell: Any, steps: Iterable[Any], *, counts: Callable[[str], bool]
+    shell: Any, steps: Iterable[Any], *, counts: Callable[[str], bool], domain: str = ""
 ) -> tuple[int, dict[str, Any]] | None:
     """Return ``(index, step)`` when the path's first pending step is excluded.
 
@@ -239,14 +381,16 @@ def first_pending_excluded_step(
             continue
         if step_already_processed(step):
             continue
-        if relation_excluded(shell, action):
+        if step_verdict(shell, step, domain=domain).excluded:
             return idx, step
         return None
     return None
 
 
-def excluded_relations_in(shell: Any, steps: Iterable[Any]) -> list[str]:
-    """Distinct excluded relations of a path, in path order."""
+def excluded_relations_in(
+    shell: Any, steps: Iterable[Any], *, domain: str = ""
+) -> list[str]:
+    """Distinct excluded relations of a path, in path order (target kind aware)."""
     out: list[str] = []
     if not policy_active(shell):
         return out
@@ -255,7 +399,7 @@ def excluded_relations_in(shell: Any, steps: Iterable[Any]) -> list[str]:
             continue
         action = str(step.get("action") or "").strip()
         if action and action.lower() not in {a.lower() for a in out}:
-            if relation_excluded(shell, action):
+            if step_verdict(shell, step, domain=domain).excluded:
                 out.append(action)
     return out
 
@@ -311,6 +455,29 @@ def _refused_only_for_operator(shell: Any, check_id: str) -> bool:
         return False
 
 
+def cleanup_dependent_entry(shell: Any, check_id: str) -> Any:
+    """The cleanup-dependent entry of ``check_id`` under the active policy, or ``None``.
+
+    Set when the policy leaves the check out at its default state for want of a
+    cleanup account (``adscan_core.scan_policy.cleanup_dependent``): the one
+    place its reason is worded. Never raises.
+    """
+    from adscan_core.scan_policy.resolve import ResolvedScanPolicy  # noqa: PLC0415
+
+    policy = gate.active_policy(shell)
+    if not isinstance(policy, ResolvedScanPolicy) or not check_id:
+        return None
+    try:
+        from adscan_core.scan_policy.cleanup_dependent import (  # noqa: PLC0415
+            cleanup_dependent_check,
+        )
+
+        return cleanup_dependent_check(policy, str(check_id), _registry(shell))
+    except Exception as exc:  # noqa: BLE001 - wording only
+        telemetry.capture_exception(exc)
+        return None
+
+
 # ── the refusal path ─────────────────────────────────────────────────────────
 def refuse(
     shell: Any,
@@ -323,6 +490,7 @@ def refuse(
     to_label: str = "",
     step_status: str | None = None,
     event_recorder: Callable[[str, dict[str, Any]], None] | None = None,
+    named_check_ids: Sequence[str] = (),
 ) -> None:
     """Refuse one excluded check: one explanation, one record, one edge note.
 
@@ -345,9 +513,18 @@ def refuse(
             theoretical and a proven one stays proven).
         event_recorder: Optional ``(message, details) -> None`` callback that
             persists the attack-path execution event in the caller's vocabulary.
+        named_check_ids: Every check that kept the step from running, when
+            more than one did (an ACL right whose techniques are all off). The
+            explanation names them all; the first is the edge note's check.
     """
-    resolved_id = check_id_for(shell, relation=relation, check_id=check_id)
-    title = check_title(shell, resolved_id) if resolved_id else (relation or "This check")
+    named = [str(c) for c in named_check_ids if c]
+    resolved_id = named[0] if named else check_id_for(shell, relation=relation, check_id=check_id)
+    named = named or ([resolved_id] if resolved_id else [])
+    title = (
+        titles_for(shell, named)
+        if named
+        else (check_title(shell, resolved_id) if resolved_id else (relation or "This check"))
+    )
     target = str(to_label or "").strip()
     key = (resolved_id, surface, str(from_label or "").strip().lower(), target.lower())
 
@@ -400,9 +577,9 @@ def refuse(
                 in_run = False
         notify_policy_skip(
             shell,
-            [resolved_id] if resolved_id else [],
+            named,
             subject=title,
-            key=resolved_id or title,
+            key="+".join(named) or title,
             target=target,
             operator_request=operator_request,
             inline=not in_run,
@@ -411,6 +588,7 @@ def refuse(
     if first_time:
         record = {
             "check_id": resolved_id,
+            "check_ids": list(named),
             "relation": str(relation or "").strip().lower(),
             "surface": surface,
             "domain": str(domain or "").strip(),
@@ -436,6 +614,8 @@ def refuse(
     )
 
     notes = scan_policy_note(resolved_id)
+    if len(named) > 1:
+        notes[NOTE_CHECKS_KEY] = ",".join(named)
     if domain and from_label and target and relation:
         try:
             from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
@@ -476,8 +656,14 @@ def refuse_relation(
     to_label: str = "",
     step_status: str | None = None,
     event_recorder: Callable[[str, dict[str, Any]], None] | None = None,
+    target_kind: str | None = None,
 ) -> None:
-    """:func:`refuse` keyed by an attack-step relation."""
+    """:func:`refuse` keyed by an attack-step relation.
+
+    For an ACL right the refusal names the techniques that are off on
+    ``target_kind`` (or the legacy rule that switched the right off).
+    """
+    verdict = step_policy_verdict(shell, relation, target_kind=target_kind)
     refuse(
         shell,
         "",
@@ -488,6 +674,7 @@ def refuse_relation(
         to_label=to_label,
         step_status=step_status,
         event_recorder=event_recorder,
+        named_check_ids=verdict.check_ids if verdict.excluded else (),
     )
 
 
@@ -557,17 +744,115 @@ def gate_chained_technique(
     refuse_relation(shell, technique, surface=CHAINED_STEP_SURFACE, to_label=target)
     try:
         setattr(shell, _SHELL_LAST_CHAINED_ATTR, str(technique or "").strip().lower())
+        setattr(shell, _SHELL_LAST_CHAINED_CHECK_ATTR, "")
     except Exception:  # noqa: BLE001 - a read-only shell still refused
         pass
     return False
 
 
+def gate_chained_check(
+    shell: Any, check_id: str, *, via_relation: str = "", target: str = ""
+) -> bool:
+    """:func:`gate_chained_technique` for a technique that has no graph relation.
+
+    RBCD, granting replication rights and OU inheritance abuse are only ever
+    reached through an ACL right, so they are gated by their check id.
+    Returns True when the technique may run (always, without a policy).
+    """
+    if not check_excluded(shell, check_id):
+        return True
+    print_info_debug(
+        "scan-policy chained technique refused: "
+        f"check={mark_sensitive(check_id, 'detail')} "
+        f"via={mark_sensitive(via_relation or 'N/A', 'detail')}"
+    )
+    refuse(shell, check_id, surface=CHAINED_STEP_SURFACE, to_label=target)
+    try:
+        setattr(shell, _SHELL_LAST_CHAINED_CHECK_ATTR, str(check_id))
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def technique_revert_permitted(
+    shell: Any,
+    check_id: str,
+    *,
+    domain: str,
+    target: str = "",
+    protected_target: bool = False,
+) -> bool:
+    """Whether the technique ``check_id`` may write on ``target`` in ``domain``.
+
+    A DEFINITION-TIME answer (founder decision, 2026-11-23): nothing is
+    re-verified here. The rights a technique's change needs to be undone
+    (``revert_rights`` when ``revert_requires`` is set) plus, on an object
+    protected by AdminSDHolder (``adminCount=1``), the right to undo a
+    directory change (SDProp restores the protected object's DACL within the
+    hour and removes the right its author used), checked against the resolved
+    policy: it proceeds without a policy, under one that lists unrevertable
+    changes for manual cleanup, when the user turned the technique on
+    themselves (an explicit choice always runs; the change is listed for manual
+    cleanup if nobody can undo it), or when every right was verified for the
+    cleanup account before the attack phase. A refusal is recorded by
+    ``revert_permission`` and the step is marked not executed with the
+    ``revert_not_permitted`` reason.
+    """
+    if not policy_active(shell):
+        return True
+    from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+        NOT_EXECUTED_REVERT_NOT_PERMITTED,
+    )
+
+    try:
+        from adscan_core.scan_policy.model import (  # noqa: PLC0415
+            REVERT_RIGHT_UNDO_DIRECTORY_CHANGE,
+        )
+        from adscan_internal.services.revert_permission import (  # noqa: PLC0415
+            rights_permitted,
+        )
+
+        check = _registry(shell).get(str(check_id))
+        from adscan_core.scan_policy.model import (  # noqa: PLC0415
+            REVERT_REQUIRES_CLEANUP_ACCOUNT,
+        )
+
+        rights = (
+            list(check.revert_rights)
+            if check is not None and check.revert_requires == REVERT_REQUIRES_CLEANUP_ACCOUNT
+            else []
+        )
+        if protected_target:
+            rights.append(REVERT_RIGHT_UNDO_DIRECTORY_CHANGE)
+        if not rights:
+            return True
+        if rights_permitted(
+            shell,
+            domain=domain,
+            rights=rights,
+            surface="attack_path",
+            target=target,
+            check_id=str(check_id),
+        ):
+            return True
+    except Exception as exc:  # noqa: BLE001 - an unresolvable revert is not undoable
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    mark_step_not_executed(
+        shell, check_id=str(check_id), reason=NOT_EXECUTED_REVERT_NOT_PERMITTED
+    )
+    return False
+
+
 # ── a step that ran nothing because the policy refused its technique ─────────
 _SHELL_LAST_CHAINED_ATTR = "_scan_policy_last_chained_refusal"
+_SHELL_LAST_CHAINED_CHECK_ATTR = "_scan_policy_last_chained_check"
 _SHELL_STEP_NOT_EXECUTED_ATTR = "_scan_policy_step_not_executed"
 
 
-def mark_step_not_executed(shell: Any, technique: str = "") -> None:
+def mark_step_not_executed(
+    shell: Any, technique: str = "", *, check_id: str = "", reason: str = ""
+) -> None:
     """Record that the current attack step ran NOTHING because of the policy.
 
     Called at the exits where a branch gives up without performing any write or
@@ -583,18 +868,27 @@ def mark_step_not_executed(shell: Any, technique: str = "") -> None:
     Args:
         shell: The pentest shell.
         technique: The excluded technique; the last chained refusal when empty.
+        check_id: The excluded check, for a technique with no relation of its
+            own (RBCD, replication grant, OU inheritance abuse).
+        reason: ``not_executed_reason`` to record instead of
+            ``excluded_by_scan_policy`` (``revert_not_permitted`` when no
+            account available could undo the change).
     """
-    relation = str(technique or "").strip().lower() or str(
-        getattr(shell, _SHELL_LAST_CHAINED_ATTR, "") or ""
-    )
-    if not relation:
+    relation = str(technique or "").strip().lower()
+    cid = str(check_id or "").strip()
+    if not relation and not cid:
+        relation = str(getattr(shell, _SHELL_LAST_CHAINED_ATTR, "") or "")
+        cid = str(getattr(shell, _SHELL_LAST_CHAINED_CHECK_ATTR, "") or "")
+    if not relation and not cid:
         return
+    marker = {
+        "relation": relation or cid,
+        "check_id": cid or check_id_for(shell, relation=relation),
+    }
+    if reason:
+        marker["reason"] = str(reason)
     try:
-        setattr(
-            shell,
-            _SHELL_STEP_NOT_EXECUTED_ATTR,
-            {"relation": relation, "check_id": check_id_for(shell, relation=relation)},
-        )
+        setattr(shell, _SHELL_STEP_NOT_EXECUTED_ATTR, marker)
     except Exception:  # noqa: BLE001
         pass
 
@@ -605,6 +899,7 @@ def consume_step_not_executed(shell: Any) -> dict[str, str] | None:
     try:
         setattr(shell, _SHELL_STEP_NOT_EXECUTED_ATTR, None)
         setattr(shell, _SHELL_LAST_CHAINED_ATTR, "")
+        setattr(shell, _SHELL_LAST_CHAINED_CHECK_ATTR, "")
     except Exception:  # noqa: BLE001
         pass
     return dict(marker) if isinstance(marker, dict) and marker.get("relation") else None

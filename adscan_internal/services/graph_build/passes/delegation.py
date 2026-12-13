@@ -9,10 +9,16 @@ from typing import Any
 
 from adscan_internal.services import attack_graph_service
 from adscan_internal.services.collector.models import CollectionResult
+from adscan_internal.services.spn_registrant import (
+    SpnRegistrantIndex,
+    choose_delegated_spn,
+    host_from_spn,
+)
 from adscan_internal.services.graph_build.passes._common import (
     _node_bool_property,
     _node_list_property,
     _upsert_derived_edge,
+    delegation_context_notes,
 )
 
 
@@ -25,8 +31,15 @@ def _persist_delegation_steps(
     source_node: Any,
     source_graph_id: str,
     edge_index: "attack_graph_service.EdgeUpsertIndex | None" = None,
+    registrants: SpnRegistrantIndex | None = None,
 ) -> int:
-    """Persist constrained and unconstrained delegation attack steps."""
+    """Persist constrained and unconstrained delegation attack steps.
+
+    ``registrants`` is the SPN registrant index of the whole collection. The
+    caller that walks every account builds it ONCE and passes it in: rebuilding
+    it here per account made the pass quadratic in the directory's size (ten
+    thousand computers took minutes).
+    """
     if edge_index is None:
         edge_index = attack_graph_service.EdgeUpsertIndex()
     created = 0
@@ -37,6 +50,15 @@ def _persist_delegation_steps(
     # dangerous than a Kerberos-only (S4U2Proxy-only) delegation. Collected
     # reliably from userAccountControl, so the finding grades severity on it.
     protocol_transition = _node_bool_property(source_node, "hastrustedtoauth")
+    if registrants is None:
+        registrants = SpnRegistrantIndex.from_collector_nodes(result.nodes)
+    source_object_id = str(getattr(source_node, "object_id", "") or "").upper()
+    graph_id_to_object_id = {graph_id: sid for sid, graph_id in sid_to_graph_id.items()}
+    # One step per target, carrying the delegated SPN whose ticket really opens
+    # that target. Several msDS-AllowedToDelegateTo entries usually name the same
+    # host (short and fully-qualified form); they are not interchangeable: the
+    # registrant rule (``spn_registrant``) tells them apart.
+    spns_by_target: dict[str, list[str]] = {}
     for spn in _node_list_property(source_node, "allowedtodelegate"):
         target_id = _resolve_delegation_target_graph_id(
             graph,
@@ -47,18 +69,43 @@ def _persist_delegation_steps(
         )
         if not target_id:
             continue
+        spns_by_target.setdefault(target_id, []).append(spn)
+    for target_id, candidates in spns_by_target.items():
+        choice = choose_delegated_spn(
+            candidates,
+            index=registrants,
+            source_key=source_object_id,
+            target_key=graph_id_to_object_id.get(target_id, ""),
+        )
+        if not choice.draws_step:
+            # Every delegated SPN naming this host is registered on the
+            # delegating account ITSELF: the KDC issues those tickets for the
+            # delegating account's own key, so they open nothing on the named
+            # host. No step exists here.
+            continue
+        notes: dict[str, Any] = {
+            "collector_method": "derived_constrained_delegation",
+            "source_property": "msDS-AllowedToDelegateTo",
+            "delegated_spn": choice.spn,
+            "protocol_transition": protocol_transition,
+            **delegation_context_notes(
+                graph, source_id=source_graph_id, target_id=target_id
+            ),
+        }
+        if choice.registered_on:
+            # The only delegated SPNs for this host are registered on ANOTHER
+            # account (a service account running that service): the ticket
+            # reaches that account's service, and cannot be presented to the
+            # host as one of the host's own services. The step stays mapped and
+            # says where the SPN lives.
+            notes["delegated_spn_registered_on"] = choice.registered_on
         created += _upsert_derived_edge(
             graph,
             edge_index=edge_index,
             from_id=source_graph_id,
             to_id=target_id,
             relation="AllowedToDelegate",
-            notes={
-                "collector_method": "derived_constrained_delegation",
-                "source_property": "msDS-AllowedToDelegateTo",
-                "delegated_spn": spn,
-                "protocol_transition": protocol_transition,
-            },
+            notes=notes,
         )
     if _node_bool_property(source_node, "hasunconstrainedauth") or _node_bool_property(
         source_node, "unconstraineddelegation"
@@ -158,17 +205,9 @@ def derive_spnjack_edges(
     if not isinstance(nodes, dict) or not isinstance(edges, list):
         return 0
 
-    # Index 1 — SPN string (lower) -> owning computer node id. First writer wins;
-    # an SPN is unique in AD so there is at most one owner.
-    spn_owner: dict[str, str] = {}
-    for node_id, node in nodes.items():
-        if not isinstance(node, dict) or str(node.get("kind") or "") != "Computer":
-            continue
-        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-        for spn in props.get("serviceprincipalnames") or []:
-            key = str(spn).strip().lower()
-            if key:
-                spn_owner.setdefault(key, str(node_id))
+    # Index 1 — who registered each SPN (the registrant SSOT: users AND computers,
+    # so an SPN held by a service account is never mistaken for a free one).
+    spn_registrants = SpnRegistrantIndex.from_graph_nodes(nodes)
 
     # Index 2 — MemberOf adjacency (node id -> set(group node id)).
     # Index 3 — SPN-write source node id -> set(Computer target node id).
@@ -234,7 +273,8 @@ def derive_spnjack_edges(
         vehicle_owner: str | None = None
         kcd_owner_ids: set[str] = set()
         for spn in kcd_spns:
-            owner = spn_owner.get(spn.lower())
+            registrant = spn_registrants.registrant(spn)
+            owner = registrant.key if registrant is not None else None
             if owner is not None:
                 kcd_owner_ids.add(owner)
             if vehicle_spn is None and (owner is None or owner in targets):
@@ -291,6 +331,9 @@ def derive_spnjack_edges(
                     "source_property": (
                         "msDS-AllowedToDelegateTo + TrustedToAuthForDelegation"
                     ),
+                    **delegation_context_notes(
+                        graph, source_id=str(principal_id), target_id=target_id
+                    ),
                 },
             )
             if edge and is_new:
@@ -345,11 +388,7 @@ def _resolve_delegation_target_graph_id(
 
 
 def _host_from_spn(spn: str) -> str:
-    raw = str(spn or "").strip()
-    if "/" not in raw:
-        return ""
-    host = raw.split("/", 1)[1].split(":", 1)[0].split("/", 1)[0].strip()
-    return host.rstrip(".")
+    return host_from_spn(spn)
 
 
 def derive_delegation_edges(
@@ -364,6 +403,8 @@ def derive_delegation_edges(
     if edge_index is None:
         edge_index = attack_graph_service.EdgeUpsertIndex()
     created = 0
+    # One registrant index for the whole pass (linear in the collection).
+    registrants = SpnRegistrantIndex.from_collector_nodes(result.nodes)
     for node in result.nodes.values():
         graph_id = sid_to_graph_id.get(node.object_id.upper())
         if not graph_id or node.kind not in {"User", "Computer"}:
@@ -376,5 +417,6 @@ def derive_delegation_edges(
             source_node=node,
             source_graph_id=graph_id,
             edge_index=edge_index,
+            registrants=registrants,
         )
     return created

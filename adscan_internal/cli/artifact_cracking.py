@@ -18,6 +18,7 @@ from adscan_internal import (
 )
 from adscan_internal.cli.cracking import resolve_cracking_wordlist
 from adscan_internal.rich_output import mark_sensitive, print_info_debug, print_panel
+from adscan_internal.services.cracking.potfile import john_pot_path
 from adscan_internal.services.john_artifact_cracking_service import (
     JohnArtifactCrackingService,
 )
@@ -202,7 +203,7 @@ def _render_artifact_failure_panel(
     }.get(reason, "John the Ripper did not recover a secret.")
 
     next_text = (
-        "Retry with a focused wordlist (kaonashi14M, hashmob medium) "
+        "Retry with a focused wordlist (the per-domain targeted list or a custom path) "
         "or apply ruleset transformations (e.g. john --rules)."
         if reason == "no_match"
         else "Inspect the john output and confirm the hash file is well-formed."
@@ -361,8 +362,11 @@ def run_john_cracking(
                     return None
 
         john_path = JohnArtifactCrackingService.resolve_john_path() or "john"
+        # The pot beside the hash file, inside the workspace; the --show read in
+        # check_john_result names the same one.
         command = (
-            f"{shlex.quote(john_path)} --wordlist={shlex.quote(str(wordlist))} "
+            f"{shlex.quote(john_path)} --pot={shlex.quote(john_pot_path(str(hash_file)))} "
+            f"--wordlist={shlex.quote(str(wordlist))} "
             f"{shlex.quote(str(hash_file))}"
         )
         print_info_verbose("Starting john the ripper")
@@ -447,7 +451,10 @@ def check_john_result(
     """
     try:
         john_path = JohnArtifactCrackingService.resolve_john_path() or "john"
-        command = f"{shlex.quote(john_path)} --show {shlex.quote(str(hash_file))}"
+        command = (
+            f"{shlex.quote(john_path)} --pot={shlex.quote(john_pot_path(str(hash_file)))} "
+            f"--show {shlex.quote(str(hash_file))}"
+        )
         proc = shell.run_command(command, timeout=300)
         if proc and getattr(proc, "returncode", 1) == 0 and getattr(proc, "stdout", ""):
             password = JohnArtifactCrackingService.parse_john_show_output(proc.stdout)

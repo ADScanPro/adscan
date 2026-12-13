@@ -40,6 +40,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping, Optional
 
+from adscan_core.reporting.share_access_mask import (  # noqa: F401  (re-exported)
+    effective_mask_has_read,
+    effective_mask_has_write,
+    effective_mask_relations,
+    mask_to_access_label,
+)
 from adscan_core.reporting.well_known_principals import (
     credential_less_readset_sids,
     is_domain_guest_account_sid,
@@ -51,18 +57,26 @@ from adscan_internal.services.collector.share_collector import parse_sd_aces
 # kind, never collapsed into severity).
 # ---------------------------------------------------------------------------
 
-#: Effective access computed by intersecting share SD ∩ NTFS folder-root SD
-#: per principal. High value but APPROXIMATE (group expansion).
-VERIFICATION_NTFS_COMPUTED = "ntfs_computed"
-
-#: Only the share-level ACL was available (NTFS SD unreadable or per-principal
-#: evaluation not possible). The edge is still a real lead but NTFS-unverified.
-VERIFICATION_SHARE_ACL_ONLY = "share_acl_only"
-
-#: Effective access observed against the operator's OWN live token via
-#: MaximalAccess (Phase-1 ``query_effective_root_access``). Not produced by the
-#: collector — present only when trivially available from a live merge.
-VERIFICATION_SELF_MXAC = "self_mxac"
+# The tokens are defined once in the client-copy SSOT (dependency-light, also read
+# by the web backend); imported here so the collector can never stamp a token the
+# copy layer does not word.
+#
+# * ``ntfs_computed``   — effective access computed by intersecting share SD ∩
+#   NTFS folder-root SD per principal. High value but APPROXIMATE (group
+#   expansion).
+# * ``share_acl_only``  — only the share-level ACL was read (NTFS SD unreadable or
+#   per-principal evaluation not possible). A real lead, NTFS-unverified.
+# * ``folder_acl_only`` — only the root folder's NTFS DACL was read (SRVSVC level
+#   502 refused without local admin). A real lead, share permissions unread: the
+#   reverse of ``share_acl_only``, so it is never worded "share-level".
+# * ``self_mxac``       — effective access observed against the operator's OWN
+#   live token via MaximalAccess (``query_effective_root_access``).
+from adscan_core.reporting.share_credential_verification import (
+    VERIFICATION_FOLDER_ACL_ONLY,
+    VERIFICATION_NTFS_COMPUTED,
+    VERIFICATION_SELF_MXAC,
+    VERIFICATION_SHARE_ACL_ONLY,
+)
 
 #: Default tag for back-compat when nothing else applies.
 DEFAULT_VERIFICATION = VERIFICATION_SHARE_ACL_ONLY
@@ -150,22 +164,6 @@ def filter_readset_to_token(
     return kept
 
 
-# File-access mask bits (winacl FILE_ACCESS_MASK / generic mapping). Mirrors
-# the constants in share_collector.py; duplicated here to keep this module
-# import-light (no winacl import required for the pure-logic helpers).
-_GENERIC_READ = 0x80000000
-_GENERIC_WRITE = 0x40000000
-_GENERIC_EXECUTE = 0x20000000
-_GENERIC_ALL = 0x10000000
-_FILE_READ_DATA = 0x00000001
-_FILE_WRITE_DATA = 0x00000002
-_FILE_APPEND_DATA = 0x00000004
-_FILE_ALL_ACCESS = 0x001F01FF
-
-_READ_BITS = _GENERIC_READ | _FILE_READ_DATA
-_WRITE_BITS = _GENERIC_WRITE | _FILE_WRITE_DATA | _FILE_APPEND_DATA
-
-
 def decide_verification_tier(
     *,
     share_sd_readable: bool,
@@ -180,7 +178,11 @@ def decide_verification_tier(
     * ``ntfs_computed`` — requires BOTH the share SD and the NTFS folder-root
       SD readable, AND that per-principal evaluation was possible (the
       principal's group closure could be expanded confidently).
-    * ``share_acl_only`` — every other case where a share-level ACL exists.
+    * ``share_acl_only`` — the share-level ACL was read and the intersection
+      was not possible (NTFS SD unreadable or the closure not confident).
+    * ``folder_acl_only`` — only the root folder's NTFS DACL was read; the
+      share's own permissions were not (level 502 refused). The lead was built
+      from the folder layer, so it must never read "share-level".
 
     Args:
         share_sd_readable: The share-level security descriptor was parsed.
@@ -189,11 +191,14 @@ def decide_verification_tier(
             expanded confidently (see :func:`build_sid_group_closure`).
 
     Returns:
-        One of :data:`VERIFICATION_NTFS_COMPUTED` or
-        :data:`VERIFICATION_SHARE_ACL_ONLY`.
+        One of :data:`VERIFICATION_NTFS_COMPUTED`,
+        :data:`VERIFICATION_SHARE_ACL_ONLY` or
+        :data:`VERIFICATION_FOLDER_ACL_ONLY`.
     """
     if share_sd_readable and ntfs_sd_readable and per_principal_eval_possible:
         return VERIFICATION_NTFS_COMPUTED
+    if not share_sd_readable and ntfs_sd_readable:
+        return VERIFICATION_FOLDER_ACL_ONLY
     return VERIFICATION_SHARE_ACL_ONLY
 
 
@@ -327,65 +332,46 @@ def is_closure_confident(
     return True
 
 
-def effective_mask_has_read(mask: int) -> bool:
-    """Return True when an effective file-access mask grants read."""
-    m = int(mask or 0)
-    if m & _GENERIC_ALL or (m & _FILE_ALL_ACCESS) == _FILE_ALL_ACCESS:
-        return True
-    return bool(m & _READ_BITS)
+def principal_is_per_principal_evaluable(
+    sid: str,
+    closure: Mapping[str, frozenset[str]],
+    *,
+    principal_kind: str | None = None,
+) -> bool:
+    """Return True when a principal's effective access is computable per-principal.
 
+    "Evaluable per-principal" means the winacl intersection
+    (:func:`compute_effective_file_masks`) can be trusted for this SID — the
+    precondition for upgrading a (both-DACLs-readable) edge to
+    :data:`VERIFICATION_NTFS_COMPUTED`.
 
-def effective_mask_has_write(mask: int) -> bool:
-    """Return True when an effective file-access mask grants write."""
-    m = int(mask or 0)
-    if m & _GENERIC_ALL or (m & _FILE_ALL_ACCESS) == _FILE_ALL_ACCESS:
-        return True
-    return bool(m & _WRITE_BITS)
+    Two independent reasons a principal qualifies:
 
+    * **A broad authentication SID** (Authenticated Users / Everyone / Users /
+      Domain Users — :func:`is_broad_auth_sid`) appears **literally** in the
+      DACL. Its OWN grant is therefore evaluable directly from the ACE, with no
+      need to enumerate its (uncountable, OS-computed) membership — no confident
+      group closure is required. This is the decisive correction for the
+      privileged-MxAc contamination: a broad SID must be graded from its literal
+      DACL ACE (``ntfs_computed`` when both layers are readable), NEVER routed to
+      the per-caller MxAc fallback, whose whole-token mask over-reports under a
+      privileged refresh (a Domain Admin's Full Control attributed to
+      Authenticated Users). See CLAUDE.md "Who can ACCESS a share".
+    * **Any other principal** is evaluable only when its group closure is
+      confident (:func:`is_closure_confident`), because its effective access
+      depends on groups it belongs to, which the closure must cover.
 
-def effective_mask_relations(mask: int) -> list[str]:
-    """Map an effective file-access mask to ADscan share edge relation names.
+    Args:
+        sid: The principal SID (upper-cased).
+        closure: Output of :func:`build_sid_group_closure`.
+        principal_kind: ``"User"`` / ``"Group"`` / ``"Computer"`` when known.
 
-    Identical semantics to ``share_collector.mask_to_edge_kinds`` but applied
-    to the EFFECTIVE (share ∩ NTFS) mask rather than the raw share-ACL mask.
+    Returns:
+        True when per-principal NTFS evaluation may upgrade the tier.
     """
-    m = int(mask or 0)
-    if m & _GENERIC_ALL or (m & _FILE_ALL_ACCESS) == _FILE_ALL_ACCESS:
-        return ["FullControlShare"]
-    kinds: list[str] = []
-    if effective_mask_has_read(m):
-        kinds.append("ReadShare")
-    if effective_mask_has_write(m) or (m & _GENERIC_EXECUTE):
-        kinds.append("WriteShare")
-    return kinds
-
-
-def mask_to_access_label(mask: int | None) -> str | None:
-    """Map a file-access mask to a single human access label.
-
-    Returns ``"Full Control"`` / ``"Read+Write"`` / ``"Write"`` / ``"Read"``,
-    or ``None`` when the mask grants none of these (or is ``None``). Used to
-    render the share-level and NTFS-level components of the access breakdown
-    (share / NTFS / effective) on the share-exposure surfaces, so the headline
-    effective access can be shown next to the two values it was derived from.
-
-    Semantics match :func:`effective_mask_relations` exactly so a label and the
-    relation it corresponds to never disagree.
-    """
-    if mask is None:
-        return None
-    relations = effective_mask_relations(int(mask))
-    if "FullControlShare" in relations:
-        return "Full Control"
-    has_read = "ReadShare" in relations
-    has_write = "WriteShare" in relations
-    if has_read and has_write:
-        return "Read+Write"
-    if has_write:
-        return "Write"
-    if has_read:
-        return "Read"
-    return None
+    if is_broad_auth_sid(sid):
+        return True
+    return is_closure_confident(sid, closure, principal_kind=principal_kind)
 
 
 def hunt_gate_decision(
@@ -569,11 +555,23 @@ def resolve_share_access(
         A :class:`ShareAccessResult`. When BOTH security descriptors are
         readable and the winacl intersection succeeds, ``accessible``
         reflects the EFFECTIVE (share ∩ NTFS) grant, ``read_set`` is the real
-        NTFS ACEs, and ``graph_verification`` is ``ntfs_computed``. Otherwise
-        it falls back to the raw share-level ACL for that principal — the
-        honest, NTFS-unverified ``share_acl_only`` tier — and never claims
-        more access than the share layer alone actually shows.
+        NTFS ACEs, and ``graph_verification`` is ``ntfs_computed``. When only
+        the folder's NTFS descriptor was read (the share's own permissions need
+        local administrator rights), it answers from that one layer, tagged
+        ``folder_acl_only``: never ``ntfs_computed``, which would be an
+        intersection of the folder DACL with itself. Otherwise it falls back to
+        the raw share-level ACL for that principal — the honest, NTFS-unverified
+        ``share_acl_only`` tier — and never claims more access than the share
+        layer alone actually shows.
     """
+    if ntfs_sd_bytes and not share_sd_bytes:
+        folder_aces = parse_sd_aces(ntfs_sd_bytes)
+        folder_mask = _mask_for_principal(folder_aces, principal_sid, group_sids)
+        return ShareAccessResult(
+            accessible=effective_mask_has_read(folder_mask),
+            read_set=folder_aces,
+            graph_verification=VERIFICATION_FOLDER_ACL_ONLY,
+        )
     if share_sd_bytes and ntfs_sd_bytes:
         masks = compute_effective_file_masks(
             share_sd_bytes,
@@ -601,6 +599,7 @@ def resolve_share_access(
 
 
 __all__ = [
+    "VERIFICATION_FOLDER_ACL_ONLY",
     "VERIFICATION_NTFS_COMPUTED",
     "VERIFICATION_SHARE_ACL_ONLY",
     "VERIFICATION_SELF_MXAC",
@@ -608,6 +607,7 @@ __all__ = [
     "decide_verification_tier",
     "build_sid_group_closure",
     "is_closure_confident",
+    "principal_is_per_principal_evaluable",
     "effective_mask_has_read",
     "effective_mask_has_write",
     "effective_mask_relations",

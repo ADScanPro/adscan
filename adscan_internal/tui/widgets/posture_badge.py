@@ -108,6 +108,6 @@ class PostureBadge(Widget):
 
     def _band_markup(self) -> str:
         if self._posture is None:
-            return "[dim]NO DATA[/dim]"
+            return "[dim]NOT ASSESSED[/dim]"
         color = _band_color(self._posture.label)
         return f"[bold {color}]{self._posture.label.upper()}[/]"

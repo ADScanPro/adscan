@@ -60,14 +60,13 @@ from typing import Any, Iterable, Mapping
 from adscan_core.reporting.endpoint_capability import (
     CAPABILITY_SCOPE_NOTE,
     CREDENTIAL_GUARD_CONFIGURED,
-    CREDENTIAL_GUARD_LABELS,
     CREDENTIAL_GUARD_SCOPE_NOTE,
     EDR_MODULE_UNCONFIRMED_NOTE,
     HARDENING_NOT_CHECKED,
     HARDENING_SCOPE_NOTE,
     LSA_PROTECTION_ENABLED,
-    LSA_PROTECTION_LABELS,
     LSASS_MEMORY_TECHNIQUE,
+    VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT,
     VALIDATED_HELD_UNDER_TEST,
     VALIDATED_NOT_TESTED,
     VALIDATED_OUTCOMES,
@@ -75,12 +74,15 @@ from adscan_core.reporting.endpoint_capability import (
     capability_label,
     capability_rows,
     classify_host_capability,
+    credential_guard_label,
     derive_validated_outcome,
     edr_module_unconfirmed,
     empty_recommendation,
     inactive_classes,
+    inactive_classes_label,
     inactive_protection_label,
     inactive_rows,
+    lsa_protection_label,
     normalize_credential_guard,
     normalize_lsa_protection,
     product_activity_unconfirmed,
@@ -88,6 +90,7 @@ from adscan_core.reporting.endpoint_capability import (
     product_names,
     recommendation_text,
     validated_outcome_label,
+    validated_outcome_meaning,
     validated_outcome_rank,
 )
 from adscan_core.reporting.clock_frame import (
@@ -97,6 +100,18 @@ from adscan_core.reporting.clock_frame import (
     resolve_frame_from_record,
     summary_frame_label,
 )
+from adscan_core.reporting.i18n import (
+    _,
+    format_int,
+    format_list,
+    gettext,
+    npgettext,
+    pgettext,
+    pgettext_noop,
+    tr,
+    trn,
+)
+from adscan_core.reporting.i18n.stored import localized_stored_text
 from adscan_core.reporting.privilege_tier_labels import (
     TIER0_TOKENS,
     TIER_RANK,
@@ -106,6 +121,7 @@ from adscan_core.reporting.privilege_tier_labels import (
     set_privilege_tier_label_provider,
     token_is_tier0,
 )
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 #: Per-domain key this block is stamped under, in ``technical_report.json`` and
 #: in the renderer's ``report_data``. One name, so the writer, the PDF, the LITE
@@ -215,7 +231,7 @@ def _tier_badge_label(tier: Any) -> str:
     """
     token = str(tier or "").strip()
     if not token:
-        return UNGRADED_TIER_LABEL
+        return gettext(UNGRADED_TIER_LABEL)
     return privilege_tier_label_for_token(token)
 
 
@@ -229,8 +245,8 @@ METHOD_IN_PLACE = "inline"
 METHOD_EXPORTED = "savekey"
 
 METHOD_LABELS: dict[str, str] = {
-    METHOD_IN_PLACE: "Read in place, no file written",
-    METHOD_EXPORTED: "Hive exported to the host, then removed",
+    METHOD_IN_PLACE: pgettext_noop("endpoint protection", "Read in place, no file written"),
+    METHOD_EXPORTED: pgettext_noop("endpoint protection", "Hive exported to the host, then removed"),
 }
 
 
@@ -241,14 +257,15 @@ def read_method_label(method: Any) -> str:
     is a claim about the engagement's footprint that a reader may act on, so
     it is never inferred from a missing field.
     """
-    return METHOD_LABELS.get(str(method or "").strip().lower(), "")
+    label = METHOD_LABELS.get(str(method or "").strip().lower(), "")
+    return pgettext("endpoint protection", label) if label else ""
 
 
 OUTCOME_LABELS: dict[str, str] = {
-    OUTCOME_COMPLETED: "Completed",
-    OUTCOME_INTERRUPTED: "Interrupted every attempt",
-    OUTCOME_INCOMPLETE: "Undetermined",
-    OUTCOME_MIXED: "Completed and interrupted",
+    OUTCOME_COMPLETED: pgettext_noop("endpoint protection", "Completed"),
+    OUTCOME_INTERRUPTED: pgettext_noop("endpoint protection", "Interrupted every attempt"),
+    OUTCOME_INCOMPLETE: pgettext_noop("endpoint protection", "Undetermined"),
+    OUTCOME_MIXED: pgettext_noop("endpoint protection", "Completed and interrupted"),
 }
 
 
@@ -258,18 +275,27 @@ OUTCOME_LABELS: dict[str, str] = {
 #: this module exists to prevent. Deliberately not the raw token: a person
 #: reads these, and "installed_inactive" is not a sentence.
 POSTURE_STATE_LABELS: dict[str, str] = {
-    POSTURE_ACTIVE: "Product observed active",
-    POSTURE_INSTALLED_INACTIVE: "Installed, not active",
-    POSTURE_NONE_DETECTED: "No product detected",
-    POSTURE_UNDETERMINED: "Could not be determined",
-    POSTURE_NOT_ASSESSED: "Not examined",
+    POSTURE_ACTIVE: pgettext_noop("endpoint protection", "Product observed active"),
+    POSTURE_INSTALLED_INACTIVE: pgettext_noop("endpoint protection", "Installed, not active"),
+    POSTURE_NONE_DETECTED: pgettext_noop("endpoint protection", "No product detected"),
+    POSTURE_UNDETERMINED: pgettext_noop("endpoint protection", "Could not be determined"),
+    POSTURE_NOT_ASSESSED: pgettext_noop("endpoint protection", "Not examined"),
 }
 
 
 def posture_state_label(posture: Any) -> str:
     """The client-facing label for a state token."""
     token = str(posture or "")
-    return POSTURE_STATE_LABELS.get(token, token or "Unknown")
+    label = POSTURE_STATE_LABELS.get(token)
+    if label:
+        return pgettext("endpoint protection", label)
+    return token or pgettext("endpoint protection", "Unknown")
+
+
+def outcome_label(outcome: Any) -> str:
+    """The client-facing label for an outcome token, or ``""`` when it is not one."""
+    label = OUTCOME_LABELS.get(str(outcome or ""), "")
+    return pgettext("endpoint protection", label) if label else ""
 
 
 #: Strength order for folding several invocations of one technique on one host
@@ -350,6 +376,11 @@ def _product_names(products: Any) -> list[str]:
     return names
 
 
+#: The phrase an older block's English coverage sentence carried only when the
+#: directory total was known. Matched against stored text, never shown.
+_ESTATE_KNOWN_MARKER = "computers in the directory"
+
+
 def _estate_known_from_block(block: Mapping[str, Any]) -> bool:
     """``estate_known`` for a stamped block, inferred for one written before it.
 
@@ -369,7 +400,7 @@ def _estate_known_from_block(block: Mapping[str, Any]) -> bool:
         return False
     if estate > examined:
         return True
-    return "computers in the directory" in str(block.get("coverage_statement") or "")
+    return _ESTATE_KNOWN_MARKER in str(block.get("coverage_statement") or "")
 
 
 def _coverage_statement(
@@ -378,8 +409,13 @@ def _coverage_statement(
     estate: int,
     counts: Mapping[str, int],
     estate_known: bool = True,
+    legacy_small_counts: bool = False,
 ) -> str:
     """The client-facing sentence for what was and was not observed.
+
+    ``legacy_small_counts`` reproduces the wording before one and two computers
+    read as words ("all 2 computers"), so a sentence an earlier scan stored is
+    recognised as ADscan's own and rebuilt (see ``localized_stored_text``).
 
     Leads with the boundary, not the result. A reader who takes only the first
     clause away must still have the correct picture, which is why the
@@ -395,56 +431,81 @@ def _coverage_statement(
     """
     not_assessed = max(0, int(counts.get(POSTURE_NOT_ASSESSED, 0)))
     if assessed <= 0:
-        return (
+        return _(
             "No host's antivirus or endpoint-detection posture was determined "
             "during this assessment, so this report makes no statement about "
             "endpoint protection on any host."
         )
 
     if not estate_known:
-        lead = (
-            f"Endpoint protection was examined on {assessed:,} "
-            f"{'computer' if assessed == 1 else 'computers'}. The directory's "
-            "total computer count was not available to this assessment, so "
-            "this is not a share of your estate."
+        lead = trn(
+            "Endpoint protection was examined on {n} computer. The directory's total computer count was not "
+            "available to this assessment, so this is not a share of your estate.",
+            "Endpoint protection was examined on {n} computers. The directory's total computer count was not "
+            "available to this assessment, so this is not a share of your estate.",
+            assessed,
+            n=format_int(assessed),
         )
     elif not_assessed > 0:
-        lead = (
-            f"Endpoint protection was examined on {assessed:,} of the "
-            f"{estate:,} computers in the directory. The remaining "
-            f"{not_assessed:,} were not examined, which is not a statement "
-            "that they are unprotected."
+        lead = trn(
+            "Endpoint protection was examined on {n} of the {estate} computers in the directory. The remaining "
+            "{rest} were not examined, which is not a statement that they are unprotected.",
+            "Endpoint protection was examined on {n} of the {estate} computers in the directory. The remaining "
+            "{rest} were not examined, which is not a statement that they are unprotected.",
+            not_assessed,
+            n=format_int(assessed),
+            estate=format_int(estate),
+            rest=format_int(not_assessed),
         )
+    elif assessed == 1 and not legacy_small_counts:
+        lead = gettext("Endpoint protection was examined on the one computer in the directory.")
+    elif assessed == 2 and not legacy_small_counts:
+        # "all 2" reads as a template; a pair is "both".
+        lead = gettext("Endpoint protection was examined on both computers in the directory.")
     else:
-        lead = (
-            f"Endpoint protection was examined on all {assessed:,} computers "
-            "in the directory."
+        lead = trn(
+            "Endpoint protection was examined on all {n} computers in the directory.",
+            "Endpoint protection was examined on all {n} computers in the directory.",
+            assessed,
+            n=format_int(assessed),
         )
 
     observed: list[str] = []
     if counts.get(POSTURE_ACTIVE):
-        observed.append(f"{counts[POSTURE_ACTIVE]:,} had a product observed active")
+        observed.append(
+            npgettext(
+                "posture count", "{n} had a product observed active", "{n} had a product observed active",
+                counts[POSTURE_ACTIVE],
+            ).format(n=format_int(counts[POSTURE_ACTIVE]))
+        )
     if counts.get(POSTURE_INSTALLED_INACTIVE):
         observed.append(
-            f"{counts[POSTURE_INSTALLED_INACTIVE]:,} had a product installed "
-            "but not active"
+            npgettext(
+                "posture count",
+                "{n} had a product installed but not active",
+                "{n} had a product installed but not active",
+                counts[POSTURE_INSTALLED_INACTIVE],
+            ).format(n=format_int(counts[POSTURE_INSTALLED_INACTIVE]))
         )
     if counts.get(POSTURE_NONE_DETECTED):
-        observed.append(f"on {counts[POSTURE_NONE_DETECTED]:,} no product was detected")
+        observed.append(
+            npgettext(
+                "posture count", "on {n} no product was detected", "on {n} no product was detected",
+                counts[POSTURE_NONE_DETECTED],
+            ).format(n=format_int(counts[POSTURE_NONE_DETECTED]))
+        )
     if counts.get(POSTURE_UNDETERMINED):
         observed.append(
-            f"on {counts[POSTURE_UNDETERMINED]:,} the check could not be completed"
+            npgettext(
+                "posture count",
+                "on {n} the check could not be completed",
+                "on {n} the check could not be completed",
+                counts[POSTURE_UNDETERMINED],
+            ).format(n=format_int(counts[POSTURE_UNDETERMINED]))
         )
     if not observed:
         return lead
-    return f"{lead} Of those examined, {_join_clauses(observed)}."
-
-
-def _join_clauses(parts: list[str]) -> str:
-    """Join clauses as readable prose rather than a comma list."""
-    if len(parts) == 1:
-        return parts[0]
-    return ", ".join(parts[:-1]) + " and " + parts[-1]
+    return tr("{lead} Of those examined, {observed}.", lead=lead, observed=format_list(observed))
 
 
 def _efficacy_statement(
@@ -493,79 +554,116 @@ def _efficacy_statement(
     # Still no claim that anything was blocked: it demonstrably was not.
     tier0_clause = ""
     if tier0_completed:
-        one = tier0_completed == 1
-        tier0_clause = (
-            f" On {tier0_completed:,} Tier 0 {'host' if one else 'hosts'}, the "
-            f"{'one that controls' if one else 'ones that control'} the "
-            "domain's identity, the extraction completed and recovered "
-            "credential material with the endpoint product confirmed active."
+        tier0_clause = trn(
+            "On {n} Tier 0 host, the one that controls the domain's identity, the extraction completed and "
+            "recovered credential material with the endpoint product confirmed active.",
+            "On {n} Tier 0 hosts, the ones that control the domain's identity, the extraction completed and "
+            "recovered credential material with the endpoint product confirmed active.",
+            tier0_completed,
+            n=format_int(tier0_completed),
         )
         if tier0_mixed:
-            tier0_clause += (
-                " On that host the read was also cut off on other attempts, "
-                "so the interference was not consistent."
-                if tier0_mixed == 1 and one
-                else (
-                    f" On {tier0_mixed:,} of them the read was also cut off on "
-                    "other attempts, so the interference was not consistent."
+            if tier0_mixed == 1 and tier0_completed == 1:
+                mixed_clause = _(
+                    "On that host the read was also cut off on other attempts, so the interference was not "
+                    "consistent."
                 )
-            )
+            else:
+                mixed_clause = trn(
+                    "On {n} of them the read was also cut off on other attempts, so the interference was not "
+                    "consistent.",
+                    "On {n} of them the read was also cut off on other attempts, so the interference was not "
+                    "consistent.",
+                    tier0_mixed,
+                    n=format_int(tier0_mixed),
+                )
+            tier0_clause = join_sentences((tier0_clause, mixed_clause))
 
-    head = (
-        f"ADscan ran {techniques:,} credential-extraction "
-        f"{'technique' if techniques == 1 else 'techniques'} against "
-        f"{hosts:,} {'host' if hosts == 1 else 'hosts'} where an endpoint "
-        f"product was confirmed active, over {attempts:,} "
-        f"{'attempt' if attempts == 1 else 'attempts'}."
-    )
-
+    head = _efficacy_head(techniques=techniques, hosts=hosts, attempts=attempts)
     # One combination needs no preamble counting them, and reads far better
     # without it. Several do, and the count has to be the row count of the
     # table below or the reader finds two different numbers for one thing.
-    head = f"{head}{tier0_clause}"
+    if tier0_clause:
+        head = join_sentences((head, tier0_clause))
 
     if pairs == 1 and not tier0_completed:
         if completed_only:
-            return (
-                f"{head} The extraction completed and recovered credential "
-                "material despite endpoint protection being active."
+            return tr(
+                "{head} The extraction completed and recovered credential material despite endpoint protection "
+                "being active.",
+                head=head,
             )
         if mixed:
-            return (
-                f"{head} It completed on some attempts and was interrupted on "
-                "others, so the interference was not consistent."
+            return tr(
+                "{head} It completed on some attempts and was interrupted on others, so the interference was not "
+                "consistent.",
+                head=head,
             )
         if interrupted_only:
-            return (
-                f"{head} Every attempt was interrupted, assessed with high "
-                "confidence as the endpoint protection on that host "
-                "interrupting the read."
+            return tr(
+                "{head} Every attempt was interrupted, assessed with high confidence as the endpoint protection on "
+                "that host interrupting the read.",
+                head=head,
             )
-        return f"{head} It did not complete for a reason that was not determined."
+        return tr("{head} It did not complete for a reason that was not determined.", head=head)
 
+    # Each clause is counted over the combinations of the table below.
+    single: list[str] = []
     parts: list[str] = []
+    part_counts: list[int] = []
     if completed_only:
+        single.append(_("the extraction completed and recovered credential material despite endpoint protection "
+                        "being active"))
         parts.append(
-            f"in {completed_only:,} the extraction completed and recovered "
-            "credential material despite endpoint protection being active"
+            trn(
+                "in {n} the extraction completed and recovered credential material despite endpoint protection "
+                "being active",
+                "in {n} the extraction completed and recovered credential material despite endpoint protection "
+                "being active",
+                completed_only,
+                n=format_int(completed_only),
+            )
         )
+        part_counts.append(completed_only)
     if mixed:
+        single.append(_("it completed on some attempts and was interrupted on others, so the interference was not "
+                        "consistent"))
         parts.append(
-            f"in {mixed:,} it completed on some attempts and was interrupted "
-            "on others, so the interference was not consistent"
+            trn(
+                "in {n} it completed on some attempts and was interrupted on others, so the interference was not "
+                "consistent",
+                "in {n} it completed on some attempts and was interrupted on others, so the interference was not "
+                "consistent",
+                mixed,
+                n=format_int(mixed),
+            )
         )
+        part_counts.append(mixed)
     if interrupted_only:
+        single.append(_("every attempt was interrupted, assessed with high confidence as the endpoint protection on "
+                        "that host interrupting the read"))
         parts.append(
-            f"in {interrupted_only:,} every attempt was interrupted, assessed "
-            "with high confidence as the endpoint protection on "
-            f"{'that host' if interrupted_only == 1 else 'those hosts'} "
-            "interrupting the read"
+            trn(
+                "in {n} every attempt was interrupted, assessed with high confidence as the endpoint protection on "
+                "that host interrupting the read",
+                "in {n} every attempt was interrupted, assessed with high confidence as the endpoint protection on "
+                "those hosts interrupting the read",
+                interrupted_only,
+                n=format_int(interrupted_only),
+            )
         )
+        part_counts.append(interrupted_only)
     if incomplete:
+        single.append(_("it did not complete for a reason that was not determined"))
         parts.append(
-            f"in {incomplete:,} it did not complete for a reason that was not "
-            "determined"
+            trn(
+                "in {n} it did not complete for a reason that was not determined",
+                "in {n} it did not complete for a reason that was not determined",
+                incomplete,
+                n=format_int(incomplete),
+            )
         )
+        part_counts.append(incomplete)
     if not parts:
         return head
     # Counted over what is LEFT once the Tier 0 sentence has had its say, so a
@@ -577,16 +675,41 @@ def _efficacy_statement(
     if left == 1 and len(parts) == 1:
         # "Of the other 1, in 1 every attempt was interrupted" is the count
         # said twice about one thing. One combination is named, not counted.
-        clause = parts[0]
-        if clause.startswith("in 1 "):
-            clause = clause[len("in 1 ") :]
-        return f"{head} On the remaining combination, {clause}."
-    lead = (
-        f"Of the {left:,} technique and host combinations"
-        if tier0_completed == 0
-        else f"Of the other {left:,}"
+        clause = single[0] if part_counts[0] == 1 else parts[0]
+        return tr("{head} On the remaining combination, {clause}.", head=head, clause=clause)
+    if tier0_completed == 0:
+        return trn(
+            "{head} Of the {n} technique and host combinations, {clauses}.",
+            "{head} Of the {n} technique and host combinations, {clauses}.",
+            left,
+            n=format_int(left),
+            head=head,
+            clauses=format_list(parts),
+        )
+    return trn(
+        "{head} Of the other {n}, {clauses}.",
+        "{head} Of the other {n}, {clauses}.",
+        left,
+        n=format_int(left),
+        head=head,
+        clauses=format_list(parts),
     )
-    return f"{head} {lead}, {_join_clauses(parts)}."
+
+
+def _efficacy_head(*, techniques: int, hosts: int, attempts: int) -> str:
+    """``"ADscan ran N credential-extraction techniques against M hosts ... over K attempts."``"""
+    figures = {"techniques": format_int(techniques), "hosts": format_int(hosts), "attempts": format_int(attempts)}
+    technique_word = npgettext("efficacy head", "technique", "techniques", techniques)
+    host_word = npgettext("efficacy head", "host", "hosts", hosts)
+    attempt_word = npgettext("efficacy head", "attempt", "attempts", attempts)
+    return tr(
+        "ADscan ran {techniques} credential-extraction {technique_word} against {hosts} {host_word} where an "
+        "endpoint product was confirmed active, over {attempts} {attempt_word}.",
+        technique_word=technique_word,
+        host_word=host_word,
+        attempt_word=attempt_word,
+        **figures,
+    )
 
 
 def _order_observations(observations: list[dict[str, Any]]) -> None:
@@ -657,6 +780,47 @@ def _host_keys(value: Any) -> set[str]:
     return keys
 
 
+#: Host-row key of the host's own attempt figures (every technique run on it,
+#: whatever its posture), so a per-host table never reads them off the
+#: protected-host observations, which leave an unprotected host at zero.
+HOST_ATTEMPT_TALLY_KEY = "attempt_tally"
+
+
+def host_attempt_tally(pairs: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """One host's attempt figures from its technique-host rows.
+
+    ``techniques_run`` counts technique rows, ``attempts`` every recorded
+    invocation, and each technique lands in exactly one of completed /
+    interrupted / undetermined (``mixed`` additionally marks a technique that
+    both completed and was interrupted). The window comes from
+    :func:`_attempt_window`, the same ordering the report uses.
+    """
+    rows = [p for p in pairs if isinstance(p, Mapping)]
+    tally: dict[str, Any] = {
+        "techniques_run": len(rows),
+        "attempts": 0,
+        "techniques_completed": 0,
+        "techniques_interrupted": 0,
+        "techniques_mixed": 0,
+        "techniques_undetermined": 0,
+    }
+    for row in rows:
+        tally["attempts"] += max(1, int(row.get("attempts") or 1))
+        if bool(row.get("mixed")) or str(row.get("outcome_label") or "") == OUTCOME_MIXED:
+            tally["techniques_mixed"] += 1
+        if int(row.get(OUTCOME_COMPLETED) or 0):
+            tally["techniques_completed"] += 1
+        elif int(row.get(OUTCOME_INTERRUPTED) or 0):
+            tally["techniques_interrupted"] += 1
+        else:
+            tally["techniques_undetermined"] += 1
+    window = _attempt_window(rows)
+    tally["first_attempt_at"] = window["first_at"]
+    tally["last_attempt_at"] = window["last_at"]
+    tally["attempt_window_frame"] = window["frame"]
+    return tally
+
+
 def _fold_host_outcomes(
     hosts: list[dict[str, Any]], pairs: Iterable[dict[str, Any]]
 ) -> tuple[dict[str, int], dict[str, Any]]:
@@ -692,18 +856,20 @@ def _fold_host_outcomes(
                 str(pair.get("host_name") or pair.get("host") or "").strip().lower(),
             )
         pair["lsa_protection"] = lsa
-        pair["lsa_protection_label"] = LSA_PROTECTION_LABELS.get(lsa, "")
+        pair["lsa_protection_label"] = lsa_protection_label(lsa)
         pair["credential_guard"] = guard
-        pair["credential_guard_label"] = CREDENTIAL_GUARD_LABELS.get(guard, "")
+        pair["credential_guard_label"] = credential_guard_label(guard)
         grouped.setdefault(group_key, []).append(pair)
 
     counts = {token: 0 for token in VALIDATED_OUTCOMES}
     for row in hosts:
         row["validated_outcome"] = VALIDATED_NOT_TESTED
+        row[HOST_ATTEMPT_TALLY_KEY] = host_attempt_tally(())
     for group_key, group in grouped.items():
         outcome = derive_validated_outcome(group)
         if group_key[0] == "host":
             hosts[group_key[1]]["validated_outcome"] = outcome
+            hosts[group_key[1]][HOST_ATTEMPT_TALLY_KEY] = host_attempt_tally(group)
         else:
             counts[outcome] += 1
         for pair in group:
@@ -854,11 +1020,11 @@ def build_endpoint_defense(
                 "capability_class": capability,
                 "capability_label": capability_label(capability),
                 "edr_module_unconfirmed": unconfirmed,
-                "capability_note": EDR_MODULE_UNCONFIRMED_NOTE if unconfirmed else "",
+                "capability_note": gettext(EDR_MODULE_UNCONFIRMED_NOTE) if unconfirmed else "",
                 "lsa_protection": lsa,
-                "lsa_protection_label": LSA_PROTECTION_LABELS[lsa],
+                "lsa_protection_label": lsa_protection_label(lsa),
                 "credential_guard": guard,
-                "credential_guard_label": CREDENTIAL_GUARD_LABELS[guard],
+                "credential_guard_label": credential_guard_label(guard),
                 # Filled once the attempts are folded, below.
                 "validated_outcome": VALIDATED_NOT_TESTED,
                 "validated_outcome_label": validated_outcome_label(
@@ -1164,7 +1330,7 @@ def build_endpoint_defense(
         "observations": protected_pairs,
         "coverage_statement": coverage_statement,
         "efficacy_statement": efficacy_statement,
-        "statement": " ".join(s for s in (coverage_statement, efficacy_statement) if s),
+        "statement": join_sentences(s for s in (coverage_statement, efficacy_statement) if s),
     }
 
 
@@ -1190,11 +1356,18 @@ def _recommendation_view(raw: Any) -> dict[str, Any]:
         examined = max(0, int(raw.get("tier0_examined") or 0))
     except (TypeError, ValueError):
         examined = 0
+    for host in hosts:
+        host["capability_label"] = capability_label(host.get("capability_class")) or str(
+            host.get("capability_label") or ""
+        )
+        host["privilege_tier_label"] = _tier_badge_label(host.get("privilege_tier"))
+        host["action"] = localized_stored_text(host.get("action"))
+    text = str(raw.get("text") or "").strip()
     return {
         "hosts": hosts,
         "count": len(hosts),
         "tier0_examined": examined,
-        "text": str(raw.get("text") or "").strip(),
+        "text": localized_stored_text(text, lambda: recommendation_text(len(hosts), examined)),
     }
 
 
@@ -1210,9 +1383,9 @@ def _empty_host_facts() -> dict[str, Any]:
         "tier0_edr_recommendation": empty_recommendation(),
         "has_capability": False,
         "has_hardening": False,
-        "capability_scope_note": CAPABILITY_SCOPE_NOTE,
-        "credential_guard_scope_note": CREDENTIAL_GUARD_SCOPE_NOTE,
-        "hardening_scope_note": HARDENING_SCOPE_NOTE,
+        "capability_scope_note": gettext(CAPABILITY_SCOPE_NOTE),
+        "credential_guard_scope_note": gettext(CREDENTIAL_GUARD_SCOPE_NOTE),
+        "hardening_scope_note": gettext(HARDENING_SCOPE_NOTE),
     }
 
 
@@ -1349,11 +1522,100 @@ def endpoint_defense_view(block: Any) -> dict[str, Any]:
         "single_posture_state": sum(1 for v in counts.values() if v) == 1,
         **_view_host_facts(block),
     }
+    _localize_view(out)
     # Carried ON the view so the report, the free report and the platform all
     # read the SAME authored sentences. A surface deriving them itself is how
     # two renders of one observation end up worded differently.
     out["verdict_lines"] = endpoint_defense_verdict_lines(out)
     return out
+
+
+def _localized_host(host: Mapping[str, Any]) -> dict[str, Any]:
+    """One host row with every label rebuilt from its tokens in the report language.
+
+    The block stores the English (scan artifacts carry no language). A label
+    with no token to rebuild it from keeps what was stored.
+    """
+    row = dict(host)
+    row["privilege_tier_label"] = _tier_badge_label(row.get("privilege_tier"))
+    if row.get("capability_class"):
+        row["capability_label"] = capability_label(row.get("capability_class")) or row.get("capability_label", "")
+    if row.get("inactive_classes"):
+        row["inactive_protection_label"] = inactive_classes_label(row.get("inactive_classes"))
+    if row.get("edr_module_unconfirmed"):
+        row["capability_note"] = gettext(EDR_MODULE_UNCONFIRMED_NOTE)
+    if row.get("lsa_protection"):
+        row["lsa_protection_label"] = lsa_protection_label(row.get("lsa_protection")) or row.get(
+            "lsa_protection_label", ""
+        )
+    if row.get("credential_guard"):
+        row["credential_guard_label"] = credential_guard_label(row.get("credential_guard")) or row.get(
+            "credential_guard_label", ""
+        )
+    if row.get("validated_outcome"):
+        row["validated_outcome_label"] = validated_outcome_label(row.get("validated_outcome")) or row.get(
+            "validated_outcome_label", ""
+        )
+    return row
+
+
+def _localize_view(out: dict[str, Any]) -> None:
+    """Rebuild the view's stored English sentences and labels in the report language."""
+    out["hosts"] = [_localized_host(host) for host in out["hosts"]]
+    out["observations"] = [_localized_host(row) for row in out["observations"]]
+    for row in out["observations"]:
+        if row.get("read_method"):
+            row["read_method_label"] = read_method_label(row.get("read_method")) or row.get("read_method_label", "")
+        if row.get("host_validated_outcome"):
+            row["host_validated_outcome_label"] = validated_outcome_label(
+                row.get("host_validated_outcome")
+            ) or row.get("host_validated_outcome_label", "")
+    counts = out["posture_counts"]
+    out["coverage_statement"] = localized_stored_text(
+        out["coverage_statement"],
+        lambda: _coverage_statement(
+            assessed=out["hosts_examined"],
+            estate=out["computers_in_estate"],
+            counts=counts,
+            estate_known=out["estate_known"],
+        ),
+        legacy=lambda: [
+            _coverage_statement(
+                assessed=out["hosts_examined"],
+                estate=out["computers_in_estate"],
+                counts=counts,
+                estate_known=out["estate_known"],
+                legacy_small_counts=True,
+            )
+        ],
+    )
+    pairs = out["pairs_on_protected_hosts"]
+    tier0_completed = out["tier0_completed"]
+    # The block stamps the Tier 0 completed count but not the mixed one; the
+    # observations carry it, row by row, exactly as the build counted it.
+    tier0_mixed = out["tier0_mixed"] or sum(
+        1
+        for row in out["observations"]
+        if str(row.get("outcome") or "") == OUTCOME_COMPLETED
+        and _is_tier0(row.get("privilege_tier"))
+        and bool(row.get("mixed"))
+    )
+    out["efficacy_statement"] = localized_stored_text(
+        out["efficacy_statement"],
+        lambda: _efficacy_statement(
+            techniques=len(out["techniques"]),
+            hosts=out["hosts_attempted_on_protected"],
+            attempts=out["attempts_on_protected_hosts"],
+            pairs=pairs,
+            remaining=max(0, pairs - tier0_completed),
+            tier0_completed=tier0_completed,
+            tier0_mixed=tier0_mixed,
+            completed_only=max(0, out[OUTCOME_COMPLETED] - out[OUTCOME_MIXED] - tier0_completed + tier0_mixed),
+            mixed=max(0, out[OUTCOME_MIXED] - tier0_mixed),
+            interrupted_only=out[OUTCOME_INTERRUPTED],
+            incomplete=out[OUTCOME_INCOMPLETE],
+        ),
+    )
 
 
 def endpoint_defense_verdict_lines(view: Any) -> list[str]:
@@ -1390,14 +1652,23 @@ def endpoint_defense_verdict_lines(view: Any) -> list[str]:
     lines: list[str] = []
     if completed:
         lines.append(
-            "Credential material was read from "
-            f"{'a host' if completed == 1 else f'{completed:,} hosts'} with "
-            "endpoint protection active, so that protection did not prevent it."
+            trn(
+                "Credential material was read from a host with endpoint protection active, so that protection did "
+                "not prevent it.",
+                "Credential material was read from {n} hosts with endpoint protection active, so that protection "
+                "did not prevent it.",
+                completed,
+                n=format_int(completed),
+            )
         )
     if interrupted:
         lines.append(
-            f"On {interrupted:,} {'host' if interrupted == 1 else 'hosts'} the "
-            "same read was cut off on every attempt."
+            trn(
+                "On {n} host the same read was cut off on every attempt.",
+                "On {n} hosts the same read was cut off on every attempt.",
+                interrupted,
+                n=format_int(interrupted),
+            )
         )
     if not lines:
         return []
@@ -1405,14 +1676,17 @@ def endpoint_defense_verdict_lines(view: Any) -> list[str]:
     # The reassurance half, printed whichever way it falls.
     if tier0:
         lines.append(
-            f"{tier0:,} of those reads came from a host that controls the "
-            "domain, so the material reaches the whole domain."
-            if tier0 == 1
-            else f"{tier0:,} of those reads came from hosts that control the "
-            "domain, so the material reaches the whole domain."
+            trn(
+                "{n} of those reads came from a host that controls the domain, so the material reaches the whole "
+                "domain.",
+                "{n} of those reads came from hosts that control the domain, so the material reaches the whole "
+                "domain.",
+                tier0,
+                n=format_int(tier0),
+            )
         )
     elif completed:
-        lines.append("No completed read came from a host that controls the domain.")
+        lines.append(_("No completed read came from a host that controls the domain."))
     lines.extend(_hardening_context_lines(view))
     return lines
 
@@ -1449,16 +1723,24 @@ def _hardening_context_lines(view: Mapping[str, Any]) -> list[str]:
 
     lines: list[str] = []
     if ppl_hosts:
-        subject = "one host" if len(ppl_hosts) == 1 else f"{len(ppl_hosts):,} hosts"
         lines.append(
-            f"On {subject} with LSA protection enabled, the memory read completed anyway."
+            trn(
+                "On one host with LSA protection enabled, the memory read completed anyway.",
+                "On {n} hosts with LSA protection enabled, the memory read completed anyway.",
+                len(ppl_hosts),
+                n=format_int(len(ppl_hosts)),
+            )
         )
     if guard_hosts:
-        subject = "one host" if len(guard_hosts) == 1 else f"{len(guard_hosts):,} hosts"
         lines.append(
-            f"On {subject} with Credential Guard configured, the memory read "
-            "completed anyway. Whether Credential Guard was running there was not "
-            "checked."
+            trn(
+                "On one host with Credential Guard configured, the memory read completed anyway. Whether "
+                "Credential Guard was running there was not checked.",
+                "On {n} hosts with Credential Guard configured, the memory read completed anyway. Whether "
+                "Credential Guard was running there was not checked.",
+                len(guard_hosts),
+                n=format_int(len(guard_hosts)),
+            )
         )
     counts = view.get("validated_outcome_counts")
     held = 0
@@ -1468,10 +1750,15 @@ def _hardening_context_lines(view: Mapping[str, Any]) -> list[str]:
         except (TypeError, ValueError):
             held = 0
     if held:
-        subject = "one host" if held == 1 else f"{held:,} hosts"
         lines.append(
-            f"On {subject} every realistic way of reading credential material was "
-            "attempted and every one was interrupted."
+            trn(
+                "On one host every realistic way of reading credential material was attempted and every one was "
+                "interrupted.",
+                "On {n} hosts every realistic way of reading credential material was attempted and every one was "
+                "interrupted.",
+                held,
+                n=format_int(held),
+            )
         )
     return lines
 
@@ -1559,6 +1846,11 @@ def _host_needs_listing(host: Mapping[str, Any]) -> bool:
     )
 
 
+#: Outcomes the host table's fixed footnote does not define, stated beside it
+#: only when a listed row carries one.
+_FOOTNOTE_EXTRA_OUTCOMES = (VALIDATED_EXTRACTED_NO_ACTIVE_PRODUCT,)
+
+
 def endpoint_defense_host_rows(view: Any, *, limit: int = 40) -> dict[str, Any]:
     """The per-host table: every host carrying an action or a tested result.
 
@@ -1603,6 +1895,13 @@ def endpoint_defense_host_rows(view: Any, *, limit: int = 40) -> dict[str, Any]:
         "total": len(hosts),
         "truncated": len(hosts) > len(rows),
         "any_ungraded": any(not str(r.get("privilege_tier") or "") for r in rows),
+        # The definitions of the outcomes the table shows that its fixed
+        # footnote does not already define, in the report language.
+        "outcome_notes": [
+            {"label": validated_outcome_label(token), "meaning": validated_outcome_meaning(token)}
+            for token in _FOOTNOTE_EXTRA_OUTCOMES
+            if any(str(r.get("validated_outcome") or "") == token for r in rows)
+        ],
     }
 
 
@@ -1699,12 +1998,20 @@ def host_attempt_window(view: Any, host: Any) -> dict[str, str]:
     if not wanted:
         return empty
 
+    pairs = [
+        pair
+        for pair in view.get("observations") or ()
+        if isinstance(pair, Mapping)
+        and str(pair.get("host") or "").strip().lower() == wanted
+    ]
+    return _attempt_window(pairs)
+
+
+def _attempt_window(pairs: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """The window of every attempt folded into ``pairs`` (see :func:`host_attempt_window`)."""
+    empty = {"first_at": "", "last_at": "", "frame": "", "frame_label": ""}
     attempts: list[dict[str, Any]] = []
-    for pair in view.get("observations") or ():
-        if not isinstance(pair, Mapping):
-            continue
-        if str(pair.get("host") or "").strip().lower() != wanted:
-            continue
+    for pair in pairs:
         for observation in pair.get("observations") or ():
             if isinstance(observation, Mapping) and str(
                 observation.get("observed_at") or ""
@@ -1764,9 +2071,8 @@ def endpoint_defense_observation_rows(
                 "host": str(record.get("host") or ""),
                 "attempts": max(1, int(record.get("attempts") or 1)),
                 "outcome": label,
-                "outcome_label": OUTCOME_LABELS.get(
-                    label, label.title() or "Undetermined"
-                ),
+                # A token this module does not know is shown as recorded.
+                "outcome_label": outcome_label(label) or label or outcome_label(OUTCOME_INCOMPLETE),
                 OUTCOME_COMPLETED: int(record.get(OUTCOME_COMPLETED) or 0),
                 OUTCOME_INTERRUPTED: int(record.get(OUTCOME_INTERRUPTED) or 0),
                 OUTCOME_INCOMPLETE: int(record.get(OUTCOME_INCOMPLETE) or 0),
@@ -1783,12 +2089,16 @@ def endpoint_defense_observation_rows(
                 # it silently dropped the tier once already.
                 "host_name": str(record.get("host_name") or ""),
                 "read_method": str(record.get("read_method") or ""),
-                "read_method_label": str(record.get("read_method_label") or ""),
+                "read_method_label": read_method_label(record.get("read_method"))
+                or str(record.get("read_method_label") or ""),
                 "privilege_tier": str(record.get("privilege_tier") or ""),
-                "privilege_tier_label": str(record.get("privilege_tier_label") or ""),
+                "privilege_tier_label": _tier_badge_label(record.get("privilege_tier"))
+                if record.get("privilege_tier") is not None
+                else str(record.get("privilege_tier_label") or ""),
                 "products": [str(n) for n in (record.get("products") or ())],
                 "lsa_protection": str(record.get("lsa_protection") or ""),
-                "lsa_protection_label": str(record.get("lsa_protection_label") or ""),
+                "lsa_protection_label": lsa_protection_label(record.get("lsa_protection"))
+                or str(record.get("lsa_protection_label") or ""),
                 "credential_guard": str(record.get("credential_guard") or ""),
                 "credential_guard_label": str(
                     record.get("credential_guard_label") or ""
@@ -2101,6 +2411,8 @@ __all__ = [
     "endpoint_defense_host_rows",
     "endpoint_defense_verdict_lines",
     "endpoint_defense_observation_rows",
+    "HOST_ATTEMPT_TALLY_KEY",
+    "host_attempt_tally",
     "host_attempt_window",
     "endpoint_defense_view",
     "merge_endpoint_defense",

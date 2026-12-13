@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from adscan_core.graph_store import GraphStore, OverlayOp, StageRun, StoreGeneration
+from adscan_core.graph_suppression import EMPTY_SUPPRESSION_PLAN, SuppressionPlan
 
 #: The graph as every consumer already knows it: the ``attack_graph.json``
 #: document as a dict (``nodes`` keyed by node id, ``edges`` a list).
@@ -186,6 +187,14 @@ class GraphBuildContext:
     coverage_run_id: str = ""
     now: Callable[[], str] | None = None
     domains_data: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    #: Simulated "what if these changes were made" input (the suppression seam,
+    #: ``adscan_core.graph_suppression``). The DEFAULT is the empty plan, so a
+    #: real build is byte-identical: the EdgeSelectors are not activated, the
+    #: FactOverrides change no read, and :meth:`fingerprint` is unchanged. A
+    #: non-empty plan makes the fingerprint distinct, so a simulated graph can
+    #: never be served for the real one by a memo keyed on
+    #: ``(generation, fingerprint)``.
+    suppressions: SuppressionPlan = EMPTY_SUPPRESSION_PLAN
 
     def __post_init__(self) -> None:
         domains: dict[str, Mapping[str, Any]] = {}
@@ -228,6 +237,11 @@ class GraphBuildContext:
                 "domains_data": _canonical(self.domains_data),
                 "coverage_run_id": self.coverage_run_id or "",
             }
+            # Only a non-empty plan touches the fingerprint, so a real build's
+            # digest is unchanged (its ``digest()`` is "", and the key is absent).
+            plan_digest = self.suppressions.digest()
+            if plan_digest:
+                document["suppressions"] = plan_digest
             static = hashlib.sha256(
                 json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()

@@ -669,36 +669,176 @@ def _set_clock_stepped_marker(present: bool) -> None:
         return
 
 
-def _run_clock_step_cmd(argv: list[str], *, timeout: int) -> HostHelperResponse:
+#: The clock holder of the request being served. ``None`` (every per-run
+#: helper): the helper itself holds the clock, as it always did, so its exit
+#: restores it. A web-session helper serves many runs for days, so it names the
+#: CALLER (its pid in the host namespace, from ``SO_PEERCRED``): each run holds
+#: the clock on its own, and a run that dies is swept by the helper's timer.
+_REQUEST_CLOCK_HOLDER: int | None = None
+
+
+def _clock_holder_pid() -> int:
+    """The pid that holds the clock for the request being served."""
+    return _REQUEST_CLOCK_HOLDER if _REQUEST_CLOCK_HOLDER is not None else os.getpid()
+
+
+#: Web-session mode only: what each live holder stepped the clock to. Keyed by
+#: the holder's pid; ``host`` is the domain controller of an ``ntpdate`` /
+#: ``net time set`` step, ``None`` for an exact-time step. One process (the
+#: session helper) serves every run of the session, so this lives in memory.
+_SESSION_CLOCK_HOLDS: dict[int, dict[str, Any]] = {}
+
+
+def _holder_alive(pid: int) -> bool:
+    try:
+        from adscan_core import wall_clock
+
+        return wall_clock._pid_alive(pid)  # noqa: SLF001 - the same liveness the baseline uses
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _session_clock_admission(
+    holder: int, *, target_host: str | None, target_iso: str | None
+) -> HostHelperResponse | None:
+    """May ``holder`` step the shared clock? ``None`` = step; a response = answer it.
+
+    Web-session mode only (design: one host clock, many runs). The first holder
+    steps freely; another live holder shares the hold when it asks for the same
+    domain controller, or for a time within the in-tolerance band of where the
+    clock already is (no step is made, it simply joins the hold). Anything else
+    is refused with :data:`CLOCK_HELD_ELSEWHERE`, so the second run falls back to
+    its in-memory skew correction instead of moving the clock under the first.
+    """
+    from adscan_core.host_helper_session import CLOCK_HELD_ELSEWHERE, CLOCK_SHARE_TOLERANCE_SECONDS
+
+    for pid in [p for p in _SESSION_CLOCK_HOLDS if p != holder and not _holder_alive(p)]:
+        _SESSION_CLOCK_HOLDS.pop(pid, None)
+    others = {pid: hold for pid, hold in _SESSION_CLOCK_HOLDS.items() if pid != holder}
+    if not others:
+        _SESSION_CLOCK_HOLDS[holder] = {"host": target_host}
+        return None
+    if target_host and any(hold.get("host") == target_host for hold in others.values()):
+        _SESSION_CLOCK_HOLDS[holder] = {"host": target_host}
+        return None
+    if target_iso:
+        from datetime import datetime
+
+        try:
+            requested = datetime.fromisoformat(target_iso).timestamp()
+        except ValueError:
+            requested = None
+        if requested is not None and abs(requested - time.time()) < CLOCK_SHARE_TOLERANCE_SECONDS:
+            try:
+                from adscan_core import wall_clock
+
+                wall_clock.register_step_holder(
+                    holder, path=_CLOCK_BASELINE_FILE, scan_id=_session_scan_id()
+                )
+            except Exception:  # noqa: BLE001 - the shared hold still stands without it
+                pass
+            _SESSION_CLOCK_HOLDS[holder] = {"host": None}
+            return HostHelperResponse(
+                True, 0, None, None, "host clock already at this time; hold shared with another run"
+            )
+    return HostHelperResponse(
+        False,
+        None,
+        None,
+        None,
+        f"{CLOCK_HELD_ELSEWHERE}: another assessment on this machine holds the host clock "
+        "for a different domain controller",
+    )
+
+
+def _session_scan_id() -> str:
+    """The platform scan this helper serves (the launcher passes it through sudo)."""
+    return str(os.environ.get("ADSCAN_SCAN_ID", "") or "").strip()
+
+
+def _record_clock_change(previous: Any, new: Any, *, restored: bool, scan_ids: Any) -> None:
+    """Append the step or the restore to the appliance's clock-change trail.
+
+    The trail the console's option 14 and the start-up correction write, which
+    the platform puts in its audit log and the usage report carries (gate T3: a
+    scan moved the appliance an hour ahead and back with no record). Only on an
+    appliance; never raises, never blocks the clock operation.
+    """
+    try:
+        from adscan_core import appliance_clock_changes
+
+        appliance_clock_changes.record_scan_clock_change(
+            previous, new, restored=restored, scan_ids=tuple(scan_ids or ())
+        )
+    except Exception:  # noqa: BLE001 — the record must never break a step
+        return
+
+
+def _run_clock_step_cmd(
+    argv: list[str], *, timeout: int, target_iso: str | None = None, target_host: str | None = None
+) -> HostHelperResponse:
     """Run a command that steps the host clock, keeping the restore baseline.
 
     The first step of any session on the host records the wall clock and the
     elapsed clock BEFORE the step; the restore later sets "that wall clock +
-    elapsed", never the DC's time.
+    elapsed", never the DC's time. A step that moved the clock is recorded in
+    the appliance's clock-change trail with the scan it served: to
+    ``target_iso`` when the command sets an exact time, else to where the clock
+    measurably went (``ntpdate``, ``net time set``).
     """
+    from datetime import datetime, timezone
+
+    if _REQUEST_CLOCK_HOLDER is not None:
+        # Web session: one host clock for every run of the session.
+        verdict = _session_clock_admission(
+            _REQUEST_CLOCK_HOLDER, target_host=target_host, target_iso=target_iso
+        )
+        if verdict is not None:
+            return verdict
     try:
         from adscan_core import wall_clock
 
-        wall_clock.register_step_holder(os.getpid(), path=_CLOCK_BASELINE_FILE)
+        wall_clock.register_step_holder(
+            _clock_holder_pid(), path=_CLOCK_BASELINE_FILE, scan_id=_session_scan_id()
+        )
+        before = wall_clock.WallClockBaseline.capture()
     except Exception:  # noqa: BLE001 — a missing baseline must not block the step
         wall_clock = None  # type: ignore[assignment]
+        before = None
     resp = _run_cmd(argv, timeout=timeout)
     if resp.ok and wall_clock is not None:
         wall_clock.mark_stepped(path=_CLOCK_BASELINE_FILE)
         _set_clock_stepped_marker(True)
+        if before is not None:
+            previous = before.restored_wall_time()
+            try:
+                new = datetime.fromisoformat(target_iso) if target_iso else None
+            except ValueError:
+                new = None
+            if new is None:
+                new = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+            _record_clock_change(
+                previous, new, restored=False, scan_ids=(_session_scan_id(),)
+            )
     return resp
 
 
 def _restore_wall_clock(holder: int | None) -> HostHelperResponse:
     """Release ``holder``; restore the wall clock when it was the last one.
 
-    ``holder=None`` (a helper starting) only sweeps holders that died, which
-    restores a clock a crashed session left stepped.
+    ``holder=None`` (a helper starting, or :func:`restore_stale_clock`) only
+    sweeps holders that died, which restores a clock a crashed session left
+    stepped. A restore is recorded in the clock-change trail with the scans
+    that had joined the baseline.
     """
+    from datetime import datetime, timezone
+
     try:
         from adscan_core import wall_clock
     except Exception:  # noqa: BLE001
         return HostHelperResponse(False, None, None, None, "wall clock restore unavailable")
+    if holder is not None:
+        _SESSION_CLOCK_HOLDS.pop(holder, None)
     outcome = wall_clock.release_step_holder(holder, path=_CLOCK_BASELINE_FILE)
     if outcome.last_holder:
         _set_clock_stepped_marker(False)
@@ -711,15 +851,37 @@ def _restore_wall_clock(holder: int | None) -> HostHelperResponse:
         return HostHelperResponse(True, 0, None, None, message)
     if not shutil_which("date"):
         return HostHelperResponse(False, 127, None, None, "date binary not found")
+    stepped_reading = datetime.fromtimestamp(time.time(), tz=timezone.utc)
     resp = _run_cmd(
         ["date", "-u", "-s", wall_clock.format_for_date_command(outcome.restore_to)],
         timeout=10,
     )
+    if resp.ok:
+        _record_clock_change(
+            stepped_reading,
+            outcome.restore_to,
+            restored=True,
+            scan_ids=outcome.scan_ids or (_session_scan_id(),),
+        )
     return HostHelperResponse(
         resp.ok, resp.returncode, resp.stdout, resp.stderr, "host clock restored"
         if resp.ok
         else (resp.message or "host clock restore failed"),
     )
+
+
+def restore_stale_clock() -> HostHelperResponse:
+    """Put back a clock a dead session left stepped, and record it (run as root).
+
+    The helper restores the clock when its session ends and sweeps dead holders
+    when the next one starts. A session killed outright (SIGKILL, an OOM, a
+    killed worker unit) runs neither, and on an appliance the next scan may be
+    days away. The worker's engine reaper therefore runs this (``adscan
+    host-helper --restore-stale-clock``) at worker start, after it stopped an
+    orphaned engine, and from the worker unit's ``ExecStopPost``. A clock a live
+    session still holds is left alone.
+    """
+    return _restore_wall_clock(None)
 
 
 def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
@@ -749,7 +911,7 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
         return _restore_host_ntp_prior_state()
 
     if op == "restore_system_time":
-        return _restore_wall_clock(os.getpid())
+        return _restore_wall_clock(_clock_holder_pid())
 
     if op == "ntpdate":
         host = req.get("host")
@@ -763,9 +925,9 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
                 False, 127, None, None, "ntpdate/ntpdig not found"
             )
         if shutil_which("ntpdate"):
-            return _run_clock_step_cmd(["ntpdate", ip], timeout=60)
+            return _run_clock_step_cmd(["ntpdate", ip], timeout=60, target_host=ip)
         # ntpdig fallback (ntpsec)
-        return _run_clock_step_cmd(["ntpdig", "-gq", ip], timeout=60)
+        return _run_clock_step_cmd(["ntpdig", "-gq", ip], timeout=60, target_host=ip)
 
     if op == "net_time_set":
         host = req.get("host")
@@ -777,7 +939,7 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
         if not shutil_which("net"):
             return HostHelperResponse(False, 127, None, None, "net not found")
         # `net time set -S <server>` sets local system time based on SMB/RPC.
-        return _run_clock_step_cmd(["net", "time", "set", "-S", ip], timeout=120)
+        return _run_clock_step_cmd(["net", "time", "set", "-S", ip], timeout=120, target_host=ip)
 
     if op == "ntp_query":
         host = req.get("host")
@@ -843,7 +1005,9 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
         # use ``date -u -s`` as the canonical path because it works on both
         # systemd and non-systemd hosts.
         if shutil_which("date"):
-            return _run_clock_step_cmd(["date", "-u", "-s", datetime_iso], timeout=10)
+            return _run_clock_step_cmd(
+                ["date", "-u", "-s", datetime_iso], timeout=10, target_iso=datetime_iso
+            )
         return HostHelperResponse(False, 127, None, None, "date binary not found")
 
 
@@ -1528,14 +1692,461 @@ def run_host_helper_server(socket_path: str) -> int:
     return 0
 
 
+# ── Web-session mode: one helper per ``adscan web up`` session ────────────────
+#
+# Contract (paths, marker, allowed operations): adscan_core/host_helper_session.py.
+# Lifecycle (start, status, stop, lease): adscan_launcher/host_helper_session.py.
+
+#: Environment the launcher passes through ``sudo`` to a session helper.
+SESSION_CONTROL_TOKEN_ENV = "ADSCAN_HELPER_CONTROL_TOKEN"
+SESSION_ID_ENV = "ADSCAN_HELPER_SESSION_ID"
+SESSION_REPLACE_PID_ENV = "ADSCAN_HELPER_REPLACE_PID"
+#: One of these is in the argv of every session helper (the inline Python entry
+#: names the function, the frozen binary passes the flag), so a pid is only ever
+#: signalled as "the previous session helper" when it is one.
+SESSION_ENTRY_MARKS = ("run_session_helper", "--session-marker")
+
+_SESSION_CONNECTION_TIMEOUT_SECONDS = 10.0
+_SESSION_SWEEP_INTERVAL_SECONDS = 30.0
+_SESSION_AUDIT_MAX_BYTES = 1_048_576
+
+
+def _peer_credentials(conn: socket) -> tuple[int, int, int] | None:
+    """``(pid, uid, gid)`` of the process at the other end (Linux ``SO_PEERCRED``).
+
+    The pid is in the helper's (host) namespace, also for a caller inside a
+    container, which is what lets it serve as the caller's clock holder.
+    """
+    import socket as socket_module
+    import struct
+
+    opt = getattr(socket_module, "SO_PEERCRED", None)
+    if opt is None:
+        return None
+    try:
+        raw = conn.getsockopt(socket_module.SOL_SOCKET, opt, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", raw)
+    except (OSError, struct.error):
+        return None
+    return int(pid), int(uid), int(gid)
+
+
+def _session_operator_ids() -> tuple[int, int]:
+    """The operator who ran ``adscan web up`` (``sudo`` names them)."""
+    try:
+        uid = int(os.getenv("SUDO_UID", "") or os.getuid())
+        gid = int(os.getenv("SUDO_GID", "") or os.getgid())
+    except ValueError:
+        return os.getuid(), os.getgid()
+    return uid, gid
+
+
+def _check_operator_dir(path: Path, *, operator_uid: int) -> None:
+    """Root never works inside a directory the operator could have swapped.
+
+    The directory must be a real directory (not a symlink), owned by the
+    operator, and closed to group and others. The launcher creates it that way.
+    """
+    import stat as stat_module
+
+    st = os.lstat(path)
+    if stat_module.S_ISLNK(st.st_mode) or not stat_module.S_ISDIR(st.st_mode):
+        raise HostHelperError(f"{path} is not a directory")
+    if st.st_uid != operator_uid:
+        raise HostHelperError(f"{path} is owned by uid {st.st_uid}, not the operator")
+    if st.st_mode & 0o077:
+        raise HostHelperError(f"{path} is open to other users")
+
+
+def _open_operator_file(path: Path, *, operator_ids: tuple[int, int], append: bool) -> int:
+    """Open a file for writing as root without following a symlink; hand it to the operator."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= os.O_APPEND if append else os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        uid, gid = operator_ids
+        if os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_session_marker(marker_path: Path, marker_json: str, *, operator_ids: tuple[int, int]) -> None:
+    """Write the marker atomically, owner-only, never through a symlink."""
+    tmp = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.tmp")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        if os.geteuid() == 0:
+            os.fchown(fd, *operator_ids)
+        os.write(fd, marker_json.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, marker_path)
+
+
+def _remove_marker_if_ours(marker_path: Path, *, pid: int) -> None:
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict) and int(data.get("pid") or 0) == pid:
+        try:
+            os.unlink(marker_path)
+        except OSError:
+            pass
+
+
+def _session_audit(audit_path: Path, record: dict[str, Any], *, operator_ids: tuple[int, int]) -> None:
+    """Append one audit line: who asked for what, and what the helper did.
+
+    No request arguments are recorded (no host, no share, no credential): the
+    line names the operation, the caller's pid and uid, and the verdict. The
+    file is bounded (one rotation). Never raises.
+    """
+    try:
+        try:
+            if os.lstat(audit_path).st_size > _SESSION_AUDIT_MAX_BYTES:
+                os.replace(audit_path, audit_path.with_name(audit_path.name + ".1"))
+        except FileNotFoundError:
+            pass
+        from datetime import datetime, timezone
+
+        line = dict(record)
+        line.setdefault("ts", datetime.now(timezone.utc).isoformat())
+        try:
+            from adscan_core.wall_clock import elapsed_clock
+
+            # Seconds since boot: unaffected by the clock steps this helper makes.
+            line.setdefault("elapsed", round(elapsed_clock(), 3))
+        except Exception:  # noqa: BLE001
+            pass
+        fd = _open_operator_file(audit_path, operator_ids=operator_ids, append=True)
+        try:
+            os.write(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001 — the audit must never break a request
+        return
+
+
+def _pid_cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def _is_session_helper_process(pid: int, marker_path: Path) -> bool:
+    """True only for a live session helper of THIS marker (never a reused pid)."""
+    if pid <= 1:
+        return False
+    cmdline = _pid_cmdline(pid)
+    if not cmdline or str(marker_path) not in cmdline:
+        return False
+    return any(mark in cmdline for mark in SESSION_ENTRY_MARKS)
+
+
+def _replace_previous_session_helper(pid: int, marker_path: Path) -> None:
+    """Stop a previous session helper the launcher found unusable."""
+    if not _is_session_helper_process(pid, marker_path):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not _is_session_helper_process(pid, marker_path):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _sig_matches(token: str, req: dict[str, Any], sig: str) -> bool:
+    return bool(token) and hmac.compare_digest(sig, _hmac_sig(token, _canonical_payload(req)))
+
+
+def _serve_session_connection(
+    conn: socket,
+    *,
+    scan_token: str,
+    control_token: str,
+    allowed_uids: frozenset[int],
+    audit: Any,
+) -> bool:
+    """Serve one connection. Returns True when the owner asked the helper to stop."""
+    global _REQUEST_CLOCK_HOLDER
+    from adscan_core.host_helper_session import SESSION_CONTROL_OPS, SESSION_SCAN_OPS
+
+    def _reply(resp: HostHelperResponse) -> None:
+        try:
+            conn.sendall(json.dumps(resp.__dict__, ensure_ascii=False).encode())
+        except OSError:
+            pass
+
+    conn.settimeout(_SESSION_CONNECTION_TIMEOUT_SECONDS)
+    peer = _peer_credentials(conn)
+    peer_pid, peer_uid = (peer[0], peer[1]) if peer else (0, -1)
+    if peer is None or peer_uid not in allowed_uids:
+        audit({"op": "", "peer_pid": peer_pid, "peer_uid": peer_uid, "verdict": "refused", "reason": "peer"})
+        _reply(HostHelperResponse(False, None, None, None, "Caller not allowed"))
+        return False
+    op = ""
+    try:
+        raw = conn.recv(_MAX_REQUEST_BYTES)
+        if not raw:
+            return False
+        req = json.loads(raw.decode(errors="replace"))
+        if not isinstance(req, dict):
+            raise HostHelperError("Invalid request object")
+        op = str(req.get("op") or "").strip()
+        sig = req.pop("sig", None)
+        if not isinstance(sig, str) or not sig:
+            raise HostHelperError("Missing sig")
+        if _sig_matches(scan_token, req, sig):
+            channel, allowed = "scan", SESSION_SCAN_OPS
+        elif _sig_matches(control_token, req, sig):
+            channel, allowed = "control", SESSION_CONTROL_OPS
+        else:
+            raise HostHelperError("Invalid sig")
+        ts = req.get("ts")
+        if not isinstance(ts, (int, float)) or abs(time.time() - float(ts)) > 120:
+            raise HostHelperError("Request timestamp out of window")
+        if op not in allowed:
+            audit({"op": op, "channel": channel, "peer_pid": peer_pid, "peer_uid": peer_uid,
+                   "verdict": "refused", "reason": "operation"})
+            _reply(HostHelperResponse(False, None, None, None, f"Unsupported op: {op}"))
+            return False
+        if op == "session_shutdown":
+            audit({"op": op, "channel": channel, "peer_pid": peer_pid, "peer_uid": peer_uid,
+                   "verdict": "allowed", "ok": True})
+            _reply(HostHelperResponse(True, 0, None, None, "session helper stopping"))
+            return True
+        _REQUEST_CLOCK_HOLDER = peer_pid if peer_pid > 0 else None
+        try:
+            resp = _handle_request(req)
+        finally:
+            _REQUEST_CLOCK_HOLDER = None
+        audit({"op": op, "channel": channel, "peer_pid": peer_pid, "peer_uid": peer_uid,
+               "verdict": "allowed", "ok": bool(resp.ok)})
+        _reply(resp)
+    except Exception as exc:  # noqa: BLE001 — one bad request never stops the session
+        audit({"op": op, "peer_pid": peer_pid, "peer_uid": peer_uid, "verdict": "refused",
+               "reason": type(exc).__name__})
+        _reply(HostHelperResponse(False, None, None, str(exc), "Host helper error"))
+    return False
+
+
+def _session_marker_names(marker_path: Path, pid: int) -> bool:
+    try:
+        data = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and int(data.get("pid") or 0) == pid
+
+
+def run_session_helper(socket_path: str, marker_path: str) -> int:
+    """Run the ``adscan web up`` session helper (as root, started by one ``sudo``).
+
+    Binds the owner-only Unix socket in the foreground (so a failure shows in
+    the operator's terminal), then detaches: the parent writes the marker with
+    the daemon's pid and returns, which returns ``sudo``; the daemon serves
+    until ``session_shutdown`` (``adscan web down``), a signal, its marker going
+    away, or the reboot. Nothing re-starts it.
+
+    Security: callers are authenticated twice, by ``SO_PEERCRED`` (the operator
+    or root only) and by an HMAC over the request with the session's scan token
+    (or, for ``session_shutdown`` only, the control token). Only
+    :data:`~adscan_core.host_helper_session.SESSION_SCAN_OPS` are served to a
+    scan. Every request is audited without its arguments.
+    """
+    import sys as sys_module
+    from datetime import datetime, timezone
+
+    from adscan_core.host_helper_session import SESSION_SCHEMA, SessionMarker, current_boot_id
+
+    def _fail(message: str) -> int:
+        print(f"adscan host-helper: {message}", file=sys_module.stderr)
+        return 2
+
+    if not sys_module.platform.startswith("linux"):
+        return _fail("the web session helper needs Linux")
+    if os.geteuid() != 0:
+        return _fail("the web session helper must run as root (through sudo)")
+    scan_token = os.getenv("CONTAINER_SHARED_TOKEN", "").strip()
+    control_token = os.getenv(SESSION_CONTROL_TOKEN_ENV, "").strip()
+    session_id = os.getenv(SESSION_ID_ENV, "").strip()
+    if not scan_token or not session_id:
+        return _fail("missing session token or id")
+    operator_ids = _session_operator_ids()
+    operator_uid = operator_ids[0]
+    sock_path = Path(socket_path)
+    marker = Path(marker_path)
+    session_root = marker.parent
+    try:
+        _check_operator_dir(session_root, operator_uid=operator_uid)
+        _check_operator_dir(sock_path.parent, operator_uid=operator_uid)
+    except (OSError, HostHelperError) as exc:
+        return _fail(f"refusing the session directory: {exc}")
+
+    try:
+        replace_pid = int(os.getenv(SESSION_REPLACE_PID_ENV, "0") or "0")
+    except ValueError:
+        replace_pid = 0
+    if replace_pid > 0:
+        _replace_previous_session_helper(replace_pid, marker)
+
+    try:
+        if os.path.lexists(sock_path):
+            os.unlink(sock_path)
+    except OSError as exc:
+        return _fail(f"cannot clear the previous socket: {exc}")
+
+    previous_umask = os.umask(0o077)
+    server = socket(AF_UNIX, SOCK_STREAM)
+    try:
+        server.bind(str(sock_path))
+        os.chown(sock_path, *operator_ids, follow_symlinks=False)
+        os.chmod(sock_path, 0o600)
+        server.listen(16)
+    except OSError as exc:
+        server.close()
+        return _fail(f"cannot bind the session socket: {exc}")
+    finally:
+        os.umask(previous_umask)
+
+    log_fd = _open_operator_file(session_root / "helper.log", operator_ids=operator_ids, append=True)
+    child = os.fork()
+    if child > 0:
+        # Parent: publish the marker naming the daemon, then return to sudo.
+        os.close(log_fd)
+        server.close()
+        record = SessionMarker(
+            schema=SESSION_SCHEMA,
+            session_id=session_id,
+            pid=child,
+            boot_id=current_boot_id(),
+            started_at=datetime.now(timezone.utc).isoformat(),
+            operator_uid=operator_uid,
+            socket=str(sock_path),
+            scan_token=scan_token,
+        )
+        try:
+            _write_session_marker(marker, record.to_json(), operator_ids=operator_ids)
+        except OSError as exc:
+            try:
+                os.kill(child, signal.SIGTERM)
+            except OSError:
+                pass
+            return _fail(f"cannot write the session marker: {exc}")
+        return 0
+
+    # Daemon: its own session, no terminal, stdio to the helper log.
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(devnull)
+    os.close(log_fd)
+    my_pid = os.getpid()
+    allowed_uids = frozenset({operator_uid, 0})
+    audit_path = session_root / "audit.jsonl"
+
+    def _audit(record: dict[str, Any]) -> None:
+        _session_audit(audit_path, {"session_id": session_id, **record}, operator_ids=operator_ids)
+
+    should_stop = False
+
+    def _stop(_signum: int, _frame: Any) -> None:  # pragma: no cover
+        nonlocal should_stop
+        should_stop = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    _audit({"op": "session_start", "peer_pid": my_pid, "peer_uid": 0, "verdict": "allowed", "ok": True})
+    exit_code = 0
+    try:
+        server.settimeout(0.5)
+        # A session that crashed may have left the clock stepped.
+        _restore_wall_clock(None)
+        next_sweep = time.monotonic() + _SESSION_SWEEP_INTERVAL_SECONDS
+        while not should_stop:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + _SESSION_SWEEP_INTERVAL_SECONDS
+                if not _session_marker_names(marker, my_pid):
+                    _audit({"op": "session_orphaned", "peer_pid": my_pid, "peer_uid": 0,
+                            "verdict": "allowed", "ok": True})
+                    break
+                if _CLOCK_BASELINE_FILE.exists():
+                    # A run that died without restoring: put the clock back
+                    # once no live run holds it.
+                    _restore_wall_clock(None)
+            try:
+                conn, _addr = server.accept()
+            except OSError:
+                continue
+            with conn:
+                if _serve_session_connection(
+                    conn,
+                    scan_token=scan_token,
+                    control_token=control_token,
+                    allowed_uids=allowed_uids,
+                    audit=_audit,
+                ):
+                    should_stop = True
+    except Exception as exc:  # noqa: BLE001
+        print(f"adscan host-helper: session helper failed: {exc}", file=sys_module.stderr)
+        exit_code = 1
+    finally:
+        try:
+            _restore_wall_clock(None)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            server.close()
+        except OSError:
+            pass
+        try:
+            if os.path.lexists(sock_path):
+                os.unlink(sock_path)
+        except OSError:
+            pass
+        _remove_marker_if_ours(marker, pid=my_pid)
+        _audit({"op": "session_stop", "peer_pid": my_pid, "peer_uid": 0, "verdict": "allowed",
+                "ok": exit_code == 0})
+    os._exit(exit_code)
+
+
 def host_helper_client_request(
     socket_path: str,
     *,
     op: str,
     payload: dict[str, Any],
     timeout_seconds: float = 5,
+    token: str | None = None,
 ) -> HostHelperResponse:
-    """Send a request to the host helper server and return response."""
+    """Send a request to the host helper server and return response.
+
+    ``token`` signs the request instead of ``CONTAINER_SHARED_TOKEN`` (the web
+    session's scan or control token, read from its owner-only files).
+    """
     path_str = str(socket_path or "").strip()
     if not path_str:
         raise HostHelperError("Invalid host helper socket path")
@@ -1546,7 +2157,7 @@ def host_helper_client_request(
             "The host helper may not be running."
         )
 
-    token = _get_shared_token()
+    token = token or _get_shared_token()
     req: dict[str, Any] = {"op": op, "ts": time.time()}
     req.update(payload)
     sig = _hmac_sig(token, _canonical_payload(req))

@@ -305,7 +305,7 @@ def _collect_adcs_metadata_native(
         auth_kdc=auth_kdc or endpoints.dc_ip or dc_address,
     )
     with ADscanLDAPConnection(config) as connection:
-        result = ADCSCollector(connection=connection, domain=domain).collect()
+        result = ADCSCollector(connection=connection, domain=domain, shell=shell).collect()
     return _extract_adcs_metadata(result)
 
 
@@ -902,7 +902,7 @@ def ensure_adcs_metadata(
         if not silent:
             marked_domain = mark_sensitive(domain, "domain")
             print_success(
-                f"ADCS metadata resolved from BloodHound for {marked_domain}."
+                f"ADCS metadata resolved from the collected directory data for {marked_domain}."
             )
         if emit_telemetry:
             _capture_adcs_discovered(

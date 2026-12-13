@@ -140,6 +140,85 @@ def process_is_alive(pid: int) -> bool:
         return False
 
 
+def _boot_id() -> str:
+    """Kernel boot id, or ``""`` where there is none (Windows, macOS, unreadable).
+
+    Reading inline (not via ``adscan_core.wall_clock``) keeps this module
+    stdlib-only, as its header requires.
+    """
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def _process_start_token(pid: int) -> str:
+    """A per-instance start token for ``pid``, to defeat PID reuse.
+
+    On a real POSIX host it is the boot-relative start ticks from
+    ``/proc/<pid>/stat`` (field 22), which a wall-clock step does not move and
+    which a reused pid cannot reproduce. Elsewhere (and on Windows) it is
+    ``psutil``'s creation time. ``""`` when it cannot be read or the process is
+    gone, so a caller treats an unverifiable owner conservatively.
+    """
+    if is_posix():
+        try:
+            with open(f"/proc/{int(pid)}/stat", encoding="ascii") as handle:
+                stat = handle.read()
+            fields = stat.rsplit(")", 1)[1].split()
+            return str(int(fields[19]))
+        except (OSError, ValueError, IndexError):
+            return ""
+    try:
+        import psutil  # noqa: PLC0415
+
+        return f"{float(psutil.Process(int(pid)).create_time()):.3f}"
+    except Exception:  # noqa: BLE001 — an unreadable token degrades to unverifiable
+        return ""
+
+
+def current_process_owner() -> dict:
+    """Identity of THIS process, to stamp on work that must not outlive it.
+
+    The triple (boot id, pid, start token) names one process instance: the boot
+    id separates processes across a reboot, the start token separates a reused
+    pid within one boot. JSON-safe. Stamp it when the work starts; check it with
+    :func:`owner_process_is_alive` from any later process.
+    """
+    pid = os.getpid()
+    return {"pid": pid, "start": _process_start_token(pid), "boot": _boot_id()}
+
+
+def owner_process_is_alive(owner: object) -> bool:
+    """Whether the process a :func:`current_process_owner` record named is alive.
+
+    ``True`` only when a process with that exact identity is running now. A
+    reboot (different boot id), a dead pid, or a pid now held by a different
+    instance (mismatched start token) all read ``False`` — so a job whose owner
+    is gone is never mistaken for one still running, defeating PID reuse. A
+    malformed or empty owner record reads ``False`` (unverifiable → treat as
+    gone). When the process is alive but its start token cannot be re-read, the
+    pid-liveness result stands, so a live owner is never falsely declared dead.
+    """
+    if not isinstance(owner, dict):
+        return False
+    pid = owner.get("pid")
+    if not is_specific_process_id(pid):
+        return False
+    recorded_boot = str(owner.get("boot") or "")
+    current_boot = _boot_id()
+    if recorded_boot and current_boot and recorded_boot != current_boot:
+        return False
+    if not process_is_alive(int(pid)):
+        return False
+    recorded_start = str(owner.get("start") or "")
+    current_start = _process_start_token(int(pid))
+    if recorded_start and current_start and recorded_start != current_start:
+        return False
+    return True
+
+
 def new_session_kwargs() -> dict:
     """Return the ``subprocess`` kwargs that detach a child into its own session.
 
@@ -247,6 +326,44 @@ def current_rss_bytes() -> int | None:
     except Exception:  # noqa: BLE001 — a memory read must never raise into the caller.
         return None
     return value if value > 0 else None
+
+
+def process_age_seconds() -> float | None:
+    """How long this process has been running, independent of wall-clock steps.
+
+    ADscan steps the host clock to the domain controller's mid-session, so an age
+    computed from two wall-clock reads can be off by the step. On Linux the age is
+    read from the kernel's boot-relative clock (``/proc/uptime`` minus the
+    process start in ``/proc/self/stat``), which a clock step does not move.
+    Elsewhere ``psutil``'s creation time is used.
+
+    Returns:
+        Seconds since the process started, or ``None`` when it cannot be read.
+    """
+    try:
+        with open("/proc/self/stat", encoding="ascii") as handle:
+            stat = handle.read()
+        with open("/proc/uptime", encoding="ascii") as handle:
+            uptime = float(handle.read().split()[0])
+        # Field 22 (starttime, clock ticks since boot) follows the ")" that ends
+        # the command name, which may itself contain spaces.
+        fields = stat.rsplit(")", 1)[1].split()
+        start_ticks = int(fields[19])
+        ticks = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        age = uptime - start_ticks / float(ticks or 100)
+        if age >= 0:
+            return age
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import time  # noqa: PLC0415
+
+        import psutil  # noqa: PLC0415
+
+        age = time.time() - float(psutil.Process().create_time())
+    except Exception:  # noqa: BLE001 — an age read must never raise into the caller.
+        return None
+    return age if age >= 0 else None
 
 
 #: ``oom_score_adj`` of a process the kernel should kill first when memory runs

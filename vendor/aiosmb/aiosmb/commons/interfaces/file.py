@@ -654,7 +654,10 @@ class SMBFile:
 		
 		try:
 			await self.flush()
-		except:
+		except Exception:
+			# Never a bare except here: it swallowed the CancelledError of a
+			# task being torn down mid-close, so the task kept running (a
+			# coercion kept firing RPC calls after the relay asked it to stop).
 			pass
 		await self.__connection.close(self.tree_id, self.file_id)
 	

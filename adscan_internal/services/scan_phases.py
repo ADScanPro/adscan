@@ -39,7 +39,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from adscan_core.compliance_frameworks import FRAMEWORK_KEYS
+from adscan_core.report_options import REPORT_DEFAULT_LANGUAGE as _REPORT_DEFAULT_LANGUAGE
 from adscan_core.report_options import REPORT_DEFAULT_THEME as _REPORT_DEFAULT_THEME
+from adscan_core.report_options import REPORT_LANGUAGES as _REPORT_LANGUAGES
 from adscan_core.report_options import REPORT_THEMES as _REPORT_THEMES
 
 
@@ -211,6 +213,13 @@ class ScanPhase:
             is excluded from the weight-based progress total so a run where the
             condition never fires still reaches 100% — the engine never emits the
             phase event in that case, so its weight must not hold progress back.
+        closing: When True, the phase still runs after the operator finished the
+            scan early ("Finish now", ``finish_scan``): it closes the scan
+            (reports, reconciles) and contacts nothing new in the client's
+            environment. Every other phase is skipped at its entry once a finish
+            was requested. The control plane reads this set
+            (:func:`closing_phase_ids`); a test classifies every phase, so a new
+            one cannot be left unclassified.
     """
 
     phase_id: str
@@ -224,6 +233,7 @@ class ScanPhase:
     config_options: tuple[PhaseConfigOption, ...] = ()
     configurable: bool = False
     conditional: bool = False
+    closing: bool = False
 
 
 # All authenticated-capable commands (auth + audit) share the auth setup +
@@ -241,8 +251,9 @@ _EVERY = _ALL_AUTH | _ALL_UNAUTH
 #
 # The trust / attack-path policy choices mirror
 # :mod:`adscan_internal.services.scan_config`; the reporting frameworks/theme
-# choices come from the framework registry (``adscan_core.compliance_frameworks``)
-# and the theme choices mirror ``deliver._VALID_REPORT_THEMES``.
+# choices come from the framework registry (``adscan_core.compliance_frameworks``),
+# the theme choices mirror ``deliver._VALID_REPORT_THEMES`` and the language
+# choices come from the report-language registry.
 # The contract test asserts both, so the CLI flags, the engine, and the web
 # form can never drift.
 # ---------------------------------------------------------------------------
@@ -275,6 +286,10 @@ REPORT_FRAMEWORK_CHOICES: tuple[str, ...] = FRAMEWORK_KEYS
 # the appliance backend included).
 REPORT_THEME_CHOICES: tuple[str, ...] = _REPORT_THEMES
 REPORT_THEME_DEFAULT: str = _REPORT_DEFAULT_THEME
+# The languages a report renders in, from the language registry
+# (adscan_core.reporting.i18n.languages through adscan_core.report_options).
+REPORT_LANGUAGE_CHOICES: tuple[str, ...] = _REPORT_LANGUAGES
+REPORT_LANGUAGE_DEFAULT: str = _REPORT_DEFAULT_LANGUAGE
 
 # CVE-verification target scope (the ``audit_extras`` phase option). Mirrors
 # :mod:`adscan_internal.services.scan_config` (``CVE_TARGET_SCOPES``). The
@@ -523,6 +538,42 @@ SCAN_PHASES: tuple[ScanPhase, ...] = (
                 subtitle="Spray predictable seasonal passwords (March2026, Verano2026).",
                 optional=True,
             ),
+            Subphase(
+                subphase_id="context",
+                title="Account Context + Year",
+                subtitle=(
+                    "Spray each account once with a word from its own context and the "
+                    "year its password was set (Jira2026, Barcelona2024)."
+                ),
+                optional=True,
+            ),
+            Subphase(
+                subphase_id="found_default",
+                title="Found Default Password",
+                subtitle=(
+                    "Spray an account with a password found for it in its own "
+                    "description or in a readable share."
+                ),
+                optional=True,
+            ),
+            Subphase(
+                subphase_id="service_word",
+                title="Service Word + Year",
+                subtitle=(
+                    "Spray a service account once with its own service name and the "
+                    "year its password was set (Backup2024)."
+                ),
+                optional=True,
+            ),
+            Subphase(
+                subphase_id="licensed_list",
+                title="Common Password List",
+                subtitle=(
+                    "Spray each account once with the most common password of its "
+                    "language, from a published password list."
+                ),
+                optional=True,
+            ),
         ),
     ),
     ScanPhase(
@@ -603,6 +654,7 @@ SCAN_PHASES: tuple[ScanPhase, ...] = (
         chapter="postprocessing",
         weight=6,
         commands=_EVERY,
+        closing=True,
         config_options=(
             PhaseConfigOption(
                 key="frameworks",
@@ -618,6 +670,13 @@ SCAN_PHASES: tuple[ScanPhase, ...] = (
                 choices=REPORT_THEME_CHOICES,
                 default=REPORT_THEME_DEFAULT,
             ),
+            PhaseConfigOption(
+                key="language",
+                kind="enum",
+                label="Report language",
+                choices=REPORT_LANGUAGE_CHOICES,
+                default=REPORT_LANGUAGE_DEFAULT,
+            ),
         ),
     ),
     ScanPhase(
@@ -627,11 +686,17 @@ SCAN_PHASES: tuple[ScanPhase, ...] = (
         chapter="postprocessing",
         weight=3,
         commands=_EVERY,
+        closing=True,
     ),
 )
 
 
 _PHASES_BY_ID: dict[str, ScanPhase] = {p.phase_id: p for p in SCAN_PHASES}
+
+
+def closing_phase_ids() -> frozenset[str]:
+    """Ids of the phases that still run after the operator finished the scan."""
+    return frozenset(p.phase_id for p in SCAN_PHASES if p.closing)
 
 
 # ---------------------------------------------------------------------------
@@ -1188,12 +1253,9 @@ def _enter_scan_control_phase(phase_id: str) -> None:
     A pending stop raises :class:`ScanAbortRequested` (the controller's boundary
     contract); nothing else can raise from here.
     """
-    from adscan_core.scan_control import scan_control  # noqa: PLC0415
+    from adscan_core.scan_control import enter_announced_phase  # noqa: PLC0415
 
-    control = scan_control()
-    if not control.in_scan() or control.phase_id == phase_id:
-        return
-    control.enter_phase(phase_id)
+    enter_announced_phase(phase_id)
 
 
 def _emit_phase_event(phase_id: str) -> None:
@@ -1237,6 +1299,10 @@ SUBPHASE_CHECK_BINDINGS: dict[tuple[str, str], str] = {
     ("password_spraying", "useraspass"): "step:useraspass",
     ("password_spraying", "reuse"): "module:password_spraying.reuse",
     ("password_spraying", "month_season"): "module:password_spraying.month_season",
+    ("password_spraying", "context"): "module:password_spraying.context",
+    ("password_spraying", "found_default"): "module:password_spraying.found_default",
+    ("password_spraying", "service_word"): "module:password_spraying.service_word",
+    ("password_spraying", "licensed_list"): "module:password_spraying.licensed_list",
 }
 
 #: Check id of the local credential reuse validation (a recovered local
@@ -1258,6 +1324,12 @@ LOCAL_CREDENTIAL_REUSE_CHECK_ID = "module:local_credential_reuse"
 #: (``orchestrate_ligolo_pivot_tunnel``) and in the pre-search predicate
 #: ``is_pivoting_enabled``.
 NETWORK_PIVOT_CHECK_ID = "module:network_pivot"
+#: The Kerberos-only variant of constrained delegation (no protocol transition):
+#: the RBCD-to-self chain run from the AllowedToDelegate step
+#: (``services/exploitation/kcd_no_protocol_transition_executor.py``). Its own
+#: check because it writes the directory while the protocol-transition variant
+#: of the same step does not, so the policy places each by what it does.
+KERBEROS_ONLY_DELEGATION_CHECK_ID = "module:kerberos_only_constrained_delegation"
 
 # ── Connection posture probes (family ``connection_posture``) ────────────────
 #: One check per proactive posture probe of ``services/posture_probe.py``. The
@@ -1311,12 +1383,20 @@ NEW_CREDENTIAL_SHARE_ACCESS_CHECK_ID = "module:new_credential.share_access"
 #: (owned-credential reuse); this check gates only the trigger, so it runs when
 #: BOTH are on (declared through ``same_action_as``).
 NEW_CREDENTIAL_PASSWORD_REUSE_CHECK_ID = "module:new_credential.password_reuse"
-#: The host-access service leg that is another check's action: the SQL Server
-#: leg is the same Windows-authenticated login the ``module:domain_collection.mssql``
-#: collection makes, so it runs only when that check is on too (enforced per
-#: service in ``run_service_access_sweep``).
+#: The host-access service legs that are another check's action, each run only
+#: when that check is on too (enforced per service in ``run_service_access_sweep``):
+#: the SQL Server leg is the same Windows-authenticated login the
+#: ``module:domain_collection.mssql`` collection makes; the RDP leg is the same
+#: full Remote Desktop sign-in the CanRDP step makes, and the WinRM leg the same
+#: remote PowerShell runspace the CanPSRemote step opens. Both of those are
+#: interactive sign-ins that make Windows create the account's user profile on
+#: the host, so they follow the steps that declare it and never run under a
+#: policy that promises to change nothing. The SMB leg is a network logon (no
+#: profile) and stays this check's own.
 NEW_CREDENTIAL_HOST_ACCESS_SERVICE_OWNERS: dict[str, str] = {
     "mssql": "module:domain_collection.mssql",
+    "rdp": "step:canrdp",
+    "winrm": "step:canpsremote",
 }
 
 #: Mandatory subphases that are deliberately NOT checks (pure pipeline steps
@@ -1493,6 +1573,59 @@ MODULE_CHECK_DECLARATIONS: tuple[ModuleCheckDeclaration, ...] = (
         service_interference="none",
         events_from_relation="passwordspray",
     ),
+    # One spray per account with a word from its own context plus its
+    # pwdLastSet year (spec 2026-11-18 §11.8). Same traffic and the same
+    # spray-eligibility lockout guard as the month/season pass: context changes
+    # WHICH password an account gets, never how many.
+    ModuleCheckDeclaration(
+        check_id="module:password_spraying.context",
+        family="password_attacks",
+        title="Account Context + Year",
+        environment_change_kinds=(),
+        lockout_risk="bounded",
+        lockout_guard="spray_eligibility",
+        service_interference="none",
+        events_from_relation="passwordspray",
+    ),
+    # The per-account spray queue's own categories (cli/spray_queue.py). Each is
+    # one candidate per account per pass through the same spray-eligibility
+    # lockout guard as the passes above: the category changes WHICH password an
+    # account gets, never how many attempts it receives.
+    #
+    # A password found for the account itself (its description, a readable share).
+    ModuleCheckDeclaration(
+        check_id="module:password_spraying.found_default",
+        family="password_attacks",
+        title="Found Default Password",
+        environment_change_kinds=(),
+        lockout_risk="bounded",
+        lockout_guard="spray_eligibility",
+        service_interference="none",
+        events_from_relation="passwordspray",
+    ),
+    # A service account's own service word plus its pwdLastSet year.
+    ModuleCheckDeclaration(
+        check_id="module:password_spraying.service_word",
+        family="password_attacks",
+        title="Service Word + Year",
+        environment_change_kinds=(),
+        lockout_risk="bounded",
+        lockout_guard="spray_eligibility",
+        service_interference="none",
+        events_from_relation="passwordspray",
+    ),
+    # The head of a published common-password list for the estate's language
+    # (adscan_core/password_locales licensed lists, their spray shortlist).
+    ModuleCheckDeclaration(
+        check_id="module:password_spraying.licensed_list",
+        family="password_attacks",
+        title="Common Password List",
+        environment_change_kinds=(),
+        lockout_risk="bounded",
+        lockout_guard="spray_eligibility",
+        service_interference="none",
+        events_from_relation="passwordspray",
+    ),
     # Same SYSVOL walk and credential ingestion as the GPP cpassword search.
     ModuleCheckDeclaration(
         check_id="module:quick_credential_wins.gpp_autologin",
@@ -1572,6 +1705,26 @@ MODULE_CHECK_DECLARATIONS: tuple[ModuleCheckDeclaration, ...] = (
         # The staged agent file on the pivot host (file_uploaded, 5145) and the
         # remote process that runs it (WinRM / xp_cmdshell, 4688).
         event_ids=("5145", "4688"),
+    ),
+    # Kerberos-only constrained delegation (no protocol transition). The plain
+    # S4U chain is refused there, so the AllowedToDelegate step runs the
+    # RBCD-to-self chain instead: a computer account from the provisioning SSOT
+    # (``machine_account_created``) and the delegating account's own
+    # msDS-AllowedToActOnBehalfOfOtherIdentity (``rbcd_delegation_added``), both
+    # recorded in the change ledger and reverted at exit. Gated in
+    # cli/attack_path_execution.py (_run_kerberos_only_delegation_step) through
+    # scan_policy_enforcement.check_excluded and
+    # directory_change_consent.confirm_directory_change(check_id=...).
+    ModuleCheckDeclaration(
+        check_id=KERBEROS_ONLY_DELEGATION_CHECK_ID,
+        family="delegation_trusts",
+        title="Kerberos-Only Constrained Delegation",
+        environment_change_kinds=("machine_account_created", "rbcd_delegation_added"),
+        lockout_risk="not_applicable",
+        service_interference="none",
+        # The S4U service-ticket requests (4769), the computer account the chain
+        # creates (4741) and the RBCD write on the delegating account (5136).
+        event_ids=("4769", "4741", "5136"),
     ),
     # Rotation of an account ADscan already holds a valid password for, when the
     # domain refuses the logon until the password is changed
@@ -1730,9 +1883,11 @@ MODULE_CHECK_DECLARATIONS: tuple[ModuleCheckDeclaration, ...] = (
         event_ids=("4624",),
     ),
     # ── Checks run with each credential obtained ──────────────────────────────
-    # Signs in as the account on every in-scope host over SMB, WinRM, RDP
-    # (CredSSP / NLA) and SQL Server, one session per service per host, and
-    # reads what it may do there. Only with a credential the domain already
+    # Signs in as the account on every in-scope host over SMB and SQL Server
+    # (network logons), and over WinRM and RDP only when CanPSRemote / CanRDP are
+    # on (those legs are interactive sign-ins that leave a user profile, declared
+    # on the steps; NEW_CREDENTIAL_HOST_ACCESS_SERVICE_OWNERS), one session per
+    # service per host, and reads what it may do there. Only with a credential the domain already
     # accepted: the sweep mints one ticket first (sweep_credential.resolve_sweep_credential)
     # and a failed mint aborts it, and the auth attempt guard never re-sends a
     # secret the domain rejected, so a password changed during the scan costs at

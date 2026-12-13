@@ -37,6 +37,7 @@ from adscan_internal.rich_output import (
     print_warning,
     print_warning_debug,
 )
+from adscan_internal.services.adcs.ca_host_access import probe_ca_enrollment_reach
 from adscan_internal.services.adcs.ca_registry_checks import (
     CHECK_CERTIGHOST,
     CHECK_ESC6,
@@ -51,6 +52,7 @@ from adscan_internal.services.adcs.esc12_detection import (
     REASON_NO_LOCAL_ADMIN,
     REASON_READ_FAILED,
 )
+from adscan_internal.services.adcs_ca_orphan import ca_host_is_orphaned as _ca_host_is_orphaned
 from adscan_internal.services.adcs_ca_registry_service import (
     ADCSCARegistryProbe,
     CARegistryProbeResult,
@@ -135,6 +137,13 @@ CA_SECURITY_GAP_READ_FAILED = "ca_security_read_failed"
 
 #: ESC7's detector check id (``adscan_core.engagement.detectors``).
 CHECK_ESC7 = "adcs.esc7"
+#: ESC8 and the coerced relay to web enrollment: both decided from the CA's
+#: web enrollment probe (``adscan_core.engagement.detectors``).
+CHECK_ESC8 = "adcs.esc8"
+CHECK_RELAY_TO_WEB_ENROLLMENT = "adcs.relay_to_web_enrollment"
+#: Why web enrollment was not proven absent on a CA (the ESC8 gap reason).
+REASON_WEB_ENROLLMENT_UNRESOLVED = "web_enrollment_host_unresolved"
+REASON_WEB_ENROLLMENT_NOT_VERIFIED = "web_enrollment_not_verified"
 
 _CA_SECURITY_GAP_WHY = {
     CA_SECURITY_GAP_ACCESS_DENIED: (
@@ -227,6 +236,43 @@ def _register_ca_identity(ca_name: str, ca_host: str) -> None:
 
 
 _UNSET: Any = object()
+
+
+def stamp_observed_ca_settings(
+    ca: CollectorNode,
+    probe: Any = None,
+    *,
+    registry: Any = _UNSET,
+) -> dict[str, str]:
+    """Record on the CA node what the scan read of the CA's own settings.
+
+    The three settings the ESC6, ESC8 and ESC11 detectors grade
+    (:mod:`adscan_core.reporting.adcs_ca_settings`), each as observed or as
+    ``not_read``. First pass: ``probe`` is the CA's probe bundle (registry and
+    web readings, either possibly missing). Late registry read: ``registry``
+    replaces the two registry-decided settings and keeps the web reading the
+    first pass stored. Returns the stored mapping (what a store patch carries).
+    """
+    from adscan_core.reporting.adcs_ca_settings import (  # noqa: PLC0415
+        CA_SETTING_STATES,
+        SETTING_NOT_READ,
+        SETTING_WEB_ENROLLMENT,
+        registry_setting_states,
+        web_enrollment_state,
+    )
+
+    settings: dict[str, str] = {
+        key: str(ca.properties[key]) for key in CA_SETTING_STATES if key in ca.properties
+    }
+    if registry is not _UNSET:
+        if registry is not None or not settings:
+            settings.update(registry_setting_states(registry))
+        settings.setdefault(SETTING_WEB_ENROLLMENT, SETTING_NOT_READ)
+    else:
+        settings.update(registry_setting_states(getattr(probe, "registry", None)))
+        settings[SETTING_WEB_ENROLLMENT] = web_enrollment_state(getattr(probe, "web", None))
+    ca.properties.update(settings)
+    return settings
 
 
 def _stamp_role_separation_reading(
@@ -379,6 +425,11 @@ _ENTERPRISE_CA_PROPERTY_KEYS = {
 #: without a credential builder (lab scripts, metadata-only detection).
 REASON_REGISTRY_PROBE_NOT_CONFIGURED = "registry_probe_not_configured"
 
+#: Why ESC10 was not assessed although a template has its shape: the domain
+#: controllers' certificate binding setting (a registry read on every DC, which
+#: usually needs an administrator of the DCs) was not obtained.
+REASON_DC_BINDING_NOT_READ = "dc_binding_not_read"
+
 # Type alias for dependency-injected probe credential builder. Receives the
 # CA host (DNS or IP) and returns an SMBConfig already authenticated with
 # the appropriate credentials, or ``None`` if no creds are available for
@@ -419,45 +470,6 @@ def _collect_computer_hostnames(result: CollectionResult) -> set[str]:
         if sam:
             names.add(sam)
     return names
-
-
-def _ca_host_is_orphaned(
-    *,
-    ca_host: str,
-    name_unresolvable: bool,
-    computer_hostnames: "set[str] | frozenset[str]",
-) -> bool:
-    """Return whether an enterprise CA is ORPHANED (the observed-certain hygiene case).
-
-    A CA is orphaned — a decommissioned CA object still registered in Active
-    Directory — when BOTH conditions hold:
-
-    * ``name_unresolvable`` — the CA host name did not resolve to any usable
-      address after the full resolver ladder (the web probe's ``could_not_verify``
-      / NXDOMAIN signal). A host that RESOLVES but is merely unreachable
-      (timeout / firewall) is NOT unresolvable and is a DATA GAP, never orphaned.
-    * no collected Computer object owns that hostname — a live CA runs on a
-      domain-joined member server that has a Computer object; its absence is what
-      distinguishes a decommissioned host from one that is only unreachable.
-
-    Both are required (Exposure-Validation: cache observations, never absences).
-    An IP-only CA host is never orphaned — without an FQDN there is no NXDOMAIN to
-    observe. Returns ``False`` on any uncertainty, so the hygiene finding is only
-    ever emitted on observed-certain decommissioning.
-    """
-    from adscan_internal.services._kerberos_spn import is_ip_address
-
-    host = str(ca_host or "").strip().rstrip(".")
-    if not host or is_ip_address(host):
-        return False
-    if not name_unresolvable:
-        return False
-    host_lower = host.lower()
-    if host_lower in computer_hostnames:
-        return False
-    if host_lower.split(".", 1)[0] in computer_hostnames:
-        return False
-    return True
 
 
 def _attrs(entry: Any) -> dict[str, list[Any]]:
@@ -709,6 +721,11 @@ class ADCSCollector:
         # Set once a PKI-container search returns ``noSuchObject`` so the whole
         # domain reports "no ADCS" as a single quiet line, not per-container.
         self._adcs_absent = False
+        # Whether a published template has the ESC10 template shape, so the
+        # domain controllers' binding setting has to be read. Decided from the
+        # collected directory before the probes run (``_detect_escalations``);
+        # True until then, so a direct ``read_ca_host_state`` caller still reads.
+        self._dc_binding_needed = True
         # CA object id -> why the CA's own security descriptor was not read
         # (access denied, timed out, read failed). Each becomes a declared gap
         # on the ESC7 check of that CA (see ``_observe_ca_security_gap``).
@@ -1018,10 +1035,27 @@ class ADCSCollector:
         if not templates and not cas:
             return
 
+        # ESC10 needs the domain controllers' certificate binding setting, a
+        # registry read on every DC. Read it only when a published template has
+        # the ESC10 shape: with none, ESC10 is absent whatever the DCs say.
+        try:
+            self._dc_binding_needed = esc10_template_candidates_present(result)
+        except Exception as exc:  # noqa: BLE001 - read rather than skip on doubt
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            self._dc_binding_needed = True
+
         # Run async probe phase. Any orchestration error degrades to an
         # empty probe map; per-CA / per-domain failures already degrade
         # individually inside ``_run_probes``.
         ca_probes, domain_binding = self.read_ca_host_state(cas)
+
+        # Store what was read of each CA's own settings on the CA object, so the
+        # settings the detectors are about to grade are a fact of the inventory
+        # (observed or not read), not something a later reader infers from
+        # whether a step exists.
+        for ca in cas:
+            stamp_observed_ca_settings(ca, ca_probes.get(ca.object_id))
 
         # The detection itself is ONE shared function: the scan here and the
         # read-only recheck observers grade the same inputs the same way.
@@ -1036,6 +1070,7 @@ class ADCSCollector:
         for edge in detected.template_edges:
             result.add_edge(edge)
             added += 1
+        self._observe_esc10(detected, domain_binding)
         pki_added = 0
         for edge in detected.pki_edges:
             result.add_edge(edge)
@@ -1062,6 +1097,12 @@ class ADCSCollector:
             # descriptor was not read (a declared gap, never clear by absence).
             self._observe_ca_security_gap(
                 ca=ca, ca_edge_relations={e.relation for e in new_edges}
+            )
+            # ESC8 (and the web-enrollment relay step) on this CA is incomplete
+            # when the web enrollment probe did not PROVE the endpoint absent or
+            # unrelayable (an unresolved host, a timeout, no probe at all).
+            self._observe_web_enrollment_gap(
+                ca=ca, probe=probe, ca_edge_relations={e.relation for e in new_edges}
             )
             pending = self._pending_registry_probe(ca, probe)
             if pending is not None:
@@ -1196,11 +1237,14 @@ class ADCSCollector:
         """
         from adscan_core.reporting.adcs_finding_state import (
             ADCS_FINDING_STATE_KEY,
+            CA_REACH_ORPHANED,
             STATE_HYGIENE,
             build_adcs_finding_state,
         )
 
-        computer_hostnames = _collect_computer_hostnames(result)
+        # The orphan decision is ``ca_reach_by_id`` itself: the same function the
+        # publication gate and the template escalations' reach record read.
+        reach_by_ca = ca_reach_by_id(result, cas, ca_probes)
         # The thumbprint set of CN=NTAuthCertificates — the certificates AD trusts
         # for client authentication. An orphaned CA whose own certificate is still
         # in this set is a live trust anchor for a decommissioned authority, which
@@ -1215,19 +1259,8 @@ class ADCSCollector:
             )
         orphaned = 0
         for ca in cas:
-            probe = ca_probes.get(ca.object_id)
-            web = probe.web if probe is not None else None
-            # ``could_not_verify`` is the "name did not resolve to any usable
-            # address" signal (NXDOMAIN / no recovered IP after the full resolver
-            # ladder), distinct from a resolvable-but-unreachable host — which
-            # connects on its recovered IP and never sets could_not_verify.
-            name_unresolvable = bool(web is not None and web.could_not_verify)
             ca_host = str(ca.properties.get("dns_hostname") or "").strip()
-            if not _ca_host_is_orphaned(
-                ca_host=ca_host,
-                name_unresolvable=name_unresolvable,
-                computer_hostnames=computer_hostnames,
-            ):
+            if reach_by_ca.get(ca.object_id) != CA_REACH_ORPHANED:
                 continue
             ca.properties["is_orphaned_ca"] = True
             ca_thumbprints = {
@@ -1420,6 +1453,52 @@ class ADCSCollector:
             )
         return any(allowed.values())
 
+    def _observe_esc10(
+        self,
+        detected: "DetectedEscalations",
+        domain_binding: tuple[int, bool] | None,
+    ) -> None:
+        """Record ESC10's outcome for this domain, a gap included. Never raises.
+
+        ESC10 is decided from the domain controllers' registry, which an
+        ordinary account usually cannot read. Before this record a scan that
+        could not read it emitted nothing and said nothing, so an ESC10 the
+        client has read as absent. Now: no ESC10-shaped template is a clear
+        reading of the directory; a template with the shape and a binding read
+        is a finding or clear; a template with the shape and no read is NOT
+        ASSESSED with its reason.
+        """
+        from adscan_internal.services.adcs.ca_registry_checks import (  # noqa: PLC0415
+            CheckAssessment,
+            observe_registry_check,
+        )
+        from adscan_core.engagement.detectors import adcs_check_id  # noqa: PLC0415
+
+        if not self._dc_binding_needed:
+            assessment = CheckAssessment(True)
+        elif domain_binding is not None:
+            assessment = CheckAssessment(True)
+        elif self._dc_binding_probe is None:
+            assessment = CheckAssessment(False, REASON_REGISTRY_PROBE_NOT_CONFIGURED)
+        else:
+            assessment = CheckAssessment(False, REASON_DC_BINDING_NOT_READ)
+        found = any(edge.relation == "ADCSESC10" for edge in detected.template_edges)
+        observe_registry_check(
+            self._shell,
+            domain=self._domain,
+            check_id=adcs_check_id(10),
+            assessment=assessment,
+            found=found,
+            scope_kind="domain",
+        )
+        if not assessment.assessed:
+            print_info_verbose(
+                "ESC10 not assessed for "
+                f"{mark_sensitive(self._domain, 'domain')}: a template has the ESC10 shape, "
+                "but the domain controllers' certificate binding setting was not established "
+                "(the registry was not read, or the value is not set)."
+            )
+
     def _pending_registry_probe(
         self, ca: CollectorNode, probe: "_CAProbeBundle | None"
     ) -> "PendingCARegistryProbe | None":
@@ -1539,12 +1618,17 @@ class ADCSCollector:
             esc12.observe_esc12_result(
                 self._shell, domain=self._domain, result=esc12_result
             )
+        from adscan_internal.services.adcs.ca_host_access import (  # noqa: PLC0415
+            ENROLLMENT_NOT_CONTACTED,
+        )
+
         return _CAProbeBundle(
             registry=None,
             web=None,
             ca_security_edges=[],
             esc12=esc12_result,
             registry_skip_reason=verdict.reason,
+            enrollment_reach=ENROLLMENT_NOT_CONTACTED,
         )
 
     async def _fetch_ca_security_edges(
@@ -1840,6 +1924,52 @@ class ADCSCollector:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
 
+    def _observe_web_enrollment_gap(
+        self, *, ca: CollectorNode, probe: Any, ca_edge_relations: set[str]
+    ) -> None:
+        """Record ESC8 for one CA as incomplete when web enrollment was not proven.
+
+        ESC8, and the coerced relay to web enrollment, are decided from the CA's
+        HTTP probe, not the directory: no edge is emitted without a probe that
+        found a relayable endpoint. So "no ESC8 edge" is a clear reading only
+        when the probe PROVED the endpoint absent or unrelayable
+        (``esc8_absence_certain``); an unresolved host, a timeout or a probe
+        that never ran leaves the check incomplete for this CA, a declared gap,
+        never clear by absence. Mirrors :meth:`_observe_ca_security_gap`.
+        """
+        if self._shell is None:
+            return
+        web = getattr(probe, "web", None) if probe is not None else None
+        found = "ADCSESC8" in ca_edge_relations
+        if found or (web is not None and getattr(web, "esc8_absence_certain", False)):
+            return
+        reason = (
+            REASON_WEB_ENROLLMENT_UNRESOLVED
+            if web is not None and getattr(web, "could_not_verify", False)
+            else REASON_WEB_ENROLLMENT_NOT_VERIFIED
+        )
+        try:
+            from adscan_core.engagement.observations import Outcome  # noqa: PLC0415
+            from adscan_internal.services.engagement.coverage_recorder import (  # noqa: PLC0415
+                note_observation,
+            )
+
+            for check_id in (CHECK_ESC8, CHECK_RELAY_TO_WEB_ENROLLMENT):
+                note_observation(
+                    self._shell,
+                    check_id,
+                    Outcome.CLEAR,
+                    domain=self._domain,
+                    scope_kind="host",
+                    complete=False,
+                    examined=0,
+                    total=1,
+                    reason=reason,
+                )
+        except Exception as exc:  # noqa: BLE001 - coverage never breaks collection
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
     async def _check_esc12(
         self, *, ca_host: str, ca_name: str, host_verdict: Any = None
     ) -> Any:
@@ -1953,6 +2083,90 @@ class ADCSCollector:
             print_info_debug(f"[adcs-collector] probe phase failed: {exc}")
             return {}, None
 
+    async def _probe_web_and_reach(
+        self, ca_host: str, web_probe: Any, web_credential: Any
+    ) -> tuple["WebEnrollmentProbeResult | None", str]:
+        """The web enrollment probe and the RPC enrollment reach of one CA host.
+
+        Shared by the scan's full probe phase and the recheck's reach-only read, so
+        both decide "the name did not resolve" and "the ports did not answer" from
+        the same observations. Never raises.
+        """
+        web_result: WebEnrollmentProbeResult | None = None
+        enrollment_reach = ""
+        if not ca_host:
+            return web_result, enrollment_reach
+        connect_host: str | None = None
+        if self._shell is not None:
+            from adscan_internal.services.async_bridge import (
+                run_sync_off_loop,
+            )
+
+            _ip, _spn = run_sync_off_loop(self._resolve_ca_connect_and_spn, ca_host)
+            if _ip and _ip != ca_host:
+                connect_host = _ip
+        try:
+            web_result = await web_probe.probe(
+                host=ca_host,
+                connect_host=connect_host,
+                credential=web_credential,
+            )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_info_debug(
+                f"[adcs-collector] web probe failed for "
+                f"{mark_sensitive(ca_host, 'host')}: {exc}"
+            )
+        # RPC enrollment reach (endpoint mapper / SMB): how a template is
+        # actually requested. Recorded per CA so a template escalation whose
+        # publishing authorities never answer reads as a declared data gap,
+        # not as confirmed by configuration. The same probe execution uses.
+        try:
+            enrollment_reach = await probe_ca_enrollment_reach(connect_host or ca_host)
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            enrollment_reach = ""
+        return web_result, enrollment_reach
+
+    def read_ca_reach(self, cas: list[CollectorNode]) -> dict[str, "_CAProbeBundle"]:
+        """Only the web and enrollment-port reads of each CA this domain owns; never raises.
+
+        The read-only recheck needs a CA's reach (decommissioned, answering,
+        silent) to grade template families exactly as the scan does, without the
+        registry, security-descriptor or ESC12 reads a CA-host family needs.
+        """
+        try:
+            from adscan_internal.services.async_bridge import run_async_sync
+
+            return run_async_sync(self._run_reach_probes(cas))
+        except Exception as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_info_debug(f"[adcs-collector] reach phase failed: {exc}")
+            return {}
+
+    async def _run_reach_probes(self, cas: list[CollectorNode]) -> dict[str, "_CAProbeBundle"]:
+        web_probe = ADCSWebEnrollmentProbe()
+        out: dict[str, _CAProbeBundle] = {}
+        for ca in cas:
+            ca_host = str(ca.properties.get("dns_hostname") or "").strip()
+            ca_name = ca.name.split("@", 1)[0] if ca.name else ""
+            host_verdict = self._ca_host_verdict(ca_host)
+            if host_verdict is not None and not host_verdict.allowed:
+                out[ca.object_id] = self._ca_host_not_contacted(
+                    ca_name=ca_name, ca_host=ca_host, verdict=host_verdict, record_esc12=False
+                )
+                continue
+            web_result, enrollment_reach = await self._probe_web_and_reach(ca_host, web_probe, None)
+            out[ca.object_id] = _CAProbeBundle(
+                registry=None,
+                web=web_result,
+                enrollment_reach=enrollment_reach,
+            )
+        return out
+
     async def _run_probes(
         self, cas: list[CollectorNode], *, check_esc12: bool = True
     ) -> tuple[dict[str, "_CAProbeBundle"], tuple[int, bool] | None]:
@@ -1991,36 +2205,10 @@ class ADCSCollector:
                 )
                 continue
 
-            # Web probe — host-only, no credentials needed. Recover the CA
-            # host's reachable IP so a DC-DNS gap on its FQDN does not read as
-            # "no web enrollment" (the ESC8 false negative). Connect on the IP,
-            # keep the FQDN for the TLS SNI / Host header / EPA SPN. Best-effort:
-            # falls back to the FQDN when there is no shell or resolution fails.
-            if ca_host:
-                connect_host: str | None = None
-                if self._shell is not None:
-                    from adscan_internal.services.async_bridge import (
-                        run_sync_off_loop,
-                    )
-
-                    _ip, _spn = run_sync_off_loop(
-                        self._resolve_ca_connect_and_spn, ca_host
-                    )
-                    if _ip and _ip != ca_host:
-                        connect_host = _ip
-                try:
-                    web_result = await web_probe.probe(
-                        host=ca_host,
-                        connect_host=connect_host,
-                        credential=web_credential,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    telemetry.capture_exception(exc)
-                    print_exception(exception=exc)
-                    print_info_debug(
-                        f"[adcs-collector] web probe failed for "
-                        f"{mark_sensitive(ca_host, 'host')}: {exc}"
-                    )
+            # Web probe and RPC enrollment reach (see ``_probe_web_and_reach``).
+            web_result, enrollment_reach = await self._probe_web_and_reach(
+                ca_host, web_probe, web_credential
+            )
 
             # Registry probe (ESC6 / ESC11 / Certighost inputs) — needs a CA-host
             # administrator via the builder callback. Every way it can fail to
@@ -2099,11 +2287,13 @@ class ADCSCollector:
                 ca_security_edges=ca_security_edges,
                 esc12=esc12_result,
                 registry_skip_reason=registry_skip_reason,
+                enrollment_reach=enrollment_reach,
             )
 
-        # DC binding probe — single per-domain call for ESC10 inputs.
+        # DC binding probe — single per-domain call for ESC10 inputs, skipped
+        # when no published template has the ESC10 shape.
         domain_binding: tuple[int, bool] | None = None
-        if self._dc_binding_probe is not None:
+        if self._dc_binding_probe is not None and self._dc_binding_needed:
             try:
                 domain_binding = await self._dc_binding_probe(self._domain)
             except Exception as exc:  # noqa: BLE001
@@ -2137,15 +2327,158 @@ class DetectedEscalations(NamedTuple):
         return out
 
 
-def published_template_labels(cas: Iterable[CollectorNode]) -> set[str]:
+def esc10_template_candidates_present(result: CollectionResult) -> bool:
+    """Whether a published template has the ESC10 template shape.
+
+    The ESC10 detector with the weakest binding inputs: an authentication
+    template, no manager approval, no authorised signature, an enrollee the
+    detector would name, published by a CA. Pure. ``False`` means ESC10 is
+    absent whatever the domain controllers enforce, so their registry need not
+    be read.
+    """
+    from adscan_internal.services.collector.adcs_detectors.constants import (  # noqa: PLC0415
+        CERT_MAPPING_UPN,
+    )
+    from adscan_internal.services.collector.adcs_detectors.esc10 import (  # noqa: PLC0415
+        detect_esc10,
+    )
+
+    templates = [n for n in result.nodes.values() if n.kind == "CertTemplate"]
+    if not templates:
+        return False
+    labels = published_template_labels(
+        n for n in result.nodes.values() if n.kind == "EnterpriseCA"
+    )
+    edges_by_target: dict[str, list[CollectorEdge]] = {}
+    for edge in result.edges:
+        edges_by_target.setdefault(edge.target_object_id, []).append(edge)
+    for template in templates:
+        if not template_is_published(template, labels):
+            continue
+        if detect_esc10(
+            template_node=template,
+            template_acl_edges=edges_by_target.get(template.object_id, []),
+            domain="",
+            cert_mapping_methods=CERT_MAPPING_UPN,
+            strong_cert_binding_enforced=False,
+        ):
+            return True
+    return False
+
+
+def ca_reach_by_id(
+    result: CollectionResult,
+    cas: Iterable[CollectorNode],
+    ca_probes: Mapping[str, "_CAProbeBundle"],
+    *,
+    extra_computer_hostnames: Iterable[str] = (),
+) -> dict[str, str]:
+    """Each Enterprise CA's reach, keyed by object id. Pure.
+
+    ``extra_computer_hostnames`` adds computer names read outside ``result``: the
+    read-only recheck collects only the PKI objects, so it reads the owners of a
+    silent CA host from the directory and hands them in, and the decision stays
+    this function's.
+
+    ``orphaned`` is the observed-certain decommissioned CA
+    (:func:`_ca_host_is_orphaned`: the name did not resolve AND no computer
+    object owns it), the same decision ``_stamp_orphaned_cas`` records on the CA.
+    Otherwise the CA reads what the shared enrollment probe answered
+    (``ca_host_access.probe_ca_enrollment_reach``): ``reachable``,
+    ``unreachable`` or ``not_contacted``. A CA no probe ran for is ABSENT, so a
+    caller never reads an unprobed authority as answered or as silent.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_NOT_CONTACTED,
+        CA_REACH_ORPHANED,
+        CA_REACH_REACHABLE,
+        CA_REACH_UNREACHABLE,
+    )
+
+    known = {CA_REACH_REACHABLE, CA_REACH_UNREACHABLE, CA_REACH_NOT_CONTACTED}
+    computer_hostnames = _collect_computer_hostnames(result) | {
+        str(n).strip().lower().rstrip(".") for n in extra_computer_hostnames if n
+    }
+    reach: dict[str, str] = {}
+    for ca in cas:
+        probe = ca_probes.get(ca.object_id)
+        if probe is None:
+            continue
+        web = probe.web
+        ca_host = str(ca.properties.get("dns_hostname") or "").strip()
+        if _ca_host_is_orphaned(
+            ca_host=ca_host,
+            name_unresolvable=bool(web is not None and web.could_not_verify),
+            computer_hostnames=computer_hostnames,
+        ):
+            reach[ca.object_id] = CA_REACH_ORPHANED
+            continue
+        observed = str(getattr(probe, "enrollment_reach", "") or "")
+        if observed in known:
+            reach[ca.object_id] = observed
+    return reach
+
+
+def publishing_cas_for_template(
+    template: CollectorNode,
+    cas: Iterable[CollectorNode],
+    reach: Mapping[str, str],
+) -> list[dict[str, str]] | None:
+    """The authorities that publish ``template``, each with its reach.
+
+    ``None`` when any publishing authority has no recorded reach (no probe ran
+    for it): the record is only written when it is complete, so a partial one
+    can never declare a gap the collection did not observe. ``[]`` when no
+    authority publishes the template.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        publishing_ca_entry,
+    )
+
+    cn = str(template.properties.get("cn") or "").strip().casefold()
+    if not cn:
+        return []
+    entries: list[dict[str, str]] = []
+    for ca in cas:
+        if cn not in published_template_labels([ca]):
+            continue
+        state = reach.get(ca.object_id)
+        if not state:
+            return None
+        entries.append(
+            publishing_ca_entry(
+                name=ca.name,
+                dns_hostname=ca.properties.get("dns_hostname"),
+                reach=state,
+            )
+        )
+    return entries
+
+
+def published_template_labels(
+    cas: Iterable[CollectorNode],
+    *,
+    reach: Mapping[str, str] | None = None,
+) -> set[str]:
     """Casefolded enrollment names (``cn``) every Enterprise CA publishes.
 
     The publication gate (mirrors Certipy's ``is_enabled``): a template is
     issuable only when its ``cn`` appears in some CA's ``certificateTemplates``.
     Matched on ``cn``, never ``displayName``, which may differ.
+
+    With ``reach`` (:func:`ca_reach_by_id`), a decommissioned (``orphaned``)
+    authority publishes nothing: a template it alone lists cannot be requested
+    from anyone. An authority with no recorded reach still counts, so a
+    missing probe never hides a finding.
     """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_ORPHANED,
+    )
+
     labels: set[str] = set()
     for ca in cas:
+        if reach is not None and reach.get(ca.object_id) == CA_REACH_ORPHANED:
+            continue
         ca_templates = ca.properties.get("certificate_templates") or []
         if not isinstance(ca_templates, (list, tuple)):
             ca_templates = [ca_templates]
@@ -2154,6 +2487,109 @@ def published_template_labels(cas: Iterable[CollectorNode]) -> set[str]:
             if label:
                 labels.add(label)
     return labels
+
+
+def _stamp_template_publication(
+    edges: list[CollectorEdge],
+    publishing_cas: list[dict[str, str]] | None,
+    *,
+    published: bool,
+) -> None:
+    """Record a template escalation's publishing authorities on its edges.
+
+    Top-level notes, so the derivation pass lifts them onto the compromise edge
+    and both surfaces read them without unpacking ``raw_collector_notes``:
+
+    * ``publishing_cas`` — every authority that lists the template, with reach;
+    * ``template_published`` — whether a non-decommissioned authority lists it
+      (the publication gate's own answer, stamped even without a reach record);
+    * ``ca_host`` — the authority a reader should look at first;
+    * ``adcs_finding_state`` — the collection's data gap (or hygiene) when no
+      authority that publishes the template answered, from the ONE rule in
+      ``adcs_finding_state.template_publication_state``.
+
+    ``None`` (an authority with no recorded reach) stamps only
+    ``template_published``, so the edge declares no gap the collection did not
+    observe.
+    """
+    for edge in edges:
+        edge.notes["template_published"] = bool(published)
+    if publishing_cas is None:
+        return
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        ADCS_FINDING_STATE_KEY,
+        PUBLISHING_CAS_KEY,
+        build_adcs_finding_state,
+        first_live_ca_host,
+        publication_gap_reason,
+        template_publication_state,
+    )
+
+    state = template_publication_state(publishing_cas)
+    ca_host = first_live_ca_host(publishing_cas)
+    for edge in edges:
+        edge.notes[PUBLISHING_CAS_KEY] = [dict(entry) for entry in publishing_cas]
+        if ca_host:
+            edge.notes["ca_host"] = ca_host
+        if state:
+            edge.notes[ADCS_FINDING_STATE_KEY] = build_adcs_finding_state(
+                state=state,
+                ca_host=ca_host,
+                reason=publication_gap_reason(publishing_cas),
+                publishing_cas=publishing_cas,
+            )
+
+
+#: CA escalations whose step is carried by the authority's RPC interface, so
+#: the shared enrollment probe's answer is the reach that decides whether the
+#: step can be validated. ESC8 is reached over web enrollment, which the web
+#: probe already proved by emitting it.
+_RPC_REACHED_CA_RELATIONS = frozenset({"ADCSESC7", "ADCSESC11"})
+
+
+def _stamp_ca_authority(
+    edges: list[CollectorEdge], ca: CollectorNode, reach: str
+) -> None:
+    """Name the authority a CA escalation is about, with its reach.
+
+    ``ca_host`` on every CA escalation. For the RPC-reached ones, the authority
+    as a one-entry ``publishing_cas`` record with ``authority_role`` set to
+    ``vulnerable_ca``, so the one rule that makes a template escalation a data
+    gap makes a CA escalation on an authority that did not answer one too.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        ADCS_FINDING_STATE_KEY,
+        AUTHORITY_ROLE_KEY,
+        AUTHORITY_ROLE_VULNERABLE_CA,
+        PUBLISHING_CAS_KEY,
+        build_adcs_finding_state,
+        publication_gap_reason,
+        publishing_ca_entry,
+        template_publication_state,
+    )
+
+    ca_dns = str(ca.properties.get("dns_hostname") or "").strip().rstrip(".").lower()
+    entries = (
+        [publishing_ca_entry(name=ca.name, dns_hostname=ca_dns, reach=reach)]
+        if reach
+        else None
+    )
+    state = template_publication_state(entries) if entries else ""
+    for edge in edges:
+        if ca_dns:
+            edge.notes.setdefault("ca_host", ca_dns)
+        if entries is None or edge.relation not in _RPC_REACHED_CA_RELATIONS:
+            continue
+        edge.notes[PUBLISHING_CAS_KEY] = [dict(entry) for entry in entries]
+        edge.notes[AUTHORITY_ROLE_KEY] = AUTHORITY_ROLE_VULNERABLE_CA
+        if state:
+            edge.notes[ADCS_FINDING_STATE_KEY] = build_adcs_finding_state(
+                state=state,
+                ca_host=ca_dns,
+                reason=publication_gap_reason(entries),
+                publishing_cas=entries,
+                authority_role=AUTHORITY_ROLE_VULNERABLE_CA,
+            )
 
 
 def template_is_published(template: CollectorNode, labels: set[str]) -> bool:
@@ -2169,6 +2605,7 @@ def detect_collected_escalations(
     oid_links: "_OidToGroupLinks | None",
     ca_probes: Mapping[str, "_CAProbeBundle"],
     domain_binding: tuple[int, bool] | None,
+    reach_by_ca: Mapping[str, str] | None = None,
 ) -> DetectedEscalations:
     """Run every ESC detector over one collection's PKI objects. No side effects.
 
@@ -2194,7 +2631,17 @@ def detect_collected_escalations(
         domain_binding if domain_binding is not None else (0, False)
     )
 
-    published_labels = published_template_labels(cas)
+    # Per-CA reach (orphaned / reachable / unreachable / not contacted). The
+    # publication gate counts only authorities that are not decommissioned, and
+    # every template escalation carries its publishing authorities with their
+    # reach, so an escalation none of them can serve reads as the gap it is.
+    # ``reach_by_ca`` given: the caller (the read-only recheck) already derived it
+    # with :func:`ca_reach_by_id` over reads this result does not carry.
+    reach_by_ca = dict(reach_by_ca) if reach_by_ca is not None else ca_reach_by_id(result, cas, ca_probes)
+    published_labels = published_template_labels(cas, reach=reach_by_ca)
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_ORPHANED,
+    )
 
     # Build a "is template published by any CA whose ESC6 probe says
     # SAN2 is enabled?" flag per template. ESC6 takes a single bool;
@@ -2206,6 +2653,8 @@ def detect_collected_escalations(
     for ca in cas:
         probe = ca_probes.get(ca.object_id)
         if probe is None or probe.registry is None:
+            continue
+        if reach_by_ca.get(ca.object_id) == CA_REACH_ORPHANED:
             continue
         if not probe.registry.editf_attributesubjectaltname2_enabled:
             continue
@@ -2234,6 +2683,11 @@ def detect_collected_escalations(
                 f"[adcs-collector] esc detection failed for {template.object_id}: {exc}"
             )
             continue
+        _stamp_template_publication(
+            new_edges,
+            publishing_cas_for_template(template, cas, reach_by_ca),
+            published=template_is_published(template, published_labels),
+        )
         template_edges.extend(new_edges)
 
     # Per-PKI-object detection (ESC5: write on NTAuthStore / RootCA / AIACA / EnterpriseCA).
@@ -2244,6 +2698,11 @@ def detect_collected_escalations(
     pki_edges: list[CollectorEdge] = []
     for pki_node in result.nodes.values():
         if pki_node.kind not in {"NTAuthStore", "RootCA", "AIACA", "EnterpriseCA"}:
+            continue
+        # A decommissioned authority's enrollment object publishes nothing
+        # anyone can request, so write access to it is no escalation step. The
+        # authority itself is reported as a hygiene finding.
+        if reach_by_ca.get(pki_node.object_id) == CA_REACH_ORPHANED:
             continue
         try:
             new_edges = detect_esc5(
@@ -2269,6 +2728,11 @@ def detect_collected_escalations(
     # Per-CA detection (ESC7 + probe-driven ESC8 / ESC11).
     ca_edges_by_ca: dict[str, list[CollectorEdge]] = {}
     for ca in cas:
+        if reach_by_ca.get(ca.object_id) == CA_REACH_ORPHANED:
+            # A decommissioned authority issues nothing: no CA escalation is a
+            # step anyone can run. ABSENT from the map (not an empty list), so
+            # no check on it is recorded as clear. It is reported as hygiene.
+            continue
         probe = ca_probes.get(ca.object_id)
         # Merge the LDAP-derived CA ACL edges with the ManageCA /
         # ManageCertificates edges read from the CA's own security
@@ -2310,6 +2774,8 @@ def detect_collected_escalations(
             print_info_debug(
                 f"[adcs-collector] esc detection failed for CA {ca.object_id}: {exc}"
             )
+            continue
+        _stamp_ca_authority(ca_edges_by_ca[ca.object_id], ca, reach_by_ca.get(ca.object_id, ""))
     return DetectedEscalations(template_edges, pki_edges, ca_edges_by_ca)
 
 
@@ -2523,6 +2989,7 @@ class _CAProbeBundle:
         "ca_security_edges",
         "esc12",
         "registry_skip_reason",
+        "enrollment_reach",
     )
 
     def __init__(
@@ -2533,6 +3000,7 @@ class _CAProbeBundle:
         ca_security_edges: list["CollectorEdge"] | None = None,
         esc12: Any = None,
         registry_skip_reason: str = "",
+        enrollment_reach: str = "",
     ) -> None:
         self.registry = registry
         self.web = web
@@ -2541,3 +3009,7 @@ class _CAProbeBundle:
         # the collector has no shell to resolve a local-admin credential with.
         self.esc12 = esc12
         self.registry_skip_reason = registry_skip_reason
+        # What the shared CA enrollment probe answered for this CA's RPC
+        # enrollment ports (``ca_host_access.probe_ca_enrollment_reach``):
+        # reachable / unreachable / not_contacted, or "" when no probe ran.
+        self.enrollment_reach = enrollment_reach

@@ -12,7 +12,8 @@ read, called through their single implementations:
    (``attack_graph_core.enrich_foreign_dc_nodes_from_inventory``), then the
    membership-aware privilege-tier stamp of any node that lacks one
    (synthetic, foreign-endpoint and overlay nodes; collected nodes are stamped
-   when they are built);
+   when they are built), then Tier 0 by delegation for a group whose members
+   are all Tier 0 (``compromise_class.stamp_tier0_by_delegation``);
 3. edge classification (``attack_graph_service.classify_graph_edges``);
 4. the Tier-0-source prune;
 5. the AD CS display contract (``attack_graph_findings.stamp_adcs_edge_display_contract``);
@@ -68,6 +69,21 @@ def run_post_overlay(
         bool(attack_graph_core.enrich_foreign_dc_nodes_from_inventory(graph, domains_data))
     )
     attack_graph_core._backfill_privilege_tier(graph)  # noqa: SLF001
+    # A group whose transitive members are all Tier 0 is Tier 0 by delegation:
+    # graded before classification, the prune and the finding gate read tiers.
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        stamp_tier0_by_delegation,
+    )
+
+    counts["tier0_by_delegation"] = stamp_tier0_by_delegation(graph)
+    # What a delegation or a GPO immediate task yields depends on its target
+    # (access on a member computer, compromise on a writable domain controller
+    # or a group): stamped once, on every such edge, runtime edges included.
+    from adscan_internal.services.post_exploitation.access_followups import (  # noqa: PLC0415
+        stamp_arrival_classes,
+    )
+
+    counts["arrival_classes_stamped"] = stamp_arrival_classes(graph)
     counts["classified"] = attack_graph_service.classify_graph_edges(graph)
     counts["tier0_source_pruned"] = attack_graph_service._prune_tier0_source_attack_edges(  # noqa: SLF001
         graph

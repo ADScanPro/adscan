@@ -14,6 +14,7 @@ import contextlib
 import os
 import queue as _queue
 import threading
+import time
 from typing import Any, Optional
 
 from adscan_core import telemetry
@@ -21,14 +22,19 @@ from adscan_core.rich_output import background_console_context, print_info_debug
 from adscan_internal.cli.creds import save_ntlm_hash
 from adscan_core.workspace_domain_buckets import reserved_bucket_display_label
 from adscan_internal.cli.poisoning import (
-    _record_poison_captured_ntlmv2_user,
     _run_suite,
+    capture_was_answered,
+    record_poison_capture_provenance,
 )
 from adscan_internal.services.captured_credential_attribution import (
     storage_domain_for_capture,
 )
 from adscan_internal.rich_output import mark_sensitive
 from adscan_internal.services.background_jobs.cracking_enqueue import enqueue_cracking_job
+from adscan_internal.services.credential_harvest_record import (
+    CAPTURE_NETWORK,
+    CAPTURE_POISONING,
+)
 from adscan_internal.services.background_jobs.results_bus import (
     JobResult,
     JobResultSink,
@@ -59,6 +65,10 @@ class PoisoningJobRuntime:
         self._capture_queue: _queue.Queue = _queue.Queue()
         self._async_thread: Optional[threading.Thread] = None
         self._consumer_thread: Optional[threading.Thread] = None
+        # How long the poisoners listened, on time.monotonic (ADscan steps the
+        # wall clock mid-scan). The coverage block states it per interface.
+        self._listen_started: Optional[float] = None
+        self._listen_stopped: Optional[float] = None
 
     # ── JobRuntime protocol ─────────────────────────────────────────────────
 
@@ -126,9 +136,18 @@ class PoisoningJobRuntime:
             daemon=True,
         )
         self._consumer_thread.start()
+        self._listen_started = time.monotonic()
+        # The network starting position's clock (scan_summary 1.4).
+        from adscan_internal.services.scan_route_timing import (  # noqa: PLC0415
+            record_poisoning_listen_start,
+        )
+
+        record_poisoning_listen_start(self.shell)
         return True
 
     def stop(self) -> None:
+        if self._listen_started is not None and self._listen_stopped is None:
+            self._listen_stopped = time.monotonic()
         self._stop_event.set()
         self._capture_queue.put(None)  # wake the consumer
         if self._async_thread is not None:
@@ -136,8 +155,19 @@ class PoisoningJobRuntime:
         if self._consumer_thread is not None:
             self._consumer_thread.join(timeout=5.0)
 
+    def listened_seconds(self) -> int:
+        """Seconds the poisoners have listened (0 before they were ready)."""
+        if self._listen_started is None:
+            return 0
+        end = self._listen_stopped if self._listen_stopped is not None else time.monotonic()
+        return max(0, int(end - self._listen_started))
+
     def snapshot(self) -> dict[str, Any]:
-        return {"captured": self.captured, "interface": self.interface}
+        return {
+            "captured": self.captured,
+            "interface": self.interface,
+            "listened_seconds": self.listened_seconds(),
+        }
 
     def is_alive(self) -> bool:
         return bool(self._async_thread is not None and self._async_thread.is_alive())
@@ -197,8 +227,15 @@ def _handle_capture_to_sink(runtime: "PoisoningJobRuntime", item: dict) -> None:
     # Domain-scoped provenance only applies when the capture IS attributed: the
     # reserved bucket is not a domain, so recording a graph-edge precursor
     # against it would key the follow-up attack step to nothing.
-    if version == "v2" and attributed:
-        _record_poison_captured_ntlmv2_user(shell, domain, user)
+    if attributed:
+        record_poison_capture_provenance(
+            shell,
+            domain,
+            user,
+            version,
+            interface=getattr(runtime, "interface", None),
+            capture=item.get("capture"),
+        )
 
     runtime.captured += 1
 
@@ -268,6 +305,12 @@ def _handle_capture_to_sink(runtime: "PoisoningJobRuntime", item: dict) -> None:
         enqueue_cracking_job(
             shell, domain=domain, user=user, ntlm_version=version, hash_file=hash_file,
             effort=resolve_effort_or_default(shell),
+            # A poisoning capture only when our poisoner answered that host; any
+            # other authentication the shared listener handed to this job is a
+            # network capture, never a poisoning route.
+            capture_origin=(
+                CAPTURE_POISONING if capture_was_answered(item.get("capture")) else CAPTURE_NETWORK
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)

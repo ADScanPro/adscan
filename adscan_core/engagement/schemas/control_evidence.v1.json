@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.control_evidence/1",
+  "title": "ADscan evidence by control and corrective action plan v1",
+  "description": "control_evidence.json: the export by control ID a client loads into a governance, risk and compliance tool or a statement of applicability. Written by one writer (build_control_evidence_document in adscan_internal/pro/reporting/control_evidence_export.py) into the deliverable kit by `adscan deliver`, and served by the web console (GET /workspaces/{name}/compliance/evidence-export?format=json). Per selected framework and measure: the evidence state (never a compliance verdict), the checks related to the measure with their date and result, and the findings by their stable engagement id. Then the corrective action plan, one entry per finding, in the shape of Delegated Regulation (EU) 2025/1190 art. 13.2 and the ENS corrective action plan; owner and target_date are the client's fields (empty in a kit). Personal data is minimised: no account, host, group or file name and no finding details are exported. Two CSV companions carry the same data flat: control_evidence.csv (one row per framework measure) and corrective_plan.csv (one row per finding). Version marker: schema_version, '1.<minor>'. Declared objects may gain fields within a major; do not reject unknown keys.",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "source", "language", "scope", "personal_data", "notice", "frameworks", "findings"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "generated_at": {"$ref": "#/$defs/timestamp"},
+    "source": {
+      "type": "object",
+      "required": ["product", "version", "surface"],
+      "properties": {
+        "product": {"const": "ADscan"},
+        "version": {"type": "string", "$comment": "The ADscan engine version that produced the document."},
+        "surface": {"enum": ["kit", "console"]}
+      }
+    },
+    "language": {"type": "string", "minLength": 2, "maxLength": 16, "$comment": "Language of the labels and the notice (en, es, zh-TW). Identifiers and enums never change with it."},
+    "scope": {
+      "type": "object",
+      "required": ["workspace", "assessed_at", "domains", "frameworks"],
+      "properties": {
+        "workspace": {"type": "string"},
+        "assessed_at": {"$ref": "#/$defs/nullable_timestamp", "$comment": "When the assessment the evidence comes from was generated."},
+        "domains": {"type": "array", "items": {"type": "string"}, "$comment": "The domains the assessment enumerated (the evidence comes from these)."},
+        "discovered_domains": {"type": "array", "items": {"type": "string"}, "$comment": "1.1: domains the assessment learned of (a trust partner) without enumerating them; never assessed, listed apart from domains."},
+        "frameworks": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "personal_data": {"enum": ["minimised"]},
+    "notice": {"type": "string", "$comment": "The fixed clause: technical evidence, not a certification, not a compliance opinion, not a TLPT."},
+    "frameworks": {"type": "array", "items": {"$ref": "#/$defs/framework"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/plan_entry"}}
+  },
+  "$defs": {
+    "timestamp": {"type": "string", "minLength": 10, "maxLength": 64},
+    "nullable_timestamp": {"oneOf": [{"$ref": "#/$defs/timestamp"}, {"type": "null"}]},
+    "nullable_string": {"type": ["string", "null"]},
+    "count": {"type": "integer", "minimum": 0},
+    "evidence_state": {"enum": ["open_findings", "client_evidence", "no_findings", "not_assessed"]},
+    "framework": {
+      "type": "object",
+      "required": ["key", "label", "edition", "evidence_counts", "measures"],
+      "properties": {
+        "key": {"type": "string"},
+        "label": {"type": "string"},
+        "edition": {"$ref": "#/$defs/nullable_string", "$comment": "Which edition of the framework the mapping was built against."},
+        "evidence_counts": {
+          "type": "object",
+          "required": ["related_measures", "open_findings", "client_evidence", "no_findings", "not_assessed"],
+          "properties": {
+            "related_measures": {"$ref": "#/$defs/count"},
+            "open_findings": {"$ref": "#/$defs/count"},
+            "client_evidence": {"$ref": "#/$defs/count"},
+            "no_findings": {"$ref": "#/$defs/count"},
+            "not_assessed": {"$ref": "#/$defs/count"},
+            "universe_total": {"$ref": "#/$defs/count", "$comment": "1.3: ENS, NIS2 and DORA only. The size of the framework's transcribed universe (the 73 measures of Anexo II, the ten points of Article 21(2), the DORA requirements an identity and directory assessment can evidence)."},
+            "universe_not_assessed": {"$ref": "#/$defs/count", "$comment": "1.3: the universe members no check of this assessment reaches plus the related ones that read not_assessed."}
+          }
+        },
+        "measures": {"type": "array", "items": {"$ref": "#/$defs/measure"}},
+        "universe": {"type": "array", "items": {"$ref": "#/$defs/universe_member"}, "$comment": "1.3: ENS, NIS2 and DORA only. Every member of the transcribed universe, in normative order."}
+      }
+    },
+    "universe_member": {
+      "type": "object",
+      "required": ["measure_id", "citation", "name", "evidence_state", "evidence_state_label", "related_to_checks"],
+      "properties": {
+        "measure_id": {"type": "string"},
+        "citation": {"type": "string"},
+        "name": {"type": "string"},
+        "evidence_state": {"$ref": "#/$defs/evidence_state"},
+        "evidence_state_label": {"type": "string"},
+        "related_to_checks": {"type": "boolean", "$comment": "False: no check of this assessment reaches the member, so it reads not_assessed."}
+      }
+    },
+    "measure": {
+      "type": "object",
+      "required": ["measure_id", "citation", "name", "family", "evidence_state", "evidence_state_label", "assessed_at", "finding_ids", "checks", "attack_path_evidence", "not_assessed_reason", "technical_observation"],
+      "properties": {
+        "measure_id": {"type": "string", "$comment": "The engine's measure key (op.acc.5, A.8.5, art_9_4_d)."},
+        "citation": {"type": "string", "$comment": "How the measure is cited (op.acc.5, Art. 9(4)(d)). Use this as the control ID in a GRC tool."},
+        "name": {"type": "string"},
+        "family": {"type": "string"},
+        "evidence_state": {"$ref": "#/$defs/evidence_state"},
+        "evidence_state_label": {"type": "string"},
+        "assessed_at": {"$ref": "#/$defs/nullable_timestamp", "$comment": "When the assessment that evaluated this measure ran. 1.1: null for a not_assessed measure, which no assessment evaluated."},
+        "finding_ids": {"type": "array", "items": {"type": "string"}},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}},
+        "attack_path_evidence": {
+          "type": "object",
+          "required": ["total", "validated", "partial", "safety_blocked", "identified"],
+          "properties": {
+            "total": {"$ref": "#/$defs/count"},
+            "validated": {"$ref": "#/$defs/count"},
+            "partial": {"$ref": "#/$defs/count"},
+            "safety_blocked": {"$ref": "#/$defs/count"},
+            "identified": {"$ref": "#/$defs/count"}
+          }
+        },
+        "not_assessed_reason": {"$ref": "#/$defs/nullable_string"},
+        "technical_observation": {"type": "boolean"}
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["check", "title", "domain", "result", "checked_at", "finding_id"],
+      "properties": {
+        "check": {"type": "string", "$comment": "The finding catalog key or the control check key."},
+        "title": {"type": "string"},
+        "domain": {"type": "string"},
+        "result": {"enum": ["finding_open", "finding_closed", "finding_pending_confirmation", "control_holds", "control_contrary", "control_incomplete"], "$comment": "1.2: finding_pending_confirmation is a finding graded on an inference that awaits the client's confirmation; it is listed in finding_ids too."},
+        "checked_at": {"$ref": "#/$defs/nullable_timestamp"},
+        "finding_id": {"$ref": "#/$defs/nullable_string", "$comment": "The stable finding id when the check is a finding; joins findings[*].finding_id."}
+      }
+    },
+    "plan_entry": {
+      "type": "object",
+      "required": ["finding_id", "key", "domain", "title", "deficiency", "risk", "related_measures", "proposed_correction", "priority", "severity", "root_cause", "owner", "target_date", "status", "status_label", "closure", "first_seen", "last_seen"],
+      "properties": {
+        "finding_id": {"type": "string", "$comment": "Stable across re-runs: adscan_core.engagement.identity.finding_id(key, domain)."},
+        "key": {"type": "string"},
+        "domain": {"type": "string"},
+        "title": {"type": "string"},
+        "deficiency": {"type": "string"},
+        "risk": {"type": "string", "$comment": "The risk if the deficiency is not corrected (the finding's impact)."},
+        "related_measures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["framework", "citations"],
+            "properties": {
+              "framework": {"type": "string"},
+              "citations": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "proposed_correction": {"type": "array", "items": {"type": "string"}, "$comment": "The ways to fix the finding; steps and commands are in the AD Hardening Playbook."},
+        "priority": {"type": "number", "minimum": 0, "$comment": "The ADscan Priority (ADscan's own rating, not a CVSS score)."},
+        "severity": {"enum": ["critical", "high", "medium", "low", "info"]},
+        "root_cause": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["kind", "cwe"],
+              "properties": {
+                "kind": {"enum": ["weakness_class"]},
+                "cwe": {"type": "string"}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "owner": {"type": "string", "$comment": "The client's field; empty when not recorded."},
+        "target_date": {"type": "string", "$comment": "The client's field (YYYY-MM-DD); empty when not recorded."},
+        "status": {"enum": ["open", "reopened", "remediated", "object_removed", "accepted", "false_positive"]},
+        "status_label": {"type": "string"},
+        "closure": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["verified_at", "method", "method_label"],
+              "properties": {
+                "verified_at": {"type": "string"},
+                "method": {"enum": ["recheck", "assessment"]},
+                "method_label": {"type": "string"}
+              }
+            },
+            {"type": "null"}
+          ],
+          "$comment": "The later run that no longer detected the finding; null while it has not been re-tested."
+        },
+        "first_seen": {"$ref": "#/$defs/nullable_string"},
+        "last_seen": {"$ref": "#/$defs/nullable_string"}
+      }
+    }
+  }
+}

@@ -38,6 +38,26 @@ backend alike.
 from __future__ import annotations
 
 from typing import Any, Mapping
+from adscan_core.reporting.unauthenticated_entry import (  # noqa: F401 - re-exported
+    REACHED_VIA_NULL_SESSION,
+    REACHED_VIA_GUEST_SESSION,
+    REACHED_VIA_BROADCAST_POISONING,
+    UNAUTHENTICATED_ENTRY_KIND,
+    UNAUTHENTICATED_ENTRY_LABELS,
+    UNAUTHENTICATED_ENTRY_LABEL_DEFAULT,
+    _ENTRY_LABEL_TO_REACHED_VIA,
+    entry_label_for_reached_via,
+    is_unauthenticated_entry_label,
+    reached_via_from_entry_label,
+)
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import (
+    active_report_language,
+    gettext,
+    gettext_noop,
+    report_language_scope,
+    trn,
+)
 
 #: The note keys the share-credential provenance service stamps on an edge whose
 #: read was proven over the unauthenticated (null-session) phase. Restated here
@@ -45,71 +65,22 @@ from typing import Any, Mapping
 #: ``adscan_internal`` import and the web backend can consume it directly.
 UNAUTHENTICATED_REACHABLE_NOTE_KEY = "unauthenticated_reachable"
 REACHED_VIA_NOTE_KEY = "reached_via"
-REACHED_VIA_NULL_SESSION = "null_session"
-#: The read was obtained over an SMB guest session (the server accepted the
-#: built-in guest account with no real domain credential). A different honest
-#: mechanism from the null session, so it gets its own HOW sentence below.
-REACHED_VIA_GUEST_SESSION = "guest_session"
-
-#: The node ``kind`` token of the synthetic ``Unauthenticated`` entry node that the
-#: attack-path engine prepends as step 0 of a proven no-credential path. A shared
-#: contract: the engine stamps it, the exposure aggregator keys the maximum-exposure
-#: affected-count on it, and the web CTEM renders the step-0 node with it. Defined
-#: here (not only in the engine) so the web backend can recognize the synthetic
-#: entry node WITHOUT importing the engine across the tier boundary.
-UNAUTHENTICATED_ENTRY_KIND = "Unauthenticated"
-
-#: The synthetic entry node's display label, keyed by ``reached_via``. This is the
-#: exact client-facing string the engine MINTS for the step-0 node, so it is owned
-#: here (the client-copy SSOT) and the engine imports it — one producer, one
-#: decoder. The web recognizes the step-0 node by this label when the synthetic
-#: node is absent from its persisted graph snapshot.
-UNAUTHENTICATED_ENTRY_LABELS: dict[str, str] = {
-    REACHED_VIA_NULL_SESSION: "Unauthenticated (null session)",
-    REACHED_VIA_GUEST_SESSION: "Unauthenticated (guest session)",
-}
-#: Default entry label (the conservative null-session wording) for an unknown token.
-UNAUTHENTICATED_ENTRY_LABEL_DEFAULT = UNAUTHENTICATED_ENTRY_LABELS[REACHED_VIA_NULL_SESSION]
-
-#: Reverse map: a minted entry label (lower-cased) → its ``reached_via`` token, so
-#: the ONE producer of the label is also the ONE decoder. Built once at import.
-_ENTRY_LABEL_TO_REACHED_VIA: dict[str, str] = {
-    label.strip().lower(): via for via, label in UNAUTHENTICATED_ENTRY_LABELS.items()
-}
+#: The ``reached_via`` tokens whose entry is a share READ over a pre-authentication
+#: session. Only these carry the read-set (who the share's ACL allows) and only these
+#: are re-executed by re-performing the read over the same bind.
+SHARE_READ_REACHED_VIA: frozenset[str] = frozenset(
+    {REACHED_VIA_NULL_SESSION, REACHED_VIA_GUEST_SESSION}
+)
 
 
-def entry_label_for_reached_via(reached_via: str = REACHED_VIA_NULL_SESSION) -> str:
-    """Return the synthetic ``Unauthenticated`` entry label for a bind token.
+def reached_via_is_share_read(reached_via: Any) -> bool:
+    """Return whether ``reached_via`` names a share read over a null or guest session.
 
-    The single producer of the step-0 node's display label. An unknown token falls
-    back to the null-session wording (the conservative default).
+    The read-set (``authorized_by_acl``) and the re-executable bind belong to these
+    entries only. A capture-derived origin (broadcast poisoning) is a position on the
+    network, proven by the capture the run already made, and is never re-run.
     """
-    token = str(reached_via or "").strip() or REACHED_VIA_NULL_SESSION
-    return UNAUTHENTICATED_ENTRY_LABELS.get(token, UNAUTHENTICATED_ENTRY_LABEL_DEFAULT)
-
-
-def is_unauthenticated_entry_label(label: Any) -> bool:
-    """Return whether ``label`` is a synthetic ``Unauthenticated`` entry label.
-
-    Matches ONLY the exact labels the engine MINTS for the step-0 node
-    (``Unauthenticated (null session)`` / ``(guest session)``) — never a real
-    directory principal — so the "never treat a real principal as the synthetic
-    entry" honesty invariant holds on every surface that recognizes it.
-    """
-    return str(label or "").strip().lower() in _ENTRY_LABEL_TO_REACHED_VIA
-
-
-def reached_via_from_entry_label(label: Any) -> str:
-    """Return the ``reached_via`` token (null/guest) encoded by an entry ``label``.
-
-    Decodes a synthetic entry label back to its bind kind. A FALLBACK only — the
-    authoritative source is the edge/node ``reached_via`` note. Defaults to
-    ``REACHED_VIA_NULL_SESSION`` for any label that is not a recognized entry label.
-    """
-    return _ENTRY_LABEL_TO_REACHED_VIA.get(
-        str(label or "").strip().lower(), REACHED_VIA_NULL_SESSION
-    )
-
+    return str(reached_via or "").strip() in SHARE_READ_REACHED_VIA
 
 #: The finding/vulnerability key(s) whose weakness IS the unauthenticated entry
 #: vector a path begins from, keyed by ``reached_via``. A path that starts over a
@@ -122,6 +93,7 @@ def reached_via_from_entry_label(label: Any) -> str:
 ENTRY_VECTOR_FINDING_KEYS: dict[str, tuple[str, ...]] = {
     REACHED_VIA_GUEST_SESSION: ("smb_guest_shares",),
     REACHED_VIA_NULL_SESSION: ("smb_null_domain",),
+    REACHED_VIA_BROADCAST_POISONING: ("llmnr_nbtns_poisoning",),
 }
 
 
@@ -159,7 +131,7 @@ def entry_vector_finding_keys_for_path(path: Any) -> set[str]:
 #: The short badge a client surface shows on the proven-no-credential entry edge
 #: (report finding row, LITE/PRO step, web edge-detail chip). Says the certainty,
 #: not the mechanism — the mechanism is the HOW sentence below.
-UNAUTHENTICATED_REACH_BADGE = "Executable without credentials: confirmed"
+UNAUTHENTICATED_REACH_BADGE = gettext_noop("Executable without credentials: confirmed")
 
 #: The stable ``affected_users_source`` token stamped on the synthetic
 #: ``Unauthenticated`` entry path. It is NOT a broad-group expansion token (it is
@@ -175,7 +147,7 @@ UNAUTHENTICATED_ENTRY_AFFECTED_SOURCE = "unauthenticated_entry"
 #: scope (CLI "Affected Scope" line, report, web), so the phrase is worded
 #: identically everywhere. It states the truth — anyone on the network, holding no
 #: account — and never invents a named principal the path does not have.
-UNAUTHENTICATED_ENTRY_AFFECTED_SCOPE_PHRASE = "any unauthenticated actor"
+UNAUTHENTICATED_ENTRY_AFFECTED_SCOPE_PHRASE = gettext_noop("any unauthenticated actor")
 
 #: The domain-level KPI key the exposure aggregator stamps when a PROVEN path to
 #: FULL domain compromise began from an unauthenticated foothold (a null/guest
@@ -246,27 +218,38 @@ def unauthenticated_headline(validated_routes: int = 1) -> str:
     """
 
     routes = max(1, int(validated_routes or 0))
-    noun = "route" if routes == 1 else "routes"
-    verb = "begins" if routes == 1 else "begin"
-    return (
+    return trn(
         "A path to full domain compromise starts here with no credentials at all. "
-        f"ADscan confirmed {routes} {noun} that {verb} with no account and no "
-        "foothold to obtain first."
+        "ADscan confirmed {n} route that begins with no account and no "
+        "foothold to obtain first.",
+        "A path to full domain compromise starts here with no credentials at all. "
+        "ADscan confirmed {n} routes that begin with no account and no "
+        "foothold to obtain first.",
+        routes,
     )
 
 #: SO-WHAT (severity / the buyer's fact): this path needs no foothold at all.
-UNAUTHENTICATED_REACH_SO_WHAT = (
+UNAUTHENTICATED_REACH_SO_WHAT = gettext_noop(
     "This path to domain compromise starts with no credential. Any actor with "
     "network access to this server, holding no account, can begin it, with no "
     "foothold to obtain first. ADscan confirmed this by reaching the entry "
     "point with no credential, so it is a proven exposure, not a potential one."
 )
 
+#: SO-WHAT for an entry reached from a position on the network segment.
+UNAUTHENTICATED_REACH_SO_WHAT_SEGMENT = gettext_noop(
+    "This path to domain compromise starts with no credential. Any device on the "
+    "same network segment as the victim, holding no account, can begin it by "
+    "answering a name-resolution request. ADscan confirmed this by capturing the "
+    "account's authentication and recovering its password, so it is a proven "
+    "exposure, not a potential one."
+)
+
 #: HOW (the honest mechanism — the differentiator). States that the Anonymous
 #: identity does NOT hold the share permission, and that the read works through
 #: the server's null-session access, so the client is not confused by seeing an
 #: "anonymous" read where no Anonymous entry exists in the share's permissions.
-UNAUTHENTICATED_REACH_HOW = (
+UNAUTHENTICATED_REACH_HOW = gettext_noop(
     "The share was readable over an SMB null session: an unauthenticated "
     "connection with no username and no password. This is not because the "
     "Anonymous Logon identity holds a permission on the share: the share's "
@@ -283,7 +266,7 @@ UNAUTHENTICATED_REACH_HOW = (
 #: the read works because the server accepts the built-in guest logon to this
 #: resource. Stated plainly so an auditor who looks for a "Guests" entry in the
 #: ACL and does not find one still trusts the finding.
-UNAUTHENTICATED_REACH_HOW_GUEST = (
+UNAUTHENTICATED_REACH_HOW_GUEST = gettext_noop(
     "The share was readable over an SMB guest session: a logon that required no "
     "real domain credential, because the server accepts the built-in guest "
     "account with a blank or trivial secret. This is not because the Guests "
@@ -294,11 +277,30 @@ UNAUTHENTICATED_REACH_HOW_GUEST = (
     "credential."
 )
 
+#: HOW for an entry reached by answering a broadcast name-resolution request. No
+#: session and no permission are involved: the victim host asked its local network
+#: for a name, the scanner answered, and the host authenticated to it.
+UNAUTHENTICATED_REACH_HOW_SEGMENT = gettext_noop(
+    "A host on this network segment asked the local network to resolve a name "
+    "through LLMNR, NBT-NS or mDNS, which answer any device that replies. ADscan "
+    "replied from the same segment, the host authenticated to it, and the captured "
+    "NetNTLM response was cracked offline into the account's password. No account "
+    "and no permission were needed: only a position on the segment where the "
+    "request was broadcast."
+)
+
 #: The HOW sentence keyed by the ``reached_via`` token. Any unknown token falls
 #: back to the null-session sentence (the conservative, long-standing default).
 _REACHED_VIA_HOW: dict[str, str] = {
     REACHED_VIA_NULL_SESSION: UNAUTHENTICATED_REACH_HOW,
     REACHED_VIA_GUEST_SESSION: UNAUTHENTICATED_REACH_HOW_GUEST,
+    REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_HOW_SEGMENT,
+}
+
+#: The SO-WHAT sentence keyed by ``reached_via``; the share-read sentence is the
+#: default for both pre-authentication sessions.
+_REACHED_VIA_SO_WHAT: dict[str, str] = {
+    REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_SO_WHAT_SEGMENT,
 }
 
 #: The affected-asset display for the access VECTOR, keyed by ``reached_via``.
@@ -307,8 +309,11 @@ _REACHED_VIA_HOW: dict[str, str] = {
 #: LEVEL, that the file needs no credential to read. It names the POSITION (a
 #: null/guest session), never a directory principal with a permission.
 _REACHED_VIA_VECTOR_DISPLAY: dict[str, str] = {
-    REACHED_VIA_NULL_SESSION: "Reachable over an unauthenticated SMB null session",
-    REACHED_VIA_GUEST_SESSION: "Reachable over an unauthenticated SMB guest session",
+    REACHED_VIA_NULL_SESSION: gettext_noop("Reachable over an unauthenticated SMB null session"),
+    REACHED_VIA_GUEST_SESSION: gettext_noop("Reachable over an unauthenticated SMB guest session"),
+    REACHED_VIA_BROADCAST_POISONING: gettext_noop(
+        "Reachable from a position on the local network segment, with no account"
+    ),
 }
 
 
@@ -322,30 +327,82 @@ def unauthenticated_vector_display(reached_via: str = REACHED_VIA_NULL_SESSION) 
     wording (the conservative default).
     """
     token = str(reached_via or "").strip() or REACHED_VIA_NULL_SESSION
-    return _REACHED_VIA_VECTOR_DISPLAY.get(
-        token, _REACHED_VIA_VECTOR_DISPLAY[REACHED_VIA_NULL_SESSION]
+    return gettext(
+        _REACHED_VIA_VECTOR_DISPLAY.get(token, _REACHED_VIA_VECTOR_DISPLAY[REACHED_VIA_NULL_SESSION])
     )
+
+
+def is_unauthenticated_vector_display(text: str) -> bool:
+    """Whether ``text`` is one of the access-vector labels above, in any language.
+
+    A renderer that has only the flat display string has to recognise the
+    vector to type it, and recognising it by its English opening words breaks
+    the moment the label is translated: the Spanish report would file the
+    vector as a user account. This asks the SSOT instead, in the language the
+    document is being written in and in the source language, which is what a
+    stored artifact carries.
+    """
+    candidate = str(text or "").strip().casefold()
+    if not candidate:
+        return False
+    labels = {gettext(message).casefold() for message in _REACHED_VIA_VECTOR_DISPLAY.values()}
+    if active_report_language() != SOURCE_LANGUAGE:
+        with report_language_scope(SOURCE_LANGUAGE):
+            labels |= {gettext(message).casefold() for message in _REACHED_VIA_VECTOR_DISPLAY.values()}
+    return candidate in labels
 
 #: Remediation checklist (native, client-runnable, impact-ordered). Close the
 #: null-session avenue, tighten the broad share permission, remove the exposed
 #: secret and rotate the account it exposed. Native PowerShell / registry /
 #: Group Policy only — no offensive tooling, no competitor product.
 UNAUTHENTICATED_REACH_REMEDIATION: tuple[str, ...] = (
-    "Remove this share from null-session access: on the server, confirm the "
-    "share is not listed under the registry value "
-    "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters\\"
-    "NullSessionShares, and ensure RestrictNullSessAccess is set to 1 (the "
-    "hardened default). List and audit the shares with Get-SmbShare, and tighten "
-    "the share's permissions with Set-SmbShare / Grant-SmbShareAccess / "
-    "Revoke-SmbShareAccess.",
-    "Remove the broad read grant (Everyone / Users) from the share's permissions "
-    "so that only the accounts that need the content can read it, and apply the "
-    "matching restriction through Group Policy where the share is managed "
-    "centrally.",
-    "Remove the exposed secret at its source: delete the file that stored the "
-    "credential in a recoverable form, and rotate the account it exposed, "
-    "confirming no other object still carries the old secret.",
+    gettext_noop(
+        "Remove this share from null-session access: on the server, confirm the "
+        "share is not listed under the registry value "
+        "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters\\"
+        "NullSessionShares, and ensure RestrictNullSessAccess is set to 1 (the "
+        "hardened default). List and audit the shares with Get-SmbShare, and tighten "
+        "the share's permissions with Set-SmbShare / Grant-SmbShareAccess / "
+        "Revoke-SmbShareAccess."
+    ),
+    gettext_noop(
+        "Remove the broad read grant (Everyone / Users) from the share's permissions "
+        "so that only the accounts that need the content can read it, and apply the "
+        "matching restriction through Group Policy where the share is managed "
+        "centrally."
+    ),
+    gettext_noop(
+        "Remove the exposed secret at its source: delete the file that stored the "
+        "credential in a recoverable form, and rotate the account it exposed, "
+        "confirming no other object still carries the old secret."
+    ),
 )
+
+
+#: Remediation checklist for an entry reached by broadcast name-resolution
+#: poisoning: remove what can be poisoned, then make a captured response worthless.
+UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT: tuple[str, ...] = (
+    gettext_noop(
+        "Turn off LLMNR through Group Policy: Computer Configuration > Administrative "
+        "Templates > Network > DNS Client > Turn off multicast name resolution = "
+        "Enabled, linked to every OU that holds computers."
+    ),
+    gettext_noop(
+        "Disable NetBIOS over TCP/IP on every interface (DHCP scope option 001 "
+        "value 0x2, or the adapter's NetbiosOptions registry value set to 2), and "
+        "turn off mDNS by setting EnableMDNS to 0 under "
+        "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters."
+    ),
+    gettext_noop(
+        "Rotate the password of every account whose authentication was captured, "
+        "and require passphrases long enough that a captured NetNTLM response "
+        "cannot be cracked offline."
+    ),
+)
+
+_REACHED_VIA_REMEDIATION: dict[str, tuple[str, ...]] = {
+    REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT,
+}
 
 
 def _notes_from_mapping(value: Any) -> Mapping[str, Any]:
@@ -517,7 +574,7 @@ def unauthenticated_reach_view(reached_via: str = REACHED_VIA_NULL_SESSION) -> d
             an unknown token falls back to the null-session copy.
 
     Returns:
-        A dict with ``badge`` (the short chip), ``so_what`` (the severity
+        A dict, in the active report language, with ``badge`` (the short chip), ``so_what`` (the severity
         sentence), ``how`` (the honest mechanism for ``reached_via``),
         ``reached_via`` (the stable token, normalized to a known value), and
         ``remediation`` (the ordered checklist tuple).
@@ -527,17 +584,25 @@ def unauthenticated_reach_view(reached_via: str = REACHED_VIA_NULL_SESSION) -> d
     how = _REACHED_VIA_HOW.get(token)
     if how is None:
         token, how = REACHED_VIA_NULL_SESSION, UNAUTHENTICATED_REACH_HOW
+    so_what = _REACHED_VIA_SO_WHAT.get(token, UNAUTHENTICATED_REACH_SO_WHAT)
+    remediation = _REACHED_VIA_REMEDIATION.get(token, UNAUTHENTICATED_REACH_REMEDIATION)
     return {
-        "badge": UNAUTHENTICATED_REACH_BADGE,
-        "so_what": UNAUTHENTICATED_REACH_SO_WHAT,
-        "how": how,
+        "badge": gettext(UNAUTHENTICATED_REACH_BADGE),
+        "so_what": gettext(so_what),
+        "how": gettext(how),
         "reached_via": token,
-        "remediation": UNAUTHENTICATED_REACH_REMEDIATION,
+        "remediation": tuple(gettext(item) for item in remediation),
     }
 
 
 __all__ = [
+    "REACHED_VIA_BROADCAST_POISONING",
     "REACHED_VIA_GUEST_SESSION",
+    "SHARE_READ_REACHED_VIA",
+    "UNAUTHENTICATED_REACH_HOW_SEGMENT",
+    "UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT",
+    "UNAUTHENTICATED_REACH_SO_WHAT_SEGMENT",
+    "reached_via_is_share_read",
     "REACHED_VIA_NOTE_KEY",
     "REACHED_VIA_NULL_SESSION",
     "UNAUTHENTICATED_DOMAIN_BREAKER_KEY",
@@ -549,6 +614,7 @@ __all__ = [
     "UNAUTHENTICATED_REACHABLE_NOTE_KEY",
     "entry_label_for_reached_via",
     "is_unauthenticated_entry_label",
+    "is_unauthenticated_vector_display",
     "reached_via_from_entry_label",
     "ENTRY_VECTOR_FINDING_KEYS",
     "entry_vector_finding_keys_for_path",

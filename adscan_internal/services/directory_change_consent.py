@@ -16,8 +16,13 @@ The answer comes from the scan policy, not from the workspace type
   enables it (``check_id``); a preparatory change when the policy accepts its
   class (``change_class``): a policy that enables a technique needing a manual
   cleanup has accepted manual-cleanup changes.
-* **Attended** (an interactive ``start``, or the web with an operator deciding
-  each step): the operator is asked, with the prompt preset to that same answer.
+* **Attended** at a terminal (an interactive ``start``): the operator is asked,
+  with the prompt preset to that same answer.
+* **Attended without a terminal** (``adscan ci`` or the web worker under a
+  "Decide during scan" policy): only attack steps and the trusted-domain scope
+  reach the operator (``relay_operator_decision``), so this change takes the
+  policy's answer like an unattended run, and the run states it instead of
+  printing a question nobody is asked.
 * **Map-only** (decide-during-scan policy, no operator): refused.
 * **No policy**: the built-in for the environment of the policy the workspace
   last had (:func:`adscan_core.scan_policy.policy.builtin_for_environment`: a
@@ -40,7 +45,9 @@ from adscan_core.scan_policy import gate
 from adscan_core.scan_policy.execution import (
     DECISION_MAP_ONLY,
     DECISION_UNATTENDED,
+    UNATTENDED_ENTRIES,
     execution_decision,
+    run_entry,
 )
 from adscan_core.scan_policy.policy import builtin_definition, builtin_for_environment
 from adscan_core.scan_policy.settings import policy_environment
@@ -116,20 +123,45 @@ def directory_change_consent_default(
         return False
 
 
+def _operator_at_terminal(shell: Any) -> bool:
+    """True when this run was started at a terminal (``adscan start``, the REPL).
+
+    An unattended entry (``ci``, ``execute``, ``recheck``, the web worker) has no
+    terminal to answer at; under "Decide during scan" its console answers only
+    attack steps and the trusted-domain scope.
+    """
+    try:
+        return run_entry(shell) not in UNATTENDED_ENTRIES
+    except Exception:  # noqa: BLE001 - unknown: assume nobody is there
+        return False
+
+
+def _state_policy_answer(statement: str | None, *, consented: bool) -> None:
+    """Say what the policy decided for a change nobody was asked about."""
+    if not consented or not statement:
+        return
+    from adscan_internal.rich_output import print_info  # noqa: PLC0415
+
+    print_info(statement)
+
+
 def confirm_directory_change(
     shell: Any,
     prompt: str,
     *,
     check_id: str | None = None,
     change_class: str | None = None,
+    statement: str | None = None,
 ) -> bool:
     """Decide one opt-in directory change: by the policy, or by asking with its answer.
 
     Args:
         shell: The active shell.
-        prompt: The question shown when the operator decides.
+        prompt: The question shown when an operator at a terminal decides.
         check_id: The technique whose own write this is, when it is one.
         change_class: The class of a preparatory write, when it is one.
+        statement: What the run prints when the policy consented and nobody was
+            asked (a statement, never a question). ``None`` prints nothing.
 
     Returns:
         Whether to make the change. Never raises: a failure declines it.
@@ -143,7 +175,11 @@ def confirm_directory_change(
     default = directory_change_consent_default(
         shell, check_id=check_id, change_class=change_class
     )
-    if decision == DECISION_UNATTENDED:
+    if decision == DECISION_UNATTENDED or not _operator_at_terminal(shell):
+        # No question reaches anyone here (unattended, or "Decide during scan"
+        # without a terminal, where only steps and scope are relayed): the
+        # policy answers, and the run says so rather than printing a question.
+        _state_policy_answer(statement, consented=default)
         return default
     from adscan_internal.rich_output import confirm_ask  # noqa: PLC0415
 

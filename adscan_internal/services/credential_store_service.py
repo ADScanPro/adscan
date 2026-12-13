@@ -392,6 +392,25 @@ class CredentialStoreService(BaseService):
             credential_changed = False
             stored_is_hash = current_is_hash
             stored_strength = current_strength
+        elif current_is_hash and (not is_hash) and same_secret(credential, current_cred) is True:
+            # The incoming password IS the cleartext of the hash already held:
+            # one secret in two formats, proven by the comparison itself. The
+            # password is the more usable format, so it takes the active slot
+            # whatever origin produced the string (a description attribute, a
+            # file in a share), and it inherits the strongest evidence of the
+            # two. Ranking by origin alone left the account stored as an NT
+            # hash after its cleartext had been confirmed. The hash is
+            # retained below in its typed slot.
+            credential_changed = True
+            if current_rank > incoming_rank:
+                stored_strength = current_strength
+        elif (not current_is_hash) and is_hash and same_secret(current_cred, credential) is True:
+            # The mirror case: the hash of the password already stored. The
+            # password stays active whatever the ranks are, and the hash is
+            # retained below. Its stronger evidence carries over.
+            credential_changed = False
+            stored_is_hash = False
+            stored_strength = current_strength if current_rank >= incoming_rank else incoming_strength
         elif incoming_rank > current_rank:
             # Proven material takes the slot from an unproven string whatever
             # the formats are. The displaced secret is retained below.
@@ -695,6 +714,47 @@ class CredentialStoreService(BaseService):
         )
         return True
 
+    def retire_adscan_provisioned_credential(
+        self,
+        *,
+        domains_data: MutableMapping[str, Any],
+        domain: str,
+        username: str,
+        secret: Any,
+    ) -> bool:
+        """Remove a credential ADscan itself created, and only that one.
+
+        A provenance-checked, secret-scoped removal: nothing is removed unless
+        the stored entry's origin is ``adscan_provisioned`` AND the stored
+        secret is the one named. A recovered or client credential for the same
+        name is never touched, so this is not an operator purge of client
+        data; it is ADscan retiring its own artefact after the account was
+        deleted. The sidecar records go with the entry.
+
+        Returns:
+            ``True`` if the entry was removed.
+        """
+        from adscan_core.credential_origins import (  # noqa: PLC0415
+            ORIGIN_ADSCAN_PROVISIONED,
+        )
+
+        domain_data = self._resolve_domain_data(domains_data, domain)
+        creds = domain_data.get("credentials") or {}
+        key = self._resolve_credential_key(creds, username)
+        if key is None:
+            return False
+        origin = self._credential_meta_record(domain_data, key).get("credential_origin")
+        if str(origin or "") != ORIGIN_ADSCAN_PROVISIONED:
+            return False
+        result = self.delete_domain_credential(
+            domains_data=domains_data,
+            domain=domain,
+            username=key,
+            secret=secret,
+            allow_proven=True,
+        )
+        return result.outcome is DomainCredentialDeleteOutcome.DELETED
+
     @staticmethod
     def _resolve_credential_key(creds: Any, username: str) -> str | None:
         """Return the stored key for ``username``, matched case-insensitively."""
@@ -789,6 +849,47 @@ class CredentialStoreService(BaseService):
             is_hash=is_hash,
             credential_changed=credential_changed,
         )
+
+    def remove_local_credential(
+        self,
+        *,
+        domains_data: MutableMapping[str, Any],
+        domain: str,
+        host: str,
+        service: str,
+        username: str,
+    ) -> bool:
+        """Remove ONE local (host/service) credential entry; prune what empties.
+
+        The local twin of :meth:`purge_domain_credential_entry`, for an account
+        whose life ADscan ended (a local administrator it created and then
+        deleted). The username is matched case-insensitively, as a SAM does;
+        the host and service are the exact keys the entry was stored under.
+
+        Returns:
+            ``True`` if an entry was removed.
+        """
+        domain_data = self._resolve_domain_data(domains_data, domain)
+        local_creds = domain_data.get("local_credentials")
+        if not isinstance(local_creds, MutableMapping):
+            return False
+        host_creds = local_creds.get(host)
+        if not isinstance(host_creds, MutableMapping):
+            return False
+        service_creds = host_creds.get(service)
+        if not isinstance(service_creds, MutableMapping):
+            return False
+        folded = str(username or "").strip().casefold()
+        matches = [
+            name for name in service_creds if str(name or "").strip().casefold() == folded
+        ]
+        for name in matches:
+            service_creds.pop(name, None)
+        if not service_creds:
+            host_creds.pop(service, None)
+        if not host_creds:
+            local_creds.pop(host, None)
+        return bool(matches)
 
     # ------------------------------------------------------------------ #
     # Kerberos tickets — TGTs only
@@ -1291,6 +1392,30 @@ def _normalize_hex_secret(value: str | None, *, expected_len: int) -> str:
 # being mis-used for a DCSync against the DC.
 
 
+@dataclass(frozen=True)
+class TicketPersistence:
+    """What :func:`persist_service_ticket` did with a minted ticket.
+
+    Truthy when the ticket is in the store. ``acceptance`` is the target host's
+    answer (``None`` when the ticket was never presented); ``rejected`` is the
+    one outcome a minting step must turn into its own failure.
+    """
+
+    stored: bool
+    acceptance: Any = None
+
+    def __bool__(self) -> bool:
+        return self.stored
+
+    @property
+    def rejected(self) -> bool:
+        return bool(getattr(self.acceptance, "rejected", False))
+
+    def rejection_sentence(self) -> str:
+        """The operator line for a rejected ticket ("" when it was not rejected)."""
+        return self.acceptance.rejection_sentence() if self.rejected else ""
+
+
 def persist_service_ticket(
     domains_data: MutableMapping[str, Any],
     *,
@@ -1301,8 +1426,16 @@ def persist_service_ticket(
     impersonated_user: str,
     spn: str,
     target_host: str,
-) -> bool:
+    shell: Any = None,
+) -> "TicketPersistence":
     """Persist an S4U/RBCD/delegation-derived service ticket (single source).
+
+    The ticket is presented to ``target_host`` first
+    (``service_ticket_acceptance.present_ticket_to_host``): a ticket the host
+    rejects is NOT stored, and the returned outcome carries the host's answer so
+    the minting step fails with it. Every flow that mints a ticket on someone's
+    behalf passes here, so every one of them is proven the same way; a caller
+    must read the outcome, never assume the ticket was stored.
 
     Parses the resulting ccache via :func:`inspect_ccache` to recover the
     issuance / expiry timestamps and the realm, builds a :class:`ServiceTicket`
@@ -1326,11 +1459,19 @@ def persist_service_ticket(
             ccache's first service ticket.
         target_host: Host portion of the SPN, kept separate so consumers can
             match by host without parsing.
+        shell: The session shell. Every producer passes it: this is the ONE seam
+            where a minted ticket is declared as material of the attack route
+            executing now (``route_artifact_registry.declare_route_ticket``), so a
+            later step of that route proves itself with the route's own ticket and
+            never with one another route minted. Outside a route (or from another
+            thread) nothing is declared.
 
     Returns:
-        ``True`` when the ticket was persisted, ``False`` otherwise.  Failures
-        are swallowed (logged at debug) — a missing persistence is a soft loss
-        (the ccache file is still on disk), never worth aborting exploitation.
+        A :class:`TicketPersistence`: truthy when the ticket was stored, with the
+        host's answer in ``acceptance`` and ``rejected`` set when the host
+        refused the ticket.  Other failures are swallowed (logged at debug): a
+        missing persistence is a soft loss (the ccache file is still on disk),
+        never worth aborting exploitation.
     """
     from adscan_internal.models.service_ticket import (  # noqa: PLC0415
         ServiceTicket,
@@ -1347,8 +1488,39 @@ def persist_service_ticket(
 
     normalized_ccache = str(ccache_path or "").strip()
     if not normalized_ccache:
-        return False
+        return TicketPersistence(stored=False)
+    acceptance = None
     try:
+        from adscan_internal.services.service_ticket_acceptance import (  # noqa: PLC0415
+            present_ticket_to_host,
+        )
+
+        # Proof before storage: the host this ticket is meant to open reads it.
+        acceptance = present_ticket_to_host(
+            domains_data,
+            domain=domain,
+            target_host=str(target_host or "").strip() or _spn_host(str(spn or "")),
+            ccache_path=normalized_ccache,
+            shell=shell,
+        )
+        if acceptance.rejected:
+            print_info_debug(
+                "service_tickets: not stored, the target host rejected the ticket "
+                f"spn={mark_sensitive(str(spn or ''), 'service')} "
+                f"impersonated={mark_sensitive(str(impersonated_user or ''), 'user')} "
+                f"detail={acceptance.detail}"
+            )
+            return TicketPersistence(stored=False, acceptance=acceptance)
+        from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+            active_route_step_triple,
+            declare_route_ticket,
+            route_scope_origin,
+        )
+
+        # The step of the executing route that minted this ticket ("" outside a
+        # route): persisted so the route still recognizes its own ticket when it is
+        # resumed in a later run.
+        producing_step = active_route_step_triple(shell) if shell is not None else ""
         info = inspect_ccache(normalized_ccache)
         first_st = info.first_service_ticket()
         ticket = ServiceTicket(
@@ -1368,19 +1540,31 @@ def persist_service_ticket(
             etype=getattr(first_st, "etype", None) if first_st else None,
             issued_at=first_st.starttime if first_st else None,
             expires_at=first_st.endtime if first_st else None,
+            source_step=producing_step or None,
         )
+        producing_route = route_scope_origin(shell) if shell is not None else {}
+        if producing_route:
+            ticket.notes["route_origin"] = producing_route
+        ticket.notes["host_acceptance"] = acceptance.verdict
         stored = CredentialStoreService().store_service_ticket(
             domains_data=domains_data,
             domain=domain,
             ticket=ticket,
         )
+        if stored and shell is not None:
+            declare_route_ticket(
+                shell,
+                ccache_path=ticket.ccache_path,
+                principal=ticket.impersonated_user,
+                host=ticket.target_host,
+            )
         if stored:
             print_info_debug(
                 f"service_tickets: persisted {mark_sensitive(ticket.ccache_path, 'path')} "
                 f"kind={ticket.kind.value} spn={mark_sensitive(ticket.spn, 'service')} "
                 f"impersonated={mark_sensitive(ticket.impersonated_user, 'user')}"
             )
-        return stored
+        return TicketPersistence(stored=bool(stored), acceptance=acceptance)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -1388,7 +1572,7 @@ def persist_service_ticket(
             f"service_tickets: failed to persist {mark_sensitive(normalized_ccache, 'path')}: "
             f"{type(exc).__name__}: {mark_sensitive(str(exc), 'detail')}"
         )
-        return False
+        return TicketPersistence(stored=False, acceptance=acceptance)
 
 
 def _spn_host(spn: str) -> str:
@@ -1809,8 +1993,13 @@ def resolve_scoped_ticket_for_host(
     domain: str,
     host: str,
     service: str = "cifs",
+    accept: Any = None,
 ) -> Optional[tuple[str, str]]:
     """Return the best stored service ticket scoped to *host*, if any.
+
+    ``accept`` is an optional ``(ServiceTicket) -> bool`` filter: a ticket it
+    refuses is not a candidate (the actor ladder uses it to look only at tickets
+    another route minted when it resolves the foreign reserve).
 
     Walks ``domains_data[domain]["service_tickets"]`` and returns the newest,
     non-expired ticket whose ``target_host`` (or SPN host) is an alias of
@@ -1880,15 +2069,30 @@ def resolve_scoped_ticket_for_host(
         # is still the source of truth and may be valid).
         if ticket.expires_at is not None and ticket.expires_at <= now:
             continue
+        if accept is not None and not accept(ticket):
+            continue
         candidates.append(ticket)
 
     if not candidates:
         return None
 
-    # Newest first: prefer the most recently issued ticket; ties broken by the
+    # A ticket the attack route executing NOW minted comes first: a route proves
+    # itself with its own material, never with a ticket another route minted for
+    # the same host. Outside a route no ticket is "own" and the order is unchanged.
+    # Then newest first: prefer the most recently issued ticket; ties broken by the
     # later expiry.  Unknown timestamps sort last (treated as oldest).
-    def _sort_key(t) -> tuple[int, int]:
-        return (t.issued_at or 0, t.expires_at or 0)
+    from adscan_internal.services.route_artifact_registry import (  # noqa: PLC0415
+        ticket_is_route_own,
+    )
+
+    def _sort_key(t) -> tuple[bool, int, int]:
+        return (
+            ticket_is_route_own(
+                shell, ccache_path=t.ccache_path, source_step=t.source_step
+            ),
+            t.issued_at or 0,
+            t.expires_at or 0,
+        )
 
     best = max(candidates, key=_sort_key)
     return best.impersonated_user, best.ccache_path
@@ -1976,8 +2180,12 @@ def resolve_execution_credential(
     domain: str,
     host: str,
     relation: str,
+    accept: Any = None,
 ) -> Optional[tuple[str, str]]:
     """Return the best host-scoped service ticket for the NEXT step, or ``None``.
+
+    ``accept`` filters the candidate tickets (see
+    :func:`resolve_scoped_ticket_for_host`).
 
     The single entry point a chained step should call to reuse a service ticket
     minted by a prior step (RBCD/S4U2Proxy, constrained delegation, SPNJack,
@@ -2014,13 +2222,15 @@ def resolve_execution_credential(
     service = kerberos_service_for_relation(relation)
     # Preferent: a ticket whose SPN class already matches this step wins.
     hit = resolve_scoped_ticket_for_host(
-        shell, domain=domain, host=host, service=service
+        shell, domain=domain, host=host, service=service, accept=accept
     )
     if hit is not None:
         return hit
     # No service-matched ticket — accept any non-expired ticket for this host
     # (a ccache carrying the TGT serves every service on the host).
-    return resolve_scoped_ticket_for_host(shell, domain=domain, host=host, service="")
+    return resolve_scoped_ticket_for_host(
+        shell, domain=domain, host=host, service="", accept=accept
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -2288,6 +2498,23 @@ def resolve_principal_credential(
             return None
         requested = active_user
         explicit_secret = None
+
+    # The client's cleanup account never authenticates for the assessment, even
+    # when the run recovered its secret: it is reserved for undoing ADscan's
+    # changes (``reserved_principals``). The revert cascade builds its own
+    # credentials and never asks this resolver.
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
+    if is_reserved_cleanup_principal(
+        SimpleNamespace(domains_data=domains_data if isinstance(domains_data, dict) else {}),
+        domain,
+        requested,
+    ):
+        return None
 
     ccache = _stored_ccache_for(domains_data, domain=domain, username=requested)
     if explicit_secret is not None:

@@ -75,7 +75,7 @@ class JohnEngine:
         hash_kind: str,
         runtime_seconds: Optional[int] = None,
         status_sink: Optional[StatusSink] = None,  # noqa: ARG002 — no live feed
-        abort_check: Optional[AbortCheck] = None,  # noqa: ARG002 — nothing to act on
+        abort_check: Optional[AbortCheck] = None,
     ) -> CrackResult:
         """Run ``tier`` against ``hash_file`` via the existing John service.
 
@@ -91,11 +91,12 @@ class JohnEngine:
                 John emits no machine-readable progress stream to feed it, so a
                 blocking caller's surface falls back to its elapsed-vs-budget
                 reading rather than being told a progress figure nobody measured.
-            abort_check: Accepted for protocol parity and deliberately unused,
-                for the same reason: with no live progress stream there is never
-                anything to decide mid-run, so a caller's early-stop seam is
-                never armed on this backend and John's own ``--max-run-time``
-                remains its only bound.
+            abort_check: A cooperative stop (normally the caller's
+                scan-control step). Polled while the crack pass runs; when it
+                fires John is stopped gracefully and the pot read still returns
+                everything recovered before the stop. A budget-shortfall watch
+                never fires here (John emits no progress stream to judge), so
+                in practice only an operator or platform stop arms it.
 
         Returns:
             A :class:`CrackResult` carrying every recovered ``username ->
@@ -133,10 +134,43 @@ class JohnEngine:
             rules=ruleset,
             john_config=john_conf_path() if ruleset else None,
             max_run_time=runtime_seconds,
+            abort_check=abort_check,
         )
+        recovered = dict(recovered or {})
         return CrackResult(
-            recovered=dict(recovered or {}),
+            recovered=recovered,
             engine=self.name,
             ruleset=ruleset,
             tier_name=tier.name,
+            recovered_sources=_exact_sources(recovered, tier),
         )
+
+
+def _exact_sources(recovered: dict, tier: "EffortTier") -> dict:
+    """Credit a list only with the passwords it holds as written.
+
+    John reports no candidate behind a recovery (hashcat's debug output has no
+    John equivalent), so a password that is not in the list as written is
+    recorded ``unknown`` and names no list. Best-effort.
+    """
+    if not recovered:
+        return {}
+    try:
+        from adscan_internal.services.cracking.word_sources import (  # noqa: PLC0415
+            attribute_recoveries,
+        )
+
+        return attribute_recoveries(
+            recovered,
+            wordlist=str(tier.base_path or ""),
+            rules_used=False,
+            exact_only=True,
+            tier_name=str(tier.name or ""),
+        )
+    except Exception as exc:  # noqa: BLE001 — the trace never fails a crack
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}

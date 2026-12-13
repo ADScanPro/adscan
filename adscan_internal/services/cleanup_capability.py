@@ -45,16 +45,15 @@ from adscan_core.scan_policy.revert_rights import (
     RightVerdict,
     ca_key,
 )
+from adscan_core.reporting.reversal_capability import NOBODY_SUBJECTS
 from adscan_internal.rich_output import mark_sensitive
 
 _PLACEHOLDER_DOMAINS = frozenset({"wellknown", ""})
 
 #: The changes nobody can undo, with the kind each is declared by. Worded for
 #: the checklist row ("Nobody can undo <subject>").
-_NOBODY_SUBJECTS: tuple[tuple[str, str], ...] = (
-    ("password_changed", "a password reset"),
-    ("ca_private_key_exfiltrated", "a copy of a CA's private key"),
-)
+#: Worded (and translated on read) in ``adscan_core.reporting.reversal_capability``.
+_NOBODY_SUBJECTS: tuple[tuple[str, str], ...] = tuple(NOBODY_SUBJECTS.items())
 
 
 def _norm(value: Any) -> str:
@@ -100,7 +99,9 @@ def in_scope_cas(shell: Any, domain: str) -> list[dict[str, str]]:
 
     The forest-wide configuration partition lists every CA of the forest under
     each domain's collection, so a CA is kept only for the domain that owns its
-    host (``engagement_scope.collection_host_verdict``).
+    host (``engagement_scope.collection_host_verdict``). A decommissioned CA
+    (``is_orphaned_ca`` on its inventory record) is left out: it issues nothing,
+    so no right on it can close any gap.
     """
     from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
         collection_host_verdict,
@@ -108,11 +109,17 @@ def in_scope_cas(shell: Any, domain: str) -> list[dict[str, str]]:
     )
 
     found: dict[str, dict[str, str]] = {}
+    # A decommissioned authority (host gone, no computer object: the collector's
+    # orphan decision) issues nothing, so nothing it issued needs revoking and no
+    # account should be asked for a right on it. It is reported as hygiene.
+    orphaned: set[str] = set()
 
     def _add(name: Any, host: Any) -> None:
         ca_name = str(name or "").split("@", 1)[0].strip()
         ca_host = str(host or "").strip()
         if not ca_name or not ca_host:
+            return
+        if ca_key(ca_host, ca_name) in orphaned:
             return
         # The verdict only reads what the session was told about the host.
         prepare_scope_targets(shell, [ca_host], domain=domain)
@@ -127,19 +134,38 @@ def in_scope_cas(shell: Any, domain: str) -> list[dict[str, str]]:
             LocalGraphService,
         )
 
-        for record in LocalGraphService(shell)._inventory_records(  # noqa: SLF001
+        records = LocalGraphService(shell)._inventory_records(  # noqa: SLF001
             domain, "adcs_enterprise_cas.json"
-        ):
+        )
+        for record in records:
+            if record.get("is_orphaned_ca"):
+                orphaned.add(
+                    ca_key(
+                        str(record.get("dns_hostname") or "").strip(),
+                        str(record.get("name") or "").split("@", 1)[0].strip(),
+                    )
+                )
+        for record in records:
             _add(record.get("name"), record.get("dns_hostname"))
     except Exception as exc:  # noqa: BLE001 - fall back to the domain record
         telemetry.capture_exception(exc)
     entry = (getattr(shell, "domains_data", None) or {}).get(domain) or {}
     if isinstance(entry, Mapping):
+        # Read by the doctor, which collects nothing (``doctor._read_cleanup_check_inputs``);
+        # it stamps ``is_orphaned_ca`` with the collector's own decision, so the form's
+        # checklist lists the same CAs as the scan's report.
+        doctor_cas = [ca for ca in entry.get("enterprise_cas") or () if isinstance(ca, Mapping)]
+        for ca in doctor_cas:
+            if ca.get("is_orphaned_ca"):
+                orphaned.add(
+                    ca_key(
+                        str(ca.get("dns_hostname") or "").strip(),
+                        str(ca.get("name") or "").split("@", 1)[0].strip(),
+                    )
+                )
         _add(entry.get("ca"), entry.get("adcs_fqdn") or entry.get("adcs"))
-        # Read by the doctor, which collects nothing (``doctor._read_cleanup_check_inputs``).
-        for ca in entry.get("enterprise_cas") or ():
-            if isinstance(ca, Mapping):
-                _add(ca.get("name"), ca.get("dns_hostname"))
+        for ca in doctor_cas:
+            _add(ca.get("name"), ca.get("dns_hostname"))
     return [found[k] for k in sorted(found)]
 
 
@@ -294,6 +320,7 @@ def check_cleanup_capability(
     refresh: bool = False,
     allow_network: bool = True,
     persist: Optional[bool] = None,
+    verify_accounts: bool = True,
 ) -> dict[str, Any]:
     """Establish, read-only, what the cleanup account can undo in scope.
 
@@ -305,6 +332,9 @@ def check_cleanup_capability(
         persist: Record the block for the report and the web. ``None`` (default)
             records it only once an in-scope domain's directory has been read, so
             a snapshot taken before collection never becomes the run's answer.
+        verify_accounts: Check each supplied account signs in first (once per
+            credential). False for a renderer in a later process: it honours the
+            verdict the scan recorded and never signs in.
 
     Returns:
         The block (see ``build_reversal_capability_block``). Never raises.
@@ -331,6 +361,11 @@ def check_cleanup_capability(
         if refresh:
             forget_probe_memo(shell)
         domains = in_scope_domains(shell)
+        account_checks = (
+            _verify_accounts(shell, domains)
+            if allow_network and verify_accounts
+            else _apply_recorded(shell)
+        )
         forests_map = group_by_forest(shell, domains, allow_network=allow_network)
         verdicts: list[RightVerdict] = []
         forests: list[dict[str, Any]] = []
@@ -363,12 +398,23 @@ def check_cleanup_capability(
             in_forest: Optional[bool] = None
             if principal and home:
                 in_forest = same_forest(shell, home, root, allow_network=allow_network)
+            # The account's own hygiene (built-in Administrator, extra Tier 0
+            # groups, an SPN, no pre-authentication, a non-expiring password),
+            # from directory data of its home domain: warned, never blocking.
+            hygiene: dict[str, Any] = {"known": False}
+            if principal and home:
+                from adscan_internal.services.cleanup_account_hygiene import (  # noqa: PLC0415
+                    cleanup_account_hygiene_facts,
+                )
+
+                hygiene = cleanup_account_hygiene_facts(shell, principal=principal, domain=home)
             forests.append(
                 {
                     "root": root,
                     "root_in_scope": root_in_scope,
                     "principal": principal,
                     "account_in_forest": in_forest,
+                    "account_hygiene": hygiene,
                     "domains": members,
                     "cas": cas,
                 }
@@ -388,11 +434,20 @@ def check_cleanup_capability(
             now_running=running,
             turned_off_by_policy=off,
             cleanup_account_supplied=cleanup_account_supplied(),
+            account_checks=account_checks,
         )
         if persist is None:
             persist = any(directory_collected(shell, d) for d in domains)
         if persist:
             _persist(shell, domains, block)
+            # The checklist is what the reversibility-dependent policy defaults
+            # are computed from: re-resolve the policy now, before the attack
+            # phase, so no step re-decides it when it runs.
+            from adscan_internal.services.revert_permission import (  # noqa: PLC0415
+                refresh_policy_revert_permission,
+            )
+
+            refresh_policy_revert_permission(shell)
         return block
     except Exception as exc:  # noqa: BLE001 - the check is a disclosure, never a blocker
         telemetry.capture_exception(exc)
@@ -400,6 +455,63 @@ def check_cleanup_capability(
         return build_reversal_capability_block(
             forests=[], verdicts=[], token_needs={}, checked_at=checked_at
         )
+
+
+def _verify_accounts(shell: Any, domains: Iterable[str]) -> list[dict[str, Any]]:
+    """Check each supplied account works (once per credential) before rights are read.
+
+    An account found unusable leaves the store's lookups, so the checklist that
+    follows is computed as without it and carries the check that says why.
+    """
+    try:
+        from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+            verify_cleanup_accounts,
+        )
+
+        return verify_cleanup_accounts(shell, domains=list(domains) or None)
+    except Exception as exc:  # noqa: BLE001 - the check never blocks the checklist
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def _apply_recorded(shell: Any) -> list[dict[str, Any]]:
+    try:
+        from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+            apply_recorded_verdicts,
+        )
+
+        return apply_recorded_verdicts(shell)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def _this_run_checks(shell: Any) -> list[dict[str, Any]]:
+    try:
+        from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+            account_check_records,
+        )
+
+        return account_check_records(shell)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def _recorded_checks(shell: Any) -> list[dict[str, Any]]:
+    try:
+        from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+            recorded_check_records,
+        )
+
+        return recorded_check_records(shell)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
 
 
 def _persist(shell: Any, domains: Iterable[str], block: Mapping[str, Any]) -> None:
@@ -496,6 +608,10 @@ def print_once(shell: Any, *, force: bool = False) -> None:
     collected; before that, one line says when it will be. Never raises.
     """
     try:
+        # The account check runs before any step that could need the account,
+        # even once the checklist was printed (memoized per credential: never a
+        # second sign-in).
+        _verify_accounts(shell, in_scope_domains(shell))
         if not force and getattr(shell, PRINTED_ATTR, False):
             return
         print_when_a_cleanup_account_is_set(shell)
@@ -517,7 +633,8 @@ def print_when_a_cleanup_account_is_set(shell: Any) -> bool:
             cleanup_account_supplied,
         )
 
-        if not cleanup_account_supplied():
+        _verify_accounts(shell, in_scope_domains(shell))
+        if not cleanup_account_supplied() and not _this_run_checks(shell):
             return False
         if not any_in_scope_domain_collected(shell):
             _note_deferred(shell)
@@ -549,7 +666,7 @@ def refresh_after_collection(shell: Any, domain: str) -> None:
             domain_in_engagement_scope,
         )
 
-        if not cleanup_account_supplied():
+        if not cleanup_account_supplied() and not _this_run_checks(shell):
             return
         if not domain_in_engagement_scope(shell, _norm(domain)):
             return
@@ -580,8 +697,13 @@ def capability_block_for_report(shell: Any) -> Optional[dict[str, Any]]:
         )
 
         block = merge_reversal_capability(getattr(shell, "domains_data", None))
-        if (block is None or block_is_stale(shell, block)) and cleanup_account_supplied():
-            block = check_cleanup_capability(shell)
+        # An account found unusable still gets a block: it states why. The
+        # report renders in a later process: it honours the scan's verdict and
+        # never signs in as the account again.
+        _apply_recorded(shell)
+        supplied = cleanup_account_supplied() or bool(_recorded_checks(shell))
+        if (block is None or block_is_stale(shell, block)) and supplied:
+            block = check_cleanup_capability(shell, verify_accounts=False)
         return block
     except Exception as exc:  # noqa: BLE001 - disclosure states what it has
         telemetry.capture_exception(exc)

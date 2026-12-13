@@ -748,6 +748,74 @@ def add_runtime_admin_to_edge(
 
 
 
+def retire_runtime_principal_edges(
+    shell: object,
+    domain: str,
+    *,
+    username: str,
+    relations: tuple[str, ...] = ("AdminTo", "MemberOf"),
+    origin: str = "retire_runtime_principal_edges",
+) -> int:
+    """Retire the runtime edges recorded FROM an account ADscan created and deleted.
+
+    An account a step created (the administrator of a GPO immediate task, an
+    account an MSSQL SYSTEM escalation minted) is given runtime edges when it is
+    observed: ``AdminTo`` onto the member host, or ``MemberOf`` the domain's
+    Administrators on a domain controller. When the account is deleted at the
+    end of its route those edges no longer hold, and one left behind makes a
+    deleted account a route source on the next build. This retires them
+    (``graph_runtime.retire_runtime_edge``; the op log keeps who and why).
+    Collected edges are never touched: the account did not exist when the
+    directory was collected, so every edge it sources is a runtime one. Returns
+    the number of edges retired; never raises.
+    """
+    label = _canonical_membership_label(domain, username)
+    if not label:
+        return 0
+    wanted = {str(r).strip().lower() for r in relations}
+    retired = 0
+    try:
+        from adscan_core.graph_store import EdgeRef  # noqa: PLC0415
+        from adscan_internal.services import graph_runtime  # noqa: PLC0415
+        from adscan_internal.services.attack_graph_node_identity import (  # noqa: PLC0415
+            resolve_node_candidates,
+        )
+
+        with graph_runtime.write_scope(shell, origin=origin):
+            graph = graph_runtime.scoped_graph(shell, domain)
+            if graph is None:
+                graph = graph_runtime.live_graph(shell, domain, create=False, finalize=False)
+            if not isinstance(graph, dict):
+                return 0
+            nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
+            sources = set(resolve_node_candidates(nodes, label))
+            if not sources:
+                return 0
+            refs = [
+                EdgeRef(
+                    from_id=str(edge.get("from") or ""),
+                    to_id=str(edge.get("to") or ""),
+                    relation=str(edge.get("relation") or ""),
+                )
+                for edge in list(graph.get("edges") or [])
+                if isinstance(edge, dict)
+                and str(edge.get("from") or "") in sources
+                and str(edge.get("relation") or "").strip().lower() in wanted
+            ]
+            for ref in refs:
+                if graph_runtime.retire_runtime_edge(
+                    shell, domain, ref, reason="created_account_deleted", origin=origin
+                ):
+                    retired += 1
+        if retired:
+            graph_runtime.export_graph_if_due(shell, domain, force=True)
+            _invalidate_membership_snapshot_cache(domain)
+    except Exception as exc:  # noqa: BLE001 - a graph write never ends a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return retired
+
+
 def remove_runtime_user_group_membership(
     shell: object,
     domain: str,

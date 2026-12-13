@@ -13,11 +13,18 @@ best-effort: any failure is swallowed + telemetered, never raised.
 """
 from __future__ import annotations
 
+import os
+import threading
 from typing import Any, Optional
 
 from adscan_core import telemetry
 from adscan_core.paths import get_adscan_home
 from adscan_internal.services.background_jobs.cracking_job import CrackingJobRuntime
+from adscan_internal.services.cracking.kerberos_hash_shapes import (
+    ASREP_AES_MODES,
+    current_hashcat_mode,
+    recut_asrep_aes_hashfile,
+)
 from adscan_internal.services.background_jobs.registry import get_or_create_registry
 from adscan_internal.services.background_jobs.results_bus import (
     JobResult,
@@ -37,10 +44,13 @@ from adscan_internal.services.cracking_wordlist_policy import (
     resolve_effort,
     wordlist_tiers_for_workspace,
 )
+from adscan_internal.services.audit_wordlist_fetch import (
+    ensure_audit_wordlist_before_crack,
+)
 from adscan_internal.services.wordlist_service import (
     record_cracking_coverage_for_domain,
 )
-from adscan_core.rich_output import print_exception
+from adscan_core.rich_output import print_exception, print_warning
 
 _KIND = "cracking"
 
@@ -79,7 +89,8 @@ def _resolve_mode_and_version(
     """
     version = str(ntlm_version or "").strip().lower()
     if mode is not None and str(mode).strip():
-        mode_str = str(mode).strip()
+        # A retired AS-REP AES mode (hashcat pre-auth) runs as the real one.
+        mode_str = current_hashcat_mode(str(mode))
         if not version:
             if mode_str == "5500":
                 version = "v1"
@@ -96,7 +107,7 @@ def _resolve_mode_and_version(
 def enqueue_cracking_job(
     shell: Any, *, domain: str, user: str, hash_file: str,
     mode: Optional[str] = None, ntlm_version: Optional[str] = None,
-    effort: Optional[str] = None,
+    effort: Optional[str] = None, capture_origin: Optional[str] = None,
 ) -> Optional[str]:
     """Classify + (for crackable hashes) auto-crack in the background. Best-effort.
 
@@ -112,6 +123,12 @@ def enqueue_cracking_job(
     caller before this change), the job walks the legacy per-workspace-type
     wordlist list — byte-for-byte unchanged.
 
+    ``capture_origin`` names where the hash came from
+    (``credential_harvest_record.CAPTURE_*``). A NetNTLM launcher always passes
+    it (a poisoning capture, a share bait), because the mode cannot tell those
+    apart and the job's result must reach the matching attack step. A roast or
+    NT crack may omit it: the mode implies it.
+
     Returns:
         The active job id when a wordlist crack job is running (either just
         launched or already active for this scope); ``None`` for
@@ -122,6 +139,10 @@ def enqueue_cracking_job(
         mode_str, version = _resolve_mode_and_version(mode, ntlm_version)
         if not mode_str:
             return None
+        if mode_str in ASREP_AES_MODES:
+            # The background job hands the file straight to the cracker, so an
+            # AES AS-REP line saved before 15.0.1 is re-cut here first.
+            recut_asrep_aes_hashfile(hash_file)
 
         scope = f"{user}.m{mode_str}"
         registry = get_or_create_registry(shell)
@@ -139,23 +160,39 @@ def enqueue_cracking_job(
                 # A machine NTLMv2 is neither wordlist- nor rainbow-recoverable
                 # (relay-only). Surface it so it still enters the scan-end
                 # harvest review as "not crackable (machine)" — never a job.
-                _mark_uncrackable_machine(registry, domain, user, version, hash_file)
+                _mark_uncrackable_machine(
+                    registry, domain, user, version, hash_file, capture_origin
+                )
                 return None
             if policy == "rainbow_only":
-                _mark_rainbow_pending(registry, domain, user, version, hash_file)
+                _mark_rainbow_pending(
+                    registry, domain, user, version, hash_file, capture_origin
+                )
                 return None
 
         wordlists_dir = _wordlists_dir(shell)
         # A crack is about to run for this domain, so the deliverable must be
         # able to say how strong it was. Absent corpora are a data gap, and an
         # empty recovered-credentials section must never be read as proof that
-        # every password held.
+        # every password held. On Windows the audit corpus is fetched once
+        # first when this runs on the foreground thread (a job thread never
+        # prints, prompts or downloads: the seam no-ops there).
+        ensure_audit_wordlist_before_crack(shell, wordlists_dir)
         record_cracking_coverage_for_domain(shell, domain, wordlists_dir=wordlists_dir)
         from adscan_internal.services.cracking_wordlist_policy import (  # noqa: PLC0415
             shell_wordlist_profile,
         )
 
         workspace_type = shell_wordlist_profile(shell)
+        # The tiers run the domain's targeted list first when it exists; build
+        # it (with the locale packs the domain calls for) when it is missing
+        # or stale, so an unattended crack gets it too. No-op for the lab
+        # wordlist profile.
+        from adscan_internal.services.password_locale_selection import (  # noqa: PLC0415
+            ensure_targeted_crack_wordlist,
+        )
+
+        ensure_targeted_crack_wordlist(shell, domain)
         runtime_kwargs: dict[str, Any] = {}
         max_effort = ""
         if effort:
@@ -172,13 +209,31 @@ def enqueue_cracking_job(
             )
         if not max_effort and str(effort or "").strip().lower() in EFFORT_LEVELS:
             max_effort = str(effort).strip().lower()
+        _declare_wide_candidates_untried(
+            shell, domain=domain, mode=mode_str, wordlists_dir=wordlists_dir,
+            runtime_kwargs=runtime_kwargs,
+        )
+
+        _drop_tiers_already_covered(
+            shell, domain=domain, hash_file=hash_file, mode=mode_str,
+            effort=max_effort, runtime_kwargs=runtime_kwargs,
+        )
+        _point_tiers_at_owing_accounts(
+            shell, domain=domain, hash_file=hash_file, mode=mode_str,
+            effort=max_effort, runtime_kwargs=runtime_kwargs,
+        )
+        _resume_cut_short_tiers(
+            shell, domain=domain, hash_file=hash_file, mode=mode_str,
+            effort=max_effort, runtime_kwargs=runtime_kwargs,
+        )
 
         job = registry.create(kind=_KIND, scope=scope)
         sink = make_registry_result_sink(registry)
         runtime = CrackingJobRuntime(
             shell, domain=domain, user=user, mode=mode_str, ntlm_version=version,
             hash_file=hash_file, background=True, max_effort=max_effort,
-            sink=sink, job_id=job.id, **runtime_kwargs,
+            sink=sink, job_id=job.id, capture_origin=str(capture_origin or ""),
+            **runtime_kwargs,
         )
         if not runtime.start():
             registry.mark(job.id, state="failed")
@@ -189,6 +244,216 @@ def enqueue_cracking_job(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return None
+
+
+def _drop_tiers_already_covered(
+    shell: Any, *, domain: str, hash_file: str, mode: str, effort: str,
+    runtime_kwargs: dict[str, Any],
+) -> None:
+    """Leave out the ladder tiers every account of the file already ran in full.
+
+    Decided here, on the foreground thread, through the credential testing
+    ledger (``credential_ledger_state.covered_tier_indexes``): a tier stays
+    unless every account in the hash file has a completed run of that exact
+    pass at its current password. The reuse pass and the per-account context
+    pass are not ladder tiers and always run, so an unchanged password an
+    earlier scan recovered is verified first. Best-effort: on any failure the
+    ladder runs whole.
+    """
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            covered_tier_indexes,
+        )
+
+        if runtime_kwargs.get("effort_tiers"):
+            tiers = list(runtime_kwargs["effort_tiers"])
+            pairs = [(t.base_path, t.rule_path) for t in tiers]
+            covered = covered_tier_indexes(
+                shell, domain, hash_file=hash_file, mode=mode, tiers=pairs, effort=effort
+            )
+            if covered:
+                runtime_kwargs["effort_tiers"] = [t for i, t in enumerate(tiers) if i not in covered]
+        elif runtime_kwargs.get("wordlist_tiers"):
+            tiers = list(runtime_kwargs["wordlist_tiers"])
+            covered = covered_tier_indexes(
+                shell, domain, hash_file=hash_file, mode=mode,
+                tiers=[(w, None) for w in tiers], effort=effort,
+            )
+            if covered:
+                runtime_kwargs["wordlist_tiers"] = [w for i, w in enumerate(tiers) if i not in covered]
+    except Exception as exc:  # noqa: BLE001 - the ladder runs whole
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _tier_pairs(runtime_kwargs: dict[str, Any]) -> list[tuple[str, Optional[str]]]:
+    """The ``(wordlist, rules)`` of each tier the job will walk, in order."""
+    if runtime_kwargs.get("effort_tiers"):
+        return [(t.base_path, t.rule_path) for t in runtime_kwargs["effort_tiers"]]
+    return [(w, None) for w in runtime_kwargs.get("wordlist_tiers") or ()]
+
+
+def _point_tiers_at_owing_accounts(
+    shell: Any, *, domain: str, hash_file: str, mode: str, effort: str,
+    runtime_kwargs: dict[str, Any],
+) -> None:
+    """Give each kept tier a file holding only the accounts that still owe it.
+
+    :func:`_drop_tiers_already_covered` leaves a tier out only when EVERY account
+    of the file finished it. A tier kept for some accounts would otherwise run
+    against all of them and be recorded as this job's run for each, replacing
+    the record of the scan that really finished it (its provenance in the
+    report). ``runtime_kwargs["tier_hash_files"]`` is aligned with the tiers;
+    ``None`` runs the job's file. A tier no account owes is dropped.
+    Best-effort: on any failure every tier runs the job's file.
+    """
+    try:
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            accounts_owing_each_pass,
+        )
+        from adscan_core import credential_ledger as cl  # noqa: PLC0415
+
+        pairs = _tier_pairs(runtime_kwargs)
+        if not pairs:
+            return
+        owing = accounts_owing_each_pass(
+            shell, domain, hash_file=hash_file, mode=mode, tiers=pairs, effort=effort
+        )
+        if len(owing) != len(pairs):
+            return
+        with open(hash_file, "r", encoding="utf-8", errors="replace") as handle:
+            lines = [line.rstrip("\n") for line in handle if line.strip()]
+        line_accounts = [cl.account_key(line.split(":", 1)[0]) for line in lines]
+        keep: list[int] = []
+        files: list[Optional[str]] = []
+        for index, owed in enumerate(owing):
+            if owed is None:
+                keep.append(index)
+                files.append(None)
+                continue
+            subset = [line for line, akey in zip(lines, line_accounts) if akey in owed]
+            if not subset:
+                continue
+            keep.append(index)
+            if len(subset) == len(lines):
+                files.append(None)
+                continue
+            files.append(_write_pass_hash_file(hash_file, index, subset))
+        if len(keep) != len(pairs):
+            if runtime_kwargs.get("effort_tiers"):
+                tiers = list(runtime_kwargs["effort_tiers"])
+                runtime_kwargs["effort_tiers"] = [tiers[i] for i in keep]
+            else:
+                tiers = list(runtime_kwargs.get("wordlist_tiers") or ())
+                runtime_kwargs["wordlist_tiers"] = [tiers[i] for i in keep]
+        if any(files):
+            runtime_kwargs["tier_hash_files"] = files
+    except Exception as exc:  # noqa: BLE001 - every tier runs the job's file
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        runtime_kwargs.pop("tier_hash_files", None)
+
+
+def _write_pass_hash_file(hash_file: str, index: int, lines: list[str]) -> Optional[str]:
+    """Write ``lines`` beside ``hash_file`` for one pass; ``None`` when it cannot."""
+    import hashlib  # noqa: PLC0415
+
+    digest = hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()[:12]
+    root, ext = os.path.splitext(hash_file)
+    path = f"{root}.pass{index}_{digest}{ext}"
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except OSError:
+        return None
+    return path
+
+
+def _resume_cut_short_tiers(
+    shell: Any, *, domain: str, hash_file: str, mode: str, effort: str,
+    runtime_kwargs: dict[str, Any],
+) -> None:
+    """Start each tier where an earlier, cut-short run of the same pass stopped.
+
+    The credential testing ledger keeps, per account, how far a pass that a
+    time budget or a stop cut short had walked its wordlist. A tier resumes
+    from the lowest position among the accounts of this file (and from the
+    beginning when one of them has none), so nothing is skipped for any hash.
+    Decided here, on the foreground thread. Only the rule-aware ladder carries
+    a resume position; hashcat applies it (``--skip``), John starts over.
+    Best-effort: on any failure every tier starts from its first word.
+    """
+    try:
+        tiers = list(runtime_kwargs.get("effort_tiers") or [])
+        if not tiers:
+            return
+        from dataclasses import replace  # noqa: PLC0415
+
+        from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+            resume_points_for_hash_file,
+        )
+
+        # Each tier resumes from the lowest position among the accounts IT
+        # runs against (its own file when it carries one).
+        files = list(runtime_kwargs.get("tier_hash_files") or ())
+        points: dict[int, int] = {}
+        for index, tier in enumerate(tiers):
+            own = (files[index] if index < len(files) else None) or hash_file
+            reached = resume_points_for_hash_file(
+                shell, domain, hash_file=own, mode=mode,
+                tiers=[(tier.base_path, tier.rule_path)], effort=effort,
+            ).get(0)
+            if reached:
+                points[index] = reached
+        if not points:
+            return
+        runtime_kwargs["effort_tiers"] = [
+            replace(tier, skip_words=points[index]) if points.get(index) else tier
+            for index, tier in enumerate(tiers)
+        ]
+    except Exception as exc:  # noqa: BLE001 - every tier starts from its first word
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _declare_wide_candidates_untried(
+    shell: Any, *, domain: str, mode: str, wordlists_dir: str,
+    runtime_kwargs: dict[str, Any],
+) -> None:
+    """Declare up front the wide-character candidates this job cannot try.
+
+    On a hashcat release that drops 3- and 4-byte UTF-8 candidates (7.1.x) the
+    job covers them with John after each pass. Where John cannot (no format for
+    the hash family, no CPU cracking, no binary) those candidates go untried, and
+    the job, running on a worker thread, cannot record that itself. The answer is
+    known before it starts, so it is recorded here, on the enqueueing thread.
+    Best-effort: never raises.
+    """
+    try:
+        from adscan_internal.services.cracking.hashcat_wide_char import (  # noqa: PLC0415
+            wide_character_untried_cause,
+            wide_untried_operator_line,
+        )
+
+        run_command = getattr(shell, "run_command", None)
+        if run_command is None:
+            return
+        tiers = runtime_kwargs.get("effort_tiers")
+        if tiers:
+            wordlists = [getattr(t, "base_path", "") for t in tiers]
+        else:
+            wordlists = list(runtime_kwargs.get("wordlist_tiers") or [])
+        cause = wide_character_untried_cause(mode, wordlists, run_command)
+        if not cause:
+            return
+        record_cracking_coverage_for_domain(
+            shell, domain, wordlists_dir=wordlists_dir, wide_character_untried=True
+        )
+        if threading.current_thread() is threading.main_thread():
+            print_warning(wide_untried_operator_line(cause))
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _resolve_effort_tiers(
@@ -213,7 +478,9 @@ def _resolve_effort_tiers(
             wordlists_dir=wordlists_dir, benchmark=benchmark,
             cap_reference_mode=mode, hash_count=_count_hashes(hash_file),
             achieved=load_cached_achieved_rates(),
-            rate_provider=make_achieved_rate_provider(shell, hash_file=hash_file),
+            rate_provider=make_achieved_rate_provider(
+                shell, hash_file=hash_file, domain=domain, lane_mode=mode
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -240,7 +507,9 @@ def _highest_effort_level(effort_tiers: list) -> str:
     return max(present, key=EFFORT_LEVELS.index)
 
 
-def _mark_uncrackable_machine(registry, domain, user, ntlm_version, hash_file) -> None:
+def _mark_uncrackable_machine(
+    registry, domain, user, ntlm_version, hash_file, capture_origin=None
+) -> None:
     """A machine NTLMv2: no job (not recoverable) — surface it for the review."""
     try:
         registry.enqueue_notification(
@@ -253,6 +522,7 @@ def _mark_uncrackable_machine(registry, domain, user, ntlm_version, hash_file) -
                 detail={
                     "status": "uncrackable_machine", "user": user, "domain": domain,
                     "hash_file": hash_file, "version": ntlm_version,
+                    "mode": "5600", "capture_origin": str(capture_origin or ""),
                 },
             )
         )
@@ -261,7 +531,9 @@ def _mark_uncrackable_machine(registry, domain, user, ntlm_version, hash_file) -
         print_exception(exception=exc)
 
 
-def _mark_rainbow_pending(registry, domain, user, ntlm_version, hash_file) -> None:
+def _mark_rainbow_pending(
+    registry, domain, user, ntlm_version, hash_file, capture_origin=None
+) -> None:
     """A machine NTLMv1: no wordlist job — surface it for the operator's rainbow rig."""
     try:
         registry.enqueue_notification(
@@ -274,6 +546,7 @@ def _mark_rainbow_pending(registry, domain, user, ntlm_version, hash_file) -> No
                 detail={
                     "status": "rainbow_pending", "user": user, "domain": domain,
                     "hash_file": hash_file, "version": ntlm_version,
+                    "mode": "5500", "capture_origin": str(capture_origin or ""),
                 },
             )
         )

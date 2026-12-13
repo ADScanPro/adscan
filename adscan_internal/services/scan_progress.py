@@ -494,6 +494,16 @@ ASSESSMENT_INTEGRITY_PHASE_IDS: tuple[str, ...] = (
     # own mark, so it never clears, nor is cleared by, the directory read's.
     "domain_collection.mssql",
     *CORE_ASSESSMENT_PHASE_IDS,
+    # The post-authentication filesystem hunting stages (R35). Each names no scan
+    # phase of its own (it runs under whichever phase launched it), so a MEMORY
+    # stop of one gets its own integrity id here and in ``coverage.json``, which
+    # keeps ``adscan ci`` at exit 3. A routine file-count or disk cap of the same
+    # review is a declared coverage gap that stays exit 0: it writes a different
+    # stage id and so never reaches these phases (see ``_STAGE_PHASES`` in
+    # ``resource_coverage_recorder``).
+    "exploitation.mssql_post_auth",
+    "exploitation.winrm_post_auth",
+    "exploitation.share_mapping",
     # A stop that carried no phase (the memory sentinel stopped the run in work
     # that belongs to no scan phase, for example a share review started from
     # the prompt). Not a chapter-strip phase: it states the run stopped without
@@ -504,6 +514,9 @@ ASSESSMENT_INTEGRITY_PHASE_IDS: tuple[str, ...] = (
 #: Titles of the integrity ids that are not chapter-strip phases.
 _INTEGRITY_SUBPHASE_TITLES: dict[str, str] = {
     "domain_collection.mssql": "SQL Server Collection",
+    "exploitation.mssql_post_auth": "Database Server Review",
+    "exploitation.winrm_post_auth": "Host File Review",
+    "exploitation.share_mapping": "Share File Review",
     UNATTRIBUTED_STOP_PHASE_ID: "Assessment run",
 }
 
@@ -933,6 +946,125 @@ def resume_phase_id(shell: Any, domain: str, scan_type: str) -> str | None:
         if phase_id not in completed_set:
             return phase_id
     return None
+
+
+# ---------------------------------------------------------------------------
+# Background results wait for this run's attack-path discovery
+# ---------------------------------------------------------------------------
+#: Shell attribute holding the per-scan state of the gate below (never in
+#: ``domains_data``: it carries a set and is meaningless across runs).
+_BACKGROUND_GATE_ATTR = "_background_result_gate"
+_ATTACK_PATHS_PHASE_ID = "attack_paths_discovery"
+
+
+def _background_gate_state(shell: Any, generation: int) -> dict[str, Any]:
+    """This scan's gate state, reset when a new outermost scan opened."""
+    state = getattr(shell, _BACKGROUND_GATE_ATTR, None)
+    if not isinstance(state, dict) or state.get("generation") != generation:
+        state = {"generation": generation, "settled": set(), "released": False}
+        try:
+            setattr(shell, _BACKGROUND_GATE_ATTR, state)
+        except Exception:  # noqa: BLE001 - a read-only shell keeps a throwaway state
+            pass
+    return state
+
+
+def _scan_generation() -> int | None:
+    """Generation of the open scan, ``None`` outside a scan."""
+    from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+    control = scan_control()
+    if not control.in_scan():
+        return None
+    return control.scan_generation()
+
+
+def note_attack_paths_settled(shell: Any, domain: str) -> None:
+    """Record that ``domain``'s attack-path discovery is over for this scan.
+
+    Called when the phase ran (complete or bounded) and when this scan decided
+    it will not run it (already pwned, resumed past it). Background results for
+    the domain may be acted on from then on. A no-op outside a scan.
+    """
+    try:
+        generation = _scan_generation()
+        if generation is None or not domain:
+            return
+        _background_gate_state(shell, generation)["settled"].add(str(domain).strip().casefold())
+    except Exception:  # noqa: BLE001 - the gate must never break the scan
+        return
+
+
+def release_background_results_for_scan(shell: Any) -> None:
+    """The scan reached its end: no attack-path phase is left to wait for."""
+    try:
+        generation = _scan_generation()
+        if generation is None:
+            return
+        _background_gate_state(shell, generation)["released"] = True
+    except Exception:  # noqa: BLE001
+        return
+
+
+def background_results_held(shell: Any, domain: str) -> bool:
+    """Whether a background result for ``domain`` must wait (the ONE gate).
+
+    Founder rule (15.1.0): no background result (a crack, a capture, any job
+    kind) is ACTED on before the scan has computed and offered ``domain``'s
+    attack paths from the assessment's own starting position, so a credential
+    cracked in the background never pre-empts that discovery. Held results stay
+    queued on the results bus, in arrival order, and are processed at the first
+    checkpoint after the phase (the boundary into Quick Credential Wins).
+
+    Held only while ALL of these hold:
+
+    * a scan is running (the interactive REPL outside a scan is unchanged);
+    * the scan has not reached its end (:func:`release_background_results_for_scan`);
+    * the domain is authenticated and not compromised: an unauthenticated scan
+      runs no attack-path discovery until it has a credential (the background
+      crack is then its first one), and a compromised domain skips the phase;
+    * the policy runs the phase;
+    * the phase did not complete for the domain, in this run or a resumed one,
+      and this run did not settle it (:func:`note_attack_paths_settled`).
+
+    Fail-open: any error reads as "not held", so a gate fault can delay nothing.
+    """
+    try:
+        generation = _scan_generation()
+        if generation is None:
+            return False
+        key = str(domain or "").strip()
+        if not key:
+            return False
+        state = _background_gate_state(shell, generation)
+        if state.get("released") or key.casefold() in state["settled"]:
+            return False
+        domains_data = getattr(shell, "domains_data", None)
+        entry = domains_data.get(key) if isinstance(domains_data, dict) else None
+        if entry is None and isinstance(domains_data, dict):
+            entry = next(
+                (v for k, v in domains_data.items() if str(k).casefold() == key.casefold()),
+                None,
+            )
+        from adscan_core.domain_auth_state import (  # noqa: PLC0415
+            is_authenticated_state,
+            normalize_domain_auth_state,
+        )
+
+        auth = (entry or {}).get("auth")
+        if not is_authenticated_state(auth) or normalize_domain_auth_state(auth) == "pwned":
+            return False
+        completed = read_scan_progress(shell, key).get("phases_complete")
+        if isinstance(completed, list) and _ATTACK_PATHS_PHASE_ID in completed:
+            return False
+        # A read, never a skip: whether the phase runs only decides whether results
+        # wait for it. ``phases_enabled_for_run`` is the scan-phase SSOT's read for
+        # exactly this (the phase gate itself announces its own skip).
+        from adscan_internal.services.scan_phases import phases_enabled_for_run  # noqa: PLC0415
+
+        return bool(phases_enabled_for_run(shell, (_ATTACK_PATHS_PHASE_ID,)))
+    except Exception:  # noqa: BLE001 - fail open
+        return False
 
 
 def _debug(msg: str) -> None:

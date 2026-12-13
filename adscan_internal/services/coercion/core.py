@@ -312,7 +312,9 @@ class CoercionEngine:
 
                     path = render_coercion_path(template, listener)
                     attempts += 1
-                    result = await self._run_attempt(method, endpoint, listener, path)
+                    result = await self._run_attempt_within(
+                        deadline, method, endpoint, listener, path
+                    )
                     results.append(result)
                     if result.probable_auth_triggered:
                         print_info_debug(
@@ -396,6 +398,47 @@ class CoercionEngine:
                 if auth_type == listener.auth_type:
                     pairs.append((listener, template))
         return tuple(pairs)
+
+    async def _run_attempt_within(
+        self,
+        deadline: float,
+        method: CoercionMethod,
+        endpoint: RpcEndpoint,
+        listener: CoercionListener,
+        path: str,
+    ) -> CoercionMethodResult:
+        """Run one attempt, bounded by what is left of the run's time budget.
+
+        The run's ``timeout_seconds`` used to be checked only BETWEEN attempts,
+        so one coercion call whose reply never came (the target busy calling
+        back a listener that already closed) held the run, and whoever awaited
+        it, with no bound. ``_run_attempt`` turns every ``Exception`` into a
+        result and re-raises only ``CancelledError``, so a ``TimeoutError`` out
+        of this ``asyncio.timeout`` block is always this bound expiring.
+        """
+        remaining = max(0.0, deadline - time.monotonic())
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(remaining):
+                return await self._run_attempt(method, endpoint, listener, path)
+        except TimeoutError:
+            print_info_debug(
+                "[coercion] attempt exceeded the coercion time budget "
+                f"target={mark_sensitive(self.target.label, 'hostname')} "
+                f"method={mark_sensitive(method.name, 'text')} "
+                f"endpoint={mark_sensitive(endpoint.label, 'text')}"
+            )
+            return CoercionMethodResult(
+                target=self.target,
+                method_name=method.name,
+                protocol=method.protocol,
+                listener=listener,
+                endpoint=endpoint,
+                path=path,
+                success=False,
+                error="coercion call did not return within the coercion time budget",
+                duration_seconds=time.monotonic() - started,
+            )
 
     async def _run_attempt(
         self,

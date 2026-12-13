@@ -2,8 +2,9 @@
 
 The compliance section of a Security Assessment Report prints a conformance
 figure over the Anexo II measures this engine maps. A minority of the annex's 73
-measures are mapped at all, because the rest are organisational, physical or
-personnel measures that no reading of Active Directory can evidence. A short
+measures are mapped at all: some (the organisational, facilities and personnel
+families) are measures no reading of Active Directory can evidence, and the rest
+are measures no check of this engine tests today. A short
 denominator left unexplained reads as if it were the ENS, so the share is stated
 rather than implied. The mapped count is passed in, never assumed here, so the
 sentence re-derives when a measure is mapped or dropped.
@@ -38,7 +39,10 @@ from typing import Any, Iterable
 from adscan_core.reporting.ens_applicability import (
     ApplicabilityState,
     anexo_ii_measure_ids,
+    measure_family,
 )
+from adscan_core.reporting.i18n import _, format_int, tr, trn
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 #: Key this block is carried under inside an ENS scope header. One name, so the
 #: producer and every reader cannot drift apart on where it lives.
@@ -57,28 +61,39 @@ BASIS_COMMON_CORE = "common_core"
 BASIS_UNRESOLVED = "unresolved"
 
 
+#: The Anexo II families whose subject is organisational, the physical
+#: facilities or the personnel: a directory holds nothing that speaks to them.
+#: The measures are derived from the annex catalog's own family of each
+#: measure (``ens_applicability.measure_family``), never listed by hand.
+DIRECTORY_INDEPENDENT_FAMILIES: tuple[str, ...] = ("org", "mp.if", "mp.per")
+
+
+def directory_independent_measure_ids() -> tuple[str, ...]:
+    """The Anexo II measures of :data:`DIRECTORY_INDEPENDENT_FAMILIES` (15 under RD 311/2022)."""
+    return tuple(
+        mid
+        for mid in anexo_ii_measure_ids()
+        if measure_family(mid) in DIRECTORY_INDEPENDENT_FAMILIES
+    )
+
+
 def _unmeasurable_clause(remaining: int, *, here: bool) -> str:
-    """The clause naming what the engine cannot reach, in one of two registers."""
-    if remaining == 1:
-        subject = "The remaining measure is an organisational, physical or personnel measure"
-    else:
-        subject = (
-            f"The remaining {remaining:,} are organisational, physical or "
-            "personnel measures"
-        )
-    verb = (
-        "so it is" if remaining == 1 else "so they are"
-    ) if here else (
-        "and is" if remaining == 1 else "and are"
-    )
-    tail = (
-        "neither assessed here nor reported as satisfied"
-        if here
-        else "neither assessed nor reported as conformant"
-    )
-    return (
-        f"{subject} that cannot be observed from Active Directory, "
-        f"{verb} {tail}."
+    """The clause accounting for the exigible measures no check reaches.
+
+    It says only what is true of every one of them: no check of this
+    assessment tests it (the definition of "not assessed" the scope block and
+    the evidence index print). Until 2026-12-03 it called them all
+    organisational, physical or personnel measures; Anexo II holds only 15 of
+    those (:func:`directory_independent_measure_ids`), and the remainder also
+    held op.exp.1, op.mon.1, mp.com.1 (judge, verification 2). Drafted by
+    ``adscan-draft`` (briefs-cumplimiento/v5). ``here`` is kept for the callers.
+    """
+    del here
+    return trn(
+        "The remaining measure is not tested by any check in this assessment, so it is neither assessed nor reported as satisfied.",
+        "The remaining {n} are not tested by any check in this assessment, so they are neither assessed nor reported as satisfied.",
+        remaining,
+        n=format_int(remaining),
     )
 
 
@@ -103,20 +118,65 @@ def _beyond_core_clause(
     """
     if beyond_core <= 0:
         return ""
-    subject = (
-        "one further measure"
-        if beyond_core == 1
-        else f"{beyond_core:,} further measures"
+    if here:
+        return trn(
+            " It also assesses one further measure whose exigibility follows the categorisation, "
+            "so {total} measures in all.",
+            " It also assesses {n} further measures whose exigibility follows the categorisation, "
+            "so {total} measures in all.",
+            beyond_core,
+            n=format_int(beyond_core),
+            total=format_int(reported_total),
+        )
+    return trn(
+        " It also assesses one further measure whose exigibility follows the categorisation, "
+        "so {total} controls are reported below.",
+        " It also assesses {n} further measures whose exigibility follows the categorisation, "
+        "so {total} controls are reported below.",
+        beyond_core,
+        n=format_int(beyond_core),
+        total=format_int(reported_total),
     )
-    tail = (
-        f"{reported_total:,} measures in all"
-        if here
-        else f"{reported_total:,} controls are reported below"
+
+
+def _not_assessed_clause(not_assessed: int, outside: int = 0, exigible: int = 0) -> str:
+    """The clause for the related measures this assessment did not evaluate.
+
+    They carry a card in the evidence index under "Not assessed", so the share
+    statement neither counts them as measured nor leaves them unexplained.
+    ``not_assessed`` counts those inside the exigible set, so measured, not
+    assessed and the unmeasurable remainder add up to the exigible total;
+    ``outside`` counts those beyond it, stated in a sentence of their own.
+    Provisional wording written by the agent on 2026-12-03 (judge finding A8),
+    queued for ``adscan-draft``.
+    """
+    from adscan_core.reporting.control_evidence_state import (  # noqa: PLC0415
+        EVIDENCE_NOT_ASSESSED,
+        evidence_state_label,
     )
-    return (
-        f" It also assesses {subject} whose exigibility follows the "
-        f"categorisation, so {tail}."
-    )
+
+    label = evidence_state_label(EVIDENCE_NOT_ASSESSED)
+    clause = ""
+    if not_assessed > 0:
+        clause = trn(
+            " One more related measure reads \"{label}\" because no check in this assessment "
+            "produced evidence for it.",
+            " {n} more related measures read \"{label}\" because no check in this assessment "
+            "produced evidence for them.",
+            not_assessed,
+            n=format_int(not_assessed),
+            label=label,
+        )
+    if outside > 0:
+        clause += trn(
+            " One related measure outside these {exigible} also reads \"{label}\".",
+            " {n} related measures outside these {exigible} also read \"{label}\".",
+            outside,
+            n=format_int(outside),
+            exigible=format_int(exigible),
+            label=label,
+        )
+    return clause
 
 
 def _assessment_statement(
@@ -127,6 +187,8 @@ def _assessment_statement(
     remaining: int,
     beyond_core: int,
     reported_total: int,
+    not_assessed: int = 0,
+    not_assessed_outside: int = 0,
 ) -> str:
     """The register the Security Assessment Report's scope header prints.
 
@@ -136,17 +198,21 @@ def _assessment_statement(
     if basis == BASIS_UNRESOLVED:
         return ""
     if basis == BASIS_COMMON_CORE:
-        opening = (
-            f"This assessment measures {measured:,} of the {exigible:,} "
-            "measures Anexo II requires at every system category, which are "
-            "the ones it assesses while no category is declared."
+        opening = tr(
+            "This assessment measures {measured} of the {exigible} measures Anexo II requires at every "
+            "system category, which are the ones it assesses while no category is declared.",
+            measured=format_int(measured),
+            exigible=format_int(exigible),
         )
     else:
-        opening = (
-            f"This assessment measures {measured:,} of the {exigible:,} Anexo "
-            "II measures exigible for this system."
+        opening = tr(
+            "This assessment measures {measured} of the {exigible} Anexo II measures exigible for this system.",
+            measured=format_int(measured),
+            exigible=format_int(exigible),
         )
-    beyond = _beyond_core_clause(beyond_core, reported_total)
+    beyond = _beyond_core_clause(beyond_core, reported_total) + _not_assessed_clause(
+        not_assessed, not_assessed_outside, exigible
+    )
     return f"{opening}{beyond} {_unmeasurable_clause(remaining, here=False)}"
 
 
@@ -160,6 +226,8 @@ def _coverage_statement(
     undeclared: int,
     beyond_core: int,
     reported_total: int,
+    not_assessed: int = 0,
+    not_assessed_outside: int = 0,
 ) -> str:
     """The register the AD Control Coverage Report prints.
 
@@ -171,36 +239,42 @@ def _coverage_statement(
     """
     if basis == BASIS_UNRESOLVED:
         return ""
-    annex = (
-        f"Anexo II of the ENS holds {annex_total:,} security measures."
-    )
+    annex = tr("Anexo II of the ENS holds {n} security measures.", n=format_int(annex_total))
     if basis == BASIS_COMMON_CORE:
-        body = (
-            "No system category is declared for this assessment, so it covers "
-            f"the {exigible:,} measures Anexo II requires at every category, "
-            f"and this report measures {measured:,} of them."
-            f"{_beyond_core_clause(beyond_core, reported_total, here=True)}"
+        body = tr(
+            "No system category is declared for this assessment, so it covers the {exigible} measures "
+            "Anexo II requires at every category, and this report measures {measured} of them.",
+            exigible=format_int(exigible),
+            measured=format_int(measured),
+        ) + _beyond_core_clause(beyond_core, reported_total, here=True) + _not_assessed_clause(
+            not_assessed, not_assessed_outside, exigible
         )
-        closing = (
-            f"Declaring the scope resolves the other {undeclared:,} measures "
-            f"and moves the exigible total up or down from {exigible:,}."
+        closing = tr(
+            "Declaring the scope resolves the other {undeclared} measures and moves the exigible total "
+            "up or down from {exigible}.",
+            undeclared=format_int(undeclared),
+            exigible=format_int(exigible),
         )
     else:
-        body = (
-            f"Of those, {exigible:,} are exigible for the system declared for "
-            f"this assessment, and this report measures {measured:,} of them."
-        )
-        closing = (
+        body = tr(
+            "Of those, {exigible} are exigible for the system declared for this assessment, and this "
+            "report measures {measured} of them.",
+            exigible=format_int(exigible),
+            measured=format_int(measured),
+        ) + _not_assessed_clause(not_assessed, not_assessed_outside, exigible)
+        closing = _(
             "The exigible total follows the declared scope, so a report on a "
             "system scoped differently states a different one."
         )
     return (
-        f"{annex} {body} {_unmeasurable_clause(remaining, here=True)} {closing}"
+        join_sentences((annex, body, _unmeasurable_clause(remaining, here=True), closing))
     )
 
 
 def build_ens_mapping_coverage(
-    resolution: Any, mapped_measure_ids: Iterable[str]
+    resolution: Any,
+    mapped_measure_ids: Iterable[str],
+    not_assessed_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Return the regime-coverage block for one resolved ENS scope.
 
@@ -211,6 +285,13 @@ def build_ens_mapping_coverage(
             check. Passed in rather than imported, because the mapping is a PRO
             report asset and this module stays in ``adscan_core``, which the
             appliance ships whole and the web backend can import.
+        not_assessed_ids: The mapped measures whose evidence state came back
+            ``not_assessed`` in this assessment (``control_evidence_state``).
+            When given, "measures" counts only the measures the assessment
+            actually evaluated and the rest is stated apart, so the share never
+            claims a measure the evidence index marks "Not assessed" (judge
+            finding A8, 2026-12-03). Omitted: every mapped measure counts, the
+            behaviour of a caller with no evidence states (the web stamp).
 
     Returns:
         The figures, the resolved ``basis``, and both registers
@@ -235,15 +316,18 @@ def build_ens_mapping_coverage(
     )
     declared = bool(getattr(resolution, "declared", False))
 
-    measured = len(required & mapped)
+    not_assessed = {str(mid) for mid in not_assessed_ids or ()} & mapped
+    measured = len((required & mapped) - not_assessed)
     remaining = len(required - mapped)
     # Mapped measures the exigible set does not hold. They still carry a
     # control card, so the section reports more cards than ``measured`` names,
     # and a statement that leaves them out contradicts the grid on the facing
     # page. ``reported_total`` is the count of cards, derived from the SAME
     # mapped set the requirement catalog is built from, so the two cannot drift.
-    beyond_core = len(mapped - required)
-    reported_total = len(mapped)
+    beyond_core = len((mapped - required) - not_assessed)
+    reported_total = len(mapped - not_assessed)
+    not_assessed_total = len(not_assessed)
+    not_assessed_inside = len(not_assessed & required)
     if not required:
         basis = BASIS_UNRESOLVED
     elif declared:
@@ -257,6 +341,12 @@ def build_ens_mapping_coverage(
         "anexo_ii_total": len(annex_ids),
         "mapped_total": len(mapped),
         "unmapped_total": len(annex_ids) - len(mapped),
+        # Of the unmapped measures, those of the organisational, facilities and
+        # personnel families (derived from the catalog). The rest are measures
+        # no check tests today, never "not observable from a directory".
+        "unmapped_directory_independent_total": len(
+            set(directory_independent_measure_ids()) - mapped
+        ),
         "required_total": len(required),
         "required_and_mapped_total": measured,
         "required_and_unmapped_total": remaining,
@@ -266,6 +356,7 @@ def build_ens_mapping_coverage(
         # it has to reconcile its grid total against the share statement.
         "mapped_beyond_exigible_total": beyond_core,
         "reported_control_total": reported_total,
+        "related_not_assessed_total": not_assessed_total,
         "statement": _assessment_statement(
             basis=basis,
             measured=measured,
@@ -273,6 +364,8 @@ def build_ens_mapping_coverage(
             remaining=remaining,
             beyond_core=beyond_core,
             reported_total=reported_total,
+            not_assessed=not_assessed_inside,
+            not_assessed_outside=not_assessed_total - not_assessed_inside,
         ),
         "coverage_statement": _coverage_statement(
             basis=basis,
@@ -283,6 +376,8 @@ def build_ens_mapping_coverage(
             undeclared=undeclared,
             beyond_core=beyond_core,
             reported_total=reported_total,
+            not_assessed=not_assessed_inside,
+            not_assessed_outside=not_assessed_total - not_assessed_inside,
         ),
     }
 
@@ -291,6 +386,8 @@ __all__ = [
     "BASIS_COMMON_CORE",
     "BASIS_DECLARED",
     "BASIS_UNRESOLVED",
+    "DIRECTORY_INDEPENDENT_FAMILIES",
     "MAPPING_COVERAGE_KEY",
     "build_ens_mapping_coverage",
+    "directory_independent_measure_ids",
 ]

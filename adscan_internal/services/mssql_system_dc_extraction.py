@@ -235,9 +235,9 @@ def extract_dc_credentials_via_system_session(
     own machine-account hash and retries DCSync as that principal.
 
     Args:
-        shell: Active PentestShell (used only for network-probe context by
-            the underlying transports; no ledger/credential-store writes
-            happen here — persistence is the caller's job).
+        shell: Active PentestShell: asked for the engagement scope before
+            any contact (no ledger/credential-store writes happen here —
+            persistence is the caller's job).
         domain: Target domain being replicated.
         dc_ip: Reachable IP of the target DC.
         dc_hostname: FQDN/short hostname of the target DC (Kerberos SPN).
@@ -254,8 +254,44 @@ def extract_dc_credentials_via_system_session(
         :class:`SystemDcExtractionResult`. Never raises — a total failure is
         reported via ``success=False`` + ``error``.
     """
-    del shell  # reserved for future posture/network-probe wiring; unused today
     from adscan_internal.services.async_bridge import run_async_sync  # noqa: PLC0415
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        gate_cross_domain_technique,
+    )
+
+    # Engagement scope: both strategies replicate ``domain`` from its
+    # controller (and the fallback reads that controller's registry), so the
+    # domain and, under an asset scope, the controller are asked first. The
+    # refusal prints its own line; nothing was contacted.
+    if not gate_cross_domain_technique(
+        shell,
+        technique="DCSync",
+        source_domain=domain,
+        target_domain=domain,
+        surface="dcsync",
+        note_edge=False,
+    ):
+        return SystemDcExtractionResult(success=False, error="outside the engagement scope")
+    # The controller this session contacts may be another one of the domain
+    # than the recorded controller the gate judged: it is asked for too.
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        require_host_in_scope,
+    )
+    from adscan_internal.services.engagement_scope_targets import (  # noqa: PLC0415
+        prepare_targets_for_scope,
+    )
+
+    dc_host = str(dc_hostname or dc_ip or "").strip()
+    prepare_targets_for_scope(shell, [dc_host], address=lambda _host: dc_ip, domain=domain)
+    if not require_host_in_scope(
+        shell,
+        host=dc_host,
+        connect_address=dc_ip or None,
+        surface="dcsync",
+        what="DCSync",
+        domain=domain,
+    ):
+        return SystemDcExtractionResult(success=False, error="outside the engagement scope")
     from adscan_internal.services.smb_transport import SMBConfig  # noqa: PLC0415
 
     marked_domain = mark_sensitive(domain, "domain")

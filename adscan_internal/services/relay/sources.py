@@ -9,6 +9,7 @@ import sys
 import traceback
 from dataclasses import dataclass
 
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_internal.rich_output import print_info_debug
 from adscan_internal.services.native_log_taming import is_benign_native_noise
 from adscan_internal.services.listener_broker import (
@@ -32,6 +33,11 @@ _RELAY_EXTRA_NOISE_MARKERS: tuple[str, ...] = (
 )
 
 _smb_relay_noise_filter_installed = False
+
+
+#: Bound on stopping this module's own task at teardown (see
+#: ``adscan_core.async_bridge.cancel_and_settle``).
+_LISTENER_TASK_STOP_GRACE_SECONDS = 5.0
 
 
 def _is_benign_smb_relay_noise(message: str) -> bool:
@@ -203,16 +209,11 @@ class NativeRelaySource:
             except Exception as exc:  # noqa: BLE001 - teardown must not raise
                 print_info_debug(f"relay-teardown claim release failed: {exc}")
         for task in (self._server_task, self._bridge_task):
-            if task is not None:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:  # noqa: BLE001
-                    print_info_debug(
-                        f"relay-teardown listener task ended with error: {exc}"
-                    )
+            # Bounded, and the task's own error is logged by the helper: a
+            # plain ``cancel(); await`` hung on a task that swallowed it.
+            await cancel_and_settle(
+                task, grace=_LISTENER_TASK_STOP_GRACE_SECONDS, label="relay listener task"
+            )
         self._server_task = None
         self._bridge_task = None
 

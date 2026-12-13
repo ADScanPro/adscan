@@ -130,7 +130,15 @@ def _set(shell: Any, target: Optional[str]) -> None:
     if answer is None:
         print_info("Nothing was saved.")
         return
-    save_cleanup_account(shell, username=answer[0], secret=answer[1], domain=domain)
+    if save_cleanup_account(shell, username=answer[0], secret=answer[1], domain=domain):
+        # Check it works now, while the operator is here to fix it: the directory
+        # read with the scan's credential, then at most one sign-in. Waits for a
+        # verified scan credential when there is none yet.
+        from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+            verify_cleanup_accounts,
+        )
+
+        verify_cleanup_accounts(shell)
 
 
 def _clear(shell: Any, target: Optional[str]) -> None:

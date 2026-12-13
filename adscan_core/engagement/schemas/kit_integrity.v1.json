@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.kit_integrity/1",
+  "title": "ADscan kit integrity manifest v1",
+  "description": "kit-integrity.json, shipped inside every deliverable kit ZIP: the SHA-256 and size of every document and file of the kit, and the SHA-256 of the assessment data files the documents were built from, so an auditor can check that nothing changed after delivery. SHA256SUMS.txt in the same kit carries the same file digests in the format sha256sum -c reads. Written by adscan_core.reporting.kit_integrity.write_kit_integrity. A document cannot hold its own digest, so each document cites this file. The signature slot is 'unsigned' until an electronic seal of the issuing company exists; a seal will be added beside the same fields, never replacing them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kit_id", "generated_at", "algorithm", "files", "source_data", "signature"],
+  "properties": {
+    "schema": {"const": "adscan.kit_integrity/1"},
+    "kit_id": {"type": "string", "minLength": 1, "maxLength": 300, "$comment": "<workspace>-<run stamp>, the kit manifest's kit_id."},
+    "generated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "adscan_version": {"type": "string", "maxLength": 64},
+    "algorithm": {"const": "sha256"},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "arcname", "size", "sha256"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 255},
+          "arcname": {
+            "type": "string",
+            "$comment": "Path inside the ZIP; relative, never '..'.",
+            "pattern": "^(?!/)(?!\\.\\.(/|$))(?!.*/\\.\\.(/|$))[^\\u0000-\\u001f]{1,512}$"
+          },
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "source_data": {
+      "type": "array",
+      "$comment": "Assessment data files (workspace-relative) the documents were built from. Never a secret-classed file. sha256 absent past the size cap.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "size"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^(?!/)(?!\\.\\.(/|$))(?!.*/\\.\\.(/|$))[^\\u0000-\\u001f]{1,1024}$"
+          },
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {"enum": ["unsigned"], "$comment": "Only 'unsigned' in v1. A signed kit adds a value and the seal fields in a minor revision."}
+      }
+    }
+  }
+}

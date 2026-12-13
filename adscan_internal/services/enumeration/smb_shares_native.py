@@ -22,9 +22,10 @@ MxAc support never regresses. ACCESS_DENIED on the root open is a definitive
 Separately, when the connecting identity's own ``maximal_access`` already
 includes ``READ_CONTROL`` — the exact right needed to read a security
 descriptor — the probe also reads the folder's REAL security descriptor and
-records the measured authorized-reader list (real access-control entries,
-tagged ``ntfs_computed``) instead of leaving that reader list at the
-inferred, NTFS-unverified ``share_acl_only`` default. See
+records the measured authorized-reader list (the folder's real
+access-control entries, tagged ``folder_acl_only``: the share's own
+permissions need SRVSVC level 502, which this probe never has) instead of
+leaving that reader list at the inferred ``share_acl_only`` default. See
 :func:`_resolve_measured_read_set`.
 
 Public surface:
@@ -104,17 +105,16 @@ _GENERIC_READ = 0x80000000
 # Measured (real security-descriptor) reader-set constants
 # ---------------------------------------------------------------------------
 #
-# ``VERIFICATION_SHARE_ACL_ONLY`` / ``VERIFICATION_NTFS_COMPUTED`` mirror the
-# tier constants in ``share_ntfs_verification.py`` (the authenticated
-# collector's SSOT). The literal string is duplicated here — not imported at
-# module level — because that module lives inside the ``collector`` package,
-# whose ``__init__`` pulls in the full collector stack (orchestrator,
-# persistence, host/ldap collectors); this module stays a light,
-# import-cheap probe used from the guest/null-session sweep, which can run
-# before any authenticated collection ever happens. The real tier constant
-# is imported lazily (deferred, inside :func:`_resolve_measured_read_set`)
-# when it is actually used to compute a value, so the two never disagree.
-_DEFAULT_VERIFICATION = "share_acl_only"
+# The tier tokens come from the dependency-light copy SSOT
+# (``adscan_core.reporting.share_credential_verification``), never from
+# ``share_ntfs_verification.py`` at module level: that module lives inside the
+# ``collector`` package, whose ``__init__`` pulls in the full collector stack
+# (orchestrator, persistence, host/ldap collectors), and this module stays a
+# light, import-cheap probe used from the guest/null-session sweep, which can
+# run before any authenticated collection ever happens.
+from adscan_core.reporting.share_credential_verification import (  # noqa: E402
+    VERIFICATION_SHARE_ACL_ONLY as _DEFAULT_VERIFICATION,
+)
 
 # Placeholder SID handed to ``resolve_share_access`` as the "queried"
 # principal. At this probe's privilege level there is only ONE genuinely
@@ -333,12 +333,13 @@ async def _resolve_measured_read_set(
     At this probe's privilege level (no SRVSVC ``NetrShareGetInfo`` level 502
     — admin-only) there is exactly ONE security descriptor reachable over
     SMB2: the share root / NTFS folder root are the same underlying
-    directory object, so both ``resolve_share_access`` operands are the same
-    bytes — an honest reflection of there being one readable descriptor here,
-    not two. ``resolve_share_access`` (the collector's own share ∩ NTFS SSOT,
-    see ``share_ntfs_verification.py``) is reused as-is so the tier and the
-    reader-list semantics never diverge between the authenticated collector
-    and this light, credential-less probe.
+    directory object, the FOLDER's NTFS DACL. It is handed to
+    ``resolve_share_access`` (the collector's own share ∩ NTFS SSOT, see
+    ``share_ntfs_verification.py``) as the NTFS operand only, with no share
+    operand, so the tier is ``folder_acl_only``: the reader list is the
+    folder's real ACEs and the share's own permissions stay unread. Passing
+    the folder DACL as both operands would tag an intersection of one object
+    with itself as ``ntfs_computed`` (gate finding R53).
 
     Strictly BEST-EFFORT: any failure (the right absent, a transport error,
     an unparseable descriptor) falls back to the honest, NTFS-unverified
@@ -374,7 +375,7 @@ async def _resolve_measured_read_set(
 
     try:
         result = resolve_share_access(
-            share_sd_bytes=ntfs_sd_bytes,
+            share_sd_bytes=None,
             ntfs_sd_bytes=ntfs_sd_bytes,
             principal_sid=_READ_SET_PROBE_SID_PLACEHOLDER,
             group_sids=(),
@@ -397,6 +398,24 @@ async def _resolve_measured_read_set(
         }
         for sid, mask_val in result.read_set
     ]
+    # The folder's Deny ACEs travel with its Allow ACEs: who reads the file is
+    # decided by the readers SSOT (``share_effective_readers``), Denies applied.
+    try:
+        from adscan_internal.services.collector.share_collector import (  # noqa: PLC0415
+            parse_sd_deny_aces,
+        )
+
+        read_set.extend(
+            {
+                "sid": sid,
+                "label": _WELL_KNOWN_READ_SET_LABELS.get(str(sid).strip().upper(), ""),
+                "mask": mask_val,
+                "deny": True,
+            }
+            for sid, mask_val in parse_sd_deny_aces(ntfs_sd_bytes)
+        )
+    except Exception as exc:  # noqa: BLE001 - best-effort descriptor evaluation
+        print_info_debug(f"[native-shares] deny ACE read failed: share={share_name} error={exc}")
     return read_set, result.graph_verification
 
 

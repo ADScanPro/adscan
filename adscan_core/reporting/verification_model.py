@@ -215,6 +215,18 @@ _REM_RE = re.compile(r"^rem(?:\s|$)", re.IGNORECASE)
 _REFERENCE_RE = re.compile(r"\breferences?\s*:", re.IGNORECASE)
 
 
+#: What :func:`command_comment_violations` reports per kind of comment. A
+#: developer diagnostic a contract test prints, never client copy.
+_COMMENT_VIOLATION_TEXT: dict[str, str] = {
+    "hash_line": "'#' comment line",
+    "slash_line": "'//' comment line",
+    "sql_line": "'--' SQL comment line",
+    "rem_line": "REM comment line",
+    "reference": "'Reference' inside the command",
+    "trailing_hash": "trailing '#' comment",
+}
+
+
 def command_comment_violations(command: str) -> list[str]:
     """Return a description of every comment inside ``command`` (empty when clean).
 
@@ -228,22 +240,22 @@ def command_comment_violations(command: str) -> list[str]:
         if not stripped:
             continue
         if stripped.startswith("#") or stripped.startswith("<#"):
-            violations.append(f"line {number}: '#' comment line")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['hash_line']}")
             continue
         if stripped.startswith("//"):
-            violations.append(f"line {number}: '//' comment line")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['slash_line']}")
             continue
         if stripped.startswith("-- "):
-            violations.append(f"line {number}: '--' SQL comment line")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['sql_line']}")
             continue
         if stripped.startswith("::") or _REM_RE.match(stripped):
-            violations.append(f"line {number}: REM comment line")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['rem_line']}")
             continue
         if _REFERENCE_RE.search(stripped):
-            violations.append(f"line {number}: 'Reference' inside the command")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['reference']}")
             continue
         if _inline_hash_comment_index(raw) >= 0:
-            violations.append(f"line {number}: trailing '#' comment")
+            violations.append(f"line {number}: {_COMMENT_VIOLATION_TEXT['trailing_hash']}")
     return violations
 
 
@@ -347,6 +359,14 @@ def normalize_verification(raw: Any) -> dict[str, list[Any]]:
 _RECIPES_HOST = "thehacker.recipes"
 
 
+#: The reference sites a title names, as each publishes its name (proper names,
+#: never translated).
+_REFERENCE_SITE_TITLES: dict[str, str] = {
+    "recipes": "The Hacker Recipes",
+    "learn": "Microsoft Learn",
+}
+
+
 def reference_from_url(url: str) -> dict[str, str]:
     """Return a ``{"title", "url"}`` reference with a readable title for ``url``.
 
@@ -365,9 +385,11 @@ def reference_from_url(url: str) -> dict[str, str]:
         "AD", "DNS", "SMB", "LDAP", "NTLM", "TGT", "TGS", "PKI",
     } else word.capitalize() for word in words if word)
     if _RECIPES_HOST in host:
-        title = f"The Hacker Recipes: {page}" if page else "The Hacker Recipes"
+        site = _REFERENCE_SITE_TITLES["recipes"]
+        title = f"{site}: {page}" if page else site
     elif host.endswith("microsoft.com"):
-        title = f"Microsoft Learn: {page}" if page else "Microsoft Learn"
+        site = _REFERENCE_SITE_TITLES["learn"]
+        title = f"{site}: {page}" if page else site
     else:
         title = page or host
     return {"title": title, "url": clean}
@@ -387,13 +409,14 @@ def _prose(text: str) -> str:
     out = re.sub(r"\s+", " ", str(text or "")).strip()
     out = out.replace(" — ", ", ").replace("—", ", ")
     out = out.replace(" -> ", " to ")
-    out = out.rstrip(" :;,")
+    # Imported here: the module stays import-light for the catalogs that load it first.
+    from adscan_core.reporting.i18n.formatting import TRAILING_PUNCTUATION, end_sentence
+
+    out = out.rstrip(TRAILING_PUNCTUATION)
     if not out:
         return ""
     out = out[0].upper() + out[1:]
-    if out[-1] not in ".!?)":
-        out += "."
-    return out
+    return end_sentence(out, also=")")
 
 
 def join_wrapped_comments(parts: Iterable[str]) -> list[str]:
@@ -421,7 +444,10 @@ def join_wrapped_comments(parts: Iterable[str]) -> list[str]:
 
 def _join_intro(parts: list[str]) -> str:
     """Join comment fragments into prose, keeping a wrapped sentence whole."""
-    return " ".join(p for p in (_prose(x) for x in join_wrapped_comments(parts)) if p)
+    # Imported here: the module stays import-light for the catalogs that load it first.
+    from adscan_core.reporting.i18n.formatting import join_sentences
+
+    return join_sentences(p for p in (_prose(x) for x in join_wrapped_comments(parts)) if p)
 
 
 def _looks_like_prose_lead(line: str) -> bool:
@@ -430,8 +456,10 @@ def _looks_like_prose_lead(line: str) -> bool:
     The legacy blocks open with a sentence ending in ``:``; no command line in
     the catalog ends that way.
     """
+    from adscan_core.reporting.i18n.formatting import ANNOUNCING_COLONS, reads_as_prose
+
     stripped = line.strip()
-    if not stripped.endswith(":") or len(stripped.split()) < 4:
+    if not stripped.endswith(ANNOUNCING_COLONS) or not reads_as_prose(stripped):
         return False
     return not stripped.startswith(("-", "/", "'", '"', "(", "[", "$", "\\"))
 

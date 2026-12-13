@@ -29,7 +29,7 @@ seams costs one read.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from adscan_core import telemetry
 from adscan_core.reporting.attack_path_execution_events import (
@@ -38,7 +38,6 @@ from adscan_core.reporting.attack_path_execution_events import (
 from adscan_core.rich_output import print_exception, print_info, print_info_debug
 from adscan_core.scan_policy.model import REVERT_RIGHT_REVOKE_CERTIFICATE
 from adscan_core.scan_policy.revert_rights import (
-    SCOPE_CA,
     RightVerdict,
     ca_key,
     revert_right,
@@ -99,6 +98,41 @@ def refusal_line(*, ca_name: str, verdicts: list[RightVerdict]) -> str:
     )
 
 
+def ca_revert_candidates(
+    shell: Any, *, ca_domain: str, origin_domain: str = "", exclude: Any = ()
+) -> list[Any]:
+    """Candidates for the revoke right on a CA (``ca_connection.ca_revert_candidates``)."""
+    from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+        ca_revert_candidates as _candidates,
+    )
+
+    return _candidates(
+        shell, ca_domain=ca_domain, origin_domain=origin_domain, exclude=exclude
+    )
+
+
+def revoke_right_verdicts(
+    shell: Any, *, ca_domain: str, ca_name: str, ca_host: str, candidates: Any
+) -> Iterator[tuple[Any, RightVerdict]]:
+    """Yield ``(candidate, verdict)`` for ``revoke_certificate`` on THIS CA, lazily.
+
+    The one question every certificate seam asks before it uses an account on
+    a CA (``ca_connection.ca_right_verdicts`` with the registry token).
+    """
+    from adscan_internal.services.adcs.ca_connection import (  # noqa: PLC0415
+        ca_right_verdicts,
+    )
+
+    yield from ca_right_verdicts(
+        shell,
+        token=REVERT_RIGHT_REVOKE_CERTIFICATE,
+        ca_domain=ca_domain,
+        ca_name=ca_name,
+        ca_host=ca_host,
+        candidates=candidates,
+    )
+
+
 def issuance_permitted(
     shell: Any,
     *,
@@ -132,25 +166,16 @@ def issuance_permitted(
             domain_in_engagement_scope,
             host_owner_domain,
         )
-        from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
-            revert_candidates,
-        )
-        from adscan_internal.services.revert_right_probes import (  # noqa: PLC0415
-            ProbeAccount,
-            ProbeTarget,
-            probe_revert_right,
-        )
 
+        origin_domain = ca_domain
         ca_domain = host_owner_domain(shell, host, collecting_domain=ca_domain) or ca_domain
         if host and name and domain_in_engagement_scope(shell, ca_domain):
-            target = ProbeTarget(SCOPE_CA, target_key, ca_domain, ca_name=name, ca_host=host)
-            for candidate in revert_candidates(shell, domain=ca_domain, purpose="issued_certificate"):
-                verdict = probe_revert_right(
-                    shell,
-                    REVERT_RIGHT_REVOKE_CERTIFICATE,
-                    target,
-                    ProbeAccount(candidate.username, candidate.domain, candidate),
-                )
+            candidates = ca_revert_candidates(
+                shell, ca_domain=ca_domain, origin_domain=origin_domain
+            )
+            for candidate, verdict in revoke_right_verdicts(
+                shell, ca_domain=ca_domain, ca_name=name, ca_host=host, candidates=candidates
+            ):
                 verdicts.append(verdict)
                 if verdict.permitted:
                     _record_verdict(shell, ca_domain, verdict)
@@ -167,7 +192,126 @@ def issuance_permitted(
     if verdicts:
         _record_verdict(shell, ca_domain, verdicts[0])
     _record_refusal(shell, ca_name=name or target_key, verdicts=verdicts, surface=surface, technique=technique)
+    for graph_domain in dict.fromkeys(d for d in (str(domain or "").strip(), ca_domain) if d):
+        stamp_declined_ca_steps(shell, domain=graph_domain)
     return False
+
+
+#: Attack steps whose execution needs a certificate authority to ISSUE a
+#: certificate (template enrollment, the relays to web enrollment or RPC, the
+#: mapping abuses, and ESC7, whose ManageCA / ManageCertificates right approves
+#: a pending request so the CA issues it): the steps this gate declines when
+#: nobody can revoke there. ESC5 is not one: its execution makes no CA issue.
+ISSUING_RELATIONS: frozenset[str] = frozenset(
+    {
+        "adcsesc1", "adcsesc2", "adcsesc3", "adcsesc4", "adcsesc6", "adcsesc6a", "adcsesc6b",
+        "adcsesc7", "adcsesc8", "adcsesc9", "adcsesc9a", "adcsesc9b", "adcsesc10", "adcsesc10a",
+        "adcsesc10b", "adcsesc11", "adcsesc13", "adcsesc14", "adcsesc15",
+        "coerceandrelayntlmtoadcs",
+    }
+)
+
+#: Statuses of a step that has not run: the only ones a declined CA re-marks.
+_NOT_RUN_STATUSES = frozenset({"", "discovered", "theoretical", "pending", "not_executed"})
+
+
+def _issuing_authorities(notes: Any, fallback_ca: str) -> list[str]:
+    """The authorities a step can obtain its certificate from (casefolded names).
+
+    A template step: the live authorities that publish its template
+    (``publishing_cas``, orphaned ones excluded). A CA step: the vulnerable CA it
+    names. Older steps with neither fall back to the domain's recorded CA.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_ORPHANED,
+        PUBLISHING_CAS_KEY,
+        normalize_publishing_cas,
+    )
+
+    notes_map = notes if isinstance(notes, dict) else {}
+    publishing = normalize_publishing_cas(notes_map.get(PUBLISHING_CAS_KEY))
+    if publishing:
+        return [
+            entry["name"].casefold()
+            for entry in publishing
+            if entry["reach"] != CA_REACH_ORPHANED and entry["name"]
+        ]
+    names = [
+        str(entry.get("name") or "").split("@", 1)[0].strip().casefold()
+        for entry in (notes_map.get("vulnerable_resources") or [])
+        if isinstance(entry, dict)
+        and str(entry.get("kind") or "").strip().lower() == "enterpriseca"
+        and entry.get("name")
+    ]
+    if names:
+        return names
+    named = str(notes_map.get("ca_name") or fallback_ca or "").split("@", 1)[0].strip()
+    return [named.casefold()] if named else []
+
+
+def stamp_declined_ca_steps(shell: Any, *, domain: str) -> int:
+    """Mark every step that needs a declined CA to issue as ``reversal_not_proven``.
+
+    The ONE place a declined CA reaches the graph. The gate is asked by the step
+    that happens to run first; every other step that would have to obtain its
+    certificate from the same authority (ESC1 to ESC4, ESC6, ESC7, ESC8, ESC9, ESC10,
+    ESC11, ESC13, ESC14, ESC15, the relay to web enrollment) is declined for the
+    same reason, whether or not the run ever reached it, and says so with the CA
+    named. A step is re-marked only when it has not run and EVERY authority it
+    could use was declined this session, so a template another CA can still
+    issue keeps its route. Never raises; returns how many steps were marked.
+    """
+    declined = {
+        str(refusal.get("ca") or "").split("@", 1)[0].strip().casefold()
+        for refusal in reversal_refusals(shell)
+    }
+    declined.discard("")
+    if not declined or not domain:
+        return 0
+    marked = 0
+    try:
+        from adscan_internal.services import (  # noqa: PLC0415
+            attack_graph_service,
+            graph_runtime,
+        )
+        from adscan_internal.services.graph_runtime_edits import (  # noqa: PLC0415
+            edge_ref_for_edge,
+        )
+
+        graph = attack_graph_service.load_attack_graph(shell, domain) or {}
+        domain_entry = (getattr(shell, "domains_data", None) or {}).get(domain) or {}
+        fallback_ca = str(domain_entry.get("ca") or graph.get("ca_name") or "")
+        for edge in list(graph.get("edges") or ()):
+            if not isinstance(edge, dict):
+                continue
+            if str(edge.get("relation") or "").strip().lower() not in ISSUING_RELATIONS:
+                continue
+            if str(edge.get("status") or "").strip().lower() not in _NOT_RUN_STATUSES:
+                continue
+            notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+            if notes.get("not_executed_reason") == NOT_EXECUTED_REASON:
+                continue
+            authorities = _issuing_authorities(notes, fallback_ca)
+            if not authorities or not all(name in declined for name in authorities):
+                continue
+            if graph_runtime.patch_runtime_edge(
+                shell,
+                domain,
+                edge_ref_for_edge(edge),
+                notes={
+                    "not_executed_reason": NOT_EXECUTED_REASON,
+                    "ca_name": ", ".join(sorted({a.upper() for a in authorities})),
+                },
+                status="theoretical",
+                origin="reversal_not_proven",
+            ):
+                marked += 1
+    except Exception as exc:  # noqa: BLE001 - marking is best-effort, never blocks the gate
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    if marked:
+        print_info_debug(f"reversal-capability: {marked} certificate step(s) marked {NOT_EXECUTED_REASON}")
+    return marked
 
 
 def _record_refusal(
@@ -255,6 +399,10 @@ async def esc_reversal_refusal(config: Any, *, technique: str, surface: str) -> 
 
 
 __all__ = [
+    "ISSUING_RELATIONS",
+    "ca_revert_candidates",
+    "revoke_right_verdicts",
+    "stamp_declined_ca_steps",
     "esc_reversal_refusal",
     "ISSUANCE_VERDICT_KEY",
     "NOT_EXECUTED_REASON",

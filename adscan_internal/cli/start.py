@@ -54,6 +54,7 @@ from adscan_internal.services.cracking_benchmark import warm_benchmark_async
 from adscan_internal.services.background_jobs import (
     maybe_launch_poisoning_job,
     reconcile_jobs_at_scan_end,
+    settle_and_apply_background_cracks,
 )
 from rich.prompt import Confirm, Prompt
 from rich.text import Text
@@ -616,6 +617,24 @@ def _get_workspace_cleanup_confirmation_name(shell: Any) -> str:
         return os.path.basename(workspace_dir.rstrip(os.sep))
 
     return ""
+
+
+def _sweep_expired_downloaded_files(shell: Any) -> None:
+    """Drop the downloaded file copies whose retention has run out, at scan start.
+
+    One of the three cheap moments the sweep runs at (the others are opening a
+    workspace and ``workspace purge-secrets``), so nothing needs a background
+    timer. Best effort: a sweep never stops a scan from starting.
+    """
+    try:
+        from adscan_internal.services.share_content_retention import (  # noqa: PLC0415
+            sweep_workspace_downloads,
+        )
+
+        sweep_workspace_downloads(shell, trigger="scan_start")
+    except Exception as exc:  # noqa: BLE001 - never block a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _prompt_workspace_cleanup(shell: Any) -> None:
@@ -1333,6 +1352,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
 
     # Ask if user wants to clean workspace before starting scan (only if needed)
     _prompt_workspace_cleanup(shell)
+    _sweep_expired_downloaded_files(shell)
 
     # Warm the cracking hardware benchmark early + non-blocking (daemon thread,
     # idempotent) so the effort selector / auto-crack has real time estimates by
@@ -1824,21 +1844,24 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
         # Add domain to shell.domains if not already there
         if not hasattr(shell, "domains"):
             shell.domains = []
-        first_time_for_domain = known_domain not in shell.domains
-        if first_time_for_domain:
+        if known_domain not in shell.domains:
             shell.domains.append(known_domain)
         # Unconditional: the call is idempotent and it is what reconciles the
         # `dir`/`pdc` keys that make this domain context usable. Skipping it on
         # a reused workspace is how every domain-scoped command ended up
         # refused with "Domain context not initialized".
         shell.create_sub_workspace_for_domain(known_domain, known_pdc_ip)
-        if first_time_for_domain:
-            # Offer broadcast poisoning as a background job (consent-gated,
-            # idempotent by interface). Best-effort; results are deferred (the
-            # launch itself is bounded, it does not wait on captures).
-            maybe_launch_poisoning_job(
-                shell, known_domain, getattr(shell, "interface", None)
-            )
+        # Offer broadcast poisoning as a background job, under the same rules as
+        # the authenticated path (consent panel interactive, auto-launch
+        # unattended unless opted out). Unconditional on purpose: the seam owns
+        # idempotency through the job registry's ``(kind, scope)`` key, so a
+        # repeat call is a no-op. A "first time for this domain" guard here was
+        # always False, because ``finalize_domain_context`` had already added
+        # the domain to ``shell.domains``, and it silently kept every
+        # unauthenticated scan from poisoning.
+        maybe_launch_poisoning_job(
+            shell, known_domain, getattr(shell, "interface", None)
+        )
 
         # Check DNS for the known domain
         if known_pdc_ip:
@@ -3885,9 +3908,16 @@ def finalize_authenticated_scan_end(shell, verb: str) -> None:
         rematerialize_attack_path_snapshots_at_scan_end,
     )
 
+    # Order (founder decision 2026-11-20): settle the background cracks (an
+    # unattended run waits for them) and apply what they recovered to the graph,
+    # then let the scan-end reconciliation activate and execute the credentials
+    # that complete a path, and ONLY THEN re-materialize the web-consumed
+    # snapshot — so a password cracked near the end of the scan is in this scan's
+    # listing and report, never the next one's.
+    settle_and_apply_background_cracks(shell)
+    reconcile_jobs_at_scan_end(shell)
     rematerialize_attack_path_snapshots_at_scan_end(shell)
     _emit_post_scan_panels(shell, verb)
-    reconcile_jobs_at_scan_end(shell)
 
 
 def run_authenticated_enumeration_and_finalize(
@@ -3945,6 +3975,16 @@ def _emit_post_scan_panels(shell, verb: str) -> None:
 
         print_policy_skip_recap(shell)
     except Exception:  # noqa: BLE001 - the recap must not break the success path
+        pass
+    try:
+        # Where the measured remediation plan comes from (CLI scans only; the
+        # platform has its own Remediation page). Spec § 5.3.
+        from adscan_internal.services.scan_headline_blocks import (
+            print_remediation_plan_hint,
+        )
+
+        print_remediation_plan_hint()
+    except Exception:  # noqa: BLE001 - the hint must not break the success path
         pass
     try:
         from adscan_internal.services.post_scan_report import (
@@ -4073,10 +4113,16 @@ def _finalize_operator_stopped_scan(shell: Any, verb: str) -> None:
         rematerialize_attack_path_snapshots_at_scan_end,
     )
 
+    # A stopped scan settles, drains and applies the background cracks and
+    # reconciles before the snapshot, same order as a clean end (the settle's
+    # wait is bounded by the same policy setting).
+    steps.append(
+        ("background_cracks", lambda: settle_and_apply_background_cracks(shell))
+    )
+    steps.append(("background_jobs", lambda: reconcile_jobs_at_scan_end(shell)))
     steps.append(
         ("attack_path_snapshot", lambda: rematerialize_attack_path_snapshots_at_scan_end(shell))
     )
-    steps.append(("background_jobs", lambda: reconcile_jobs_at_scan_end(shell)))
     for name, step in steps:
         try:
             step()
@@ -4162,9 +4208,15 @@ def run_start_unauth(shell, args: str | None) -> None:
                     rematerialize_attack_path_snapshots_at_scan_end,
                 )
 
+                # Same order as the authenticated close: settle + apply the
+                # background cracks, reconcile (activate + execute), THEN the
+                # snapshot. An unauthenticated scan's first credential is the
+                # poisoning crack, so draining it before the snapshot is what
+                # puts it in this scan's report.
+                settle_and_apply_background_cracks(shell)
+                reconcile_jobs_at_scan_end(shell)
                 rematerialize_attack_path_snapshots_at_scan_end(shell)
                 _emit_post_scan_panels(shell, "start_unauth")
-                reconcile_jobs_at_scan_end(shell)
             return
         except (EOFError, KeyboardInterrupt):
             action = _handle_start_wizard_interrupt(
@@ -4300,6 +4352,7 @@ def _run_start_auth_impl(shell, args: str | None) -> bool:
 
     # Ask if user wants to clean workspace before starting scan (only if needed)
     _prompt_workspace_cleanup(shell)
+    _sweep_expired_downloaded_files(shell)
 
     # Warm the cracking hardware benchmark early + non-blocking (daemon thread,
     # idempotent) so the effort selector / auto-crack has real time estimates by
@@ -4748,6 +4801,15 @@ def _start_auth_with_params(
         from rich.markup import escape  # noqa: PLC0415
 
         print_error(escape(credential_error))
+        return False
+    # The cleanup account is never a scan credential, interactive or unattended.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+        operator_credential_reserved_error,
+    )
+
+    if is_reserved_cleanup_principal(shell, domain, username):
+        print_error(operator_credential_reserved_error(username))
         return False
     note_operator_credential(shell, domain=domain, username=username)
     interactive_mode = bool(sys.stdin.isatty())

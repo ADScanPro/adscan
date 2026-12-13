@@ -351,10 +351,17 @@ def _select_auth(shell: Any, domain: str, host: str) -> RemoteWindowsAuth | None
         )
 
     # Stored domain credentials: ``credentials`` maps a principal to its secret.
+    # The client's cleanup account is never offered: it is reserved for reverts.
+    from adscan_internal.services.reserved_principals import (  # noqa: PLC0415
+        is_reserved_cleanup_principal,
+    )
+
     for ukey, cred_value in credentials.items():
         username = str(ukey).split("\\")[-1]
         secret = str(cred_value or "")
         if not secret or (admin and username.lower() == str(admin[0]).lower()):
+            continue
+        if is_reserved_cleanup_principal(shell, domain, username):
             continue
         options.append((f"{username} ({_kind(secret)})", username, secret))
 

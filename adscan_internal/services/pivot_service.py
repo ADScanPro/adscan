@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import secrets
 import socket
 import threading
@@ -1059,6 +1060,41 @@ def orchestrate_ligolo_pivot_tunnel(
         print_info_debug(
             "Skipping Ligolo pivot tunnel automation: no subnet summaries were derived from confirmed targets."
         )
+        return False
+
+    # Ligolo TUN pivoting is an OPTIONAL capability that needs a /dev/net/tun
+    # device (plus NET_ADMIN) the container may legitimately not have — the PRO
+    # console worker is the canonical case. When it is unavailable we must not
+    # attempt (and fail) the tunnel: we skip cleanly and DECLARE the coverage
+    # gap through the SSOT, so the hosts behind this pivot are reported as "not
+    # reached", never as "no access". The scan proceeds for everything it can
+    # reach directly. POSIX only: the Windows native runtime pivots over wintun,
+    # which has no /dev/net/tun node.
+    from adscan_core.pal.platform import is_posix  # noqa: PLC0415
+
+    if is_posix() and not os.path.exists("/dev/net/tun"):
+        print_warning(
+            f"Ligolo TUN pivoting is unavailable (no /dev/net/tun in this runtime), so the "
+            f"{len(subnet_summaries)} subnet(s) behind {mark_sensitive(pivot_host, 'hostname')} "
+            "were not reached through a pivot. They are reported as not reached, never as no access. "
+            "Run the launcher/runtime with --device /dev/net/tun and --cap-add NET_ADMIN to pivot."
+        )
+        try:
+            from adscan_internal.services import scan_progress  # noqa: PLC0415
+
+            scan_progress.mark_phase_incomplete(
+                shell,
+                domain,
+                "network_pivot",
+                reasons=("pivot_unavailable:tun",),
+                detail=(
+                    f"{len(subnet_summaries)} subnet(s) behind {pivot_host} are reachable only "
+                    "through a pivot, but TUN pivoting was unavailable, so those hosts were not reached."
+                ),
+            )
+        except Exception as _gap_exc:  # noqa: BLE001 - declaring a gap must never raise
+            telemetry.capture_exception(_gap_exc)
+            print_exception(exception=_gap_exc)
         return False
 
     _render_subnet_table(shell, subnet_summaries)

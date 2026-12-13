@@ -42,6 +42,7 @@ missing at run time.
 from __future__ import annotations
 
 from adscan_core.scan_policy import settings as policy_settings
+from adscan_core.pal.platform import is_windows
 
 import os
 import sys
@@ -115,7 +116,7 @@ def wordlist_tiers_for_workspace(
     is missing at run time — so listing the combined/custom list here is safe
     even before it has been built.
     """
-    rockyou = os.path.join(wordlists_dir, _ROCKYOU)
+    rockyou = rockyou_path(wordlists_dir)
     if _uses_real_world_wordlists(workspace_type):
         from adscan_internal.services.custom_wordlist_service import (  # noqa: PLC0415
             custom_wordlist_dir,
@@ -128,7 +129,12 @@ def wordlist_tiers_for_workspace(
             targeted_file = os.path.join(
                 wordlists_dir, "custom", domain, _CUSTOM_TARGETED
             )
-        return [targeted_file, rockyou, os.path.join(wordlists_dir, _COMBINED)]
+        combined = os.path.join(wordlists_dir, _COMBINED)
+        if is_windows():
+            # Windows: only a copy that passed its checksum (an unverified one is
+            # deleted, so the job skips the then-missing tier).
+            combined = _windows_verified_audit_base(wordlists_dir) or combined
+        return [targeted_file, rockyou, combined]
     return [rockyou]
 
 
@@ -207,12 +213,14 @@ _DEFAULT_CTF_BASE_FILENAME = _ROCKYOU
 _DEFAULT_AUDIT_BASE_FILENAME = "combined_audit_base.txt"
 _AUDIT_BASE_FALLBACK_FILENAME = "hashmob_combined_large.found"
 
-# The Windows onefile .exe bundles the ~928MB combined_audit_base.txt COMPRESSED
-# with xz (built at bundle time via stdlib lzma) so the shipped binary stays
-# ~500MB instead of ~1.2GB. At runtime the resolver decompresses it ONCE into the
-# LOCALAPPDATA wordlists dir and reuses the plain .txt from then on (idempotent).
-# This suffix is the ONLY compression variant we ship; the plain .txt always wins
-# when present (Linux image, dev checkout, or a bundle that was staged raw).
+# The Windows onefile .exe bundles its offline floor (rockyou.txt) COMPRESSED
+# with xz (built at bundle time via stdlib lzma). At runtime the resolver
+# decompresses a bundled .xz ONCE into the LOCALAPPDATA wordlists dir and reuses
+# the plain .txt from then on (idempotent). The ~928MB combined_audit_base.txt is
+# NOT embedded any more: it is a separate, integrity-pinned download
+# (adscan_core.audit_wordlist_asset, audit_wordlist_store/_fetch); the bundled-xz
+# path still resolves it for a build that does carry it. The plain .txt always
+# wins when present (Linux image, dev checkout, or a bundle that was staged raw).
 _XZ_SUFFIX = ".xz"
 
 # Approximate line counts, used ONLY as a fallback for the time-budget
@@ -270,17 +278,80 @@ _TIER_BUDGET_SECONDS: dict[str, float] = {
 # at; every other caller keeps this default and is unchanged.
 _CAP_REFERENCE_MODE = "13100"
 
-# The rate a mode ADscan does NOT separately benchmark borrows for its estimate
-# (etype-derived AES roast 19600.., timeroast 31300). Deliberately the slowest
-# measured mode, so an unmeasured mode's estimate is pessimistic rather than
-# absent. Same value as _CAP_REFERENCE_MODE today and a DIFFERENT question:
-# this one is "what rate stands in for a mode we never measured", not "what mode
-# do we plan an unknown lane against". They are kept apart so measuring one of
-# these modes later moves only the role it belongs to.
-_UNMEASURED_MODE_RATE_SOURCE = "13100"
+# A mode is never planned or quoted at ANOTHER mode's rate. That used to be the
+# fallback for the AES roast modes (19600/19700, 32100/32200) and timeroast (31300), which
+# borrowed Kerberoast RC4's rate: measured on 2026-11-19, AES-128 roasting runs
+# about 300x and AES-256 about 600x slower than RC4 on the same GPU, so a
+# borrowed rate planned a rung that takes days and quoted it in seconds
+# (docs/superpowers/specs/2026-11-19-crack-time-estimate-measurement.md, D1).
+# A mode with no rate of its own is "not measured", and every mode the ladder
+# can crack is in the hardware benchmark (cracking_benchmark.BENCHMARK_MODES).
 
 # The custom-targeted tier always runs first, at the heaviest rule set.
 _CUSTOM_TIER_NAME = "custom"
+
+#: The tier of passwords this engagement already recovered (and their pattern
+#: templates instantiated for each account). A recovery it makes is credited to
+#: the "reuse" client pass (``adscan_core.reporting.recovery_passes``).
+RECOVERED_TIER_NAME = "recovered"
+
+# C0 (org context + language packs) wall-clock budget by effort (spec §11.7).
+# The custom list is line-capped to the largest prefix whose estimate fits this
+# budget on the measured hardware; on a GPU today's small list fits whole.
+_C0_BUDGET_SECONDS: dict[str, float] = {"fast": 30.0, "balanced": 120.0, "thorough": 600.0}
+
+#: The context tiers: the ones built from this client's own directory, culture
+#: and language (spec 2026-11-18 §11.7). A password one of them recovered is
+#: credited to the context class it came from; one the generic corpus recovered
+#: is not. Tier names as the effort ladder names them, and the wordlists a
+#: crack job's method label starts with.
+#: The per-account context tier (C1, spec §11.5): one crack run per account
+#: against the account's own context list, ahead of the generic ladder.
+_CONTEXT_ACCOUNT_TIER_NAME = "context_account"
+CONTEXT_TIER_NAMES: frozenset[str] = frozenset({_CUSTOM_TIER_NAME, _CONTEXT_ACCOUNT_TIER_NAME})
+CONTEXT_WORDLIST_NAMES: frozenset[str] = frozenset({_CUSTOM_TARGETED})
+
+
+#: The Kaonashi14M tier (founder decision 2026-11-18): the Kaonashi14M lines the
+#: audit base lacks, run right after the base at ``balanced`` and ``thorough``
+#: and not at ``fast``. The list is a SEPARATE file (GNU GPL v3, kept as its own
+#: data file beside the base, never merged into it), built by
+#: ``scripts/build_kaonashi14m_delta.sh``. The tier is only for a real-world
+#: environment: the lab / CTF profile stays on rockyou and walks no further.
+KAONASHI_TIER_NAME = "kaonashi"
+KAONASHI_DELTA_FILENAME = "kaonashi14m_delta.txt"
+KAONASHI_EFFORT_LEVELS: frozenset[str] = frozenset({"balanced", "thorough"})
+#: Measured 2026-11-18 (Kaonashi14M minus the audit base); the estimate of last
+#: resort when the file cannot be sized.
+_KAONASHI_DELTA_LINES_FALLBACK = 5_944_979
+
+
+def is_kaonashi_tier(label: object) -> bool:
+    """Whether a tier name or a crack-job method label names the Kaonashi tier.
+
+    Accepts the ladder's tier name (``"kaonashi"``) and a job's method label
+    (``"kaonashi14m_delta.txt + OneRuleToRuleThemStill"``).
+    """
+    text = str(label or "").strip()
+    if not text:
+        return False
+    if text == KAONASHI_TIER_NAME:
+        return True
+    return text.split(" + ", 1)[0].strip() == KAONASHI_DELTA_FILENAME
+
+
+def is_context_tier(label: object) -> bool:
+    """Whether a tier name or a crack-job method label names a context tier.
+
+    Accepts the ladder's tier name (``"custom"``) and a job's method label
+    (``"custom_targeted.txt + OneRuleToRuleThemStill"``).
+    """
+    text = str(label or "").strip()
+    if not text:
+        return False
+    if text in CONTEXT_TIER_NAMES:
+        return True
+    return text.split(" + ", 1)[0].strip() in CONTEXT_WORDLIST_NAMES
 
 
 @dataclass(frozen=True)
@@ -293,33 +364,84 @@ class EffortTier:
     device_class: str  # "gpu" | "cpu" | "unknown"
     estimated_seconds_per_mode: "dict[str, float]" = field(default_factory=dict)
     rule_rung: Optional[int] = None
+    #: The line prefix the custom (C0) tier was capped to so its estimate fits
+    #: the C0 budget on THIS hardware (spec §11.7). ``None`` = uncapped (the list
+    #: fits whole, the GPU case). The capped prefix of a priority-ordered list
+    #: drops culture before site words, so the cap keeps the highest-signal words.
+    line_limit: Optional[int] = None
+    #: Where this tier RESUMES: how many words of the base list an earlier,
+    #: cut-short run of this exact pass already walked against every hash it is
+    #: about to load (``credential_ledger_state``). hashcat takes it as
+    #: ``--skip``; John has no equivalent and starts from the beginning.
+    #: ``None`` (the default) starts from the first word.
+    skip_words: Optional[int] = None
+    #: The file of hashes THIS pass runs against, when it differs from the walk's
+    #: file: the hashes this exact pass has not finished at their current
+    #: password (``nt_recovery_lane.plan_ladder``). A pass an earlier scan
+    #: already finished for a hash is never run against it again just because a
+    #: later pass of the same walk still needs that hash, so the ledger keeps the
+    #: earlier scan as the one that tested it. ``None`` (the default) runs the
+    #: walk's file.
+    hash_file: Optional[str] = None
 
 
 def _resolve_rule_asset_path(name: str) -> Optional[str]:
-    """Resolve a bundled/managed hashcat rule file by name.
+    """Resolve a hashcat rule file by name: the ONE rule resolver.
 
-    Mirrors adscan_internal.cli.cracking.resolve_rules_path's search order
-    (bundled in-repo asset dir, then the managed ~/.adscan/wordlists/rules/
-    dir). Deliberately DUPLICATED here rather than imported: cli/cracking.py
-    already imports FROM services/ (the established direction in this
-    codebase), so importing back from services/ into cli/ would be a
-    layering violation. Both resolve the SAME on-disk files.
+    Search order: the bundled in-repo asset dir (``best64``, the OneRule 10k
+    prefix), the managed ``<ADscan home>/wordlists/rules/`` dir, then the rule
+    directory of the John the Ripper build the runtime ships
+    (``<tools>/john/run/rules/``). That last place is where the PRO and LITE
+    images carry the full ``OneRuleToRuleThemStill.rule`` (John jumbo ships it,
+    in hashcat syntax): the launcher does not mount ``wordlists/`` from the
+    host, so without it the full OneRule never resolved inside a container and
+    every caller that asked for it silently got a weaker attack.
+
+    ``adscan_internal.cli.cracking.resolve_rules_path`` delegates here (the cli
+    layer imports from services, never the reverse), so the interactive crack
+    and the effort ladder find the same files.
     """
     if not name:
         return None
 
-    from pathlib import Path  # noqa: PLC0415
-
+    from adscan_core.pal.paths import tools_dir  # noqa: PLC0415
     from adscan_core.paths import get_adscan_home  # noqa: PLC0415
 
     bundled = Path(__file__).resolve().parents[1] / "assets" / "rules" / name
     if bundled.is_file():
         return str(bundled)
+    candidates: list[Path] = []
     try:
-        managed = get_adscan_home() / "wordlists" / "rules" / name
+        candidates.append(get_adscan_home() / "wordlists" / "rules" / name)
     except Exception:  # noqa: BLE001
-        return None
-    return str(managed) if managed.is_file() else None
+        pass
+    try:
+        candidates.append(tools_dir() / "john" / "run" / "rules" / name)
+    except Exception:  # noqa: BLE001
+        pass
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _installed_rung_at_or_below(index: int) -> int:
+    """The highest rule-ladder rung at or below ``index`` whose rule file is present.
+
+    A rung whose file this runtime does not have must step DOWN the ladder to
+    the next installed rung, never run the wordlist bare: a tier that asked for
+    OneRule and got no ``-r`` at all lost every mangled candidate in silence
+    (the full OneRule was missing from the container's managed rules dir, so the
+    custom tier and the thorough rung ran with no rules). Rung 0 (bare) is the
+    floor.
+    """
+    index = max(0, min(int(index), len(_RULE_LADDER) - 1))
+    while index > 0:
+        rule_name, _ = _RULE_LADDER[index]
+        if not rule_name or _resolve_rule_asset_path(rule_name):
+            return index
+        index -= 1
+    return 0
 
 
 def _bundled_wordlists_dir() -> Optional[Path]:
@@ -468,6 +590,48 @@ def _decompress_bundled_xz_once(
         return None
 
 
+def _bundled_variant_exists(filename: str) -> bool:
+    """Whether ``filename`` (plain or ``.xz``) is inside the frozen bundle.
+
+    Purely observational: never decompresses. ``False`` off a frozen bundle.
+    """
+    bundled_dir = _bundled_wordlists_dir()
+    if bundled_dir is None:
+        return False
+    for name in (filename, filename + _XZ_SUFFIX):
+        candidate = bundled_dir / name
+        if candidate.is_file() or (candidate.is_dir() and (candidate / name).is_file()):
+            return True
+    return False
+
+
+def rockyou_path(wordlists_dir: str) -> str:
+    """Path to a usable ``rockyou.txt`` for any cracking path, the SSOT.
+
+    The Windows bundle ships rockyou as ``rockyou.txt.xz`` inside the binary,
+    the offline cracking floor. A caller that joins ``wordlists_dir`` with
+    ``rockyou.txt`` by hand points the cracker at a file that does not exist on
+    a fresh install, and it then recovers nothing without saying so (the 15.0.0
+    Windows defect). Every cracking path asks this instead: the plain copy in
+    ``wordlists_dir`` when present, else the bundled copy (decompressed ONCE
+    into ``wordlists_dir``), else the plain path, which the caller's missing-file
+    handling and the coverage declaration then report. Off a frozen bundle it is
+    exactly ``os.path.join(wordlists_dir, "rockyou.txt")``.
+    """
+    plain = os.path.join(wordlists_dir, _ROCKYOU)
+    if os.path.isfile(plain):
+        return plain
+    bundled = _bundled_wordlist_path(_ROCKYOU, decompress_dir=wordlists_dir)
+    return bundled or plain
+
+
+def rockyou_is_available(wordlists_dir: str) -> bool:
+    """Whether :func:`rockyou_path` can produce rockyou, without decompressing."""
+    if os.path.isfile(os.path.join(wordlists_dir, _ROCKYOU)):
+        return True
+    return _bundled_variant_exists(_ROCKYOU)
+
+
 def audit_base_is_available(wordlists_dir: str) -> bool:
     """Whether the combined audit base is resolvable, matching ``base_for``.
 
@@ -477,12 +641,23 @@ def audit_base_is_available(wordlists_dir: str) -> bool:
     uses for it: an operator-installed / already-decompressed copy in
     ``wordlists_dir`` (LOCALAPPDATA), the plain bundled copy under ``_MEIPASS``,
     or the xz-compressed bundled variant that ``base_for`` decompresses on first
-    use. Purely observational — it never decompresses (a 928MB write is not an
+    use. On Windows, where the corpus is a separate download, a copy or an
+    ``.xz`` archive in ``wordlists_dir`` counts through
+    :mod:`audit_wordlist_store` (verified by ``base_for`` before use). Purely
+    observational — it never decompresses (a 928MB write is not an
     "is it present?" side effect); the actual first-run decompression is
     ``base_for``'s job when the tier is selected.
     """
     installed = os.path.join(wordlists_dir, _DEFAULT_AUDIT_BASE_FILENAME)
-    if os.path.isfile(installed):
+    if is_windows():
+        # Windows: the corpus is a separate, integrity-pinned download. A plain
+        # copy or an archive in the wordlists dir counts (``base_for`` verifies
+        # it, and installs an archive, before using it); nothing is hashed here.
+        from adscan_internal.services import audit_wordlist_store  # noqa: PLC0415
+
+        if audit_wordlist_store.has_candidate(wordlists_dir):
+            return True
+    elif os.path.isfile(installed):
         return True
     bundled_dir = _bundled_wordlists_dir()
     if bundled_dir is None:
@@ -499,6 +674,18 @@ def audit_base_is_available(wordlists_dir: str) -> bool:
     )
 
 
+def _windows_verified_audit_base(wordlists_dir: str) -> Optional[str]:
+    """The verified audit corpus in ``wordlists_dir`` on Windows, or ``None``.
+
+    Delegates to the integrity store (disk only, silent): a marked copy answers
+    at once, an unmarked one is hashed once, an archive is installed once.
+    """
+    from adscan_internal.services import audit_wordlist_store  # noqa: PLC0415
+
+    result = audit_wordlist_store.prepare_local(wordlists_dir)
+    return result.path if result.ready else None
+
+
 def _estimate_line_count(path: str, fallback: int) -> int:
     """Approximate a wordlist's line count from its file size (a cheap
     ``stat()``, never a full read) -- generalizes to ANY base file, including
@@ -512,6 +699,48 @@ def _estimate_line_count(path: str, fallback: int) -> int:
     if size <= 0:
         return fallback
     return max(1, int(size / _AVG_BYTES_PER_LINE))
+
+
+def kaonashi_delta_is_available(wordlists_dir: str) -> bool:
+    """Whether the Kaonashi delta is resolvable, without decompressing anything.
+
+    Plain on disk, or (Windows executable) inside the bundle as ``.xz``. Purely
+    observational, like :func:`audit_base_is_available`.
+    """
+    if os.path.isfile(os.path.join(wordlists_dir, KAONASHI_DELTA_FILENAME)):
+        return True
+    return _bundled_variant_exists(KAONASHI_DELTA_FILENAME)
+
+
+def kaonashi_delta_for(wordlists_dir: str) -> "Optional[tuple[str, int]]":
+    """``(path, approx_line_count)`` of the Kaonashi delta, or ``None`` when absent.
+
+    A bundled ``.xz`` (Windows) is decompressed once into ``wordlists_dir`` by the
+    same seam rockyou uses. A missing file is simply ``None``: the tier is skipped
+    and the report declares it (see ``WordlistService.missing_optional_wordlists``).
+    """
+    plain = os.path.join(wordlists_dir, KAONASHI_DELTA_FILENAME)
+    if not os.path.isfile(plain):
+        bundled = _bundled_wordlist_path(KAONASHI_DELTA_FILENAME, decompress_dir=wordlists_dir)
+        if not bundled:
+            return None
+        plain = bundled
+    return plain, _estimate_line_count(plain, _KAONASHI_DELTA_LINES_FALLBACK)
+
+
+def kaonashi_extra_lines(workspace_type: str, wordlists_dir: str, effort: str) -> int:
+    """Lines the Kaonashi tier adds to ``effort``'s keyspace (``0`` when it does not run).
+
+    Used by the estimate: the level's budget is shared between the base and this
+    tier in proportion to their size, so the level's total is the budget-capped
+    time of ONE list of ``base + delta`` lines.
+    """
+    if not _uses_real_world_wordlists(workspace_type):
+        return 0
+    if str(effort or "").strip().lower() not in KAONASHI_EFFORT_LEVELS:
+        return 0
+    found = kaonashi_delta_for(wordlists_dir)
+    return found[1] if found else 0
 
 
 def base_for(
@@ -554,7 +783,19 @@ def base_for(
             )
 
     combined = os.path.join(wordlists_dir, _DEFAULT_AUDIT_BASE_FILENAME)
-    if os.path.isfile(combined):
+    if is_windows():
+        # Windows: the corpus is not embedded but published as its own pinned
+        # asset, so a copy in the wordlists dir is used only once it matches the
+        # pinned checksum (verified once, then trusted through its marker), and
+        # an .xz dropped there is verified and decompressed once. A copy that
+        # fails is deleted, never used. No network here: the download is the
+        # first-use seam's job (audit_wordlist_fetch).
+        verified = _windows_verified_audit_base(wordlists_dir)
+        if verified:
+            return verified, _estimate_line_count(
+                verified, _COMBINED_AUDIT_BASE_LINES_FALLBACK
+            )
+    elif os.path.isfile(combined):
         return combined, _estimate_line_count(
             combined, _COMBINED_AUDIT_BASE_LINES_FALLBACK
         )
@@ -599,27 +840,31 @@ def base_for(
 
 
 def _device_class_for(benchmark: dict, mode: str) -> str:
-    rates = benchmark.get(mode) or {}
-    if rates.get("gpu"):
-        return "gpu"
-    if rates.get("cpu"):
-        return "cpu"
+    """``gpu`` / ``cpu`` / ``unknown`` for ``mode``; the machine's when the mode
+    itself has no benchmark entry yet (the device is a property of the machine,
+    not of the hash type)."""
+    for rates in ((benchmark or {}).get(mode) or {}, *(benchmark or {}).values()):
+        rates = rates or {}
+        if rates.get("gpu"):
+            return "gpu"
+        if rates.get("cpu"):
+            return "cpu"
     return "unknown"
 
 
 def _resolve_cap_mode(benchmark: dict, cap_reference_mode: Optional[str]) -> str:
-    """The mode a tier's rule rung is capped against, for this benchmark.
+    """The mode a tier's rule rung is capped against.
 
     ``cap_reference_mode`` is the mode the LANE will actually crack, when the
-    caller knows it. It is honoured only when this benchmark genuinely measured
-    it; a record that never measured it (an older cache, or a sweep paused
-    before reaching that pair) falls back to :data:`_CAP_REFERENCE_MODE`, which
-    is the slowest measured mode and therefore the pessimistic answer. So a
-    missing measurement degrades to the previous, over-cautious behaviour rather
-    than to no cap at all.
+    caller knows it, and it is honoured whether or not the benchmark measured
+    it: the rung is then planned at that mode's own rate (live probe,
+    calibration, achieved cache or its own benchmark entry), and a mode with no
+    rate at all keeps its nominal rung rather than borrowing another mode's
+    speed. A caller that does not know its mode is capped against
+    :data:`_CAP_REFERENCE_MODE`, the slowest RC4-class mode.
     """
     requested = str(cap_reference_mode or "").strip()
-    if requested and (benchmark.get(requested) or {}):
+    if requested:
         return requested
     return _CAP_REFERENCE_MODE
 
@@ -777,16 +1022,27 @@ def _build_tier(
     hash_count: Optional[int] = None,
     achieved: Optional[dict] = None,
     rate_provider: AchievedRateProvider = None,
+    corpus: "Optional[tuple[str, int]]" = None,
+    tier_name: Optional[str] = None,
+    budget_fraction: float = 1.0,
 ) -> EffortTier:
-    base_path, base_lines = base_for(
+    """One budget-checked tier of ``level``.
+
+    ``corpus`` / ``tier_name`` / ``budget_fraction`` let a SECOND list run at the
+    same level (the Kaonashi tier): its own wordlist, its own name, and its share
+    of the level's wall-clock budget, so the level never costs more than its
+    ceiling.
+    """
+    base_path, base_lines = corpus or base_for(
         workspace_type, wordlists_dir, override=base_override
     )
-    nominal_index = _EFFORT_RULE_INDEX[level]
+    name = tier_name or level
+    nominal_index = _installed_rung_at_or_below(_EFFORT_RULE_INDEX[level])
 
     if not benchmark:
         rule_name, _ = _RULE_LADDER[0]
         return EffortTier(
-            name=level,
+            name=name,
             base_path=base_path,
             rule_path=_resolve_rule_asset_path(rule_name) if rule_name else None,
             device_class="unknown",
@@ -796,7 +1052,7 @@ def _build_tier(
 
     cap_mode = _resolve_cap_mode(benchmark, cap_reference_mode)
     device_class = _device_class_for(benchmark, cap_mode)
-    budget = _TIER_BUDGET_SECONDS[level]
+    budget = _TIER_BUDGET_SECONDS[level] * budget_fraction
 
     def _rate_at(rung: int) -> Optional[float]:
         rate, _measured = resolve_rung_rate(
@@ -844,7 +1100,7 @@ def _build_tier(
             )
 
     return EffortTier(
-        name=level,
+        name=name,
         base_path=base_path,
         rule_path=_resolve_rule_asset_path(rule_name) if rule_name else None,
         device_class=device_class,
@@ -871,6 +1127,57 @@ def _resolve_custom_tier_base(domain: str) -> Optional[str]:
     return str(candidate) if candidate.is_file() else None
 
 
+def _custom_tier_line_cap(
+    base_path: str,
+    base_lines: int,
+    *,
+    mode: str,
+    budget_seconds: float,
+    rate: Optional[float],
+    hash_count: Optional[int],
+) -> Optional[int]:
+    """The line prefix the custom list fits in ``budget_seconds`` at ``rate``.
+
+    ``None`` when the whole list fits (the GPU case today) or the rate is
+    unknown (never cap on absent information). The rule rung is the heaviest one
+    (OneRule), the rung the custom tier always runs at.
+    """
+    if not rate or rate <= 0 or base_lines <= 0:
+        return None
+    _, rule_lines = _RULE_LADDER[-1]
+    salt_mult = keyspace_for(1, 1, mode=mode, hash_count=hash_count)
+    per_line = max(1, rule_lines * salt_mult)
+    max_lines = int((budget_seconds * rate) / per_line)
+    if max_lines >= base_lines:
+        return None
+    return max(1, max_lines)
+
+
+def _capped_prefix_file(base_path: str, limit: int) -> str:
+    """Write (idempotently) the first ``limit`` lines of ``base_path`` to a sibling.
+
+    The custom list is priority-ordered, so its prefix keeps the highest-signal
+    words. The prefix file lives beside the source in the custom wordlist dir,
+    which the residue purge removes with the rest. Best-effort: returns the
+    original path on any failure (an uncapped run beats a broken one).
+    """
+    try:
+        source = Path(base_path)
+        prefix = source.with_name(f"{source.stem}.cap{limit}{source.suffix}")
+        if prefix.is_file() and prefix.stat().st_mtime >= source.stat().st_mtime:
+            return str(prefix)
+        with open(source, "r", encoding="utf-8", errors="ignore") as src:
+            lines = []
+            for idx, line in enumerate(src):
+                if idx >= limit:
+                    break
+                lines.append(line.rstrip("\n"))
+        prefix.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(prefix)
+    except OSError:
+        return base_path
+
+
 def _build_custom_tier(
     domain: str,
     benchmark: Optional[dict],
@@ -878,6 +1185,8 @@ def _build_custom_tier(
     cap_reference_mode: Optional[str] = None,
     hash_count: Optional[int] = None,
     achieved: Optional[dict] = None,
+    budget_seconds: Optional[float] = None,
+    rate_provider: AchievedRateProvider = None,
 ) -> Optional[EffortTier]:
     """The custom-targeted tier -- ALWAYS run first, at the heaviest rule set.
 
@@ -892,14 +1201,42 @@ def _build_custom_tier(
     if not base_path:
         return None
 
-    rule_name, rule_lines = _RULE_LADDER[-1]  # heaviest: OneRuleToRuleThemStill
+    # Heaviest installed rung: OneRuleToRuleThemStill, else the next one down.
+    custom_rung = _installed_rung_at_or_below(len(_RULE_LADDER) - 1)
+    rule_name, rule_lines = _RULE_LADDER[custom_rung]
     device_class = "unknown"
+    line_limit: Optional[int] = None
     estimated: "dict[str, float]" = {}
     if benchmark:
-        device_class = _device_class_for(
-            benchmark, _resolve_cap_mode(benchmark, cap_reference_mode)
-        )
+        cap_mode = _resolve_cap_mode(benchmark, cap_reference_mode)
+        device_class = _device_class_for(benchmark, cap_mode)
         base_lines = _estimate_line_count(base_path, _CUSTOM_BASE_LINES_FALLBACK)
+        # C0 line budget (spec §11.7): cap the list to the largest prefix whose
+        # estimate fits the C0 budget on THIS hardware, planned against the
+        # mode the lane will crack at its measured rate. On a GPU the small list
+        # fits whole (no cap); a CPU-only box is where the cap keeps fast fast.
+        if budget_seconds:
+            cap_rate, _measured = resolve_rung_rate(
+                mode=cap_mode,
+                rung=custom_rung,
+                base_path=base_path,
+                device_class=device_class,
+                hash_count=hash_count,
+                achieved=achieved,
+                rate_provider=rate_provider,
+                benchmark=benchmark,
+            )
+            line_limit = _custom_tier_line_cap(
+                base_path,
+                base_lines,
+                mode=cap_mode,
+                budget_seconds=budget_seconds,
+                rate=cap_rate,
+                hash_count=hash_count,
+            )
+            if line_limit is not None:
+                base_path = _capped_prefix_file(base_path, line_limit)
+                base_lines = min(base_lines, line_limit)
         for mode in BENCHMARK_MODES:
             # No probe here: the custom tier is deliberately never rule-capped
             # and runs unconditionally, so a measurement could not change what
@@ -907,7 +1244,7 @@ def _build_custom_tier(
             # the benchmark rate is the ballpark.
             rate, _measured = resolve_rung_rate(
                 mode=mode,
-                rung=len(_RULE_LADDER) - 1,
+                rung=custom_rung,
                 base_path=base_path,
                 device_class=device_class,
                 hash_count=hash_count,
@@ -925,10 +1262,11 @@ def _build_custom_tier(
     return EffortTier(
         name=_CUSTOM_TIER_NAME,
         base_path=base_path,
-        rule_path=_resolve_rule_asset_path(rule_name),
+        rule_path=_resolve_rule_asset_path(rule_name) if rule_name else None,
         device_class=device_class,
         estimated_seconds_per_mode=estimated,
-        rule_rung=len(_RULE_LADDER) - 1,
+        rule_rung=custom_rung,
+        line_limit=line_limit,
     )
 
 
@@ -986,6 +1324,8 @@ def resolve_effort(
         cap_reference_mode=cap_reference_mode,
         hash_count=hash_count,
         achieved=achieved,
+        budget_seconds=_C0_BUDGET_SECONDS.get(normalized),
+        rate_provider=rate_provider,
     )
     if custom_tier is not None:
         tiers.append(custom_tier)
@@ -1005,20 +1345,43 @@ def resolve_effort(
         return tiers
 
     start_idx = EFFORT_LEVELS.index(normalized)
-    tiers.extend(
-        _build_tier(
-            level,
+    kaonashi = (
+        kaonashi_delta_for(wordlists_dir)
+        if _uses_real_world_wordlists(workspace_type)
+        else None
+    )
+    for level in EFFORT_LEVELS[start_idx:]:
+        common = dict(
             workspace_type=workspace_type,
             wordlists_dir=wordlists_dir,
             benchmark=benchmark,
-            base_override=base_override,
             cap_reference_mode=cap_reference_mode,
             hash_count=hash_count,
             achieved=achieved,
             rate_provider=rate_provider,
         )
-        for level in EFFORT_LEVELS[start_idx:]
-    )
+        if kaonashi is None or level not in KAONASHI_EFFORT_LEVELS:
+            tiers.append(_build_tier(level, base_override=base_override, **common))
+            continue
+        # The level's wall-clock ceiling is shared by the base and the Kaonashi
+        # list in proportion to their size, so adding the list never makes the
+        # level longer: both are capped to the same rule rung a single list of
+        # base + delta lines would get.
+        _, base_lines = base_for(workspace_type, wordlists_dir, override=base_override)
+        delta_lines = kaonashi[1]
+        share = delta_lines / float(max(1, base_lines + delta_lines))
+        tiers.append(
+            _build_tier(level, base_override=base_override, budget_fraction=1.0 - share, **common)
+        )
+        tiers.append(
+            _build_tier(
+                level,
+                corpus=kaonashi,
+                tier_name=KAONASHI_TIER_NAME,
+                budget_fraction=share,
+                **common,
+            )
+        )
     return tiers
 
 
@@ -1137,12 +1500,8 @@ def human_duration(seconds: float) -> str:
 
 
 def _calibration_rate(mode: str) -> Optional[float]:
-    """GPU calibration H/s for ``mode`` (worst-case reference mode when the mode
-    is not separately calibrated -- AES roast / timeroast)."""
-    rates = _CALIBRATION_RATES.get(str(mode)) or _CALIBRATION_RATES.get(
-        _UNMEASURED_MODE_RATE_SOURCE
-    )
-    return (rates or {}).get("gpu")
+    """GPU calibration H/s for ``mode`` itself, or ``None`` (never another mode's)."""
+    return (_CALIBRATION_RATES.get(str(mode)) or {}).get("gpu")
 
 
 def estimate_effort(
@@ -1155,6 +1514,7 @@ def estimate_effort(
     hash_count: Optional[int] = None,
     achieved: Optional[dict] = None,
     rate_provider: AchievedRateProvider = None,
+    extra_lines: int = 0,
 ) -> EffortEstimate:
     """Estimate the wall-clock for one effort tier cracking ``mode`` on THIS box.
 
@@ -1170,6 +1530,10 @@ def estimate_effort(
             optimized kernels against a synthetic mask and overstated the
             achieved rate by 1.7x to 15.5x across the five measured modes.
         base_lines: The base wordlist's line count, from ``base_for()``.
+        extra_lines: Lines of a second list the level also runs (the Kaonashi
+            tier, :func:`kaonashi_extra_lines`). The level's budget is shared in
+            proportion to size, so the quote is the capped time of one list of
+            ``base_lines + extra_lines`` lines.
         base_path: The base wordlist's path, which is half of the workload key
             an achieved-rate measurement is stored under. Defaults to the audit
             base's own filename so a caller that passes only ``base_lines``
@@ -1197,7 +1561,7 @@ def estimate_effort(
         int(base_lines)
         if base_lines and base_lines > 0
         else _COMBINED_AUDIT_BASE_LINES_FALLBACK
-    )
+    ) + max(0, int(extra_lines or 0))
     resolved_base = str(base_path or _DEFAULT_AUDIT_BASE_FILENAME)
     nominal_index = _EFFORT_RULE_INDEX[normalized]
     budget = _TIER_BUDGET_SECONDS[normalized]
@@ -1232,19 +1596,6 @@ def estimate_effort(
             rate_provider=rate_provider,
             benchmark=benchmark,
         )
-        if rate is None:
-            # Modes ADscan does not separately benchmark (AES roast, timeroast)
-            # borrow the slowest measured mode's rate so their estimate is
-            # pessimistic rather than absent.
-            rate, measured = resolve_rung_rate(
-                mode=_UNMEASURED_MODE_RATE_SOURCE,
-                rung=rung,
-                base_path=resolved_base,
-                device_class=device_class,
-                hash_count=hash_count,
-                achieved=achieved,
-                benchmark=benchmark,
-            )
         if rate is None:
             rate = _calibration_rate(mode)
             measured = False
@@ -1370,6 +1721,9 @@ def build_estimates_payload(
                 base_path=base_path,
                 hash_count=hash_count,
                 achieved=achieved,
+                extra_lines=kaonashi_extra_lines(
+                    policy_settings.CRACKING_WORDLIST_REAL_WORLD, wordlists_dir, level
+                ),
             )
             per_tier[level] = {
                 "seconds": round(est.seconds, 2),

@@ -66,7 +66,9 @@ from adscan_core.reporting.folded_route_count import (
     folded_route_count,
     folded_route_count_phrase,
 )
+from adscan_core.reporting.i18n import format_int, format_percent_auto, gettext, tr, trn
 from adscan_core.rich_output import print_exception, print_info_debug
+from adscan_core.reporting.i18n.formatting import join_clauses
 from adscan_internal.services.compromise_class import (
     COMPROMISE_REACH_ORDER,
     CompromiseClass,
@@ -86,6 +88,16 @@ from adscan_internal.services.relay_status_constants import CONFIGURATION_CLOSE_
 #: what a one-line digest names. Mirrors the canonical report order in
 #: ``exposure_score_service._KPI_COMPROMISE_CLASSES``.
 _REACH_ORDER: tuple[CompromiseClass, ...] = COMPROMISE_REACH_ORDER
+
+
+def _reachable_routes_clause(reachable: int) -> str:
+    """``N reachable route(s)``, written as the number reads: one route, or routes."""
+    return trn(
+        "{n} reachable route to full domain compromise",
+        "{n} reachable routes to full domain compromise",
+        reachable,
+        n=format_int(reachable),
+    )
 
 
 @dataclass(frozen=True)
@@ -256,12 +268,12 @@ class ClientPathTotals:
         """
         if not self.has_tier2_exposure:
             return None
-        pct = self.tier2_exposure_pct
-        pct_text = f"{pct:g}"
-        return (
-            f"{pct_text}% of standard user accounts "
-            f"({self.tier2_exposure_with_path:,} of {self.tier2_exposure_total:,}) "
-            "hold a reachable path to full domain compromise"
+        return tr(
+            "{pct} of standard user accounts ({with_path} of {total}) hold a "
+            "reachable path to full domain compromise",
+            pct=format_percent_auto(self.tier2_exposure_pct),
+            with_path=format_int(self.tier2_exposure_with_path),
+            total=format_int(self.tier2_exposure_total),
         )
 
     @property
@@ -387,7 +399,7 @@ class ClientPathTotals:
             self.effective_proven_full_domain_compromise if domain_compromised else 0
         )
         sampled = self.effective_reach_is_sampled
-        suffix = " (sampled coverage)" if sampled else ""
+        suffix = gettext(" (sampled coverage)") if sampled else ""
         if domain_compromised:
             # "domain compromised" is a FACT about proven control of a Domain Admin
             # (the authenticating / owned principal), NOT a claim that an attack
@@ -397,20 +409,22 @@ class ClientPathTotals:
             # headline states the compromise fact alone. A separate reachable-route
             # clause carries the enumerated (not validated) figure.
             if proven > 0:
-                head = (
-                    "full domain compromise proven "
-                    f"({proven} route(s) validated end-to-end)"
+                head = trn(
+                    "full domain compromise proven ({n} route validated end-to-end)",
+                    "full domain compromise proven ({n} routes validated end-to-end)",
+                    proven,
+                    n=format_int(proven),
                 )
             else:
-                head = "domain compromised (control of a Domain Admin proven)"
+                head = gettext("domain compromised (control of a Domain Admin proven)")
             parts = [head]
             if reachable > 0:
-                parts.append(f"{reachable} reachable route(s) to full domain compromise")
+                parts.append(_reachable_routes_clause(reachable))
             elif sampled and assets_label:
                 parts.append(assets_label)
-            label = "; ".join(parts) + suffix
+            label = join_clauses(parts) + suffix
         elif reachable > 0:
-            label = f"{reachable} reachable route(s) to full domain compromise{suffix}"
+            label = _reachable_routes_clause(reachable) + suffix
         elif sampled and assets_label:
             # A sampled run that surfaced no route still must not read as "nothing
             # found": state what IS known, in its own units.
@@ -429,13 +443,17 @@ class ClientPathTotals:
             ),
         )
         if tier0_control > 0:
-            clause = (
-                f"{tier0_control} route(s) to control of a Tier 0 account "
-                "with no route on to the domain found"
+            clause = trn(
+                "{n} route to control of a Tier 0 account with no route on to "
+                "the domain found",
+                "{n} routes to control of a Tier 0 account with no route on to "
+                "the domain found",
+                tier0_control,
+                n=format_int(tier0_control),
             )
-            label = f"{label}; {clause}" if label else clause
+            label = join_clauses((label, clause)) if label else clause
         if not label:
-            label = "no attack paths found"
+            label = gettext("no attack paths found")
         return PathHeadline(
             proven=proven,
             reachable=reachable,

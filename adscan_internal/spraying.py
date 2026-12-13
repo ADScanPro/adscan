@@ -75,11 +75,36 @@ class OwnedPrincipalDrop:
             cleartext). When this equals ``dropped`` the spray cannot recover
             cleartext for any already-owned account, which is a real and
             non-obvious limitation of the run.
+        managed_service: Principals removed for being gMSAs / sMSAs (the system
+            generates their password, so a guess is never right).
+        crackable_hash_held: Principals removed because a crackable hash of
+            their CURRENT password is held: offline cracking tests the same
+            candidates with no lockout cost.
+        offline_excluded: ``(name, reason)`` per account the two offline
+            exclusions removed, reason from ``services/spray_offline_exclusion``.
+        cleanup_excluded: Accounts left out because the client supplied them to
+            undo the assessment's changes (removed before ``list_size`` counts).
+        scope_excluded: Accounts left out because the engagement scope excludes
+            them (removed before ``list_size`` counts).
+        offline_checkable: The already-owned accounts (part of ``dropped``)
+            whose CURRENT cleartext or NT hash is held: a candidate password is
+            compared with that credential offline instead of being sent
+            (``services/spray_offline_verification``).
+        stale_kept: Already-owned accounts whose held credential is dated and
+            no longer current. They are NOT in ``dropped``: the online spray
+            decides for them.
     """
 
     list_size: int = 0
     dropped: int = 0
     hash_only: int = 0
+    managed_service: int = 0
+    crackable_hash_held: int = 0
+    offline_excluded: tuple[tuple[str, str], ...] = ()
+    cleanup_excluded: int = 0
+    scope_excluded: int = 0
+    offline_checkable: tuple[str, ...] = ()
+    stale_kept: int = 0
 
 
 @dataclass(frozen=True, slots=True)

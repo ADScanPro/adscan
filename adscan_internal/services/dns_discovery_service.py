@@ -304,8 +304,18 @@ def _dc_candidates_in_scope(
         partition_targets_in_scope,
     )
 
+    if not candidates:
+        return [], []
+    # The DOMAIN half first: an address the session attributes to a domain a
+    # recorded decision keeps out (one of its controllers, or a name under its
+    # DNS suffix) is never a candidate, whatever domain is being located. The
+    # wire's own ladder decides, so a controller of an in-scope domain always
+    # stays and an undecided domain refuses nothing.
+    domain_refused = _domain_scope_refused_candidates(host, candidates)
+    if domain_refused:
+        candidates = [ip for ip in candidates if ip not in domain_refused]
     if not candidates or not asset_scope_recorded(host):
-        return list(candidates), []
+        return list(candidates), list(domain_refused)
     if fqdn and resolved:
         note_host_addresses(host, host=fqdn, addresses=resolved)
     split = partition_targets_in_scope(
@@ -316,7 +326,54 @@ def _dc_candidates_in_scope(
         what="Domain controller selection",
         domain=domain,
     )
-    return list(split.allowed), [str(item) for item in split.refused_items]
+    return list(split.allowed), [*domain_refused, *(str(item) for item in split.refused_items)]
+
+
+def dc_addresses_in_scope(
+    host: Any,
+    candidates: list[str],
+    *,
+    domain: str | None,
+    fqdn: str | None = None,
+    resolved: list[str] | None = None,
+) -> list[str]:
+    """The domain-controller addresses the engagement scope lets ``host`` contact.
+
+    The public form of the DC-selection decision (:func:`_dc_candidates_in_scope`)
+    for a seam that already holds a controller's address and contacts it next
+    (the forest-identity ping, the forest-topology lookup). A refusal is
+    recorded under ``dc_selection`` and announced once. Without any scope every
+    candidate is returned.
+    """
+    allowed, _excluded = _dc_candidates_in_scope(
+        host,
+        [str(ip).strip() for ip in candidates or [] if str(ip or "").strip()],
+        fqdn=fqdn,
+        domain=domain,
+        resolved=resolved,
+    )
+    return allowed
+
+
+def _domain_scope_refused_candidates(host: Any, candidates: list[str]) -> list[str]:
+    """The candidates the engagement DOMAIN scope refuses (directory contact, LDAP)."""
+    if not hasattr(host, "domains_data"):
+        return []
+    from adscan_core.net_egress_guard import DOMAIN_OUTSIDE_SCOPE  # noqa: PLC0415
+    from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+        domain_wire_verdict,
+    )
+
+    refused: list[str] = []
+    for ip in candidates:
+        try:
+            token, _cacheable = domain_wire_verdict(host, ip, 389)
+        except Exception as exc:  # noqa: BLE001 - the wire stays the backstop
+            telemetry.capture_exception(exc)
+            continue
+        if token == DOMAIN_OUTSIDE_SCOPE:
+            refused.append(ip)
+    return refused
 
 
 def note_scope_excluded_pdc(
@@ -1262,8 +1319,15 @@ class DNSDiscoveryService:
 
     def _get_resolv_conf_nameservers(self, *, include_loopback: bool) -> list[str]:
         nameservers: list[str] = []
+        # Windows has no resolv.conf: the host resolver (usually the DC) is
+        # authoritative there, so there is nothing to read.
+        from adscan_core.pal.paths import system_resolv_conf
+
+        resolv_conf = system_resolv_conf()
+        if resolv_conf is None:
+            return nameservers
         try:
-            with open("/etc/resolv.conf", encoding="utf-8") as rf:
+            with open(resolv_conf, encoding="utf-8") as rf:
                 for raw in rf:
                     line = raw.strip()
                     if not line or line.startswith("#"):
@@ -1281,7 +1345,7 @@ class DNSDiscoveryService:
         except OSError as exc:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
-            print_info_debug(f"[dns] Failed to read /etc/resolv.conf: {exc}")
+            print_info_debug(f"[dns] Failed to read {resolv_conf}: {exc}")
         return nameservers
 
     def _should_try_systemd_stub_resolver(self) -> bool:
@@ -1427,6 +1491,56 @@ class DNSDiscoveryService:
             target.rstrip("."), resolver=resolver_ip, tcp=False
         )
         return ips[0] if ips else None
+
+    def dc_addresses_in_scope(
+        self,
+        candidates: list[str],
+        *,
+        domain: str | None,
+        fqdn: str | None = None,
+        resolved: list[str] | None = None,
+    ) -> list[str]:
+        """The domain-controller addresses the engagement scope lets this session contact.
+
+        The same decision DC selection applies (:func:`_dc_candidates_in_scope`:
+        the domain half first, then the asset half for a directory contact), for
+        a caller that already holds the addresses and has to ask before its own
+        contact. A refusal is recorded and announced there. Without any scope
+        every candidate is returned.
+        """
+        return dc_addresses_in_scope(
+            self._host, candidates, domain=domain, fqdn=fqdn, resolved=resolved
+        )
+
+    def find_pdc_in_scope_via_resolver(self, *, domain: str, resolver_ip: str) -> str | None:
+        """The PDC emulator of ``domain`` through ``resolver_ip``, only when the scope admits it.
+
+        The scope-aware twin of :meth:`find_pdc_via_resolver` for a caller that
+        contacts the controller next: the SRV target's name and every address
+        it resolved to are reported to the scope first, so an entry naming the
+        controller (or an allow-list that leaves it out) is honoured before any
+        packet reaches it. Returns None when the controller is out of scope or
+        cannot be located; the caller treats both as "not reachable".
+        """
+        normalized_domain = (domain or "").strip().rstrip(".")
+        if not normalized_domain or not resolver_ip:
+            return None
+        srv_targets, _ = self.dig_srv_records_robust(
+            srv_name=f"_ldap._tcp.pdc._msdcs.{normalized_domain}",
+            resolver=resolver_ip,
+            tcp=False,
+            allow_fallback=False,
+        )
+        target = (srv_targets[0] if srv_targets else "").strip().rstrip(".")
+        if not target:
+            return None
+        ips = self.resolve_ipv4_addresses_robust(target, resolver=resolver_ip, tcp=False)
+        if not ips:
+            return None
+        allowed = self.dc_addresses_in_scope(
+            list(ips), domain=normalized_domain, fqdn=target, resolved=list(ips)
+        )
+        return allowed[0] if allowed else None
 
     def discover_pdc_srv_target(self, *, domain: str, resolver_ip: str) -> str | None:
         """Return the first PDC SRV target hostname for a domain via a resolver.

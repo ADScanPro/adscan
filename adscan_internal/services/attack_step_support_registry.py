@@ -23,6 +23,7 @@ from adscan_core.reporting.attack_step_labels import (
 from adscan_internal.services.attack_step_catalog import (
     get_attack_step_catalog,
     get_attack_step_entry,
+    get_producer_proven_relations,
     get_relation_notes_by_support_kind,
     normalize_execution_relation,
 )
@@ -43,6 +44,86 @@ POLICY_BLOCKED_RELATIONS: dict[str, str] = get_relation_notes_by_support_kind(
 SUPPORTED_RELATION_NOTES: dict[str, str] = get_relation_notes_by_support_kind(
     "supported"
 )
+
+#: Relations a discovery phase proves and records, with no technique of their
+#: own inside a route: ``{relation: the phase, in client prose}``.
+PRODUCER_PROVEN_RELATIONS: dict[str, str] = get_producer_proven_relations()
+
+#: Step statuses that mean the step is proven and will be reused, never run.
+_REUSED_STEP_STATUSES: frozenset[str] = frozenset({"success", "succeeded"})
+#: Step statuses that mean the step ran before and did not complete.
+_TRIED_STEP_STATUSES: frozenset[str] = frozenset({"attempted", "failed", "error", "partial"})
+
+
+@dataclass(frozen=True, slots=True)
+class TriedUnsupportedStep:
+    """A step ADscan cannot run that was tried before and did not succeed."""
+
+    index: int
+    action: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class RouteExecutability:
+    """What stops a route from being executed, judged on the steps that would run.
+
+    Attributes:
+        not_implemented: Relations of steps that would have to RUN and that
+            ADscan has no executor for. They block the route.
+        tried_before: Steps of such a relation that already ran and did not
+            succeed. The route cannot pass through them, but they are not "not
+            implemented": they were tried, and they carry their recorded reason.
+    """
+
+    not_implemented: tuple[str, ...] = ()
+    tried_before: tuple[TriedUnsupportedStep, ...] = ()
+
+    @property
+    def last_tried_index(self) -> int:
+        return max((step.index for step in self.tried_before), default=0)
+
+
+def step_status_is_reused(status: object) -> bool:
+    """True when a step with this status is reused instead of run."""
+    return str(status or "").strip().lower() in _REUSED_STEP_STATUSES
+
+
+def judge_route_executability(steps: object) -> RouteExecutability:
+    """Judge a route's executability on the steps that will actually run.
+
+    A step that is already ``success`` is reused, whatever its relation, so it
+    never blocks the route. A step of a relation ADscan cannot run blocks it
+    only when it would have to run; one that already ran and did not succeed is
+    reported as tried, with its reason.
+    """
+    not_implemented: list[str] = []
+    tried: list[TriedUnsupportedStep] = []
+    if not isinstance(steps, list):
+        return RouteExecutability()
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            continue
+        action = str(step.get("action") or "").strip()
+        if not action or classify_relation_support(action).kind != "unsupported":
+            continue
+        status = str(step.get("status") or "").strip().lower()
+        if status in _REUSED_STEP_STATUSES:
+            continue
+        if status in _TRIED_STEP_STATUSES:
+            details = step.get("details") if isinstance(step.get("details"), dict) else {}
+            reason = str(
+                details.get("failure_reason") or details.get("reason") or details.get("error") or ""
+            ).strip()
+            tried.append(TriedUnsupportedStep(index=index, action=action, reason=reason))
+            continue
+        if action not in not_implemented:
+            not_implemented.append(action)
+    return RouteExecutability(
+        not_implemented=tuple(sorted(not_implemented, key=str.lower)),
+        tried_before=tuple(tried),
+    )
+
 
 # The client labels live in the shared, dependency-light SSOT so the web
 # backend serves the SAME words the report prints (it used to print the raw
@@ -495,40 +576,3 @@ def build_path_execution_priority_key(
     cut_short = 1 if (meta or {}).get("scan_policy_cut_short_at") else 0
     return (base[0], base[1], cut_short, *base[2:])
 
-
-def build_path_remediation_priority_key(
-    record: dict[str, object],
-) -> tuple[int, int, int, int, int, int, int, int, int, int, str, str]:
-    """Return a remediation-oriented priority key for one path.
-
-    Remediation favors blast-radius/choke-point value while still preserving
-    target criticality, terminal semantics, and execution state.
-    """
-    base = build_path_priority_key(record)
-    blast_radius = 0
-    choke_points = record.get("steps")
-    if isinstance(choke_points, list):
-        for step in choke_points:
-            if not isinstance(step, dict):
-                continue
-            details = step.get("details")
-            if not isinstance(details, dict) or not bool(details.get("is_choke_point")):
-                continue
-            candidate = details.get("blast_radius")
-            if isinstance(candidate, int) and candidate > blast_radius:
-                blast_radius = candidate
-    # The viability_rank field is at base[4]; every later index shifted +1.
-    return (
-        base[0],
-        base[1],
-        -blast_radius,
-        base[2],
-        base[3],
-        base[4],   # target_viability_rank
-        base[5],   # status_order (was base[4])
-        base[6],   # agg_effort_score (was base[5])
-        base[7],   # terminal_semantics (was base[6])
-        base[8],   # terminal_effort (was base[7])
-        base[10],  # source (was base[9])
-        base[11],  # target (was base[10])
-    )

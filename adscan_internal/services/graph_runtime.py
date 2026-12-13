@@ -701,6 +701,46 @@ def build_context_for(
     )
 
 
+def build_simulated_graph(
+    shell: object, domain: str, plan: Any
+) -> tuple[Graph, Any] | None:
+    """Build ``domain``'s attack graph under a ``SuppressionPlan``, in memory only.
+
+    The "what if" build of the remediation planner (spec § 5.2): the same build
+    ``_ensure_live`` runs, but over a :class:`SimulatedStore` wrapping the real
+    store (its FactOverrides drop the suppressed inventory facts) and with the
+    plan's EdgeSelectors active (``build`` activates them from
+    ``context.suppressions``), so the graph is projected AS IF the client's
+    directory already had the fix. It NEVER caches the result on the entry (the
+    session's live graph is untouched), never exports, and never writes the store
+    (the :class:`SimulatedStore` refuses every write). An EMPTY plan yields the
+    exact graph ``load_attack_graph`` returns, so a baseline built this way equals
+    the real listing.
+
+    Returns ``(graph, simulated_store)`` — the caller builds the membership
+    snapshot from the same simulated store — or ``None`` when ``domain`` has no
+    store (a 14.0.x workspace, a domain not collected).
+    """
+    import dataclasses  # noqa: PLC0415
+
+    from adscan_core.graph_store.simulated import SimulatedStore  # noqa: PLC0415
+
+    entry = _open_entry(shell, domain, create=False)
+    if entry is None or entry.store is None:
+        return None
+    domain = str(domain or "").strip()
+    with _using(entry):
+        source = _context_source(shell, entry)
+        with _pinned_siblings(shell, domain, source=source) as siblings:
+            context = build_context_for(
+                shell, domain, sibling_stores=siblings, source=source
+            )
+            context = dataclasses.replace(context, suppressions=plan)
+            simulated_store = SimulatedStore(entry.store, plan)
+            graph, _report = graph_build_api.build_graph(simulated_store, context)
+    return graph, simulated_store
+
+
 def _format1_member_resolver(shell: object, domain: str) -> Any:
     """The group-member example resolver of the format-1 writer, only when the
     deprecation-window format is requested (it renders every edge's commands)."""
@@ -2120,8 +2160,14 @@ def live_sessions() -> tuple[object, ...]:
     sessions or anything reached through them; to read a graph use
     :func:`live_graph_for_domain_dir` (or ``load_attack_graph`` with the shell).
     """
-    strong = [shell for shell in list(_STRONG_SESSIONS.values())]
-    return tuple(list(_SESSIONS) + [s for s in strong if s not in _SESSIONS])
+    # Compared by identity, never with ``in _SESSIONS``: a WeakSet membership test
+    # hashes the object, and an unhashable session (a dataclass shell, which is
+    # exactly why it was kept in _STRONG_SESSIONS) raised TypeError here, out of
+    # close_all_graph_stores, whose contract is to never raise.
+    weak = list(_SESSIONS)
+    seen = {id(shell) for shell in weak}
+    strong = [shell for shell in list(_STRONG_SESSIONS.values()) if id(shell) not in seen]
+    return tuple(weak + strong)
 
 
 def live_graph_for_domain_dir(domain_dir: str | Path) -> Graph | None:

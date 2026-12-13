@@ -94,6 +94,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.official_texts import official_requirement_text
+from adscan_core.reporting.i18n.runtime import (
+    active_report_language,
+    gettext,
+    gettext_noop,
+    record_translation_gap,
+)
+
 #: The requirement belongs in the denominator.
 SCOPE_IN = "in_scope"
 
@@ -141,22 +150,22 @@ BLOCK_PRIMARY_CLAUSE = "primary_clause"
 #: What each exclusion block is, in the words a client reads.
 EXCLUDED_BLOCK_LABELS: dict[str, str] = {
     BLOCK_AUTHORITY_REPORTING: (
-        "Notification to a competent authority, including the recipient, the "
-        "template and the deadline"
+        gettext_noop("Notification to a competent authority, including the recipient, the "
+        "template and the deadline")
     ),
     BLOCK_THIRD_PARTY_CONTRACTS: (
-        "Contractual requirements with third-party ICT providers"
+        gettext_noop("Contractual requirements with third-party ICT providers")
     ),
     BLOCK_TESTING_GOVERNANCE: (
-        "Governance of the testing programme, including threat-led penetration "
-        "testing"
+        gettext_noop("Governance of the testing programme, including threat-led penetration "
+        "testing")
     ),
     BLOCK_INFORMATION_SHARING: (
-        "Information-sharing arrangements on cyber threat information"
+        gettext_noop("Information-sharing arrangements on cyber threat information")
     ),
     BLOCK_PRIMARY_CLAUSE: (
-        "The requirement's principal subject is one no reading of a directory "
-        "can evidence"
+        gettext_noop("The requirement's principal subject is one no reading of a directory "
+        "can evidence")
     ),
 }
 
@@ -223,23 +232,24 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
         citation=(
             "The management body of the financial entity shall define, approve, "
             "oversee and be responsible for the implementation of all "
-            "arrangements related to the ICT risk management framework."
+            "arrangements related to the ICT risk management framework referred "
+            "to in Article 6(1)."
         ),
         reason=(
-            "The principal subject is accountability of the management body: "
+            gettext_noop("The principal subject is accountability of the management body: "
             "approval, budget and reporting lines. The evidence is a decision "
             "or a minute, which no reading of a directory produces. Article "
             "5(2)(b) does oblige policies for the confidentiality and integrity "
             "of data, and a validated attack path shows those policies are not "
             "effective, so that clause is covered by the protection "
-            "requirements of Article 9 rather than by the act of the body."
+            "requirements of Article 9 rather than by the act of the body.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
         unit_id="art_6",
         reference="Art. 6",
-        title="ICT risk management framework",
+        title=gettext_noop("ICT risk management framework"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -259,16 +269,16 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "necessary for the performance of activities"
         ),
         reason=(
-            "The principal subject is the suitability, reliability, capacity "
+            gettext_noop("The principal subject is the suitability, reliability, capacity "
             "and technological resilience of the systems, which is capacity and "
-            "performance engineering."
+            "performance engineering.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
         unit_id="art_8",
         reference="Art. 8",
-        title="Identification",
+        title=gettext_noop("Identification"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -291,7 +301,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="art_9_2",
         reference="Art. 9(2)",
-        title="Protection and prevention: ICT security policies, procedures, protocols and tools",
+        title=gettext_noop("Protection and prevention: ICT security policies, procedures, protocols and tools"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -303,7 +313,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="art_9_3",
         reference="Art. 9(3)",
-        title="Protection and prevention: properties of ICT solutions and processes",
+        title=gettext_noop("Protection and prevention: properties of ICT solutions and processes"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -326,7 +336,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="art_9_4_b",
         reference="Art. 9(4)(b)",
-        title="Network and infrastructure management structure",
+        title=gettext_noop("Network and infrastructure management structure"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -337,7 +347,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="art_9_4_c",
         reference="Art. 9(4)(c)",
-        title="Logical access limitation and administration of access rights",
+        title=gettext_noop("Logical access limitation and administration of access rights"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -351,7 +361,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="art_9_4_d",
         reference="Art. 9(4)(d)",
-        title="Strong authentication mechanisms and protection of cryptographic keys",
+        title=gettext_noop("Strong authentication mechanisms and protection of cryptographic keys"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -371,13 +381,13 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "change management, including changes to software, hardware, "
             "firmware components, systems or security parameters"
         ),
-        reason="The principal subject is change management.",
+        reason=gettext_noop("The principal subject is change management."),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
         unit_id="art_9_4_f",
         reference="Art. 9(4)(f)",
-        title="Policies for patches and updates",
+        title=gettext_noop("Policies for patches and updates"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -385,17 +395,17 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "and updates"
         ),
         reason=(
-            "The obligation is to hold documented policies, which is a "
+            gettext_noop("The obligation is to hold documented policies, which is a "
             "document. The patch state those policies have to produce on a "
             "domain controller is observable, and an assessment reads it, so "
             "the requirement is in the denominator with one branch evidenced "
-            "and the policy itself unevidenced."
+            "and the policy itself unevidenced.")
         ),
     ),
     RequirementUnit(
         unit_id="art_10",
         reference="Art. 10",
-        title="Detection",
+        title=gettext_noop("Detection"),
         grouping="Chapter II",
         scope=SCOPE_IN,
         citation=(
@@ -415,11 +425,11 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "shall put in place a comprehensive ICT business continuity policy"
         ),
         reason=(
-            "The principal subject is business continuity: the continuity "
+            gettext_noop("The principal subject is business continuity: the continuity "
             "policy, the business impact analysis required by Article 11(5), "
             "the recovery plans and their testing. Article 11(2)(c) names "
             "containment measures, and the subject of the article is still "
-            "continuity."
+            "continuity.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -434,7 +444,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "that is subject to the backup and the minimum frequency of the "
             "backup"
         ),
-        reason="The principal subject is backup and restoration.",
+        reason=gettext_noop("The principal subject is backup and restoration."),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
@@ -448,8 +458,8 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "operational resilience training"
         ),
         reason=(
-            "The principal subject is post-incident review, lessons learned and "
-            "staff training."
+            gettext_noop("The principal subject is post-incident review, lessons learned and "
+            "staff training.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -465,7 +475,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "or vulnerabilities to clients and counterparts as well as to the "
             "public"
         ),
-        reason="The principal subject is crisis communication.",
+        reason=gettext_noop("The principal subject is crisis communication."),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
@@ -479,16 +489,16 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "non-interconnected investment firms"
         ),
         reason=(
-            "The article replaces Articles 5 to 15 for a closed set of smaller "
+            gettext_noop("The article replaces Articles 5 to 15 for a closed set of smaller "
             "entities and restates the same control objectives at lower "
             "intensity. Counting it alongside those articles doubles one "
             "subject for a second population; leaving it out leaves those "
-            "entities with no applicable requirement."
+            "entities with no applicable requirement.")
         ),
         open_question=(
-            "Whether the denominator is stated per population of entity or as "
+            gettext_noop("Whether the denominator is stated per population of entity or as "
             "the union of all of them. Against a single entity the article "
-            "replaces Articles 5 to 15 rather than adding to them."
+            "replaces Articles 5 to 15 rather than adding to them.")
         ),
     ),
     RequirementUnit(
@@ -503,11 +513,11 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "incidents"
         ),
         reason=(
-            "The principal subject is the incident management process, with its "
+            gettext_noop("The principal subject is the incident management process, with its "
             "roles, escalation and internal communication. Its one observable "
             "branch is detection, and detection is already Article 10, which is "
             "in the denominator, so the detection evidence an assessment "
-            "produces belongs there."
+            "produces belongs there.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -518,11 +528,11 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
         grouping="Chapter III",
         scope=SCOPE_OUT,
         citation=(
-            "the number and relevance of clients or financial counterparts "
+            "the number and/or relevance of clients or financial counterparts "
             "affected and, where applicable, the amount or number of "
             "transactions affected"
         ),
-        reason="The principal subject is a methodology for classifying impact.",
+        reason=gettext_noop("The principal subject is a methodology for classifying impact."),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
     RequirementUnit(
@@ -538,14 +548,15 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "Financial entities shall report major ICT-related incidents to the "
             "relevant competent authority as referred to in Article 46 [...] "
             "using the templates referred to in Article 20 [...] within the "
-            "time limits to be laid down in accordance with Article 20."
+            "time limits to be laid down in accordance with Article 20, first "
+            "paragraph, point (a), point (ii)"
         ),
         reason=(
-            "All three elements the excluded block names are in the text of the "
+            gettext_noop("All three elements the excluded block names are in the text of the "
             "article itself: the competent authority that receives the report, "
             "the template it is filed on, and the deadline. No assessment of a "
             "directory can evidence that an entity notified its authority on "
-            "time and on the template."
+            "time and on the template.")
         ),
         excluded_block=BLOCK_AUTHORITY_REPORTING,
     ),
@@ -559,13 +570,13 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
         grouping="Chapter IV",
         scope=SCOPE_OUT,
         citation=(
-            "shall establish, maintain and review a sound and comprehensive "
-            "digital operational resilience testing programme"
+            "shall, [...] establish, maintain and review a sound and "
+            "comprehensive digital operational resilience testing programme"
         ),
         reason=(
-            "Establishing, maintaining and reviewing the programme, and the "
+            gettext_noop("Establishing, maintaining and reviewing the programme, and the "
             "independence of the testers, is the governance of the testing "
-            "programme."
+            "programme.")
         ),
         excluded_block=BLOCK_TESTING_GOVERNANCE,
     ),
@@ -584,16 +595,16 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "testing"
         ),
         reason=(
-            "The excluded block covers the GOVERNANCE of the testing "
+            gettext_noop("The excluded block covers the GOVERNANCE of the testing "
             "programme, which Article 24 and the threat-led articles exhaust. "
             "Article 25 is the CONTENT of the programme, and the types of test "
             "its first paragraph enumerates include network security "
             "assessments and penetration testing. An ADscan assessment is one "
-            "of the named types."
+            "of the named types.")
         ),
         open_question=(
-            "Whether evidence of having performed a named type of test counts "
-            "toward Article 25(1), or only the programme document counts."
+            gettext_noop("Whether evidence of having performed a named type of test counts "
+            "toward Article 25(1), or only the programme document counts.")
         ),
     ),
     RequirementUnit(
@@ -608,7 +619,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "shall carry out at least every 3 years advanced testing by means "
             "of TLPT"
         ),
-        reason="Threat-led penetration testing and its governance.",
+        reason=gettext_noop("Threat-led penetration testing and its governance."),
         excluded_block=BLOCK_TESTING_GOVERNANCE,
     ),
     RequirementUnit(
@@ -619,9 +630,9 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
         scope=SCOPE_OUT,
         citation=(
             "Financial entities shall only use testers for the carrying out of "
-            "TLPT that [...] are of the highest suitability and reputability"
+            "TLPT, that: (a) are of the highest suitability and reputability"
         ),
-        reason="The suitability of the testers of a threat-led test.",
+        reason=gettext_noop("The suitability of the testers of a threat-led test."),
         excluded_block=BLOCK_TESTING_GOVERNANCE,
     ),
     RequirementUnit(
@@ -634,7 +645,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "shall manage ICT third-party risk as an integral component of ICT "
             "risk"
         ),
-        reason="Third-party ICT provider arrangements.",
+        reason=gettext_noop("Third-party ICT provider arrangements."),
         excluded_block=BLOCK_THIRD_PARTY_CONTRACTS,
     ),
     RequirementUnit(
@@ -646,11 +657,11 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
         grouping="Chapter V",
         scope=SCOPE_OUT,
         citation=(
-            "shall take into account whether the envisaged conclusion of a "
-            "contractual arrangement [...] would lead to [...] ICT "
-            "concentration risk"
+            "shall also take into account whether the envisaged conclusion of a "
+            "contractual arrangement in relation to ICT services supporting "
+            "critical or important functions would lead to any of the following"
         ),
-        reason="Concentration risk in third-party contractual arrangements.",
+        reason=gettext_noop("Concentration risk in third-party contractual arrangements."),
         excluded_block=BLOCK_THIRD_PARTY_CONTRACTS,
     ),
     RequirementUnit(
@@ -664,7 +675,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "third-party service provider shall be clearly allocated and set "
             "out in writing."
         ),
-        reason="The contractual provisions themselves.",
+        reason=gettext_noop("The contractual provisions themselves."),
         excluded_block=BLOCK_THIRD_PARTY_CONTRACTS,
     ),
     RequirementUnit(
@@ -680,7 +691,7 @@ DORA_UNITS: tuple[RequirementUnit, ...] = (
             "Financial entities may exchange amongst themselves cyber threat "
             "information and intelligence"
         ),
-        reason="Information-sharing arrangements.",
+        reason=gettext_noop("Information-sharing arrangements."),
         excluded_block=BLOCK_INFORMATION_SHARING,
     ),
 )
@@ -700,9 +711,9 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
         scope=SCOPE_OUT,
         citation="policies on risk analysis and information system security",
         reason=(
-            "The principal subject is the policy artefact and the risk "
+            gettext_noop("The principal subject is the policy artefact and the risk "
             "analysis. The evidence is an approved document, which no reading "
-            "of a directory produces."
+            "of a directory produces.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -714,9 +725,9 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
         scope=SCOPE_OUT,
         citation="incident handling",
         reason=(
-            "The principal subject is the incident handling process. Its one "
+            gettext_noop("The principal subject is the incident handling process. Its one "
             "observable branch is monitoring and logging, which point (f) "
-            "already covers from the angle of effectiveness."
+            "already covers from the angle of effectiveness.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -731,8 +742,8 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
             "recovery, and crisis management"
         ),
         reason=(
-            "The principal subject is continuity, backup, recovery and crisis "
-            "management."
+            gettext_noop("The principal subject is continuity, backup, recovery and crisis "
+            "management.")
         ),
         excluded_block=BLOCK_PRIMARY_CLAUSE,
     ),
@@ -748,8 +759,8 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
             "suppliers or service providers"
         ),
         reason=(
-            "The point defines its own subject as the relationships with "
-            "direct suppliers and service providers."
+            gettext_noop("The point defines its own subject as the relationships with "
+            "direct suppliers and service providers.")
         ),
         excluded_block=BLOCK_THIRD_PARTY_CONTRACTS,
     ),
@@ -757,8 +768,8 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
         unit_id="21.2.e",
         reference="Art. 21(2)(e)",
         title=(
-            "Security in network and information systems acquisition, "
-            "development and maintenance"
+            gettext_noop("Security in network and information systems acquisition, "
+            "development and maintenance")
         ),
         grouping="Article 21(2)",
         scope=SCOPE_IN,
@@ -768,19 +779,19 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
             "disclosure"
         ),
         reason=(
-            "The point groups two subjects of opposite sign: acquisition, "
+            gettext_noop("The point groups two subjects of opposite sign: acquisition, "
             "development and maintenance, which is a lifecycle an assessment "
             "does not observe, and vulnerability handling and disclosure, which "
             "it does. The Directive offers no finer unit, so the point enters "
-            "the denominator with the branch it evidences named."
+            "the denominator with the branch it evidences named.")
         ),
     ),
     RequirementUnit(
         unit_id="21.2.f",
         reference="Art. 21(2)(f)",
         title=(
-            "Policies and procedures to assess the effectiveness of "
-            "cybersecurity risk-management measures"
+            gettext_noop("Policies and procedures to assess the effectiveness of "
+            "cybersecurity risk-management measures")
         ),
         grouping="Article 21(2)",
         scope=SCOPE_IN,
@@ -797,15 +808,15 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
         scope=SCOPE_IN,
         citation="basic cyber hygiene practices and cybersecurity training",
         reason=(
-            "Training falls outside. Basic cyber hygiene does not: it reaches "
+            gettext_noop("Training falls outside. Basic cyber hygiene does not: it reaches "
             "secure configuration and account management, which an assessment "
-            "reads. The point joins the two and cannot be split."
+            "reads. The point joins the two and cannot be split.")
         ),
     ),
     RequirementUnit(
         unit_id="21.2.h",
         reference="Art. 21(2)(h)",
-        title="Cryptography and encryption",
+        title=gettext_noop("Cryptography and encryption"),
         grouping="Article 21(2)",
         scope=SCOPE_IN,
         citation=(
@@ -813,17 +824,17 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
             "where appropriate, encryption"
         ),
         reason=(
-            "The principal subject is the entity's cryptography policy, which "
+            gettext_noop("The principal subject is the entity's cryptography policy, which "
             "is wider than identity. The cryptographic controls an assessment "
             "does read, the Kerberos encryption types and the protection of "
             "directory transport, fall under this point and no narrower point "
-            "collects them."
+            "collects them.")
         ),
     ),
     RequirementUnit(
         unit_id="21.2.i",
         reference="Art. 21(2)(i)",
-        title="Human resources security, access control policies and asset management",
+        title=gettext_noop("Human resources security, access control policies and asset management"),
         grouping="Article 21(2)",
         scope=SCOPE_IN,
         citation=(
@@ -834,7 +845,7 @@ NIS2_UNITS: tuple[RequirementUnit, ...] = (
     RequirementUnit(
         unit_id="21.2.j",
         reference="Art. 21(2)(j)",
-        title="Multi-factor authentication and secured communications",
+        title=gettext_noop("Multi-factor authentication and secured communications"),
         grouping="Article 21(2)",
         scope=SCOPE_IN,
         citation=(
@@ -861,17 +872,17 @@ FRAMEWORK_UNITS: dict[str, tuple[RequirementUnit, ...]] = {
 #: requirement no reading of a directory can evidence.
 FRAMEWORK_DENOMINATOR_BASIS: dict[str, str] = {
     "dora": (
-        "The denominator is the requirements of Regulation (EU) 2022/2554 whose "
+        gettext_noop("The denominator is the requirements of Regulation (EU) 2022/2554 whose "
         "subject matter an identity and directory assessment can produce "
         "evidence about, read at the level of the article with Article 9 "
         "decomposed into its paragraphs and paragraph 9(4) into its six points. "
         "Requirements outside it are listed with the reason, because an "
         "assessment of a directory cannot evidence a notification to an "
         "authority, a provider contract, the governance of a testing programme, "
-        "or a subject such as continuity, physical security or training."
+        "or a subject such as continuity, physical security or training.")
     ),
     "nis2": (
-        "The denominator is the ten points of Article 21(2) of Directive (EU) "
+        gettext_noop("The denominator is the ten points of Article 21(2) of Directive (EU) "
         "2022/2555 whose subject matter an identity and directory assessment "
         "can produce evidence about. Article 21(2) requires that the measures "
         "include at least those ten points, so a national transposition may add "
@@ -879,7 +890,7 @@ FRAMEWORK_DENOMINATOR_BASIS: dict[str, str] = {
         "technical requirements of Implementing Regulation (EU) 2024/2690 are a "
         "separate and narrower basis: its Article 1 applies it to eleven types "
         "of provider, so a figure built on it would not apply to a bank, an "
-        "energy operator or a hospital."
+        "energy operator or a hospital.")
     ),
 }
 
@@ -932,6 +943,11 @@ def resolve_evidence_state(
     return EVIDENCE_FULL if unit.unit_id in set(mapped_ids) else EVIDENCE_NONE
 
 
+def _prose(text: str) -> str:
+    """ADscan's own sentence in the report language (empty stays empty)."""
+    return gettext(text) if text else ""
+
+
 def build_requirement_coverage(
     framework: str,
     *,
@@ -965,6 +981,7 @@ def build_requirement_coverage(
     rows: list[dict[str, object]] = []
     counts = {state: 0 for state in EVIDENCE_STATES}
     by_block: dict[str, int] = {}
+    translated = active_report_language() != SOURCE_LANGUAGE
 
     for unit in units:
         state = resolve_evidence_state(
@@ -976,26 +993,31 @@ def build_requirement_coverage(
             block = unit.excluded_block or BLOCK_PRIMARY_CLAUSE
             by_block[block] = by_block.get(block, 0) + 1
         partial = partials.get(unit.unit_id) or {}
+        # The requirement itself is quoted from the official text of the report
+        # language (``i18n.official_texts``); never a translation of the English.
+        official = official_requirement_text(framework, unit.unit_id)
+        if translated and official is None:
+            record_translation_gap(f"official text: {framework} {unit.unit_id}")
         rows.append(
             {
                 "unit_id": unit.unit_id,
-                "reference": unit.reference,
-                "title": unit.title,
-                "grouping": unit.grouping,
-                "citation": unit.citation,
+                "reference": official.reference if official else unit.reference,
+                "title": official.title if official else unit.title,
+                "grouping": official.grouping if official else unit.grouping,
+                "citation": official.citation if official else unit.citation,
                 "scope": unit.scope,
                 "in_denominator": unit.counts_toward_denominator,
                 "excluded_block": unit.excluded_block,
-                "excluded_block_label": EXCLUDED_BLOCK_LABELS.get(
-                    unit.excluded_block, ""
+                "excluded_block_label": _prose(
+                    EXCLUDED_BLOCK_LABELS.get(unit.excluded_block, "")
                 ),
-                "reason": unit.reason,
-                "open_question": unit.open_question,
+                "reason": _prose(unit.reason),
+                "open_question": _prose(unit.open_question),
                 "evidence_state": state,
                 "mapped": unit.unit_id in mapped,
-                "evidenced_branch": str(partial.get("branch") or ""),
-                "unevidenced_subject": str(partial.get("unevidenced") or ""),
-                "declined_reason": declined.get(unit.unit_id, ""),
+                "evidenced_branch": _prose(str(partial.get("branch") or "")),
+                "unevidenced_subject": _prose(str(partial.get("unevidenced") or "")),
+                "declined_reason": _prose(declined.get(unit.unit_id, "")),
             }
         )
 
@@ -1010,7 +1032,7 @@ def build_requirement_coverage(
             "not_evidenced": counts[EVIDENCE_NONE],
             "out_of_scope": len(units) - denominator,
             "out_of_scope_by_block": by_block,
-            "denominator_basis": FRAMEWORK_DENOMINATOR_BASIS.get(framework, ""),
+            "denominator_basis": _prose(FRAMEWORK_DENOMINATOR_BASIS.get(framework, "")),
         },
         "requirements": rows,
     }

@@ -122,6 +122,9 @@ _AUTH_EDGES: Final[frozenset[str]] = frozenset(
         "CanPSRemote",
         "CanRDP",
         "AdminTo",
+        # GPOImmediateTask: a writable GPO applies to this computer, so reaching the
+        # GPO means SYSTEM code execution on the computer (AdminTo-equivalent).
+        "GPOImmediateTask",
         "ExecuteDCOM",
         "HasSession",
         "SQLAdmin",
@@ -569,6 +572,8 @@ def control_strength_rank(strength: ControlStrength) -> int:
 _CONTROL_STRENGTH_BY_RELATION: Final[dict[str, ControlStrength]] = {
     # Full local admin → LSASS/SYSTEM.
     "adminto": ControlStrength.FULL,
+    # SYSTEM code execution on the computer the GPO applies to.
+    "gpoimmediatetask": ControlStrength.FULL,
     # Session/shell at the privilege you land with.
     "canpsremote": ControlStrength.SESSION,
     "canrdp": ControlStrength.SESSION,
@@ -604,3 +609,63 @@ def edge_control_strength(relation: str | None) -> ControlStrength:
     if not canonical:
         return ControlStrength.NOT_APPLICABLE
     return _CONTROL_STRENGTH_BY_RELATION.get(canonical, ControlStrength.NOT_APPLICABLE)
+
+
+# ---------------------------------------------------------------------------
+# Does an edge confer control or privilege over its TARGET?
+#
+# The question the remediation plan asks of a step that lands on a Tier 0
+# object: after this step, does the route hold Tier 0 privilege without needing
+# another weakness? Read from the kind ladder above, with three refinements.
+# Consumed by ``compromise_class.is_tier0_entry_step``.
+# ---------------------------------------------------------------------------
+
+
+#: Share access rides the CONTROL kind (it feeds lateral tool transfer and
+#: coercion), but it is access to a share ON a host, never control over the host
+#: or an AD object: reading SYSVOL on a domain controller confers nothing. A
+#: credential found in the share is its own step (``PasswordInShare``).
+_SHARE_ACCESS_RELATIONS: Final[frozenset[str]] = frozenset({"readshare", "writeshare", "fullcontrolshare"})
+
+#: Auth-kind edges that hand over the TARGET's own credential rather than a
+#: session at the source's privilege: a Tier 0 account logged on to a host
+#: outside Tier 0 (``HasSession``, the exposure the tiering model forbids) and a
+#: password stored in the account's description (``UserDescription``).
+_CREDENTIAL_EXPOSING_AUTH_RELATIONS: Final[frozenset[str]] = frozenset({"hassession", "userdescription"})
+
+
+def confers_control_over_target(relation: str | None) -> bool:
+    """Whether an edge gives the route control or privilege over its target.
+
+    * ``control``, ``derived``, ``escalation`` (the terminal kinds of the
+      compromise-reach ladder) and ``membership`` (joining a group confers the
+      group's rights): yes, except share access (``ReadShare`` /
+      ``WriteShare`` / ``FullControlShare``), which is access to a share on a
+      host.
+    * ``auth``: only when it grants the target outright: full local
+      administration (``AdminTo``, ``GPOImmediateTask``: SYSTEM, the host's
+      credentials are read with no further weakness; on a domain controller
+      that is the domain's own Administrators) or the target's credential
+      (``HasSession``, ``UserDescription``). A session at the source's own
+      privilege (``CanRDP``, ``CanPSRemote``, ``ExecuteDCOM``, the SQL
+      sessions) is a foothold with control pending, as the ladder says.
+    * ``trust`` (``GPLink``, ``Contains``, ``TrustedBy``, ``HasSIDHistory``) and
+      ``unknown``: no. A ``GPLink`` is where a policy applies; the control is the
+      write on the policy object, a step of its own.
+
+    Accepts the graph relation in any casing and the attack-step catalog key
+    (``xp_cmdshell``, ``mssql_impersonate_login``): no edge label carries an
+    underscore, so it is dropped before the lookup.
+    """
+    canonical = (relation or "").strip().lower().replace("_", "")
+    if not canonical:
+        return False
+    kind = classify_edge_kind(canonical)
+    if kind in {EdgeKind.CONTROL, EdgeKind.DERIVED, EdgeKind.ESCALATION, EdgeKind.MEMBERSHIP}:
+        return canonical not in _SHARE_ACCESS_RELATIONS
+    if kind is EdgeKind.AUTH:
+        return (
+            edge_control_strength(canonical) is ControlStrength.FULL
+            or canonical in _CREDENTIAL_EXPOSING_AUTH_RELATIONS
+        )
+    return False

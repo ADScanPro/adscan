@@ -8,6 +8,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
+from adscan_core.async_bridge import cancel_and_settle
 from adscan_internal.rich_output import mark_sensitive, print_info_debug
 from adscan_internal.services.listener_ip import report_callback_outcome
 from adscan_internal.services.coercion.runner import (
@@ -162,7 +163,11 @@ async def run_native_coerce_and_relay(
         existing_signal = getattr(config.coercion, "capture_signal", None)
 
         def _stop_coercion() -> bool:
-            if relay_success_event.is_set():
+            # The relay is over (relayed, failed, or timed out): no further
+            # coercion call can reach it, so the engine stops before the next
+            # attempt instead of walking the rest of the catalog against the
+            # target while the teardown waits.
+            if relay_success_event.is_set() or relay_task.done():
                 return True
             return bool(existing_signal()) if callable(existing_signal) else False
 
@@ -228,38 +233,36 @@ async def run_native_coerce_and_relay(
             coercion_success=coercion_result.success,
             coercion_attempts=coercion_result.attempts,
         )
-    except Exception:
-        if not relay_task.done():
-            relay_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await relay_task
-        if coercion_task is not None and not coercion_task.done():
-            coercion_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await coercion_task
+    except BaseException:
+        # An error or a cancellation of this chain: both tasks are torn down
+        # within a bound. A plain ``cancel(); await`` here hung forever on a
+        # coercion RPC that never answers.
+        await cancel_and_settle(
+            coercion_task, grace=_COERCION_CANCEL_BUDGET_SECONDS, label="coercion"
+        )
+        await cancel_and_settle(
+            relay_task, grace=_COERCION_CANCEL_BUDGET_SECONDS, label="relay"
+        )
         raise
 
 
-# After a successful relay we cancel the still-firing coercion. The in-flight
+# Once the relay is over we stop the still-firing coercion. The in-flight
 # coercion trigger (e.g. an EfsRpc* call over a named pipe) can be wedged on an
-# SMB read that does NOT honour CancelledError promptly: the coerced victim is
-# busy trying to reach our listener (which already captured + relayed), so its
-# RPC response never arrives and a plain ``await coercion_task`` after cancel
-# would hang until that SMB read hits its own (long) socket timeout — freezing
-# the whole RBCD chain right before S4U. Bound the wait so we always move on.
+# SMB read that never completes: the coerced victim is busy trying to reach our
+# listener, so its RPC response never arrives, and the aiosmb close path it
+# unwinds through has swallowed a cancellation before. Bound the wait so the
+# chain always moves on; the cancellation is re-delivered during the bound.
 _COERCION_CANCEL_BUDGET_SECONDS = 8.0
 
 
 async def _cancel_or_collect_coercion(coercion_task: asyncio.Task):
     """Return the coercion result, cancelling it if the relay finished first.
 
-    Robust against an uncancellable in-flight coercion RPC: after requesting
-    cancellation we wait at most ``_COERCION_CANCEL_BUDGET_SECONDS`` for the task
-    to settle. If it does not (its SMB/RPC await is wedged) we ABANDON it — it
-    self-reaps when its underlying socket times out — and return a placeholder so
-    the caller proceeds. We use ``asyncio.wait`` (NOT ``await``/``wait_for``) so a
-    task that ignores cancellation can never wedge the teardown: on timeout it
-    simply stays pending and we move on.
+    Robust against an uncancellable in-flight coercion RPC: the task is cancelled
+    (and the cancellation re-delivered) for at most
+    ``_COERCION_CANCEL_BUDGET_SECONDS``. If it has not settled by then, a
+    placeholder is returned so the caller proceeds; the loop's bounded teardown
+    deals with the task.
     """
     from adscan_internal.services.coercion.core import (
         CoercionRunResult,
@@ -276,15 +279,19 @@ async def _cancel_or_collect_coercion(coercion_task: asyncio.Task):
 
     if not coercion_task.done():
         print_info_debug("relay-teardown cancelling in-flight coercion task")
-        coercion_task.cancel()
-        done, _pending = await asyncio.wait(
-            {coercion_task}, timeout=_COERCION_CANCEL_BUDGET_SECONDS
+        settled = await cancel_and_settle(
+            coercion_task,
+            grace=_COERCION_CANCEL_BUDGET_SECONDS,
+            label="coercion after relay",
         )
-        if coercion_task not in done:
+        if not settled:
+            # Not "self-reaping": nothing guarantees the wedged RPC ever ends.
+            # The loop teardown cancels it again within its own bound
+            # (adscan_core.async_bridge.run_on_new_loop), so the step ends.
             print_info_debug(
                 "relay-teardown coercion task did not settle within "
-                f"{_COERCION_CANCEL_BUDGET_SECONDS:.0f}s of cancel; abandoning it "
-                "(self-reaps on socket timeout) and proceeding"
+                f"{_COERCION_CANCEL_BUDGET_SECONDS:.0f}s of cancel; leaving it to the "
+                "bounded loop teardown and proceeding"
             )
             return _placeholder()
         print_info_debug("relay-teardown coercion task settled after cancel")

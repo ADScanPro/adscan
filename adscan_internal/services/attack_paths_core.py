@@ -26,8 +26,8 @@ from adscan_core.reporting.engagement_scope import (
     META_BEYOND_SCOPE_KEY,
     beyond_scope_continuation,
     merge_beyond_scope_entries,
+    route_scope_cut,
     split_route_at_scope,
-    step_target_domain,
 )
 from adscan_core.reporting.attack_path_memory_gate import (
     _AttackPathMemoryBudgetExceeded,
@@ -50,8 +50,15 @@ from adscan_internal.services.group_member_index import (  # noqa: F401
     _snapshot_memo_get,
     _snapshot_memo_set,
     build_group_member_index,
+    principal_group_closure as principal_group_closure_from_snapshot,
+)
+from adscan_internal.services.builtin_principal_identity import (
+    is_whole_account_population_sid,
 )
 from adscan_internal.services import attack_graph_core
+from adscan_internal.services.attack_graph_core import stamp_collapsed_route_fields
+from adscan_internal.services.graph_queries.inventories import is_account_population_member
+from adscan_core.reporting.collapsed_route_members import privilege_chain
 from adscan_internal.services import attack_path_progress
 from adscan_internal.services.attack_path_explosion_predictor import (
     predicts_explosion_reachable,
@@ -71,9 +78,7 @@ from adscan_internal.services.path_state import (
 )
 from adscan_internal.services.tier_lattice import (
     TargetTier,
-    classify_target_tier,
     comparability_key,
-    record_domain_compromise_tier,
     stamp_records_domain_compromise_tier,
     stamp_records_target_tier,
     target_tier_from_record,
@@ -878,17 +883,6 @@ def in_scope_segment(steps: list[Any]) -> tuple[list[Any], bool]:
     return list(steps or ()), False
 
 
-def _segment_terminal_domain(steps: list[Any]) -> str:
-    """The domain the last real step of an in-scope segment lands in."""
-    for step in reversed(steps):
-        if not isinstance(step, dict):
-            continue
-        if str(step.get("action") or "").strip().lower() in _CONTEXT_RELATIONS_LOWER:
-            continue
-        return step_target_domain(step)
-    return ""
-
-
 def _truncate_record_at(
     record: dict[str, Any],
     end: int,
@@ -977,41 +971,31 @@ def split_routes_at_engagement_scope(
         if not isinstance(record, dict):
             continue
         steps = record.get("steps")
-        split = split_route_at_scope(steps) if isinstance(steps, list) else None
-        if split is None or not split.prefix_only:
+        # The shared decision (``engagement_scope.route_scope_cut``): split only a
+        # route that leaves the scope's DOMAINS and never returns, at the step
+        # where it leaves them, and only when its in-scope segment holds a real
+        # step. An excluded host or account earlier on the route stays in the
+        # in-scope segment as a step that was not executed. The platform's scan
+        # comparison asks the same function.
+        scope_cut = (
+            route_scope_cut(steps, context_relations=_CONTEXT_RELATIONS_LOWER)
+            if isinstance(steps, list)
+            else None
+        )
+        if scope_cut is None:
             signature = _record_exact_signature(record)
             if signature is not None and signature not in index_by_signature:
                 index_by_signature[signature] = len(out)
             out.append(record)
             continue
-        # The route is cut where it leaves the scope's DOMAINS. An excluded
-        # host or account earlier on the route stays in the in-scope segment as
-        # a step that was not executed.
-        cut = int(split.domain_boundary or 0)
-        segment_steps = list(steps[:cut])
-        if not any(
-            isinstance(step, dict)
-            and str(step.get("action") or "").strip().lower()
-            not in _CONTEXT_RELATIONS_LOWER
-            for step in segment_steps
-        ):
-            out.append(record)
-            continue
-        segment = _truncate_record_at(record, cut, label_to_node=label_to_node)
+        segment = _truncate_record_at(record, scope_cut.cut, label_to_node=label_to_node)
         if segment is None:
             out.append(record)
             continue
-        boundary_step = steps[cut]
-        from_domain = _segment_terminal_domain(segment["steps"]) or str(
-            ((boundary_step.get("details") or {}) if isinstance(boundary_step, dict) else {}).get(
-                "from"
-            )
-            or ""
-        )
         continuation = beyond_scope_continuation(
-            from_domain=from_domain,
-            to_domain=split.out_domains[0] if split.out_domains else "",
-            technique=(boundary_step or {}).get("action") if isinstance(boundary_step, dict) else "",
+            from_domain=scope_cut.from_domain,
+            to_domain=scope_cut.to_domain,
+            technique=scope_cut.technique,
             from_compromised=str(segment.get("status") or "").strip().lower()
             in _PROVEN_STATUSES,
         )
@@ -1561,11 +1545,17 @@ def reexpand_gentime_collapsed_pivots(
         # sorts lowest, and ``collapse_sibling_pivot_paths`` orders by status then
         # record index — so the representative-first order is preserved).
         is_terminal_pivot = pivot_node_index == len(nodes) - 1
+        # A self-loop step re-arrives at the pivot (``COMP -> DumpLSA -> COMP``),
+        # so the pivot can span a run of adjacent indices: swap all of it.
+        run_end = pivot_node_index
+        while run_end + 1 < len(nodes) and str(nodes[run_end + 1]) == rep_pivot_label:
+            run_end += 1
         for member_id in member_ids:
             member_label = node_id_to_label.get(member_id, member_id)
             sibling = copy.deepcopy(record)
             sib_nodes = list(sibling.get("nodes") or [])
-            sib_nodes[pivot_node_index] = member_label
+            for position in range(pivot_node_index, run_end + 1):
+                sib_nodes[position] = member_label
             sibling["nodes"] = sib_nodes
             # When the interchangeable pivot IS the terminal node, every label
             # that identifies the terminal must swap with it (a terminal dead-end
@@ -1576,11 +1566,12 @@ def reexpand_gentime_collapsed_pivots(
                 for term_key in ("target", "terminal_target_label"):
                     if str(sibling.get(term_key) or "") == rep_pivot_label:
                         sibling[term_key] = member_label
-            # Swap the pivot label in the two adjacent steps' endpoints so the
+            # Swap the pivot label in the steps touching the pivot (the incoming
+            # step, any self-loop steps of the run, and the outgoing step) so the
             # per-step details stay consistent with the swapped node sequence.
             sib_steps = sibling.get("steps")
             if isinstance(sib_steps, list):
-                for si in (step_index, step_index + 1):
+                for si in range(step_index, run_end + 1):
                     if 0 <= si < len(sib_steps) and isinstance(sib_steps[si], dict):
                         details = sib_steps[si].get("details")
                         if isinstance(details, dict):
@@ -1592,11 +1583,13 @@ def reexpand_gentime_collapsed_pivots(
                         # endpoint so a later decorate re-walk resolves the sibling.
                         if si == step_index and "_decorate_to_id" in sib_steps[si]:
                             sib_steps[si]["_decorate_to_id"] = member_id
-                        if (
-                            si == step_index + 1
-                            and "_decorate_from_id" in sib_steps[si]
-                        ):
+                        if si > step_index and "_decorate_from_id" in sib_steps[si]:
                             sib_steps[si]["_decorate_from_id"] = member_id
+                        if (
+                            step_index < si < run_end
+                            and "_decorate_to_id" in sib_steps[si]
+                        ):
+                            sib_steps[si]["_decorate_to_id"] = member_id
             # Rebuild the exact signature from the SWAPPED nodes so containment /
             # dedup treat the sibling as its own path (the pivot node differs).
             # Set it explicitly (rather than popping to force a lazy rebuild) so a
@@ -1652,11 +1645,32 @@ def maybe_reexpand_gentime_collapsed_pivots(
     return reexpand_gentime_collapsed_pivots(records, node_id_to_label=node_id_to_label)
 
 
+def _interior_pivot_runs(node_str: list[str]) -> list[tuple[int, int]]:
+    """``(start index, run length)`` of every interior pivot candidate of a path.
+
+    A candidate is a maximal run of identical adjacent labels lying strictly
+    between the source and the terminal: length 1 for an ordinary node, more
+    when a self-loop step re-arrives at the same node. Only the run START is a
+    candidate, so a self-loop pivot is wildcarded once, as a whole.
+    """
+    runs: list[tuple[int, int]] = []
+    last = len(node_str) - 1
+    idx = 1
+    while idx < last:
+        end = idx
+        while end + 1 < last and node_str[end + 1] == node_str[idx]:
+            end += 1
+        runs.append((idx, end - idx + 1))
+        idx = end + 1
+    return runs
+
+
 def collapse_sibling_pivot_paths(
     records: list[dict[str, Any]],
     *,
     sample_limit: int = _SIBLING_PIVOT_SAMPLE_MAX,
     floor: int | None = None,
+    graph: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Collapse sibling paths that differ ONLY in one interchangeable pivot node.
 
@@ -1675,10 +1689,14 @@ def collapse_sibling_pivot_paths(
     * **Same source and same terminal** — ``nodes[0]`` and ``nodes[-1]`` are pinned
       in the key; two paths to different Tier-0 targets, or via different terminal
       relations, are distinct reach findings and stay separate.
-    * **Exactly one interior node differs** — an INTERIOR index (never the source
+    * **Exactly one interior pivot differs** — an INTERIOR pivot (never the source
       or terminal) is wildcarded; siblings are byte-identical everywhere else, so
       the two pivots are structurally interchangeable (same incoming and outgoing
-      edge). Sets differing at >1 index are NOT collapsed.
+      edge). The pivot is ONE node, or one CONTIGUOUS RUN of the same node: a
+      local-admin arrival followed by its own self-loop (``AdminTo -> COMP ->
+      DumpLSA -> COMP``) puts the pivot at two adjacent indices, and wildcarding
+      that run as one pivot is what lets such a fan-out collapse. Sets differing
+      at any other index are NOT collapsed.
     * **Status heterogeneity → surface the BEST** — the representative is the
       strongest-status sibling (:func:`_sibling_pivot_status_strength`, backed by
       the ``_PROVEN_STATUSES`` SSOT), so a proven roast is never flattened. A
@@ -1692,6 +1710,9 @@ def collapse_sibling_pivot_paths(
         sample_limit: Max pivot labels to list in ``via_accounts`` (proven first).
         floor: Minimum sibling-set size to collapse; ``None`` consults
             ``ADSCAN_PIVOT_COLLAPSE_FLOOR`` (default 2).
+        graph: The runtime graph, so the member model reads each pivot's
+            directory object class from its node (``None`` reads it from the
+            routes' stamped step details only).
 
     Returns:
         A new list with each qualifying sibling set replaced by one collapsed
@@ -1702,30 +1723,61 @@ def collapse_sibling_pivot_paths(
     effective_floor = (
         _read_sibling_pivot_collapse_floor() if floor is None else max(2, int(floor))
     )
+    # The label index is built on the first fold that needs it, never for a
+    # listing with nothing to collapse.
+    _label_index: dict[str, Any] = {}
 
-    # (interior_index, relations, prefix, suffix) -> [record index]. Two records in
-    # the same bucket share source, terminal, technique signature and every interior
-    # node except the wildcarded one — i.e. they differ ONLY at that pivot.
+    def node_kind(label: str) -> str:
+        if not isinstance(graph, Mapping) or not isinstance(graph.get("nodes"), dict):
+            return ""
+        if not _label_index:
+            for nid, n in graph["nodes"].items():
+                if isinstance(n, dict):
+                    _label_index.setdefault(str(n.get("label") or nid), n)
+        resolver = attack_graph_core.node_kind_resolver(_label_index)
+        return resolver(label) if resolver is not None else ""
+
+    # (interior_index, run_length, relations, prefix, suffix) -> [record index].
+    # Two records in the same bucket share source, terminal, technique signature
+    # and every node outside the wildcarded pivot run — i.e. they differ ONLY at
+    # that pivot. ``run_length`` is 1 for an ordinary pivot; it is >1 only when
+    # the pivot node repeats at adjacent indices (a self-loop re-arrival), and it
+    # is part of the key so a run never merges with a single-node pivot.
+    #
+    # The comparison runs on the PRIVILEGE CHAIN (``privilege_chain``): each run of
+    # nested ``MemberOf`` hops is reduced to the group holding the right the next
+    # step uses, so ``robb -> MemberOf Administrators -> DCSync`` and ``eddard ->
+    # MemberOf Domain Admins -> MemberOf Administrators -> DCSync`` differ only in
+    # the account and fold here, with every member kept. The reduction reads the
+    # membership edges the route carries; the representative keeps its real chain.
     index_groups: dict[
-        tuple[int, tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[int]
+        tuple[int, int, tuple[str, ...], tuple[str, ...], tuple[str, ...]], list[int]
     ] = {}
     node_seqs: list[list[str] | None] = []
+    index_maps: list[list[int] | None] = []
     for i, record in enumerate(records):
         nodes = record.get("nodes")
         rels = record.get("relations")
         if not isinstance(nodes, list) or not isinstance(rels, list) or len(nodes) < 3:
             node_seqs.append(None)
+            index_maps.append(None)
             continue
-        node_str = [str(n) for n in nodes]
-        rel_sig = tuple(str(r) for r in rels)
+        chain_nodes, chain_rels, chain_map = privilege_chain(nodes, rels)
+        if len(chain_nodes) < 3:
+            node_seqs.append(None)
+            index_maps.append(None)
+            continue
+        node_str = list(chain_nodes)
+        rel_sig = chain_rels
         node_seqs.append(node_str)
-        length = len(node_str)
-        for idx in range(1, length - 1):
+        index_maps.append(chain_map)
+        for idx, run_length in _interior_pivot_runs(node_str):
             key = (
                 idx,
+                run_length,
                 rel_sig,
                 tuple(node_str[:idx]),
-                tuple(node_str[idx + 1 :]),
+                tuple(node_str[idx + run_length :]),
             )
             index_groups.setdefault(key, []).append(i)
 
@@ -1743,7 +1795,7 @@ def collapse_sibling_pivot_paths(
 
     consumed: set[int] = set()
     collapsed_by_rep: dict[int, dict[str, Any]] = {}
-    for (idx, _rel_sig, _prefix, _suffix), members in qualifying:
+    for (idx, run_length, _rel_sig, _prefix, _suffix), members in qualifying:
         live = [m for m in members if m not in consumed]
         if len(live) < effective_floor:
             continue
@@ -1771,11 +1823,16 @@ def collapse_sibling_pivot_paths(
             # elsewhere) — nothing interchangeable to collapse.
             continue
 
-        # Representative = strongest-status live sibling (ties: earliest record).
+        # Representative = strongest-status live sibling, then the shortest real
+        # chain (a member reaching the right directly over one through a nested
+        # group, the same tie-break the equivalent-fix fold applies), then the
+        # earliest record. Siblings without a nested run all share one length,
+        # so for them this is the historical (strength, earliest) choice.
         rep_idx = max(
             live,
             key=lambda m: (
                 _sibling_pivot_status_strength(records[m].get("status")),
+                -len(records[m].get("relations") or []),
                 -m,
             ),
         )
@@ -1788,13 +1845,28 @@ def collapse_sibling_pivot_paths(
         rep["via_accounts"] = list(sampled_labels)
         rep["via_accounts_count"] = len(via_labels)
         rep["via_accounts_proven_count"] = proven_count
+        # The shared member model and route counts every collapse rule stamps, so
+        # a later fold and every client surface read one shape.
+        member_records = [records[m] for m in live]
+        stamp_collapsed_route_fields(
+            rep, member_records, representative=records[rep_idx], node_kind=node_kind
+        )
         meta = rep.get("meta")
         if not isinstance(meta, dict):
             meta = {}
         else:
             meta = dict(meta)
+        # The pivot index is stored in the REPRESENTATIVE's own chain, which the
+        # execution re-target reads; the comparison ran on the reduced chain.
+        rep_map = index_maps[rep_idx] or []
+        orig_idx = rep_map[idx] if idx < len(rep_map) else idx
+        orig_end = rep_map[idx + run_length - 1] if idx + run_length - 1 < len(rep_map) else orig_idx
+        orig_run_length = max(1, orig_end - orig_idx + 1)
         meta["collapsed_sibling_pivots"] = True
-        meta["collapsed_pivot_index"] = idx
+        meta["collapsed_pivot_index"] = orig_idx
+        if orig_run_length > 1:
+            # Only written for a run, so a single-node collapse is unchanged.
+            meta["collapsed_pivot_run_length"] = orig_run_length
         # Stash each sampled sibling's real path shape so a later re-target to a
         # non-representative pivot executes the ACTUAL sibling (not a label-swap
         # approximation). Bounded by ``sample_limit`` (proven pivots first).
@@ -1860,6 +1932,15 @@ def collapsed_pivot_index(record: dict[str, Any]) -> int | None:
     return int(idx) if isinstance(idx, int) else None
 
 
+def collapsed_pivot_run_length(record: dict[str, Any]) -> int:
+    """How many adjacent node indices the collapsed pivot spans (1 unless a self-loop)."""
+    meta = record.get("meta")
+    if not isinstance(meta, dict):
+        return 1
+    value = meta.get("collapsed_pivot_run_length")
+    return int(value) if isinstance(value, int) and value > 1 else 1
+
+
 def collapsed_pivot_fanout_relation(record: dict[str, Any]) -> str | None:
     """Return the fan-out technique relation of a collapsed sibling-pivot row.
 
@@ -1916,7 +1997,10 @@ def retarget_collapsed_summary_to_pivot(
         nodes = list(new_summary.get("nodes") or [])
         if 0 <= idx < len(nodes):
             old_pivot = str(nodes[idx])
-            nodes[idx] = pivot_label
+            # A self-loop pivot spans a run of adjacent indices: replace all of it.
+            run_end = min(len(nodes), idx + collapsed_pivot_run_length(summary))
+            for position in range(idx, run_end):
+                nodes[position] = pivot_label
             new_summary["nodes"] = [str(n) for n in nodes]
             steps = copy.deepcopy(new_summary.get("steps") or [])
             for step in steps:
@@ -1936,6 +2020,7 @@ def retarget_collapsed_summary_to_pivot(
     for key in (
         "collapsed_sibling_pivots",
         "collapsed_pivot_index",
+        "collapsed_pivot_run_length",
         "via_account_paths",
     ):
         new_meta.pop(key, None)
@@ -1969,6 +2054,77 @@ def _record_is_proven_domain_breaker(record: Mapping[str, Any]) -> bool:
     )
 
 
+def account_population_labels(
+    graph: dict[str, Any], domain: str
+) -> tuple[list[str], frozenset[str]]:
+    """Canonical membership labels of the accounts a route can affect.
+
+    The domain's ONE account population
+    (``graph_queries.inventories.get_account_population_nodes``), restricted to
+    accounts whose enabled state the directory reported
+    (``has_observed_enabled_state``): a node without one was recorded at run
+    time (the account an elevation step creates), never read from the client's
+    directory. The restriction lives HERE, not in the population predicate, so
+    every other population figure (the licence count included) is unchanged.
+    Keyed the way
+    the membership snapshot keys its users (both the node label and
+    ``sAMAccountName@DOMAIN``, so either form matches).
+
+    Returns ``(accounts, match_keys)``: one label per account, sorted, and every
+    key that identifies a population account. Both empty when the graph yields
+    no population.
+    """
+    from adscan_internal.services.graph_queries.filters import (  # noqa: PLC0415
+        has_observed_enabled_state,
+    )
+    from adscan_internal.services.graph_queries.inventories import (  # noqa: PLC0415
+        get_account_population_nodes,
+    )
+
+    accounts: set[str] = set()
+    keys: set[str] = set()
+    try:
+        nodes = get_account_population_nodes(graph, domain)
+    except Exception:  # noqa: BLE001 - an unreadable graph keeps the raw membership
+        return [], frozenset()
+    for node in nodes:
+        if not has_observed_enabled_state(node):
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        label = _canonical_membership_label(domain, str(node.get("label") or ""))
+        sam = str(props.get("samaccountname") or "").strip()
+        sam_label = _canonical_membership_label(domain, sam) if sam else ""
+        primary = label or sam_label
+        if not primary:
+            continue
+        accounts.add(primary)
+        keys.update(candidate for candidate in (label, sam_label) if candidate)
+    return sorted(accounts, key=str.lower), frozenset(keys)
+
+
+def affected_accounts_for_group(
+    members: Iterable[str],
+    *,
+    group_sid: str,
+    population_accounts: list[str],
+    population_keys: frozenset[str],
+) -> list[str]:
+    """The accounts a route whose source is a group affects (the ONE rule).
+
+    The group's members that belong to the account population; a group every
+    account belongs to (``is_whole_account_population_sid``: Everyone,
+    Authenticated Users, BUILTIN Users, Domain Users) stands for the whole
+    population. With no population (a graph without enabled states) the raw
+    membership is kept. Shared by the pre-collapse annotation and the service's
+    broad-group enrichment, so both derive the same set.
+    """
+    if not population_keys:
+        return sorted(members, key=str.lower)
+    if is_whole_account_population_sid(group_sid):
+        return list(population_accounts)
+    return sorted((m for m in members if m in population_keys), key=str.lower)
+
+
 def apply_affected_user_metadata(
     records: list[dict[str, Any]],
     *,
@@ -1976,7 +2132,26 @@ def apply_affected_user_metadata(
     domain: str,
     snapshot: dict[str, Any] | None,
     filter_empty: bool = True,
+    drop_accountless_group_origins: bool = False,
 ) -> list[dict[str, Any]]:
+    """Annotate each route with the accounts it affects; handle empty group origins.
+
+    ``filter_empty`` handles a route whose origin is a group with no member: by
+    default the leading step is stripped and the route re-rooted at the next node.
+
+    ``drop_accountless_group_origins`` is the domain-scope rule (the callers that
+    compute ``scope=domain``): there a route may only start from an account of the
+    account population, so a group origin holding NO population account (empty, or
+    only computers, managed service accounts or trust accounts) is not a route of
+    this listing and is DROPPED, never re-rooted. "No population account" reads the
+    same population as the affected set (``account_population_labels``); a graph
+    that yields no population falls back to the raw membership. Whitelisted
+    well-known groups (``ADSCAN_ATTACK_PATH_EMPTY_GROUP_WHITELIST``) are kept. The
+    domain-scope DFS sources already start only from population accounts
+    (``attack_graph_core.derive_domain_scope_source_ids``), so on a consistent
+    graph this never fires; it is the backstop. Owned / user / principals scopes
+    keep the default: an owned computer or gMSA legitimately starts routes there.
+    """
     if not records:
         return []
 
@@ -2010,7 +2185,7 @@ def apply_affected_user_metadata(
 
     user_group_members, computer_group_members, has_principals = (
         build_group_member_index(
-            snapshot, domain, exclude_tier0=True, include_computers=True
+            snapshot, domain, include_computers=True
         )
     )
     if not has_principals:
@@ -2028,17 +2203,67 @@ def apply_affected_user_metadata(
     # and O(records) list copies to O(distinct groups) shared references.
     group_affected_cache: dict[str, tuple[list[str], list[str]]] = {}
 
+    # The accounts a group-sourced route affects are drawn from the domain's ONE
+    # account population (``graph_queries.inventories``: live, enabled as the
+    # directory reported it, no trust account, no managed service account), so
+    # every group source is measured on the same scale and the containment
+    # collapse compares like with like. A broad identity every account belongs to
+    # (Everyone, Authenticated Users, BUILTIN Users, Domain Users) stands for the
+    # whole population, whichever members the collector happened to record, so
+    # Authenticated Users always contains Domain Users. A graph that yields no
+    # population (an older artifact without enabled states) keeps the raw
+    # membership, as before.
+    population_accounts, population_keys = account_population_labels(graph, domain)
+
     def _affected_for_group(group_label: str) -> tuple[list[str], list[str]]:
         cached = group_affected_cache.get(group_label)
         if cached is not None:
             return cached
-        sorted_users = sorted(user_group_members.get(group_label, ()), key=str.lower)
+        sorted_users = affected_accounts_for_group(
+            user_group_members.get(group_label, ()),
+            group_sid=label_sid_map.get(group_label, ""),
+            population_accounts=population_accounts,
+            population_keys=population_keys,
+        )
         sorted_computers = sorted(
             computer_group_members.get(group_label, ()), key=str.lower
         )
         result = (sorted_users, sorted_computers)
         group_affected_cache[group_label] = result
         return result
+
+    def _group_has_members(group_label: str) -> bool:
+        """Whether the directory records any member (the empty-group decision)."""
+        return bool(user_group_members.get(group_label)) or bool(
+            computer_group_members.get(group_label)
+        )
+
+    def _group_has_population_account(group_label: str) -> bool:
+        """Whether an account of the account population can act as this group.
+
+        The domain-scope empty-group decision. A group every account belongs to
+        (Everyone, Authenticated Users, Domain Users...) always qualifies; any
+        other group needs at least one member that is an account-population
+        member (``graph_queries.inventories.is_account_population_member``, the
+        same predicate the domain-scope DFS sources use), whatever its domain, so
+        a group of trusted-domain users is not mistaken for an empty one. A member
+        absent from the graph counts only when it is a known population key. With
+        no population at all (a graph without enabled states) the raw membership
+        decides, as the affected set does.
+        """
+        if not population_keys:
+            return _group_has_members(group_label)
+        if is_whole_account_population_sid(label_sid_map.get(group_label, "")):
+            return True
+        for member in user_group_members.get(group_label, ()):
+            node = label_node_map.get(member)
+            if node is None:
+                if member in population_keys:
+                    return True
+                continue
+            if is_account_population_member(node):
+                return True
+        return False
 
     def _affected_tier2_users_on_path(path_nodes: list[Any]) -> list[str]:
         """Enabled Tier-2 USER principals ON a synthetic Unauthenticated path.
@@ -2160,6 +2385,10 @@ def apply_affected_user_metadata(
             # the built-in Administrator the blast radius must include.
             if not sid.upper().startswith("S-1-5-21-"):
                 continue
+            if population_keys and canonical not in population_keys:
+                # The account population (no trust account, no managed service
+                # account): the same set every group-sourced route is drawn from.
+                continue
             name = _membership_label_to_name(str(node.get("label") or canonical))
             key = name.strip().lower()
             if not name or key in seen:
@@ -2276,7 +2505,22 @@ def apply_affected_user_metadata(
                 # by merit and the report/CTEM/KPIs read the real exposure.
                 affected_principal_count = _unauthenticated_exposure_ceiling
 
-            if filter_empty and kind == "Group" and affected_principal_count == 0:
+            if (
+                drop_accountless_group_origins
+                and kind == "Group"
+                and not _group_has_population_account(canonical_source)
+            ):
+                source_sid = label_sid_map.get(canonical_source)
+                if not _is_empty_group_whitelisted(domain, source_label, source_sid):
+                    # Not a route of the domain listing: no account can start it.
+                    break
+
+            if (
+                filter_empty
+                and kind == "Group"
+                and affected_principal_count == 0
+                and not _group_has_members(canonical_source)
+            ):
                 source_sid = label_sid_map.get(canonical_source)
                 if not _is_empty_group_whitelisted(domain, source_label, source_sid):
                     stripped = _strip_leading_steps(current, count=1)
@@ -2328,6 +2572,17 @@ def apply_affected_user_metadata(
                     meta.setdefault("affected_computer_count", affected_computer_count)
                 # Combined count used by display layer (Affected column).
                 meta.setdefault("affected_principal_count", affected_principal_count)
+                if (
+                    kind == "Group"
+                    and population_keys
+                    and is_whole_account_population_sid(
+                        label_sid_map.get(canonical_source, "")
+                    )
+                ):
+                    # The source stands for the whole account population: the
+                    # domain-listing collapse compares such sources by accounts,
+                    # as equals (``attack_graph_core.record_collapse_reach``).
+                    meta.setdefault(attack_graph_core.WHOLE_POPULATION_META_KEY, True)
                 if is_unauthenticated_entry:
                     # Stamp the scope SOURCE so the LIST-shaped client surfaces
                     # recognize the synthetic entry: the CLI "Affected Scope" line
@@ -2456,22 +2711,6 @@ def minimize_display_paths(
         else set()
     )
 
-    # Minimal label→node resolver for tier classification inside the redundant-
-    # MemberOf minimizer. At minimization time the records are NOT yet stamped
-    # with ``target_tier`` (stamp_records_target_tier runs AFTER minimization in
-    # the pipeline) and we have no full node index here — but the one signal that
-    # drives the strip-to-group decision is whether the terminal IS the Domain
-    # object. The terminal Domain node renders with the bare domain FQDN as its
-    # label, so synthesize a ``kind="Domain"`` node for that label; everything
-    # else resolves to a name-only node (sufficient for relation-driven tiers).
-    _domain_fqdn_lower = str(domain or "").strip().lower()
-
-    def _label_to_node(label: str) -> dict[str, Any]:
-        bare = str(label or "").strip().lower().split("@", 1)[0]
-        if _domain_fqdn_lower and bare == _domain_fqdn_lower:
-            return {"name": str(label), "kind": "Domain"}
-        return {"name": str(label)}
-
     def canonical_label(value: str) -> str:
         cached = canonical_label_cache.get(value)
         if cached is not None:
@@ -2559,17 +2798,24 @@ def minimize_display_paths(
     for record in records:
         memory_bound.tick()
         orig_nodes = record.get("nodes") or []
+        kept_prefixes: list[dict[str, Any]] = []
         updated = _minimize_display_record_by_redundant_memberof(
             record,
             principal_group_closure_by_label=principal_group_closure_by_label,
             is_membership_principal=is_membership_principal,
             canonical_label=canonical_label,
-            label_to_node=_label_to_node,
             # Same scope rule as leading-memberof: a single queried principal IS
             # the point of interest, so its prefix must never be stripped to a
             # group. (domain / multi-principal views keep the strip-to-group.)
             preserve_source=not _apply_leading_memberof,
+            preserved_prefixes=kept_prefixes,
         )
+        # A route re-rooted at a group keeps the part before it as its own row.
+        for kept_prefix in kept_prefixes:
+            kept_prefix = _minimize_display_record_by_repeated_labels(kept_prefix)
+            if _apply_leading_memberof:
+                kept_prefix = _minimize_display_record_by_leading_memberof(kept_prefix)
+            minimized.append(_recompute_status(kept_prefix))
         if updated is None:
             if debug_enabled:
                 orig_path = " → ".join(str(n) for n in orig_nodes)
@@ -2743,31 +2989,52 @@ def _minimize_display_record_by_redundant_memberof(
     principal_group_closure_by_label: Callable[[str], set[str]],
     is_membership_principal: Callable[[str], bool],
     canonical_label: Callable[[str], str],
-    label_to_node: Callable[[str], dict[str, Any]] | None = None,
     preserve_source: bool = False,
+    preserved_prefixes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Eliminate display records that contain redundant MemberOf prefix pivots.
 
-    A ``X → MemberOf → G`` edge is considered *redundant* when G was already
-    reachable through a prior principal's transitive group membership.  For
-    example, in ``USER1 → GenericAll → USER2 → MemberOf → GROUP1 → DCSync``
-    where USER1 is already a member of GROUP1, showing USER2's membership hop
-    is redundant.  The entire record is dropped (returns ``None``) because
-    truncating it to start from GROUP1 would create a duplicate of the shorter
-    path that already starts at GROUP1 directly.
+    A ``X → MemberOf → G`` edge is *redundant* when the route already holds G
+    through ANOTHER principal it controls. For example, in
+    ``USER1 → GenericAll → USER2 → MemberOf → GROUP1 → DCSync`` where USER1 is
+    already a member of GROUP1, showing USER2's membership hop is redundant.
+
+    Redundancy is decided by CONTROL. A principal's groups count as held only
+    from the step at which the route controls that principal, never from the
+    step at which the principal merely appears. The origin is controlled. A
+    host reached through an access edge (AdminTo, CanRDP, CanPSRemote,
+    ExecuteDCOM, the SQL sessions) or a user reached through ``HasSession`` is
+    not, until the step that makes the route act as it (the host's DumpLSA, the
+    session user's DumpLSASS / ScheduledTask). The decision is the engines' own
+    (``attack_graph_core.route_acts_as_reached_principal``), so this rule and
+    the path search cannot disagree. Two consequences:
+
+    * ``user → AdminTo → HOST$ → DumpLSA → HOST$ → MemberOf → Domain Computers``
+      is kept: the user is not in Domain Computers, and HOST$ is only held from
+      the DumpLSA step, whose own membership hop is never redundant with itself.
+    * ``user → AdminTo → HOST$ → DumpLSA → HOST$ → MemberOf → Authenticated
+      Users`` is redundant: the origin already holds Authenticated Users.
 
     Critical ordering rule: the outgoing edge is checked BEFORE adding the
-    current node's groups to ``satisfied_groups``.  This prevents a principal
-    from making its *own* outgoing ``MemberOf`` look redundant (which would
-    incorrectly strip the selected principal from the display).
+    current node's groups, and a group counts only when a DIFFERENT controlled
+    principal holds it. A principal therefore never makes its own ``MemberOf``
+    look redundant, on its first appearance or after an in-place step on it.
+
+    A record with a redundant hop is cut there into its two parts, and both are
+    kept: the PREFIX up to the principal before the hop, and the route REOPENED
+    at the group. The reopened route is returned; the prefix is appended to
+    ``preserved_prefixes`` (when a list is given) as a record of its own. Which
+    of the two a listing shows is decided by the later stages (the target
+    filter, containment, dedup), never here. When the hop is the record's first
+    step there is no prefix, and when nothing follows the group only the prefix
+    is returned.
 
     ``preserve_source``: when True (single-principal scopes — ``user`` and a
     single ``owned``/``principals`` query), the queried source principal is the
-    point of interest, so the record must NEVER be re-rooted at a group. The
-    strip-to-group branch is suppressed and the record is truncated to its
-    source-preserving prefix instead. Without this, the strip emits an
-    orphan ``GROUP → … → Domain`` path that does not start at the queried
-    principal — nonsensical for a "what can <principal> do" query (e.g. a
+    point of interest, so the record must NEVER be re-rooted at a group: only
+    the source-preserving prefix is returned. Re-rooting would emit an orphan
+    ``GROUP → … → Domain`` path that does not start at the queried principal —
+    nonsensical for a "what can <principal> do" query (e.g. a
     ``from khal.drogo`` query returning ``ADMINISTRATORS → DCSync → Domain``).
     """
     nodes = record.get("nodes")
@@ -2775,154 +3042,125 @@ def _minimize_display_record_by_redundant_memberof(
     if not isinstance(nodes, list) or not isinstance(rels, list) or not nodes:
         return record
 
-    _resolve_node = label_to_node or (lambda lbl: {"name": str(lbl)})
+    # The route's relation chain as the engines' gates read it (a
+    # target-dependent arrival on a member reads as the AdminTo lane). A record
+    # whose steps do not line up with its relations falls back to the relations.
+    gate_relations = attack_graph_core.display_record_gate_relations(record)
+    if len(gate_relations) != len(rels):
+        gate_relations = [str(rel or "").strip().lower() for rel in rels]
 
-    # Tier of the edge ARRIVING at nodes[rel_idx]. The start node has no incoming
-    # edge → context floor. classify_target_tier is relation-driven for the cases
-    # that matter here (DumpLSA self-cred, access lanes, EdgeKind control/cred
-    # fallback); the resolver also flags the Domain terminal so a Domain arrival
-    # is classified into the top "domain" lane.
-    def _incoming_tier(rel_idx: int) -> TargetTier:
-        if rel_idx <= 0:
-            return TargetTier(lane="context", level=0)
-        return classify_target_tier(
-            relation=str(rels[rel_idx - 1]),
-            source_node=_resolve_node(str(nodes[rel_idx - 1])),
-            target_node=_resolve_node(str(nodes[rel_idx])),
-            prior_path_relations=[str(r) for r in rels[: rel_idx - 1]],
+    # The rule itself is the engines' (``redundant_memberof_hops``), read here
+    # over the record's labels and the membership snapshot.
+    #
+    # It ONLY applies when the source of the MemberOf is a membership principal
+    # (User/Computer). Group→Group MemberOf chains (e.g.
+    # ``DA → MemberOf → Administrators``) are pure nested membership topology
+    # and are load-bearing in domain-mode kill chains — never flagged, or the
+    # rule would delete paths routed deliberately by the
+    # priority-membership-suppression filter.
+    labels = [str(node or "").strip() for node in nodes]
+    canonical_labels = [canonical_label(label) if label else "" for label in labels]
+    redundant_memberof_indices = [
+        hop.index
+        for hop in attack_graph_core.redundant_memberof_hops(
+            rels,
+            gate_relations,
+            node_count=len(nodes),
+            is_principal=lambda index: bool(labels[index])
+            and is_membership_principal(labels[index]),
+            principal_key=lambda index: canonical_labels[index],
+            group_key=lambda index: canonical_labels[index],
+            groups_of=lambda index: principal_group_closure_by_label(labels[index]),
         )
-
-    satisfied_groups: set[str] = set()
-    seen_principals: set[str] = set()
-    redundant_memberof_indices: list[int] = []
-    # Per canonical object: the tier of the incoming edge at the point its group
-    # closure was first added to ``satisfied_groups``. Used by the
-    # tier-monotonicity carve-out (Change A): re-arriving at the same object at a
-    # strictly-higher or incomparable tier re-enables its membership hops.
-    satisfied_at_tier: dict[str, TargetTier] = {}
-
-    for rel_idx, rel in enumerate(rels):
-        if rel_idx >= len(nodes):
-            break
-        current = str(nodes[rel_idx] or "").strip()
-        canonical = canonical_label(current) if current else ""
-        is_principal = bool(current) and is_membership_principal(current)
-
-        # CHECK the outgoing edge FIRST, before adding this node's groups.
-        # The check-before-add order is critical: it ensures that at rel_idx=0
-        # satisfied_groups is still empty when we evaluate the start node's own
-        # outgoing MemberOf, so the start node never falsely marks its own direct
-        # membership hop as redundant.  All other MemberOf edges at rel_idx > 0
-        # are evaluated against groups already accumulated by prior nodes.
-        #
-        # The redundancy check ONLY applies when the source of the MemberOf is
-        # a membership principal (User/Computer). The original anti-pattern is
-        # ``USER1 → GenericAll → USER2 → MemberOf → GROUP`` where USER1 is
-        # already in GROUP, so showing USER2's hop adds no value. Group→Group
-        # MemberOf chains (e.g. ``DA → MemberOf → Administrators``) are pure
-        # nested membership topology and are load-bearing in domain-mode kill
-        # chains — never flag those as redundant or the rule deletes paths
-        # routed deliberately by the priority-membership-suppression filter.
-        #
-        # TIER-MONOTONICITY CARVE-OUT (Change A — generalizes the old self-loop
-        # heuristic): re-arriving at an object whose groups were already satisfied
-        # is NOT redundant when arriving at the CURRENT node represents a tier
-        # INCREASE on that object since the group was satisfied. The DumpLSA
-        # self-loop (session → machine-account credentials) is ONE instance:
-        # the post-DumpLSA arrival carries an os/LOCAL_ADMIN self-cred tier that
-        # does not dominate-and-is-not-dominated-by the pre-credential arrival, so
-        # the first occurrence's group closure no longer masks the second. Any
-        # higher-or-incomparable re-arrival tier on the same object qualifies (not
-        # only the literal consecutive-identical-label self-loop), so kill-chains
-        # like AllowedToDelegate/GenericAll → host → DumpLSA/CanPSRemote → host →
-        # MemberOf → host_group → DCSync → Domain are never incorrectly truncated.
-        _arrived_at_higher_tier = False
-        if canonical and canonical in satisfied_at_tier:
-            prior_tier = satisfied_at_tier[canonical]
-            current_tier = _incoming_tier(rel_idx)
-            # Higher OR incomparable (cross-lane) re-arrival → not dominated by the
-            # tier at which the group was satisfied → a genuine tier increase.
-            if not tier_dominates(prior_tier, current_tier):
-                _arrived_at_higher_tier = True
-        if (
-            is_principal
-            and not _arrived_at_higher_tier
-            and str(rel or "").strip().lower() == "memberof"
-            and rel_idx + 1 < len(nodes)
-        ):
-            group_label = canonical_label(str(nodes[rel_idx + 1]))
-            if group_label and group_label in satisfied_groups:
-                redundant_memberof_indices.append(rel_idx)
-
-        # THEN add this principal's transitive groups so that *subsequent*
-        # MemberOf edges later in the path can be checked against them.
-        # The start node is included: if an intermediate principal later joins a
-        # group the start node already belongs to, that hop is redundant.
-        if is_principal and canonical and canonical not in seen_principals:
-            seen_principals.add(canonical)
-            satisfied_groups.update(principal_group_closure_by_label(current))
-            satisfied_at_tier[canonical] = _incoming_tier(rel_idx)
+    ]
 
     if not redundant_memberof_indices:
         return record
 
-    # The path contains a redundant MemberOf tail. Instead of eliminating the
-    # entire record, TRUNCATE it at the first redundant hop. This preserves
-    # the non-redundant prefix — e.g. "USER1 → ForceChangePassword → USER2 →
-    # MemberOf → Group[redundant]" becomes "USER1 → ForceChangePassword → USER2",
-    # which is a valuable attack step that would otherwise be silently dropped.
-    #
-    # Original rationale for full elimination: "truncating to GROUP1 creates a
-    # duplicate of the shorter path that already starts at GROUP1 directly." But
-    # that argument only applies when the terminal is a GROUP continuation, not
-    # when the truncation terminal is a USER being targeted by a control edge.
-    # The dedup stage (step 4 of the post-processing pipeline) handles any
-    # duplicates produced by truncation.
-    first_redundant = redundant_memberof_indices[0]
-    if first_redundant == 0:
-        # Entire path starts with a redundant hop — no valuable prefix to keep.
-        return None
-
-    # DECIDE HOW TO MINIMIZE (Change B — tier-aware):
+    # The path contains a redundant MemberOf hop. The route is cut there into
+    # its two parts, and BOTH are kept:
     #
     #   ... → SRC →MemberOf(redundant)→ GROUP → <tail> → <terminal>
-    #          ^prefix terminal (nodes[first_redundant])     ^full terminal
+    #   \_______ prefix ______/          \________ reopened ________/
     #
-    # The historic behavior TRUNCATES-TO-PREFIX: keep nodes[:first_redundant+1]
-    # and drop the tail. That is correct ONLY when the prefix terminal already
-    # dominates whatever the tail reaches — otherwise it DROPS a strictly-higher
-    # (or incomparable) terminal, the canonical case being a tail that reaches
-    # ``DCSync → Domain`` (lane "domain") while the prefix terminal is a plain
-    # user/object. To preserve that higher-tier terminal we instead STRIP-TO-GROUP:
-    # re-root the record at the satisfied GROUP (``nodes[first_redundant + 1]``),
-    # keeping ``GROUP → <tail> → <higher-tier terminal>`` and relying on the
-    # downstream dedup stage to fold any duplicate group-rooted path.
-    _l2n = {
-        str(label): _resolve_node(str(label))
-        for label in nodes
-        if isinstance(label, str) or label is not None
-    }
-    # F5: use the 4-tier domain-compromise total order (T4 Domain object > T3
-    # direct-breaker group > T2 enabler > T1 host) for the strip-to-group decision
-    # so the Domain object out-tiers a direct-breaker group consistently with the
-    # prefix/contained filters — the lane-based ``tier_dominates`` treated both as
-    # cross-lane-incomparable and could mis-decide object-vs-group. The tail
-    # out-tiers the prefix when its domain-compromise tier is strictly higher.
-    prefix_subrecord = {
-        "nodes": list(nodes)[: first_redundant + 1],
-        "relations": list(rels)[:first_redundant],
-    }
-    full_dct = record_domain_compromise_tier(record, label_to_node=_l2n)
-    prefix_dct = record_domain_compromise_tier(prefix_subrecord, label_to_node=_l2n)
-    tail_out_tiers_prefix = full_dct > prefix_dct
+    # * the PREFIX, up to the principal before the redundant hop (``USER1 →
+    #   ForceChangePassword → USER2``): how the route reached that principal;
+    # * the route REOPENED at the group (``GROUP → <tail> → <terminal>``): what
+    #   holding the group gives, which the route already held before the hop.
+    #
+    # This rule does not decide which part matters more. The later stages are the
+    # single source of that (the listing's target filter, containment, dedup and
+    # the prefix / contextual-suffix filters): they drop a part another route
+    # already shows or that does not end at the listing's target.
+    first_redundant = redundant_memberof_indices[0]
 
-    # In single-principal scopes the queried source is fixed and must be kept:
-    # never re-root at a group (which would orphan the source). Truncate to the
-    # source-preserving prefix instead — the higher-tier tail is reachable in the
-    # holistic domain-scope view, not in a "what can <this principal> do" query.
-    if tail_out_tiers_prefix and not preserve_source:
-        # STRIP-TO-GROUP: re-root at the satisfied group, preserving the tail and
-        # its higher-tier terminal (e.g. DCSync → Domain).
+    def _prefix_record(reason: str) -> dict[str, Any] | None:
+        """The route up to the principal BEFORE the first redundant hop."""
+        truncated_nodes = list(nodes)[: first_redundant + 1]
+        truncated_rels = list(rels)[:first_redundant]
+
+        if not truncated_rels:
+            # Nothing actionable in the truncated path.
+            return None
+
+        truncated = dict(record)
+        # The truncated record no longer ends at the Domain object its "also
+        # reaches" note was computed for, so the note does not travel with it.
+        truncated.pop(attack_graph_core.ALSO_REACHES_DOMAINS_KEY, None)
+        truncated["nodes"] = truncated_nodes
+        truncated["relations"] = truncated_rels
+        truncated["_exact_signature"] = (
+            _string_tuple([str(n) for n in truncated_nodes]),
+            _string_tuple([str(r) for r in truncated_rels]),
+        )
+        if "length" in truncated:
+            truncated["length"] = sum(
+                1
+                for rel in truncated_rels
+                if str(rel or "").strip().lower() not in _CONTEXT_RELATIONS_LOWER
+            )
+        # Preserve source/target: source stays the same, target is now the node
+        # just before the first redundant hop.
+        if "target" in truncated and len(truncated_nodes) > 1:
+            truncated["target"] = truncated_nodes[-1]
+        # Slice steps to match the truncated relations so the execution router
+        # has the correct step list.  If there are no original steps, build
+        # minimal ones from nodes+relations so the router can proceed.
+        orig_steps = record.get("steps")
+        if isinstance(orig_steps, list) and orig_steps:
+            truncated_steps = list(orig_steps)[:first_redundant]
+            # Re-number steps sequentially after slicing.
+            for i, s in enumerate(truncated_steps, start=1):
+                if isinstance(s, dict):
+                    s = dict(s)
+                    s["step"] = i
+                    truncated_steps[i - 1] = s
+            truncated["steps"] = truncated_steps
+        else:
+            # Build minimal step dicts from the truncated nodes/relations.
+            truncated["steps"] = [
+                {
+                    "step": i + 1,
+                    "action": str(truncated_rels[i]),
+                    "from": str(truncated_nodes[i]),
+                    "to": str(truncated_nodes[i + 1]),
+                    "status": record.get("status", "theoretical"),
+                }
+                for i in range(len(truncated_rels))
+                if i + 1 < len(truncated_nodes)
+            ]
+        _meta = truncated.get("meta")
+        if not isinstance(_meta, dict):
+            _meta = {}
+            truncated["meta"] = _meta
+        _meta.setdefault("full_length", record.get("length"))
+        _meta["minimized"] = True
+        _meta["minimized_reason"] = reason
+        _meta["minimized_start_label"] = str(truncated_nodes[0])
+        return truncated
+
+    def _reopened_record() -> dict[str, Any] | None:
+        """The route re-rooted at the group the redundant hop joins."""
         group_index = first_redundant + 1
         if group_index >= len(nodes) - 1 or group_index > len(rels):
             # No actionable tail beyond the group — nothing to preserve.
@@ -2978,75 +3216,23 @@ def _minimize_display_record_by_redundant_memberof(
         _meta["minimized_start_label"] = str(stripped_nodes[0])
         return stripped
 
-    # ELSE: the prefix terminal dominates the tail — no higher-tier terminal at
-    # risk. Keep the historic TRUNCATE-TO-PREFIX behavior: keep nodes up to the
-    # principal BEFORE the redundant MemberOf, drop everything from the redundant
-    # index onwards. This preserves the non-redundant prefix — e.g. "USER1 →
-    # ForceChangePassword → USER2 → MemberOf → Group[redundant]" becomes "USER1 →
-    # ForceChangePassword → USER2", a valuable step otherwise silently dropped.
-    # The dedup stage handles any duplicates produced by truncation.
-    truncated_nodes = list(nodes)[: first_redundant + 1]
-    truncated_rels = list(rels)[:first_redundant]
-
-    if not truncated_rels:
-        # Nothing actionable in the truncated path.
-        return None
-
-    truncated = dict(record)
-    # The truncated record no longer ends at the Domain object its "also
-    # reaches" note was computed for, so the note does not travel with it.
-    truncated.pop(attack_graph_core.ALSO_REACHES_DOMAINS_KEY, None)
-    truncated["nodes"] = truncated_nodes
-    truncated["relations"] = truncated_rels
-    truncated["_exact_signature"] = (
-        _string_tuple([str(n) for n in truncated_nodes]),
-        _string_tuple([str(r) for r in truncated_rels]),
+    prefix = _prefix_record(
+        "truncate_redundant_memberof"
+        if preserve_source
+        else "prefix_before_redundant_memberof"
     )
-    if "length" in truncated:
-        truncated["length"] = sum(
-            1
-            for rel in truncated_rels
-            if str(rel or "").strip().lower() not in _CONTEXT_RELATIONS_LOWER
-        )
-    # Preserve source/target: source stays the same, target is now the node
-    # just before the first redundant hop.
-    if "target" in truncated and len(truncated_nodes) > 1:
-        truncated["target"] = truncated_nodes[-1]
-    # Slice steps to match the truncated relations so the execution router
-    # has the correct step list.  If there are no original steps, build
-    # minimal ones from nodes+relations so the router can proceed.
-    orig_steps = record.get("steps")
-    if isinstance(orig_steps, list) and orig_steps:
-        truncated_steps = list(orig_steps)[:first_redundant]
-        # Re-number steps sequentially after slicing.
-        for i, s in enumerate(truncated_steps, start=1):
-            if isinstance(s, dict):
-                s = dict(s)
-                s["step"] = i
-                truncated_steps[i - 1] = s
-        truncated["steps"] = truncated_steps
-    else:
-        # Build minimal step dicts from the truncated nodes/relations.
-        truncated["steps"] = [
-            {
-                "step": i + 1,
-                "action": str(truncated_rels[i]),
-                "from": str(truncated_nodes[i]),
-                "to": str(truncated_nodes[i + 1]),
-                "status": record.get("status", "theoretical"),
-            }
-            for i in range(len(truncated_rels))
-            if i + 1 < len(truncated_nodes)
-        ]
-    _meta = truncated.get("meta")
-    if not isinstance(_meta, dict):
-        _meta = {}
-        truncated["meta"] = _meta
-    _meta.setdefault("full_length", record.get("length"))
-    _meta["minimized"] = True
-    _meta["minimized_reason"] = "truncate_redundant_memberof"
-    _meta["minimized_start_label"] = str(truncated_nodes[0])
-    return truncated
+    # In single-principal scopes the queried source is fixed and must be kept:
+    # never re-root at a group (which would orphan the source). Only the
+    # source-preserving prefix remains — the tail is reachable in the holistic
+    # domain-scope view, not in a "what can <this principal> do" query.
+    if preserve_source:
+        return prefix
+    reopened = _reopened_record()
+    if reopened is None:
+        return prefix
+    if prefix is not None and preserved_prefixes is not None:
+        preserved_prefixes.append(prefix)
+    return reopened
 
 
 def _minimize_display_record_by_repeated_labels(
@@ -3269,35 +3455,81 @@ def apply_nondomain_display_listing_collapse(
     allow_owned_terminal_target: bool = False,
     display_friendly: bool | None = None,
     principal_count: int = 1,
+    affected_metadata_fn: Callable[
+        [list[dict[str, Any]]], list[dict[str, Any]]
+    ]
+    | None = None,
+    classify: bool = True,
+    notify_stages: bool = False,
 ) -> list[dict[str, Any]]:
-    """Collapse a non-domain (owned/user/principals) display-path listing — the SSOT.
+    """Collapse a non-domain (owned/user/principals) display-path listing — THE SSOT.
 
-    This is the shell-free skeleton of the CLI service's non-domain
-    ``_apply_local_postprocessing_pipeline`` path-SET stages, extracted so BOTH the
-    CLI (which re-applies these stages after this collapse — idempotently) AND the
-    web CTEM (which calls the core compute directly, with no shell) collapse the
-    SAME owned/user/principals listing to the SAME finding set. Before this, the web
-    rendered these scopes UNCOLLAPSED (~15× the CLI count on a dense graph) because
-    the service pipeline never ran on that surface.
+    This is the ONE shell-free skeleton of the non-domain path-SET collapse. It is
+    the single authoritative implementation consumed by BOTH surfaces, so the two
+    can never diverge:
 
-    Stages (mirroring the service's shell-free, path-SET-affecting stages, in order):
+    * the CLI service pipeline (``attack_graph_service._apply_local_postprocessing_pipeline``)
+      DELEGATES its non-domain path-SET stages to this function — it no longer owns
+      a second copy of the collapse — then layers only its shell-only metadata
+      (annotation, decoration) on top;
+    * the web CTEM (which calls the core compute directly, with no shell) routes
+      every non-domain fallback result through it
+      (``compute_display_paths_with_fallback._collapse_nondomain``).
+
+    Before this SSOT, the web rendered these scopes UNCOLLAPSED (~15× the CLI count
+    on a dense graph) because the service pipeline never ran on that surface.
+
+    Stages (the service's shell-free, path-SET-affecting stages, in order):
     scope-filter → terminal-MemberOf trim (target all/lowpriv) → owned-terminal
     filter → minimize (scope/principal_count-aware leading-MemberOf) → exact-key
     dedup → affected-user metadata (filter_empty) → tier stamps → tier-descent prune
     → containment collapse (``filter_contained_paths_for_domain_listing``) →
     trailing-contextual dedup (6c) → prefix-dominated elimination (6b).
 
-    Shell-only stages the service keeps CLI-side (they change only display metadata,
-    never the SET) are NOT run here: the memory gate, the extra shell affected-user
-    fallbacks, ``_annotate_record_target_priority`` (ADCS/OU), and decoration.
+    Shell-only concerns stay with the CALLER and are INJECTED where they affect this
+    skeleton's decisions, by dependency inversion (the module never imports
+    ``attack_graph_service``):
 
-    The operation is IDEMPOTENT (running it again removes nothing), which is what
-    lets the CLI service pipeline re-apply its equivalent stages on this already-
-    collapsed output byte-identically. ``domain`` scope is NOT routed here — it has
-    its own ``filter_domain_listing_paths`` skeleton (terminal + tier collapse key).
+    * ``affected_metadata_fn`` — the CLI passes its shell affected-user annotator
+      (``_apply_affected_user_metadata``), so the containment filter sees the SAME
+      affected counts the CLI always computed (byte-identical SET). The web leaves
+      it ``None`` → the core :func:`apply_affected_user_metadata` is used. The two
+      differ only in shell-side metadata enrichment, never in the row SET.
+    * ``classify`` — when ``True`` (the web default) the path-based compromise class
+      is stamped here. The CLI passes ``False`` because it runs the richer stage-7
+      (``_annotate_record_target_priority`` THEN ``apply_path_based_classification``,
+      in that order) itself AFTER this call — stamping here would be overwritten.
+    * ``notify_stages`` — when ``True`` (the CLI) each stage boundary emits the
+      ``[local-pipeline] stage <label>`` debug line + ``attack_path_progress``
+      notification the CLI pipeline used to emit inline, so the attack-paths-debug
+      per-stage counts keep working for non-domain scopes.
+
+    The operation is IDEMPOTENT (running it again removes nothing). ``domain`` scope
+    is NOT routed here — it has its own ``filter_domain_listing_paths`` skeleton
+    (terminal + tier collapse key), applied once in the domain core and the service
+    domain branch (the same shared function, so those two cannot diverge either).
     """
     if not records:
         return records
+
+    # Normalize owned labels once here so every caller may pass RAW labels (the web
+    # boundary needs no private normalizer import). Idempotent, so a caller that
+    # already normalized (the CLI) is unaffected.
+    if owned_labels:
+        owned_labels = frozenset(_normalize_account(str(x)) for x in owned_labels)
+
+    _stage_mark = [time.monotonic()]
+
+    def _stage(label: str, current: list[dict[str, Any]]) -> None:
+        if not notify_stages:
+            return
+        now = time.monotonic()
+        print_info_debug(
+            f"[local-pipeline] stage {label}: {now - _stage_mark[0]:.3f}s "
+            f"(records={len(current)})"
+        )
+        _stage_mark[0] = now
+        attack_path_progress.notify_stage(label, len(current))
 
     label_to_node = attack_graph_core.build_snapshot_label_to_node(
         snapshot, base_graph=graph
@@ -3319,6 +3551,7 @@ def apply_nondomain_display_listing_collapse(
             continue
         scope_filtered.append(rec)
     records = scope_filtered
+    _stage("input+scope-filter", records)
 
     # Stage 2: non-terminal MemberOf trim (mirrors BH CE; target all/lowpriv only).
     if target in {"all", "lowpriv"}:
@@ -3348,6 +3581,7 @@ def apply_nondomain_display_listing_collapse(
             for rec in records
             if _normalize_account(str(rec.get("target") or "")) not in owned_labels
         ]
+    _stage("terminal-memberof", records)
 
     # Stage 3: minimize (scope/principal_count-aware — enables leading-MemberOf strip
     # for multi-principal listings, matching the service call exactly).
@@ -3358,6 +3592,7 @@ def apply_nondomain_display_listing_collapse(
         scope=scope,
         principal_count=principal_count,
     )
+    _stage("minimize", records)
 
     # Stage 4: exact-key safety-net dedup.
     seen: set[Any] = set()
@@ -3368,15 +3603,23 @@ def apply_nondomain_display_listing_collapse(
             seen.add(key)
             deduped.append(rec)
     records = deduped
+    _stage("dedup", records)
 
-    # Stage 5: affected-user metadata (core; filter_empty prunes empty-affected rows
-    # that minimize's source rewrite can create). The shell fallbacks the service
-    # layers on top are metadata-only and never change the SET, so they stay CLI-side.
-    records = apply_affected_user_metadata(
-        records, graph=graph, domain=domain, snapshot=snapshot, filter_empty=True
-    )
+    # Stage 5: affected-user metadata. The CLI injects its shell annotator
+    # (``_apply_affected_user_metadata``) so the containment filter below sees the
+    # SAME affected counts the CLI always computed (byte-identical SET); the web
+    # leaves ``affected_metadata_fn`` None → the core annotator. Either way
+    # ``filter_empty`` prunes the empty-affected rows minimize's source rewrite can
+    # create; the shell fallbacks only enrich metadata, never change the SET.
+    if affected_metadata_fn is not None:
+        records = affected_metadata_fn(records)
+    else:
+        records = apply_affected_user_metadata(
+            records, graph=graph, domain=domain, snapshot=snapshot, filter_empty=True
+        )
     if not records:
         return records
+    _stage("annotate-affected-users", records)
 
     # Stage 6: tier stamps + tier-descent noise prune, then the containment collapse.
     stamp_records_target_tier(records, label_to_node=label_to_node)
@@ -3399,13 +3642,27 @@ def apply_nondomain_display_listing_collapse(
         records, _ = attack_graph_core.filter_contained_paths_for_domain_listing(
             records, keep_shortest=False
         )
+    _stage("contained-filter", records)
 
     # Stage 6c/6b: trailing-contextual dedup then prefix-dominated elimination.
     records, _ = attack_graph_core.deduplicate_trailing_contextual_suffix_paths(records)
+    _stage("contextual-dedup-6c", records)
     records, _ = attack_graph_core.filter_prefix_paths_dominated_by_super_path(records)
+    _stage("prefix-dominated-6b", records)
 
-    # Path-based compromise-class stamp (display metadata; matches the service's
-    # stage-7 classification so the web reads the same class the CLI does).
+    # The listing's target, applied again after every rule that rewrites a
+    # route (a route cut at a redundant MemberOf leaves a prefix whose terminal
+    # the search never judged).
+    records = attack_graph_core.enforce_listing_target(
+        records, target=target, target_mode=target_mode, label_to_node=label_to_node
+    )
+
+    # Path-based compromise-class stamp (display metadata). The web stamps it here
+    # (``classify`` default True) so its CTEM reads the same class the CLI does; the
+    # CLI passes ``classify=False`` and runs its own stage-7 (annotate THEN classify,
+    # in that order) after this call, so stamping here would only be overwritten.
+    if not classify:
+        return records
     for rec in records:
         target_lookup_label = str(
             rec.get("terminal_target_label") or rec.get("target") or ""
@@ -3758,7 +4015,7 @@ def compute_display_paths_for_domain(
         records=minimized,
     )
     pivot_collapsed_started_at = time.monotonic()
-    minimized = collapse_sibling_pivot_paths(minimized)
+    minimized = collapse_sibling_pivot_paths(minimized, graph=runtime_graph)
     _log_phase_timing(
         scope="domain",
         phase="collapse_sibling_pivot_paths",
@@ -3772,6 +4029,7 @@ def compute_display_paths_for_domain(
         domain=domain,
         snapshot=snapshot,
         filter_empty=True,
+        drop_accountless_group_origins=True,
     )
     _log_phase_timing(
         scope="domain",
@@ -3975,7 +4233,7 @@ def compute_display_paths_for_start_node(
     )
     _debug_paths_checkpoint("after minimize_display_paths", minimized_records)
     pivot_collapsed_started_at = time.monotonic()
-    minimized_records = collapse_sibling_pivot_paths(minimized_records)
+    minimized_records = collapse_sibling_pivot_paths(minimized_records, graph=runtime_graph)
     _log_phase_timing(
         scope="start_node",
         phase="collapse_sibling_pivot_paths",
@@ -4212,7 +4470,7 @@ def compute_display_paths_for_principals(
     # aggregation, so records here carry no markers — the collapse below is a
     # plain no-op wrt gen-time collapse.
     pivot_collapsed_started_at = time.monotonic()
-    minimized = collapse_sibling_pivot_paths(minimized)
+    minimized = collapse_sibling_pivot_paths(minimized, graph=graph)
     _log_phase_timing(
         scope="principals",
         phase="collapse_sibling_pivot_paths",
@@ -4549,6 +4807,7 @@ def compute_display_paths_with_fallback(
     scope: str,
     scope_kwargs: dict[str, Any],
     exposure_source_count: int | None = None,
+    owned_labels: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], AttackPathCoverage]:
     """Compute display paths for a scope, self-protecting against explosion/OOM.
 
@@ -4611,12 +4870,18 @@ def compute_display_paths_with_fallback(
         if scope == "domain" or not paths:
             return paths
         principals = scope_kwargs.get("principals") if scope == "principals" else None
-        owned_labels = (
-            frozenset(_normalize_account(str(p)) for p in principals)
-            if principals
-            else None
-        )
         principal_count = len(principals) if principals else 1
+        # Owned-terminal drop parity with the CLI: a path ending at an already-owned
+        # principal has zero exploitation value, so the CLI service pipeline drops it
+        # for EVERY non-domain scope (it passes the workspace owned set). The web
+        # caller supplies that set via ``owned_labels``; fall back to the per-scope
+        # principals set (owned scope) so the collapse still drops owned terminals
+        # when the caller did not pass one.
+        effective_owned = owned_labels
+        if effective_owned is None and principals:
+            effective_owned = frozenset(
+                _normalize_account(str(p)) for p in principals
+            )
         try:
             return apply_nondomain_display_listing_collapse(
                 paths,
@@ -4626,7 +4891,7 @@ def compute_display_paths_with_fallback(
                 scope=scope,
                 target=str(scope_kwargs.get("target") or "highvalue"),
                 target_mode=str(scope_kwargs.get("target_mode") or "object"),
-                owned_labels=owned_labels,
+                owned_labels=effective_owned,
                 principal_count=principal_count,
             )
         except _AttackPathMemoryBudgetExceeded:

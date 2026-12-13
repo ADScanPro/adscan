@@ -69,6 +69,7 @@ from adscan_internal.rich_output import (
     print_panel_with_table,
 )
 from adscan_internal.services import EnumerationService
+from adscan_internal.services.scan_timeline import close_phase_span
 from adscan_internal.services.credential_disclosure_detection import (
     is_builtin_principal,
     scan_attribute_values,
@@ -1702,7 +1703,7 @@ def _validate_ldap_anonymous_username_candidates(
     Returns a :class:`_CNInferenceResult` with the full inference context so
     the caller can render a rich diagnostic panel.
     """
-    from adscan_core.username_patterns import build_username_pattern_candidates
+    from adscan_core.username_patterns import build_username_pattern_candidate_sets
 
     cn_only_count = len(candidates)
     print_info_debug(
@@ -1735,18 +1736,17 @@ def _validate_ldap_anonymous_username_candidates(
     for cn_name in candidates:
         if not cn_name:
             continue
+        # Every romanization of a name in Chinese characters is validated; a
+        # Latin-script name has one candidate per pattern, as before.
         if inferred_pattern:
-            variants = build_username_pattern_candidates(
+            variants = build_username_pattern_candidate_sets(
                 cn_name, pattern_keys=[inferred_pattern]
             )
-            generated = set(v for v in variants.values() if v)
-            if not generated:
-                generated = {normalize_username_candidate(cn_name)}
         else:
-            variants = build_username_pattern_candidates(cn_name)
-            generated = set(v for v in variants.values() if v)
-            if not generated:
-                generated = {normalize_username_candidate(cn_name)}
+            variants = build_username_pattern_candidate_sets(cn_name)
+        generated = {v for values in variants.values() for v in values if v}
+        if not generated:
+            generated = {normalize_username_candidate(cn_name)}
 
         chosen = sorted(generated)[0] if generated else normalize_username_candidate(cn_name)
         cn_to_candidate[cn_name] = chosen
@@ -2346,6 +2346,14 @@ def _run_enum_domain_auth(
                 shell.domains_data.setdefault(domain, {})["_workspace_action"] = (
                     workspace_action
                 )
+                # Analysing a stored directory is the same assessment as
+                # collecting it: the PRO licence counts it here (paid/partner).
+                from adscan_internal.cli.pro_license_gate import (
+                    record_pro_stored_directory,
+                )
+
+                if not record_pro_stored_directory(shell, domain):
+                    return
                 shell.run_enumeration(domain)  # type: ignore[attr-defined]
                 return
 
@@ -2379,6 +2387,14 @@ def _run_enum_domain_auth(
                     shell.do_sync_clock_with_pdc(domain)  # type: ignore[attr-defined]
                 except Exception as exc:  # noqa: BLE001
                     print_info_debug(f"[DEBUG] Clock sync skipped due to error: {exc}")
+                # A replay analyses the stored directory without collecting it:
+                # the PRO licence counts it here (paid/partner), like a collection.
+                from adscan_internal.cli.pro_license_gate import (
+                    record_pro_stored_directory,
+                )
+
+                if not record_pro_stored_directory(shell, domain):
+                    return
                 shell.run_enumeration(domain)  # type: ignore[attr-defined]
                 return
 
@@ -2503,12 +2519,16 @@ def _run_enum_domain_auth(
             tracker.complete_step(details="Graph collection completed")
     except Exception as exc:  # noqa: BLE001
         tracker.fail_step(details=f"Graph collection error: {str(exc)[:50]}")
+        close_phase_span(_collection_phase_cm, exc)
+        _collection_phase_cm = None
+    except BaseException as exc:
+        # A stop unwinding (Ctrl+C, the platform's controls, a signal): the
+        # recap must not read this phase as complete.
+        close_phase_span(_collection_phase_cm, exc)
+        _collection_phase_cm = None
+        raise
     finally:
-        try:
-            if _collection_phase_cm is not None:
-                _collection_phase_cm.__exit__(None, None, None)
-        except Exception:  # noqa: BLE001
-            pass
+        close_phase_span(_collection_phase_cm)
 
     # Print workflow summary
     tracker.print_summary()
@@ -2729,7 +2749,7 @@ def run_ldap_groupmembership_privileged(
     # Reuse the parser already exposed by the shell, when available.
     parser = getattr(shell, "_parse_privileged_group_output", None)
     if callable(parser):
-        return parser(raw_text)
+        return parser(raw_text, domain)
 
     return None
 
@@ -7009,7 +7029,7 @@ def execute_ldap_computers(
                 if not os.path.exists(computers_file):
                     marked_path = mark_sensitive(computers_file, "path")
                     print_error(
-                        f"The file {marked_path} does not exist. Did you run and import bloodhound data?"
+                        f"The file {marked_path} does not exist. Run the domain collection first."
                     )
                     return
                 marked_path = mark_sensitive(computers_file, "path")

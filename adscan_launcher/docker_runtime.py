@@ -26,8 +26,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
+from adscan_core.engine_stack_identity import (
+    STACK_CONTAINER_LABEL,
+    STACK_ID_ENV,
+    is_valid_stack_id,
+)
 from adscan_core.secret_argv import mask_argv
+from adscan_core.secret_handoff import (
+    ENGINE_CAPABILITY_LABEL,
+    HANDOFF_CONTAINER_DIR,
+    HANDOFF_DIR_ENV,
+    engine_capabilities_support_handoff,
+    env_name_carries_secret,
+    split_docker_run_secrets,
+)
+from adscan_core.workspace_runtime_files import RUNTIME_CONTAINER_DIR, RUNTIME_DIR_ENV
+from adscan_core.workspace_sealing import SEALING_SECRET_ENV
 from adscan_core.version_context import RUNTIME_CONTRACT_VERSION
+from adscan_launcher.host_runtime_contract import (
+    HOST_RUNTIME_CONTRACT_ENV,
+    TUN_DEVICE_PATH,
+    HostRuntimeContract,
+    resolve_host_runtime_contract,
+)
 from adscan_launcher.docker_pull_diagnostics import (
     PullFailureDiagnosis,
     classify_pull_failure,
@@ -204,6 +225,16 @@ class DockerRunConfig:
     # Host variables that must NEVER be forwarded by the ADSCAN_* wildcard for
     # this run (a RunPlan's env: secret, handed over as a file instead).
     env_exclude_keys: tuple[str, ...] = ()
+    # Where the secrets of this run are handed over
+    # (``adscan_core.secret_handoff.SecretHandoff``): every secret the command
+    # would carry (a secret-named or password-URL ``-e`` variable, the value of
+    # a secret-bearing engine option) is written there and the directory is
+    # mounted read-only, so no value reaches the docker argv or the container's
+    # configuration. None (the version probe only) drops them instead.
+    secret_handoff: object | None = None
+    # Extra ``(name, value)`` secrets handed over whatever their name (a
+    # RunPlan's ``env:`` references, read by the engine from the directory).
+    handoff_env: tuple[tuple[str, str], ...] = ()
     # Host directory bind-mounted into the container at /run/adscan. When
     # None, defaults to ``workspaces_host_dir.parent / "run"`` for backwards
     # compatibility. Per-launcher session directories live under
@@ -948,7 +979,7 @@ def redact_url_password(value: str) -> str:
     return re.sub(r"(?P<head>[a-z][a-z0-9+.-]*://[^/:@\s]*:)[^@/\s]+@", r"\g<head>***@", value)
 
 
-def runtime_cap_add_list() -> tuple[str, ...]:
+def runtime_cap_add_list(contract: HostRuntimeContract | None = None) -> tuple[str, ...]:
     """Return the ``--cap-add`` names the real ADscan container is launched with.
 
     Single source of truth for ``build_adscan_run_command`` and the capability
@@ -956,11 +987,16 @@ def runtime_cap_add_list() -> tuple[str, ...]:
     run measures a container ADscan never runs in, and reports capabilities as
     missing when the actual container has them.
 
-    NET_ADMIN is conditional on the host exposing ``/dev/net/tun``, since that
-    is what ligolo's TUN pivoting needs.
+    NET_ADMIN is conditional on the HOST exposing ``/dev/net/tun``, which is
+    what ligolo's TUN pivoting needs. The host's view comes from the
+    :class:`HostRuntimeContract` (``tun_available``) - a direct probe here would
+    see the WORKER's filesystem in the PRO console and drop NET_ADMIN even when
+    the host has the device. ``contract`` is resolved when not supplied so the
+    capability probe (which calls with no argument) stays correct too.
     """
+    resolved = contract if contract is not None else resolve_host_runtime_contract()
     caps = ["SYS_TIME", "NET_BIND_SERVICE"]
-    if Path("/dev/net/tun").exists():
+    if resolved.tun_available:
         caps.append("NET_ADMIN")
     return tuple(caps)
 
@@ -1287,6 +1323,8 @@ PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
 #: ``docker run`` argv, so the launcher's injected value always wins.
 LAUNCHER_ONLY_ENV_KEYS: frozenset[str] = frozenset(
     {
+        # --- set by the launcher itself to the container path of the tmpfs it mounts ---
+        RUNTIME_DIR_ENV,  # a host value would name a host directory the container cannot see
         # --- docker-run mechanics: which image / runtime / channel to launch ---
         "ADSCAN_DOCKER_IMAGE",  # image override (launcher image selection)
         "ADSCAN_DOCKER_CHANNEL",  # stable/dev channel selection
@@ -1296,6 +1334,9 @@ LAUNCHER_ONLY_ENV_KEYS: frozenset[str] = frozenset(
         "ADSCAN_DOCKER_GUI",  # X11 GUI passthrough toggle (launcher-side)
         "ADSCAN_X11_SOCKET_DIR",  # host X11 socket dir the launcher mounts
         "ADSCAN_CONTAINER_RUNTIME",  # marks "inside container"; launcher sets =1 itself
+        "ADSCAN_HOST_HELPER_SESSION",  # web-session helper reuse mode (host_helper_session.py)
+        "ADSCAN_SECRET_HANDOFF_DIR",  # host folder the launcher hands secrets over in (secret_handoff.py)
+        STACK_ID_ENV,  # the web stack that started the run: a container label, never engine env
         # --- host preflight / capability escape hatches (launcher-only gates) ---
         "ADSCAN_ALLOW_LEGACY_IMAGE_FALLBACK",
         "ADSCAN_ALLOW_LOW_MEMORY",
@@ -1322,6 +1363,30 @@ LAUNCHER_ONLY_ENV_KEYS: frozenset[str] = frozenset(
         "ADSCAN_DELIVERABLES_DIR",
         "ADSCAN_DELIVERABLES_HOST_DIR",
         "ADSCAN_HOST_HOME",
+        # --- the PRO console worker image (adscan_web/worker/) ---
+        # Where the worker's own source lives inside its image; the launcher the
+        # worker runs inherits it, and it means nothing to the scan engine.
+        "ADSCAN_WORKER_SRC",
+        # `adscan web` (adscan_launcher/web_command.py LAUNCHER_ENV_KEYS): the
+        # console's images and loopback ports, read by the launcher only.
+        "ADSCAN_WEB_IMAGE_PREFIX",
+        "ADSCAN_WEB_IMAGE_TAG",
+        "ADSCAN_WEB_RELEASE_VERSION",
+        "ADSCAN_WEB_PORT",
+        "ADSCAN_WEB_POSTGRES_PORT",
+        "ADSCAN_WEB_REDIS_PORT",
+        "ADSCAN_WEB_BACKEND_PORT",
+        "ADSCAN_WEB_FRONTEND_PORT",
+        # The console's compose project override (web_command.COMPOSE_PROJECT_ENV).
+        "ADSCAN_WEB_COMPOSE_PROJECT",
+        # The console worker's pinned engine (adscan_launcher/edition.py
+        # PRO_ENGINE_IMAGE_ENV): chooses which image the launcher runs.
+        "ADSCAN_PRO_ENGINE_IMAGE",
+        # The host runtime contract `adscan web up` injects into the worker so
+        # the launcher there decides the engine run from the HOST's view
+        # (host_runtime_contract). Consumed by the launcher only; the scan
+        # engine must never see it.
+        HOST_RUNTIME_CONTRACT_ENV,
     }
 )
 
@@ -1452,10 +1517,16 @@ def runtime_container_identity_args(adscan_args: Sequence[str]) -> list[str]:
     launcher_pid = os.getpid()
     suffix = secrets.token_hex(2)
     scan_id = str(os.environ.get(SCAN_ID_ENV_KEY) or "").strip()
+    stack_args: list[str] = []
     if scan_id:
         owner = "web-scan"
         scan_token = _container_name_token(scan_id, max_len=12) or "unknown"
         name = f"adscan-web-scan-{scan_token}-{suffix}"
+        # Which web stack started it, so another stack's engine reaper on the
+        # same host never takes it for an orphan (adscan_core.engine_stack_identity).
+        stack_id = str(os.environ.get(STACK_ID_ENV) or "").strip()
+        if is_valid_stack_id(stack_id):
+            stack_args = ["--label", f"{STACK_CONTAINER_LABEL}={stack_id}"]
     else:
         owner = "cli"
         name = f"adscan-cli-{command}-{launcher_pid}-{suffix}"
@@ -1468,6 +1539,7 @@ def runtime_container_identity_args(adscan_args: Sequence[str]) -> list[str]:
         f"{LAUNCHER_PID_CONTAINER_LABEL}={launcher_pid}",
         "--label",
         f"{COMMAND_CONTAINER_LABEL}={command}",
+        *stack_args,
     ]
 
 
@@ -1596,11 +1668,18 @@ def build_adscan_run_command(
     #   is NOT an option here because the runtime uses --network host, which
     #   forbids namespaced net sysctls.
     # - NET_ADMIN (when the host has /dev/net/tun) for ligolo TUN pivoting.
-    for cap in runtime_cap_add_list():
+    #
+    # Every HOST-gated engine-run input comes from the ONE contract SSOT
+    # (host_runtime_contract): on the host CLI it is probed directly; in the PRO
+    # console worker `adscan web up` injected the host's view, because a direct
+    # probe here would see the WORKER's filesystem. The engine's --device path
+    # and bind-mount sources are resolved by the host Docker daemon, so the
+    # contract only decides WHETHER to add each flag.
+    host_contract = resolve_host_runtime_contract()
+    for cap in runtime_cap_add_list(host_contract):
         cmd.extend(["--cap-add", cap])
-    host_tun_device = Path("/dev/net/tun")
-    if host_tun_device.exists():
-        cmd.extend(["--device", f"{host_tun_device}:{host_tun_device}"])
+    if host_contract.tun_available:
+        cmd.extend(["--device", f"{TUN_DEVICE_PATH}:{TUN_DEVICE_PATH}"])
         print_info_debug(
             "[docker] enabling ligolo TUN support: "
             "--cap-add NET_ADMIN --device /dev/net/tun"
@@ -1661,20 +1740,14 @@ def build_adscan_run_command(
     )
     cmd.extend(_operator_preferences_mount_args(cfg.workspaces_host_dir.parent))
 
-    # If the host uses systemd-resolved, mount its resolver files into the
-    # container so the entrypoint can discover upstream DNS servers.
-    for resolved_path in (
-        Path("/run/systemd/resolve/resolv.conf"),
-        Path("/run/systemd/resolve/stub-resolv.conf"),
-    ):
-        try:
-            if resolved_path.is_file():
-                cmd.extend(["-v", f"{resolved_path}:{resolved_path}:ro"])
-                print_info_debug(
-                    f"[docker] mounting host resolver file: {resolved_path}"
-                )
-        except OSError:
-            continue
+    # If the HOST uses systemd-resolved, mount its resolver files into the
+    # container so the entrypoint can discover upstream DNS servers. The set of
+    # files comes from the contract (host view): a direct probe here would see
+    # the worker's filesystem in the PRO console and mount nothing, leaving the
+    # engine with an empty resolver. The host daemon resolves each source path.
+    for resolved_path in host_contract.systemd_resolved_files:
+        cmd.extend(["-v", f"{resolved_path}:{resolved_path}:ro"])
+        print_info_debug(f"[docker] mounting host resolver file: {resolved_path}")
 
     # Extra read-only host file mounts (e.g. a --scan-config file passed by
     # absolute path that lives outside the standard mounted tree).
@@ -1885,9 +1958,90 @@ def build_adscan_run_command(
     ):
         cmd.extend(["-e", f"{key}={value}"])
 
+    image_index = len(cmd)
     cmd.append(cfg.image)
     cmd.extend(adscan_args)
-    return cmd
+    return _hand_over_secrets(cmd, image_index=image_index, cfg=cfg)
+
+
+#: Size cap of the engine's memory directory for sealed-workspace secret files.
+WORKSPACE_RUNTIME_TMPFS_SIZE = "512m"
+
+
+def _hand_over_secrets(
+    cmd: list[str], *, image_index: int, cfg: DockerRunConfig
+) -> list[str]:
+    """Move every secret out of the docker argv into the run's handoff directory.
+
+    The guarantee lives here, after the whole command is built, so no ``-e``
+    source (the wildcard, ``extra_env``, the Redis bridge, the licence env) and
+    no engine option can put a credential on the docker command line or in the
+    container's configuration. Mechanism and engine side:
+    :mod:`adscan_core.secret_handoff`.
+    """
+    cleaned, secrets = split_docker_run_secrets(cmd, image_index=image_index)
+    for name, value in cfg.handoff_env:
+        if str(value):
+            secrets[str(name)] = str(value)
+    if not secrets:
+        return cleaned
+    sink = cfg.secret_handoff
+    if sink is None:
+        print_info_debug(
+            f"[docker] no secret handoff for this run; not forwarded: {', '.join(sorted(secrets))}"
+        )
+        return cleaned
+    for name, value in secrets.items():
+        sink.put(name, value)  # type: ignore[attr-defined]
+    host_dir = sink.host_dir  # type: ignore[attr-defined]
+    # The engine arguments keep their count (a value becomes a reference), so
+    # the image sits at the same distance from the end.
+    image_at = len(cleaned) - (len(cmd) - image_index)
+    mount = ["-v", f"{host_dir}:{HANDOFF_CONTAINER_DIR}:ro", "-e", f"{HANDOFF_DIR_ENV}={HANDOFF_CONTAINER_DIR}"]
+    if SEALING_SECRET_ENV in secrets:
+        # This run seals its workspaces (the Enterprise appliance): the engine
+        # keeps Kerberos tickets and password-recovery files in memory while it
+        # uses them (adscan_core.workspace_runtime_files). A size-capped tmpfs of
+        # its own, so those files neither touch the container's disk nor share
+        # the 64 MB default /dev/shm, and a large hash list cannot take the host.
+        mount += [
+            "--tmpfs",
+            f"{RUNTIME_CONTAINER_DIR}:rw,noexec,nosuid,nodev,mode=1777,size={WORKSPACE_RUNTIME_TMPFS_SIZE}",
+            "-e",
+            f"{RUNTIME_DIR_ENV}={RUNTIME_CONTAINER_DIR}",
+        ]
+    return cleaned[:image_at] + mount + cleaned[image_at:]
+
+
+def engine_image_supports_secret_handoff(image: str) -> bool:
+    """Return True when ``image``'s engine resolves handed-over secrets.
+
+    Read from the capability label the image was built with. Anything short of
+    a positive answer (an older image without the label, an inspect that failed
+    or timed out) is False: handing a reference to an engine that would send it
+    as the password costs a failed sign-in on the client's account, so the
+    launcher refuses instead (``SecretHandoffUnsupportedError``).
+    """
+    try:
+        proc = run_docker(
+            [
+                "docker",
+                "image",
+                "inspect",
+                image,
+                "--format",
+                f'{{{{ index .Config.Labels "{ENGINE_CAPABILITY_LABEL}" }}}}',
+            ],
+            check=False,
+            capture_output=True,
+            timeout=60,
+        )
+    except Exception as exc:  # noqa: BLE001 - a failed inspect is a "no"
+        print_exception(exception=exc)
+        return False
+    if proc.returncode != 0:
+        return False
+    return engine_capabilities_support_handoff(str(proc.stdout or "").strip())
 
 
 def emit_entrypoint_logs_from_state() -> None:
@@ -1934,21 +2088,9 @@ def emit_entrypoint_logs_from_state() -> None:
         print_info_debug(f"[entrypoint] error processing entrypoint log: {exc}")
 
 
-#: An environment variable whose NAME says it carries a secret. The launcher
-#: forwards every host ``ADSCAN_*`` variable by wildcard, so a client's cleanup
-#: account secret (``ADSCAN_CLEANUP_SECRET``), a licence or API token, or any
-#: future ``*_PASSWORD`` reaches the ``docker run`` argv; its VALUE must never
-#: reach a log. Matched on the name, so a new secret variable is covered without
-#: anyone remembering to list it.
-_SECRET_ENV_NAME_RE = re.compile(
-    r"(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|LICEN[CS]E_?KEY|CREDENTIAL)",
-    re.IGNORECASE,
-)
-
-
-def env_name_carries_secret(key: str) -> bool:
-    """Return True when an environment variable's name marks it as a secret."""
-    return bool(_SECRET_ENV_NAME_RE.search(str(key or "")))
+# ``env_name_carries_secret`` (re-exported above) is the SSOT in
+# ``adscan_core.secret_handoff``: the same rule decides what is handed over as a
+# file and what a log redacts.
 
 
 def shell_quote_cmd(argv: Sequence[str]) -> str:

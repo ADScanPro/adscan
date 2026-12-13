@@ -246,6 +246,13 @@ def _run_behavioral_canary(
                 "afterwards when it holds an account allowed to, and otherwise the "
                 "report lists it for revocation."
             ),
+            statement=(
+                "ESC9 / ESC10 confirmation on "
+                f"{mark_sensitive(domain, 'domain')}: the scan policy allows it, so "
+                "ADscan enrolls one certificate as the scan account and signs in with "
+                "it. ADscan revokes it afterwards when it holds an account allowed to; "
+                "otherwise the report lists it for revocation."
+            ),
         )
         if authorization is None:
             return None  # not allowed or declined: stay pending

@@ -153,13 +153,15 @@ def register_cleanup_from_outcome(
             detail={
                 "username": action["added_user"],
                 "group": action["target_group"],
+                "added_user": action["added_user"],
+                "target_group": action["target_group"],
                 "exec_username": action["exec_username"],
                 "from_label": action["from_label"],
                 "relation": action["relation"],
                 "to_label": action["to_label"],
             },
             method=(
-                f"BloodHound attack path — {action['relation']}"
+                f"Attack path — {action['relation']}"
                 f" ({action['from_label']} → {action['to_label']})"
             ),
         )

@@ -64,11 +64,13 @@ from adscan_core.reporting.compromise_verdict import (
     OUTSIDE_SCOPE_DOMAINS_KEY,
     OUTSIDE_SCOPE_OBJECTS_KEY,
     OUTSIDE_SCOPE_UNCONFIRMED_KEY,
+    ROUTE_CAUSES_KEY,
     operator_awaiting_wait_seconds,
     operator_decision_route_counts,
     outside_scope_domains_of,
     outside_scope_objects_of,
     unconfirmed_scope_objects_of,
+    unproven_route_causes,
 )
 from adscan_core.reporting.engagement_scope import (
     BEYOND_SCOPE_KPI_KEY,
@@ -352,6 +354,10 @@ class DomainUserReach:
     ordinary_total: int = 0
     tier0_affected: int = 0
     ordinary_available: bool = False
+    #: Ordinary accounts among :attr:`ordinary_affected` whose route ADscan
+    #: executed end to end (never a route proven only in part). ``None`` when
+    #: it cannot be stated, for example on a scan that predates the count.
+    ordinary_validated: int | None = None
 
     @property
     def pct(self) -> float:
@@ -423,6 +429,11 @@ def derive_domain_user_reach(
     ordinary_total = 0
     tier0_affected = 0
     ordinary_available = False
+    ordinary_validated: int | None = 0
+
+    from adscan_internal.services.client_exposure_figures import (  # noqa: PLC0415
+        domain_validated_accounts,
+    )
 
     for entry in entries:
         if not isinstance(entry, Mapping):
@@ -471,6 +482,8 @@ def derive_domain_user_reach(
                     ordinary_affected += t2_with
                     ordinary_total += t2_total
                     ordinary_available = True
+                    # Sampled fallback: no per-account route set to count from.
+                    ordinary_validated = None
                     continue
 
         affected += domain_affected
@@ -520,6 +533,14 @@ def derive_domain_user_reach(
         )
         ordinary_affected += int(stat["ordinary_with_breaker"])
         ordinary_total += int(stat["ordinary_total"])
+        if ordinary_validated is not None and int(stat["ordinary_with_breaker"]) > 0:
+            domain_validated = domain_validated_accounts(kpis, tuple(compromise_classes))
+            ordinary_validated = (
+                None
+                if domain_validated is None
+                else ordinary_validated
+                + min(domain_validated, int(stat["ordinary_with_breaker"]))
+            )
         tier0_affected += int(stat["tier0_with_breaker"])
         ordinary_available = True
 
@@ -532,6 +553,7 @@ def derive_domain_user_reach(
         ordinary_total=ordinary_total,
         tier0_affected=tier0_affected,
         ordinary_available=ordinary_available and ordinary_total > 0,
+        ordinary_validated=ordinary_validated if ordinary_available else None,
     )
 
 
@@ -906,6 +928,82 @@ def safety_withheld_total(bucket: Mapping[str, Any] | None) -> int:
         return 0
 
 
+#: ``exposure_kpis`` key: ``{compromise_class: count}`` of the ordinary (Tier 2)
+#: accounts holding a route of that class that ADscan executed end to end. Today
+#: only ``domain_breaker`` is stamped. Absent on a scan that predates it or when
+#: the count cannot be stated.
+VALIDATED_ACCOUNTS_KEY = "validated_accounts"
+
+
+def _validated_domain_breaker_accounts(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    excluded_users: Sequence[str] | None,
+    saturated: bool,
+    user_axis: Mapping[str, Any],
+) -> int | None:
+    """Ordinary accounts with a validated route to full domain compromise, or ``None``.
+
+    ``saturated`` is the proven no-credential domain breaker, which owns every
+    account: every ordinary account holding the route then holds a validated
+    one, so the count is the class's own Tier 2 figure.
+    """
+    any_bucket = (user_axis.get("domain_breaker") or {}).get("any") or {}
+    breakdown = any_bucket.get("tier_breakdown") if isinstance(any_bucket, Mapping) else None
+    tier2_with_path = (
+        max(0, int(breakdown.get("tier2", 0) or 0)) if isinstance(breakdown, Mapping) else None
+    )
+    if saturated:
+        return tier2_with_path
+    from adscan_core.reporting.user_exposure_ranking import (  # noqa: PLC0415
+        count_validated_accounts,
+    )
+
+    return count_validated_accounts(
+        records,
+        compromise_classes=("domain_breaker",),
+        excluded_users=excluded_users,
+    )
+
+
+def _policy_annotated_unproven(
+    records: Sequence[Mapping[str, Any]], excluded_relations: Any
+) -> list[Mapping[str, Any]]:
+    """The domain-breaker records, copies annotated with the policy exclusions.
+
+    Display metadata only, on deep copies, so the KPI inputs are never touched.
+    Without ``excluded_relations`` the records are returned as they are.
+    """
+    selected = [
+        r
+        for r in records
+        if isinstance(r, Mapping)
+        and str(r.get("compromise_class") or "").strip().lower() == "domain_breaker"
+    ]
+    if not excluded_relations:
+        return selected
+    import copy  # noqa: PLC0415
+
+    from adscan_core.scan_policy.annotate import annotate_policy_exclusions  # noqa: PLC0415
+
+    copies = [copy.deepcopy(dict(r)) for r in selected]
+    try:
+        annotate_policy_exclusions(copies, excluded_relations)
+    except Exception:  # noqa: BLE001 - display metadata never breaks the KPI block
+        return selected
+    return copies
+
+
+def _excluded_relations_for(domain_data: Mapping[str, Any]) -> Any:
+    """The policy's excluded relations from the domain's stamped coverage block."""
+    try:
+        from adscan_core.scan_policy.annotate import excluded_relations_from_block  # noqa: PLC0415
+
+        return excluded_relations_from_block(domain_data.get("scan_policy_coverage")) or None
+    except Exception:  # noqa: BLE001 - optional input to a best-effort stamp
+        return None
+
+
 def compute_exposure_kpis(
     summaries: Sequence[Mapping[str, Any]],
     *,
@@ -918,6 +1016,7 @@ def compute_exposure_kpis(
     reachability: Mapping[str, int] | None = None,
     tier2_exposure: Mapping[str, Any] | None = None,
     coverage_mode: str | None = None,
+    excluded_relations: Any = None,
 ) -> dict[str, Any]:
     """Compute the exposure KPI block (path-axis + user-axis blast radius).
 
@@ -965,6 +1064,12 @@ def compute_exposure_kpis(
             ``summarize_reachable_terminals``). When supplied, stamped verbatim
             as the ``"reachability"`` key; ``None`` leaves the key absent.
             Additive — never affects ``path_axis`` / ``user_axis``.
+        excluded_relations: The scan policy's excluded relations (the coverage
+            block through ``annotate.excluded_relations_from_block``). Used only
+            to note, on copies of the unproven routes, the excluded steps the
+            run never reached, so the per-route cause split
+            (``ROUTE_CAUSES_KEY``) names a policy exclusion where one stopped a
+            route. ``None`` reads the engine's own step notes alone.
 
     Returns:
         The ``exposure_kpis`` dict persisted verbatim under
@@ -1043,12 +1148,16 @@ def compute_exposure_kpis(
     # domain compromise that starts with no credential at all.
     unauth_domain_breaker_present = False
     unauth_domain_breaker_reached_via = REACHED_VIA_NULL_SESSION
+    # Every record with its RECONCILED status, so the validated-account count
+    # below reads the same proof the path axis counts.
+    reconciled_records: list[Mapping[str, Any]] = []
 
     for index, record in enumerate(records):
         cls = str(record.get("compromise_class") or "").strip().lower()
         if cls not in path_axis:
             continue
         status = _reconcile_status(record, has_exec_by_index[index])
+        reconciled_records.append({**record, "status": status})
 
         record_nodes = record.get("nodes")
         source_label = (
@@ -1068,6 +1177,10 @@ def compute_exposure_kpis(
 
         path_axis[cls][status] = path_axis[cls].get(status, 0) + 1
         path_axis[cls]["total"] = path_axis[cls].get("total", 0) + 1
+        # Stamped whenever the class has a route, 0 included: a reader falls back
+        # to ``total`` only for an artifact that predates the key, so a class
+        # whose routes carry no exposure must say 0, never its inventory.
+        path_axis[cls].setdefault("exposure_total", 0)
         if carries_client_exposure(status):
             path_axis[cls]["exposure_total"] = (
                 path_axis[cls].get("exposure_total", 0) + 1
@@ -1219,6 +1332,20 @@ def compute_exposure_kpis(
         "path_axis": path_axis,
         "user_axis": user_axis,
     }
+    # The proof half of the headline account pair: ordinary (Tier 2) accounts
+    # whose route to full domain compromise ADscan executed end to end. Counted
+    # by the per-account exposure SSOT (``user_exposure_ranking``: the same
+    # domain-level Tier 2 population, the same notion of proof, never a route
+    # proven only in part). Absent when it cannot be stated, so a reader states
+    # no proof count rather than a guessed one.
+    validated_accounts = _validated_domain_breaker_accounts(
+        reconciled_records,
+        excluded_users=excluded_users,
+        saturated="domain_breaker" in saturate_classes,
+        user_axis=user_axis,
+    )
+    if validated_accounts is not None:
+        block[VALIDATED_ACCOUNTS_KEY] = {"domain_breaker": validated_accounts}
     # Distinct closed-by-config AVENUES — the cross-tier HEADLINE unit for
     # "attack surface reduced / hardening observed". ``path_axis[…][
     # "closed_by_configuration"]`` counts closed-by-config PATHS, and several
@@ -1243,6 +1370,13 @@ def compute_exposure_kpis(
     decided = operator_decision_route_counts(records)
     if decided:
         block[OPERATOR_DECISION_ROUTES_KEY] = decided
+    # Every unproven route to full domain compromise under the cause it carries
+    # itself (a step that did not complete, a safeguard, the policy, an operator
+    # decision, the scope). Always stamped, so the verdict never words a route
+    # walked in part by the run-wide policy figure.
+    block[ROUTE_CAUSES_KEY] = unproven_route_causes(
+        _policy_annotated_unproven(reconciled_records, excluded_relations)
+    )
     # How long the approval requests behind those routes waited, so the verdict
     # says "no answer came within N minutes" rather than "no operator was
     # present" when an operator was connected and answered other decisions.
@@ -1612,6 +1746,7 @@ def stamp_exposure_kpis_for_domain(
             reachability=_reachability,
             tier2_exposure=_tier2_exposure,
             coverage_mode=_coverage_mode,
+            excluded_relations=_excluded_relations_for(domain_data),
         )
         domain_data["exposure_kpis"] = _kpis
         record_exposure_kpis(

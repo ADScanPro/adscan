@@ -36,6 +36,7 @@ from rich.markup import escape as rich_escape
 from adscan_internal.services.base_service import BaseService
 from adscan_internal.path_utils import get_adscan_home
 from adscan_internal.services.smb_sensitive_file_policy import (
+    DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS,
     resolve_effective_sensitive_extension,
 )
 from adscan_internal.services.xml_sanitization_service import (
@@ -58,7 +59,7 @@ from adscan_internal.services.numpy_baseline_diagnostic import (
     numpy_baseline_instructions,
     numpy_baseline_warning,
 )
-from adscan_core.rich_output import print_exception
+from adscan_core.rich_output import mark_sensitive, print_exception
 
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,21 @@ def drive_credsweeper_scan(analyzer: Any, content_providers: Any) -> None:
     ``post_processing``. The ONLY place allowed to call those two methods, so a
     credsweeper signature change is absorbed here once rather than breaking every
     in-memory scan silently (see the module note above)."""
+    drive_credsweeper_scan_batch(analyzer, content_providers)
+    drive_credsweeper_post_processing(analyzer)
+
+
+def drive_credsweeper_scan_batch(analyzer: Any, content_providers: Any) -> None:
+    """The ``scan`` half alone, for a scan fed in several batches.
+
+    ``scan`` accumulates candidates on the analyzer, so it may be called once
+    per batch; :func:`drive_credsweeper_post_processing` then runs once.
+    """
     _call_credsweeper_method(analyzer.scan, content_providers)
+
+
+def drive_credsweeper_post_processing(analyzer: Any) -> None:
+    """The ``post_processing`` half (machine-learning validation), run once."""
     _call_credsweeper_method(analyzer.post_processing)
 
 
@@ -657,10 +672,251 @@ def get_credsweeper_rules_paths(
     return primary_rules, custom_rules
 
 
+#: Memory one scanner process needs before it reads a file (the interpreter,
+#: the rules and the model), measured at about 195 MB.
+CREDSWEEPER_WORKER_BASE_BYTES = 192 * 1024 * 1024
+
+#: Memory per byte of the file a scanner process holds (bytes, decoded text and
+#: lines together), measured at about 3.2.
+CREDSWEEPER_BYTES_PER_FILE_BYTE = 4
+
+
+def credsweeper_worker_bytes() -> int:
+    """Memory one scanner process needs at most: its base plus one piece."""
+    from adscan_internal.services.credsweeper_text_pieces import (  # noqa: PLC0415
+        PIECE_BYTES,
+    )
+
+    return CREDSWEEPER_WORKER_BASE_BYTES + CREDSWEEPER_BYTES_PER_FILE_BYTE * PIECE_BYTES
+
+
 def get_default_credsweeper_jobs(max_jobs: int = 8) -> int:
-    """Return a conservative default process count for CredSweeper."""
+    """How many scanner processes to start: the CPUs, bounded by memory.
+
+    Each process costs :func:`credsweeper_worker_bytes`. The memory left before
+    the stop line is read through the memory guard (the cgroup limit when there
+    is one, never host RAM alone), so a constrained machine runs fewer
+    processes instead of running out of memory. A blind read keeps the CPU
+    count.
+    """
     cpu_count = os.cpu_count() or 1
-    return max(1, min(int(max_jobs), int(cpu_count)))
+    jobs = max(1, min(int(max_jobs), int(cpu_count)))
+    try:
+        from adscan_core.memory_guard import MemoryGuard  # noqa: PLC0415
+
+        headroom = MemoryGuard("credsweeper_jobs").headroom_bytes()
+    except Exception as exc:  # noqa: BLE001 - a memory read never blocks a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        headroom = None
+    if headroom is None:
+        return jobs
+    return max(1, min(jobs, int(headroom) // credsweeper_worker_bytes()))
+
+
+#: Files of normal size scanned per batch; the memory line is asked between two.
+SMALL_FILE_BATCH_COUNT = 1024
+SMALL_FILE_BATCH_BYTES = 256 * 1024 * 1024
+
+
+def _credsweeper_unsplittable(config: Any) -> Callable[[str], bool]:
+    """Formats the scanner opens whole: never cut into line pieces."""
+    whole = {
+        str(ext).casefold()
+        for ext in (
+            list(getattr(config, "exclude_containers", []) or [])
+            + list(getattr(config, "exclude_documents", []) or [])
+            + list(DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS)
+        )
+    }
+
+    def _unsplittable(path: str) -> bool:
+        return Path(str(path)).suffix.casefold() in whole
+
+    return _unsplittable
+
+
+class _CredSweeperWorkers:
+    """One pool of scanner processes for a whole scan fed in batches.
+
+    CredSweeper's own ``scan`` starts a new pool of processes on every call, and a
+    process takes seconds to start (it imports the scanner and its rules), so a
+    scan fed in many batches would spend most of its time starting processes.
+    This keeps one pool for the whole scan and hands each batch to it with the
+    same per-process method CredSweeper's pool uses (``files_scan``), collecting
+    the candidates the same way. One process, or a one-file batch, scans in this
+    process through the SSOT driver.
+    """
+
+    def __init__(self, analyzer: Any) -> None:
+        self._analyzer = analyzer
+        self._jobs = max(1, int(getattr(analyzer, "pool_count", 1) or 1))
+        self._pool: Any = None
+
+    def __enter__(self) -> "_CredSweeperWorkers":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        pool, self._pool = self._pool, None
+        if pool is None:
+            return
+        if exc_type is None:
+            pool.close()
+        else:
+            pool.terminate()
+        pool.join()
+
+    def _ensure_pool(self) -> Any:
+        if self._pool is None:
+            import multiprocessing  # noqa: PLC0415
+
+            initializer = getattr(type(self._analyzer), "pool_initializer", None)
+            self._pool = multiprocessing.get_context("spawn").Pool(
+                processes=self._jobs,
+                initializer=initializer,
+                initargs=({"format": "%(message)s", "level": "CRITICAL"},) if initializer else (),
+            )
+        return self._pool
+
+    def scan(self, providers: list[Any]) -> None:
+        """Scan one batch; its candidates join the analyzer's."""
+        if self._jobs <= 1 or len(providers) <= 1:
+            drive_credsweeper_scan_batch(self._analyzer, providers)
+            return
+        jobs = min(self._jobs, len(providers))
+        chunks = [providers[index::jobs] for index in range(jobs)]
+        manager = self._analyzer.credential_manager
+        for candidates in self._ensure_pool().imap_unordered(self._analyzer.files_scan, chunks):
+            for candidate in candidates:
+                manager.append_credential(candidate)
+
+
+def scan_credsweeper_providers_bounded(
+    analyzer: Any,
+    providers: list[Any],
+    *,
+    scratch_parent: Path | None,
+) -> dict[str, Any]:
+    """Scan ``providers`` in batches, a large text file in bounded pieces.
+
+    Memory per scanner process is one file at a time (``thrifty``) and, for a
+    text file above the piece threshold, one piece instead of the whole file.
+    Between two batches the share content analysis stage is asked whether to go
+    on; once it says stop, the files not reached are counted as unread and the
+    candidates found so far are kept.
+
+    Returns:
+        The pieces scanned, keyed by piece path, for
+        :func:`credsweeper_text_pieces.remap_piece_findings`.
+    """
+    from adscan_internal.services.credsweeper_text_pieces import (  # noqa: PLC0415
+        should_scan_in_pieces,
+    )
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        register_analysis_files,
+    )
+
+    unsplittable = _credsweeper_unsplittable(getattr(analyzer, "config", None))
+    small: list[tuple[Any, int]] = []
+    large: list[str] = []
+    for provider in providers:
+        file_path = str(getattr(provider, "file_path", "") or "")
+        try:
+            size = os.path.getsize(file_path) if file_path else 0
+        except OSError:
+            size = 0
+        if file_path and should_scan_in_pieces(
+            file_path, size_bytes=size, unsplittable=unsplittable
+        ):
+            large.append(file_path)
+        else:
+            small.append((provider, size))
+    register_analysis_files(
+        [str(getattr(provider, "file_path", "") or "") for provider, _ in small] + large
+    )
+    jobs = max(1, int(getattr(analyzer, "pool_count", 1) or 1))
+    pieces: dict[str, Any] = {}
+    with _CredSweeperWorkers(analyzer) as workers:
+        _scan_small_then_large(
+            workers,
+            small=small,
+            large=large,
+            jobs=jobs,
+            pieces=pieces,
+            scratch_parent=scratch_parent,
+        )
+    return pieces
+
+
+def _scan_small_then_large(
+    workers: "_CredSweeperWorkers",
+    *,
+    small: list[tuple[Any, int]],
+    large: list[str],
+    jobs: int,
+    pieces: dict[str, Any],
+    scratch_parent: Path | None,
+) -> None:
+    """The batches of :func:`scan_credsweeper_providers_bounded`."""
+    from credsweeper.file_handler.text_content_provider import (  # type: ignore  # pylint: disable=import-error
+        TextContentProvider,
+    )
+
+    from adscan_internal.services.credsweeper_text_pieces import (  # noqa: PLC0415
+        iter_text_pieces,
+    )
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        analysis_should_stop,
+        mark_analysis_skipped,
+    )
+
+    batch: list[Any] = []
+    batch_bytes = 0
+    pending = [provider for provider, _ in small]
+    for index, (provider, size) in enumerate(small):
+        batch.append(provider)
+        batch_bytes += size
+        last = index == len(small) - 1
+        if not last and len(batch) < SMALL_FILE_BATCH_COUNT and batch_bytes < SMALL_FILE_BATCH_BYTES:
+            continue
+        if analysis_should_stop():
+            mark_analysis_skipped(
+                str(getattr(item, "file_path", "") or "") for item in pending[index + 1 - len(batch) :]
+            )
+            mark_analysis_skipped(large)
+            return
+        workers.scan(batch)
+        batch = []
+        batch_bytes = 0
+
+    if not large:
+        return
+    scratch = create_analysis_temp_root(prefix=".adscan_pieces_", preferred_parent=scratch_parent)
+    try:
+        for file_number, source in enumerate(large):
+            print_info_debug(
+                "[credsweeper] Scanning a large text file in pieces: "
+                f"{mark_sensitive(source, 'path')}"
+            )
+            piece_batch: list[Any] = []
+            stopped = False
+            for piece in iter_text_pieces(source, scratch, name_prefix=f"{file_number:04d}_"):
+                pieces[piece.path] = piece
+                piece_batch.append(piece)
+                if len(piece_batch) < jobs and not piece.last_of_source:
+                    continue
+                if analysis_should_stop():
+                    stopped = True
+                    break
+                workers.scan([TextContentProvider(item.path) for item in piece_batch])
+                for item in piece_batch:
+                    shutil.rmtree(Path(item.path).parent, ignore_errors=True)
+                piece_batch = []
+            if stopped:
+                mark_analysis_skipped(large[file_number:])
+                break
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 @dataclass
@@ -812,40 +1068,16 @@ class CredSweeperService(BaseService):
         *,
         drop_ml_none: bool,
     ) -> Dict[str, List[Tuple[str, Optional[float], str, int, str]]]:
-        """Normalize CredSweeper Candidate objects into grouped ADscan findings."""
-        findings: Dict[str, List[Tuple[str, Optional[float], str, int, str]]] = {}
-        seen_credentials: set[Tuple[str, str, int, str]] = set()
+        """Normalize CredSweeper Candidate objects into grouped ADscan findings.
 
-        for candidate in candidates:
-            rule_name = str(getattr(candidate, "rule_name", "") or "")
-            ml_probability = getattr(candidate, "ml_probability", None)
-            if drop_ml_none and ml_probability is None:
-                continue
-            try:
-                if ml_probability is not None:
-                    ml_probability = float(ml_probability)
-            except (TypeError, ValueError):
-                ml_probability = None
+        Delegates to the one normalization SSOT, which keeps only the secret of
+        a paired finding (never the account name it is paired with).
+        """
+        from adscan_internal.services.credsweeper_candidates import (  # noqa: PLC0415
+            normalize_credsweeper_candidates,
+        )
 
-            findings.setdefault(rule_name, [])
-            for line_data in list(getattr(candidate, "line_data_list", []) or []):
-                value = str(getattr(line_data, "value", "") or "")
-                context_line = str(getattr(line_data, "line", "") or "")
-                file_path = str(getattr(line_data, "path", "") or "")
-                try:
-                    line_num = int(getattr(line_data, "line_num", 0) or 0)
-                except (TypeError, ValueError):
-                    line_num = 0
-                if not value or len(value) < 3:
-                    continue
-                dedup_key = (rule_name, value, line_num, file_path)
-                if dedup_key in seen_credentials:
-                    continue
-                seen_credentials.add(dedup_key)
-                findings[rule_name].append(
-                    (value, ml_probability, context_line, line_num, file_path)
-                )
-        return findings
+        return normalize_credsweeper_candidates(candidates, drop_ml_none=drop_ml_none)
 
     def _run_library_ruleset(
         self,
@@ -861,6 +1093,10 @@ class CredSweeperService(BaseService):
         jobs: int | None,
     ) -> Dict[str, List[Tuple[str, Optional[float], str, int, str]]]:
         """Run one CredSweeper ruleset against a filesystem path via library API."""
+        from adscan_internal.services.credsweeper_text_pieces import (  # noqa: PLC0415
+            remap_piece_findings,
+        )
+
         CredSweeper, FilesProvider = self._load_credsweeper_library()
         analyzer = CredSweeper(
             rule_path=rules_path,
@@ -871,12 +1107,26 @@ class CredSweeperService(BaseService):
             find_by_ext=find_by_ext,
             depth=1 if depth else 0,
             doc=doc,
-            thrifty=False,
+            # Each process releases a file once it is scanned, so it holds one
+            # file at a time instead of every file of its share of the work.
+            thrifty=True,
         )
-        drive_credsweeper_run(analyzer, FilesProvider([path_to_scan]))
-        return self._normalize_candidates(
-            list(analyzer.credential_manager.get_credentials()),
-            drop_ml_none=drop_ml_none,
+        providers = list(FilesProvider([path_to_scan]).get_scannable_files(analyzer.config))
+        if not providers:
+            return {}
+        target = Path(path_to_scan).resolve()
+        pieces = scan_credsweeper_providers_bounded(
+            analyzer,
+            providers,
+            scratch_parent=target.parent,
+        )
+        drive_credsweeper_post_processing(analyzer)
+        return remap_piece_findings(
+            self._normalize_candidates(
+                list(analyzer.credential_manager.get_credentials()),
+                drop_ml_none=drop_ml_none,
+            ),
+            pieces,
         )
 
     def _run_library_path_scan(
@@ -959,6 +1209,27 @@ class CredSweeperService(BaseService):
                 f"accumulated_results={self._count_total_grouped_findings(findings)}"
             )
 
+        # Local-language label pre-pass. CredSweeper's rules and ML know English
+        # labels and decode only UTF-8/Latin-1/BOM UTF-16, so ``密碼 = X`` or
+        # ``пароль: X`` is missed in UTF-8 and again in Big5 or CP1251. Text
+        # files carrying a label of a registered language the scanner has no
+        # rule for (adscan_core.directory_locale) are decoded with their real
+        # encoding, their labels normalized to English in an analysis copy,
+        # scanned with the SAME rulesets, and every finding is mapped back to
+        # the original file, line and value. Every entry point converges here,
+        # so all origins inherit it.
+        cjk_findings = self._analyze_cjk_label_overlay(
+            path_to_scan=path_to_scan,
+            rulesets=rulesets,
+            drop_ml_none=drop_ml_none,
+            doc=doc,
+            no_filters=no_filters,
+            find_by_ext=find_by_ext,
+            jobs=jobs,
+        )
+        if cjk_findings:
+            findings = self._merge_grouped_findings(findings, cjk_findings)
+
         # Global table-aware augmentation. CredSweeper flattens document tables
         # so a secret cell is scanned in isolation from its label cell and its
         # line-based rules never fire. For every PDF/XLSX/DOCX reached here we
@@ -977,6 +1248,164 @@ class CredSweeperService(BaseService):
         if table_findings:
             findings = self._merge_grouped_findings(findings, table_findings)
         return findings
+
+    @staticmethod
+    def _iter_cjk_overlay_candidates(path_to_scan: str):
+        """Yield text files under ``path_to_scan`` worth the local-language label pre-pass.
+
+        Binary document formats are skipped by extension (CredSweeper's own
+        document providers and the table layer handle them); everything else is
+        judged by its bytes inside :func:`stream_normalize_file`.
+        """
+        skip_suffixes = set(DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS)
+        if os.path.isdir(path_to_scan):
+            for dirpath, dirnames, filenames in os.walk(path_to_scan):
+                dirnames[:] = [
+                    name for name in dirnames if not name.startswith(".adscan_")
+                ]
+                for filename in filenames:
+                    if Path(filename).suffix.lower() in skip_suffixes:
+                        continue
+                    yield os.path.join(dirpath, filename)
+        elif os.path.isfile(path_to_scan):
+            if Path(path_to_scan).suffix.lower() not in skip_suffixes:
+                yield path_to_scan
+
+    def _analyze_cjk_label_overlay(
+        self,
+        *,
+        path_to_scan: str,
+        rulesets: list[tuple[str, str, str]],
+        drop_ml_none: bool | None,
+        doc: bool,
+        no_filters: bool,
+        find_by_ext: bool,
+        jobs: int | None,
+    ) -> Dict[str, List[Tuple[str, Optional[float], str, int, str]]]:
+        """Scan label-normalized copies of text files labelled in another language.
+
+        Each file is streamed (never held whole): a raw-byte prefilter skips any
+        file without a registered label in a supported encoding, and only files
+        with a label get an analysis copy. Copies keep their file name so
+        extension-driven rule selection is unchanged. Findings are mapped back
+        to the original file, line and value; one the normalization produced is
+        dropped. Best-effort: a failure never degrades the base scan.
+        """
+        from adscan_core.memory_guard import check_enclosing_stage  # noqa: PLC0415
+        from adscan_internal.services.credential_label_engine import (  # noqa: PLC0415
+            read_original_lines,
+            remap_normalized_findings,
+            stream_normalize_file,
+        )
+
+        if not rulesets:
+            return {}
+        overlay_root: Path | None = None
+        findings: Dict[str, List[Tuple[str, Optional[float], str, int, str]]] = {}
+        try:
+            path_aliases: dict[str, str] = {}
+            source_encodings: dict[str, str] = {}
+            for index, source_path in enumerate(
+                self._iter_cjk_overlay_candidates(path_to_scan)
+            ):
+                check_enclosing_stage()
+                if overlay_root is None:
+                    # Beside the scanned path, never inside it, so the walk
+                    # cannot descend into its own copies.
+                    overlay_root = create_analysis_temp_root(
+                        prefix=".adscan_cjk_labels_",
+                        preferred_parent=Path(path_to_scan).resolve().parent,
+                    )
+                copy_dir = overlay_root / f"{index:06d}"
+                copy_dir.mkdir(parents=True, exist_ok=True)
+                copy_path = copy_dir / Path(source_path).name
+                normalized = stream_normalize_file(source_path, str(copy_path))
+                if normalized is None:
+                    shutil.rmtree(copy_dir, ignore_errors=True)
+                    continue
+                path_aliases[str(copy_path)] = str(source_path)
+                source_encodings[str(source_path)] = normalized.encoding
+            if overlay_root is None or not path_aliases:
+                return {}
+
+            print_info_debug(
+                "[credsweeper] Local-language label pre-pass selected: "
+                f"path={path_to_scan} files={len(path_aliases)}"
+            )
+            raw_findings: Dict[str, List[Tuple[str, Optional[float], str, int, str]]] = {}
+            for label, selected_rules, _effective_ml_threshold in rulesets:
+                try:
+                    ruleset_findings = self._run_library_ruleset(
+                        path_to_scan=str(overlay_root),
+                        rules_path=selected_rules,
+                        drop_ml_none=resolve_credsweeper_drop_ml_none_for_ruleset(
+                            ruleset_label=label,
+                            drop_ml_none=drop_ml_none,
+                        ),
+                        # The normalized copy IS the anchor: a label the scanner
+                        # could not read was rewritten to English (``密碼：X`` ->
+                        # ``password: X``), so a hit is structurally certain. The
+                        # FP control is the remap guard (the value must appear
+                        # verbatim in the original line and not be native-script
+                        # prose), NOT CredSweeper's English ML, which scores a
+                        # normalized non-English finding near zero and would gate
+                        # it out at the caller's threshold. Run every ruleset at
+                        # 0.0, exactly as the custom ruleset already does.
+                        ml_threshold="0.0",
+                        doc=doc,
+                        depth=False,
+                        no_filters=no_filters,
+                        find_by_ext=find_by_ext,
+                        jobs=jobs,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.capture_exception(exc)
+                    print_exception(exception=exc)
+                    print_warning_debug(
+                        f"[credsweeper] Local-language label pre-pass failed ({label}): "
+                        f"{type(exc).__name__}"
+                    )
+                    continue
+                raw_findings = self._merge_grouped_findings(raw_findings, ruleset_findings)
+            if not raw_findings:
+                return {}
+
+            wanted: dict[str, set[int]] = {}
+            for entries in raw_findings.values():
+                for entry in entries:
+                    original = path_aliases.get(str(entry[4]), str(entry[4]))
+                    wanted.setdefault(original, set()).add(int(entry[3] or 0))
+            original_lines: dict[str, dict[int, str]] = {
+                original: read_original_lines(
+                    original, source_encodings.get(original, "utf-8"), line_numbers
+                )
+                for original, line_numbers in wanted.items()
+            }
+            findings = remap_normalized_findings(
+                raw_findings,
+                original_line=lambda path, line: original_lines.get(path, {}).get(line),
+                path_aliases=path_aliases,
+            )
+            print_info_debug(
+                "[credsweeper] Local-language label pre-pass completed: "
+                f"files={len(path_aliases)} grouped_rules={len(findings)} "
+                f"total_findings={self._count_total_grouped_findings(findings)}"
+            )
+            return findings
+        except OSError as exc:
+            print_warning_debug(
+                f"[credsweeper] Local-language label pre-pass skipped for {path_to_scan}: "
+                f"{type(exc).__name__}"
+            )
+            return findings
+        finally:
+            if overlay_root is not None:
+                shutil.rmtree(overlay_root, ignore_errors=True)
+                # Leave no empty scratch directory beside the client's files.
+                try:
+                    overlay_root.parent.rmdir()
+                except OSError:
+                    pass
 
     def _augment_with_table_extraction(
         self,
@@ -1090,10 +1519,26 @@ class CredSweeperService(BaseService):
             temp_root = tempfile.mkdtemp(prefix=".adscan_doc_tables_")
             sidecar_name = f"{Path(original_path).stem or 'document'}.tables.txt"
             sidecar_path = os.path.join(temp_root, sidecar_name)
+            from adscan_internal.services.credential_label_engine import (  # noqa: PLC0415
+                normalized_scan_text,
+                remap_normalized_findings,
+            )
+
+            # A header in another language (密碼 | 帳號) is normalized to the English label
+            # CredSweeper reads; findings are mapped back to the original row.
+            prepared = normalized_scan_text(reconstructed_text)
             with open(sidecar_path, "w", encoding="utf-8") as handle:
-                handle.write(reconstructed_text)
+                handle.write(prepared[0] if prepared else reconstructed_text)
 
             for label, selected_rules, effective_ml_threshold in rulesets:
+                # When the reconstructed table was normalized from a non-English
+                # header (帳號 | 密碼 -> username | password), the normalization is
+                # the anchor and the remap guard is the FP control, exactly as in
+                # the local-language overlay: CredSweeper's English ML scores the
+                # normalized pair near zero, so run every ruleset at 0.0 or the
+                # row is gated out of a Chinese/Japanese spreadsheet. An English
+                # table keeps the caller's threshold.
+                row_ml_threshold = "0.0" if prepared is not None else effective_ml_threshold
                 try:
                     ruleset_findings = self._run_library_ruleset(
                         path_to_scan=sidecar_path,
@@ -1102,7 +1547,7 @@ class CredSweeperService(BaseService):
                             ruleset_label=label,
                             drop_ml_none=drop_ml_none,
                         ),
-                        ml_threshold=effective_ml_threshold,
+                        ml_threshold=row_ml_threshold,
                         doc=False,
                         depth=False,
                         no_filters=no_filters,
@@ -1118,6 +1563,14 @@ class CredSweeperService(BaseService):
                     )
                     continue
                 findings = self._merge_grouped_findings(findings, ruleset_findings)
+            if prepared is not None:
+                row_lines = prepared[1]
+                findings = remap_normalized_findings(
+                    findings,
+                    original_line=lambda _path, line: (
+                        row_lines[line - 1] if 0 < line <= len(row_lines) else None
+                    ),
+                )
             return self._remap_grouped_finding_paths(
                 findings,
                 {str(sidecar_path): str(original_path)},

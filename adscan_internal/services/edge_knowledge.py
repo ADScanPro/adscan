@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Any
 
 from adscan_core.attack_graph_coordinates import GraphCoordinates
 from adscan_core.attack_graph_edge_identity import attack_graph_edge_fingerprint
+from adscan_core.reporting.i18n.runtime import active_report_language
+from adscan_core.reporting.principal_display import graph_edge_endpoint_label
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from adscan_internal.services.affected_assets_struct import (
@@ -48,7 +50,8 @@ _TIER0_DIRECT_REF_SUFFIX = "#tier0_direct"
 # The prose is a function of the relation, that one flag and the static
 # catalogs, so it is resolved once per key per process. ``{}`` records a
 # relation that maps to no technique.
-_RELATION_KNOWLEDGE_CACHE: dict[tuple[str, bool], dict[str, Any]] = {}
+#: Keyed by relation, source tier and report language (a block holds catalog prose).
+_RELATION_KNOWLEDGE_CACHE: dict[tuple[str, bool, str], dict[str, Any]] = {}
 
 
 def _report_exception(exc: BaseException) -> None:
@@ -84,7 +87,7 @@ def _relation_block(relation: str, source_is_tier0_direct: bool) -> dict[str, An
     """
     if not relation:
         return None
-    cache_key = (relation, bool(source_is_tier0_direct))
+    cache_key = (relation, bool(source_is_tier0_direct), active_report_language())
     cached = _RELATION_KNOWLEDGE_CACHE.get(cache_key)
     if cached is not None:
         return cached or None
@@ -120,10 +123,10 @@ def _relation_block(relation: str, source_is_tier0_direct: bool) -> dict[str, An
         block = knowledge
         try:
             from adscan_internal.pro.reporting.vuln_catalog import (  # noqa: PLC0415
-                VULN_CATALOG,
+                localized_vuln_entry,
             )
 
-            catalog_entry = VULN_CATALOG.get(catalog_key)
+            catalog_entry = localized_vuln_entry(catalog_key)
         except Exception:  # noqa: BLE001 - a LITE runtime has no finding catalog
             catalog_entry = None
         if isinstance(catalog_entry, dict):
@@ -230,6 +233,40 @@ def render_edge_posture_context(relation: str, edge_notes: Mapping[str, Any] | N
         return ""
 
 
+def _scope_options_to_edge(base: dict[str, Any], notes: Mapping[str, Any]) -> dict[str, Any]:
+    """The relation block with its runbook resolved for THIS edge's variant.
+
+    The cached relation block is built with no edge notes, so its
+    variant-scoped runbook items are resolved for an unknown variant (the full
+    ladder). One edge is one delegating account, and its own note says which
+    variant it is (``adscan_core.reporting.constrained_delegation``), so the
+    options are re-resolved from the catalog when the edge carries that note.
+    Returns ``base`` itself otherwise; never mutates it.
+    """
+    from adscan_core.reporting.constrained_delegation import (  # noqa: PLC0415
+        details_carry_variant,
+        filter_options_for_step_details,
+    )
+
+    if not base.get("remediation_options") or not details_carry_variant(notes):
+        return base
+    try:
+        from adscan_internal.services.attack_step_catalog import (  # noqa: PLC0415
+            resolve_technique_prose,
+        )
+
+        raw = resolve_technique_prose(str(base.get("vuln_key") or "").strip() or None)
+        options = raw.get("remediation_options")
+        if not options:
+            return base
+        scoped = dict(base)
+        scoped["remediation_options"] = filter_options_for_step_details(options, notes)
+        return scoped
+    except Exception as exc:  # noqa: BLE001 - keep the full ladder, never none
+        _report_exception(exc)
+        return base
+
+
 def personalize_relation_knowledge(
     relation: str,
     edge_notes: Mapping[str, Any] | None,
@@ -237,8 +274,20 @@ def personalize_relation_knowledge(
     source_is_tier0_direct: bool = False,
     dc_ip: str = "",
     domain: str = "",
+    step_status: str = "",
+    source_label: str = "",
+    target_label: str = "",
 ) -> dict[str, Any] | None:
     """Weave one edge's concrete assets into the relation block.
+
+    ``source_label`` / ``target_label`` are the edge's endpoint display names
+    (:func:`adscan_core.reporting.principal_display.graph_edge_endpoint_label`).
+    The notes are only their fallback: a producer stamps a label there for a few
+    relations alone, so a caller holding the endpoint nodes passes them.
+
+    ``step_status`` is the edge's execution status. The asset sentence reads it
+    the way the finding card does (a step proven by execution never reads as if
+    nothing were known about the setting it abused).
 
     The impact and remediation name the exact assets on the edge (the abused
     certificate template, the enrolling principal), the verification commands
@@ -254,12 +303,15 @@ def personalize_relation_knowledge(
     relation = _normalize_relation(relation)
     base = _relation_block(relation, source_is_tier0_direct)
     notes: dict[str, Any] = dict(edge_notes) if isinstance(edge_notes, Mapping) else {}
+    source_label = str(source_label or notes.get("source_label") or "").strip()
+    target_label = str(target_label or notes.get("target_label") or "").strip()
     posture_context = render_edge_posture_context(relation, notes)
     if not isinstance(base, dict) or not base:
         # The credential-dump family has no technique block (no ``vuln_key``)
         # but is exactly what carries a posture observation, an edge-observed
         # fact that travels on its own.
         return {"defensive_posture_context": posture_context} if posture_context else base
+    base = _scope_options_to_edge(base, notes)
     verify_override: dict[str, Any] = {}
     if (dc_ip or domain) and (
         base.get("verify_windows") or base.get("verify_linux") or base.get("verification")
@@ -276,8 +328,8 @@ def personalize_relation_knowledge(
                 "relation": relation,
                 "details": {
                     **notes,
-                    "from": str(notes.get("source_label") or ""),
-                    "to": str(notes.get("target_label") or ""),
+                    "from": source_label,
+                    "to": target_label,
                     **({"dc_ip": dc_ip} if dc_ip else {}),
                     **({"domain": domain} if domain else {}),
                 },
@@ -318,8 +370,9 @@ def personalize_relation_knowledge(
         "attack_graph_edges": [
             {
                 "relation": relation,
-                "source": notes.get("source_label") or "",
-                "target": notes.get("target_label") or "",
+                "source": source_label,
+                "target": target_label,
+                "status": str(step_status or ""),
                 "notes": notes,
             }
         ]
@@ -351,8 +404,14 @@ def edge_verification_step(
     notes = edge.get("notes") if isinstance(edge.get("notes"), Mapping) else {}
     details: dict[str, Any] = {
         **notes,
-        "from": str(notes.get("source_label") or edge.get("from") or ""),
-        "to": str(notes.get("target_label") or edge.get("to") or ""),
+        "from": graph_edge_endpoint_label(
+            notes, source_node, str(edge.get("from") or ""),
+            side="source", domain=env.get("domain"),
+        ),
+        "to": graph_edge_endpoint_label(
+            notes, target_node, str(edge.get("to") or ""),
+            side="target", domain=env.get("domain"),
+        ),
         **env,
     }
     if stamp_identity:
@@ -478,6 +537,15 @@ def render_edge_knowledge(
         source_is_tier0_direct=tier0_direct,
         dc_ip=coordinates.dc_ip,
         domain=coordinates.domain,
+        step_status=str(edge.get("status") or ""),
+        source_label=graph_edge_endpoint_label(
+            notes, source_node, str(edge.get("from") or ""),
+            side="source", domain=coordinates.domain,
+        ),
+        target_label=graph_edge_endpoint_label(
+            notes, target_node, str(edge.get("to") or ""),
+            side="target", domain=coordinates.domain,
+        ),
     )
     if not knowledge:
         return None

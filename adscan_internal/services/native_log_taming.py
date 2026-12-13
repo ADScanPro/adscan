@@ -52,6 +52,22 @@ through the available callback if one exists. See git history for examples in
 ``vendor/asyauth/asyauth/protocols/spnego/server/native.py``.
 
 ================================================================================
+Channel 5 — the ROOT logger (Python's own defaults)
+---------------------------------------------------
+A library that logs through the module-level functions (``logging.debug(...)``,
+``logging.warning(...)``) makes Python call ``logging.basicConfig()`` when the
+root logger has no handler: a stderr handler lands on the root and every vendor
+record that propagates there is printed raw as ``DEBUG:<logger>:<message>``,
+outside the transcript and the masking, for the rest of the process. The
+``minidump`` parser does this on every memory image it reads. Canonical fix:
+:class:`_RootGuardHandler`, installed on the root by
+:func:`tame_native_stack_loggers` (so the implicit ``basicConfig()`` and
+``lastResort`` never run, and whatever reaches the root goes to the debug
+channel), plus :func:`strip_stray_root_handlers` (a handler forced onto the root
+later is removed before the next record reaches it). Vendor source that logs on
+the root is patched to its package logger
+(``tests/unit/vendor/test_no_root_logger_calls.py``).
+
 Native-stack logging bridge (Channel 1 routing)
 ================================================================================
 The native-stack vendor loggers (``aiosmb``, ``badldap``, ``kerbad``,
@@ -463,6 +479,10 @@ class _NativeStackBridgeHandler(logging.Handler):
         self.addFilter(BenignNativeNoiseFilter())
 
     def emit(self, record: logging.LogRecord) -> None:
+        # Self-healing: a handler forced onto the root after startup
+        # (``basicConfig(force=True)``, a direct ``addHandler``) is removed
+        # before this record propagates to it.
+        strip_stray_root_handlers()
         try:
             line = _format_native_record(record)
         except Exception:  # noqa: BLE001
@@ -503,18 +523,77 @@ class _NativeStackBridgeHandler(logging.Handler):
         # operator's ``--debug`` console (and, during a LiveSession, is captured
         # by the deferred-flush, which is independent of the auto-mirror
         # opt-out) but does NOT land in the uploaded telemetry buffer.
+        #
+        # ``print_for_level("debug", ...)`` shows it on screen under --debug and
+        # writes it to the debug console transcript (``adscan.debug.log``) on
+        # every run, so a default run's debug file reads as a --debug terminal.
         try:
             from adscan_core.output._state import (
                 _explicit_telemetry_mirror,
-                get_console,
-                is_debug_mode,
+                print_for_level,
             )
 
-            if is_debug_mode():
-                with _explicit_telemetry_mirror():
-                    get_console().print(line)
+            with _explicit_telemetry_mirror():
+                print_for_level("debug", line)
         except Exception:  # noqa: BLE001
             pass
+
+
+def strip_stray_root_handlers() -> int:
+    """Remove a plain stderr/stdout ``StreamHandler`` from the root logger.
+
+    That handler is what ``logging.basicConfig()`` installs, and Python calls
+    ``basicConfig()`` on its own the first time any library uses a module-level
+    ``logging.debug(...)`` / ``logging.warning(...)`` while the root logger has
+    no handler (the ``minidump`` parser does, on every memory image it reads).
+    From then on every vendor record that propagates to the root is printed raw
+    on the terminal as ``DEBUG:<logger>:<message>``, outside the console
+    transcript and outside the secret masking.
+
+    Only the exact ``logging.StreamHandler`` type is removed: a subclass (a test
+    capture handler, a file handler, the root guard below) is someone's
+    deliberate handler. Returns how many were removed. Never raises.
+    """
+
+    removed = 0
+    try:
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if type(handler) is logging.StreamHandler:  # noqa: E721 - exact type on purpose
+                root.removeHandler(handler)
+                removed += 1
+    except Exception:  # noqa: BLE001
+        pass
+    return removed
+
+
+class _RootGuardHandler(_NativeStackBridgeHandler):
+    """The root logger's only handler: no record leaves through Python's defaults.
+
+    Two jobs:
+
+    * **It exists.** With a handler on the root, the implicit ``basicConfig()``
+      described in :func:`strip_stray_root_handlers` never runs, and neither does
+      Python's ``lastResort`` (WARNING and above written raw to stderr).
+    * **It routes what reaches the root.** A record from a logger the bridge does
+      not own (a third-party library, the root itself) takes the same road as a
+      vendor record: the debug channel (the terminal only under ``--debug``, the
+      debug transcript always) and, for WARNING and above, the telemetry buffer,
+      both after the secret scrub. A native-stack record is skipped here: its
+      prefix logger already bridged it, once.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        name = str(getattr(record, "name", "") or "")
+        top = name.split(".", 1)[0]
+        if top in _NATIVE_STACK_LOGGER_PREFIXES:
+            return
+        if top == "adscan":
+            return
+        super().emit(record)
+
+
+_root_guard_handler: _RootGuardHandler | None = None
 
 
 _taming_installed = False
@@ -649,5 +728,15 @@ def tame_native_stack_loggers() -> None:
             logger.addHandler(bridge_handler)
 
     logging.getLogger().addFilter(noise_filter)
+
+    # The root logger: drop whatever Python (or a library) put there and install
+    # the guard, so no record can reach the terminal outside ADscan's output.
+    global _root_guard_handler
+    strip_stray_root_handlers()
+    if _root_guard_handler is None:
+        _root_guard_handler = _RootGuardHandler()
+    root_logger = logging.getLogger()
+    if _root_guard_handler not in root_logger.handlers:
+        root_logger.addHandler(_root_guard_handler)
 
     _taming_installed = True

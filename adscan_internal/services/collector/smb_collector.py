@@ -94,10 +94,16 @@ async def smb1_probe(ip: str, port: int = 445, timeout: float = 3.0) -> bool | N
 
     Returns:
         ``True``  — host answered with a valid SMBv1 negotiate (SMBv1 ENABLED).
-        ``False`` — host answered but the response was NOT a valid SMBv1
-                    negotiate (SMBv1 refused with certainty — an observed-good
-                    fact, the twin the positive-control evidence greens).
-        ``None``  — the probe was inconclusive (connect/read error or timeout):
+        ``False`` — SMBv1 refused with certainty (an observed-good fact, the
+                    twin the positive-control evidence greens): either the host
+                    answered with something that is not a valid SMBv1 negotiate,
+                    or the SMB server we connected to dropped the connection on
+                    our SMBv1-only negotiate before sending a single byte. The
+                    second is how Windows refuses the dialect when SMBv1 is
+                    disabled (observed on Windows Server 2019: TCP 445 accepts,
+                    then the negotiate is answered with a connection reset).
+        ``None``  — the probe was inconclusive (connect failure, timeout, or a
+                    reply cut part-way after some bytes arrived):
                     we did NOT observe the host's SMBv1 posture. This is the
                     ``NOT_ASSESSED`` state — it must NEVER be read as "SMBv1 off"
                     (the INFERRED_BY_ABSENCE falsehood), so callers persist a
@@ -109,11 +115,13 @@ async def smb1_probe(ip: str, port: int = 445, timeout: float = 3.0) -> bool | N
         )
     except Exception:
         return None  # never reached the host: inconclusive, not "refused"
+    received_any = False
     try:
         writer.write(_SMB1_NEGOTIATE_REQUEST)
         await asyncio.wait_for(writer.drain(), timeout=timeout)
         # Read NetBIOS header (4 bytes) to get body length
         header = await asyncio.wait_for(reader.readexactly(4), timeout=timeout)
+        received_any = True
         body_len = struct.unpack(">I", header)[0] & 0x00FFFFFF
         if body_len < 4:
             # Host answered but the reply is not a usable SMBv1 negotiate.
@@ -127,9 +135,18 @@ async def smb1_probe(ip: str, port: int = 445, timeout: float = 3.0) -> bool | N
             and body[:4] == b"\xff\x53\x4d\x42"
             and body[5:9] == b"\x00\x00\x00\x00"
         )
+    except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError) as exc:
+        # We reached an SMB server (TCP 445 accepted) and it dropped the
+        # connection on our SMBv1-only negotiate. With nothing received, that is
+        # the server refusing the SMBv1 dialect: a certain observation. If some
+        # bytes had already arrived, the reply was cut part-way instead, which
+        # says nothing either way.
+        if received_any or (isinstance(exc, asyncio.IncompleteReadError) and exc.partial):
+            return None
+        return False
     except Exception:
-        # Connected but the exchange failed part-way: we cannot state the SMBv1
-        # posture either way -> inconclusive.
+        # Timeout or any other failure after connecting: we cannot state the
+        # SMBv1 posture either way -> inconclusive.
         return None
     finally:
         writer.close()
@@ -147,6 +164,9 @@ async def negotiate_only(ip: str, port: int, timeout: int) -> dict[str, Any]:
     except ImportError:
         return {}
 
+    # The URL identity is a placeholder only: ``protocol_test`` performs TCP connect
+    # + NEGOTIATE and never a session setup (vendor/aiosmb connection.py), so no
+    # credential or guest sign-in is ever sent and the sign-in guard is not engaged.
     url = f"smb+ntlm-password://WORKGROUP\\guest:@{ip}:{port}"
     try:
         factory = SMBConnectionFactory.from_url(url)
@@ -162,30 +182,45 @@ async def negotiate_only(ip: str, port: int, timeout: int) -> dict[str, Any]:
             NegotiateDialects.SMB302,
             NegotiateDialects.SMB311,
         ]
-        (sign_negotiate, sign_en, sign_req, rply, err), smb_v1 = await asyncio.gather(
+        # return_exceptions: the two operations are independent, so a failure of
+        # one (guest negotiate refused/raised) must never discard the other's
+        # conclusive result.
+        negotiate_res, smb_v1_res = await asyncio.gather(
             asyncio.wait_for(conn.protocol_test(dialects), timeout=timeout),
             smb1_probe(ip, port, timeout=min(timeout, 5)),
+            return_exceptions=True,
         )
-        if err is not None:
-            return {}
-        dialect_val = None
-        try:
-            dr = getattr(getattr(rply, "command", None), "DialectRevision", None)
-            if dr is not None:
-                # NegotiateDialects is an enum — .name gives "SMB311", "SMB202", etc.
-                dialect_val = getattr(dr, "name", str(dr))
-        except Exception:
-            pass
-        out: dict[str, Any] = {
-            "smb_signing_enabled": bool(sign_en),
-            "smb_signing_required": bool(sign_req),
-            "smb_dialect": dialect_val,
-        }
         # smb_v1 is tri-state (True/False/None). Only stamp the property when the
         # probe was CONCLUSIVE: True (enabled) or False (refused-with-certainty).
-        # None (error/timeout) leaves the key ABSENT so downstream never reads an
-        # inconclusive probe as "SMBv1 off" — the finding stays silent AND no
-        # positive is greened (third-state / NOT_ASSESSED discipline).
+        # None (error/timeout/raised) leaves the key ABSENT so downstream never
+        # reads an inconclusive probe as "SMBv1 off" -- the finding stays silent
+        # AND no positive is greened (third-state / NOT_ASSESSED discipline).
+        smb_v1 = smb_v1_res if isinstance(smb_v1_res, bool) else None
+        out: dict[str, Any] = {}
+        negotiated = False
+        sign_en = sign_req = rply = None
+        if not isinstance(negotiate_res, BaseException):
+            _sign_negotiate, sign_en, sign_req, rply, err = negotiate_res
+            negotiated = err is None
+        if negotiated:
+            dialect_val = None
+            try:
+                dr = getattr(getattr(rply, "command", None), "DialectRevision", None)
+                if dr is not None:
+                    # NegotiateDialects is an enum -- .name gives "SMB311", etc.
+                    dialect_val = getattr(dr, "name", str(dr))
+            except Exception:
+                pass
+            out.update(
+                {
+                    "smb_signing_enabled": bool(sign_en),
+                    "smb_signing_required": bool(sign_req),
+                    "smb_dialect": dialect_val,
+                }
+            )
+        # The raw SMBv1 negotiate is independent of the guest SMB2 session, so a
+        # hardened host that refuses the guest negotiate still yields its SMBv1
+        # observation here.
         if smb_v1 is not None:
             out["smb_v1"] = smb_v1
         return out

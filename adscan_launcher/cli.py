@@ -39,6 +39,7 @@ from adscan_core.cli_passthrough_spec import (
     EXECUTE_PASSTHROUGH,
     ENGAGEMENT_PASSTHROUGH,
     RECHECK_PASSTHROUGH,
+    REMEDIATION_PASSTHROUGH,
     PACE_PASSTHROUGH,
     POLICY_PASSTHROUGH,
     RUN_PASSTHROUGH,
@@ -46,6 +47,7 @@ from adscan_core.cli_passthrough_spec import (
 )
 from adscan_core.interrupts import emit_interrupt_debug
 from adscan_core.outbound_links import cta_display_url, cta_url
+from adscan_core.secret_handoff import HANDOFF_CONTAINER_DIR
 from adscan_core.theme import ADSCAN_THEME
 from adscan_core.report_options import forward_report_options as _forward_report_options
 from adscan_launcher import __version__
@@ -122,10 +124,12 @@ _LINUX_REQUIRED_COMMANDS = {
     "update",
     "upgrade",
     "host-helper",
+    "web",
 }
 _KNOWN_LAUNCHER_COMMANDS = {
     "install",
     "license",
+    "web",
     "config",
     "check",
     "start",
@@ -235,7 +239,7 @@ class _DeliverablesAwareParser(argparse.ArgumentParser):
             return base
 
         descriptions: dict[str, str] = {
-            "deliver":         "Full Client Deliverable Kit (4 PDFs + ZIP)",
+            "deliver":         "Full Client Deliverable Kit (up to 4 PDFs + ZIP)",
             "cheatsheet":      "Pentester Cheatsheet PDF",
             "mitre-navigator": "MITRE ATT&CK Navigator layer (JSON)",
         }
@@ -261,6 +265,7 @@ class _DeliverablesAwareParser(argparse.ArgumentParser):
             "ci": "Autonomous, non-interactive scanning",
             "execute": "One REPL command from a shell or a script",
             "recheck": "Re-verify findings, steps and attack paths",
+            "remediation": "Project a set of remediation changes onto the attack paths",
         }
         automation_names = [
             name for name in automation_descriptions if _tier_for_command(name) == "PRO"
@@ -627,6 +632,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "the interactive shell.\n\n"
             "The interactive `adscan start` shell remains available for scans "
             "where operator judgement is preferred.\n\n"
+            "Re-running ci on an existing workspace replaces its scan and keeps the "
+            "engagement history. To check what was fixed without a new scan, use "
+            "`adscan recheck`, which clears nothing.\n\n"
             "If a run fails, re-run with `--debug` and report the trace at "
             + cta_url("ci_help_debug")
         ),
@@ -797,7 +805,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Re-verify what a previous scan found, without a full scan: re-read a "
             "condition (read-only), re-perform one attack step, or walk one attack path. "
-            "Results update the workspace's engagement history."
+            "Results update the workspace's engagement history. It never runs a new scan "
+            "and never clears the workspace; `adscan ci` on the same workspace replaces "
+            "its scan."
         ),
         epilog=render_passthrough_epilog(RECHECK_PASSTHROUGH),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -806,6 +816,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "recheck_args",
         nargs=argparse.REMAINDER,
         help="Arguments forwarded to the container.",
+    )
+    remediation_p = sub.add_parser(
+        "remediation",
+        help="[PRO] Project a set of remediation changes onto a workspace's attack paths.",
+        description=(
+            "simulate rebuilds a workspace's attack graph as if the selected changes were "
+            "made and recomputes the attack paths: what closes, what remains and what the "
+            "changes reveal. It changes nothing in the directory or in the workspace's scan; "
+            "confirm a projection with `adscan recheck` once the changes are made."
+        ),
+        epilog=render_passthrough_epilog(REMEDIATION_PASSTHROUGH),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    remediation_p.add_argument(
+        "remediation_args",
+        nargs=argparse.REMAINDER,
+        help="Subcommand and arguments forwarded to the container.",
     )
     policy_p = sub.add_parser(
         "policy",
@@ -892,7 +919,7 @@ def _build_parser() -> argparse.ArgumentParser:
     from adscan_core.report_options import add_report_arguments as _add_report_arguments
 
     _DELIVERABLE_HELP: dict[str, str] = {
-        "deliver":         "Generate full Client Deliverable Kit (4 PDFs + ZIP)",
+        "deliver":         "Generate full Client Deliverable Kit (up to 4 PDFs + ZIP)",
         "cheatsheet":      "Pentester Cheatsheet PDF",
         "mitre-navigator": "MITRE ATT&CK Navigator layer (JSON)",
     }
@@ -1007,6 +1034,19 @@ def _build_parser() -> argparse.ArgumentParser:
             "none of them. No default."
         ),
     )
+    # The language comes from the shared report-options model (one flag, one
+    # alias set, one error text on every surface that renders a report).
+    from adscan_core.report_options import REPORT_OPTIONS as _REPORT_OPTIONS
+
+    _report_language_option = next(o for o in _REPORT_OPTIONS if o.dest == "language")
+    report_p.add_argument(
+        *_report_language_option.flags,
+        dest="report_language",
+        default=None,
+        type=_report_language_option.converter,
+        metavar=_report_language_option.metavar,
+        help=_report_language_option.help,
+    )
 
     # ── adscan writeup (lab writeup evidence spine) ─────────────────────
     # Writes the mechanical two-thirds of a lab writeup from a kept
@@ -1074,16 +1114,32 @@ def _build_parser() -> argparse.ArgumentParser:
 
     add_license_subparser(sub)
 
+    # ── adscan web (host-side; PRO) ─────────────────────────────────────
+    # The PRO web console on this machine, loopback only (design § 6.1).
+    from adscan_launcher.web_command import add_web_subparser
+
+    add_web_subparser(sub)
+
     # Internal-only command used by the host launcher to run the privileged
     # helper process required by container runtime features (notably host
     # clock sync — Kerberos AS-REQ rejects requests outside a 5-minute skew
     # window). Hidden from end users.
     host_helper = sub.add_parser("host-helper", help=argparse.SUPPRESS)
-    host_helper.add_argument(
+    host_helper_mode = host_helper.add_mutually_exclusive_group(required=True)
+    host_helper_mode.add_argument(
         "--socket",
-        required=True,
         help=argparse.SUPPRESS,
     )
+    # One-shot, as root: put back a host clock a dead session left stepped to a
+    # domain controller, and record it (the appliance worker's engine reaper).
+    host_helper_mode.add_argument(
+        "--restore-stale-clock",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    # ``adscan web up``: the session helper (frozen binaries; Python installs
+    # use the inline entry). Detaches after binding, see run_session_helper.
+    host_helper.add_argument("--session-marker", help=argparse.SUPPRESS)
 
     # Final pass: strip any subparser entry whose ``help`` was set to
     # ``argparse.SUPPRESS`` from the help-formatter's choices listing.
@@ -1219,7 +1275,7 @@ def _consume_ci_remainder_global_flags(ns: argparse.Namespace) -> None:
 
 
 #: Container commands whose ``--json`` output is one document on stdout.
-_MACHINE_JSON_COMMANDS = ("recheck", "engagement")
+_MACHINE_JSON_COMMANDS = ("recheck", "engagement", "remediation")
 
 
 def _wants_machine_json_output(cmd: str | None, ns: argparse.Namespace, unknown: list[str]) -> bool:
@@ -1598,7 +1654,7 @@ def _policy_file_mounts(
 # dedicated operator-decision directory of the file sink (read-write).
 RUN_PLAN_CONTAINER_DIR = "/opt/adscan-io/plan"
 RUN_EVENTS_CONTAINER_DIR = "/opt/adscan-io/events"
-RUN_ENV_SECRETS_CONTAINER_DIR = "/opt/adscan-io/env-secrets"
+RUN_ENV_SECRETS_CONTAINER_DIR = HANDOFF_CONTAINER_DIR
 RUN_INTERACTIVE_CONTAINER_DIR = "/opt/adscan-io/interactive"
 _RUN_EVENTS_CONTAINER_FILE = f"{RUN_EVENTS_CONTAINER_DIR}/events.jsonl"
 
@@ -1614,9 +1670,11 @@ class RunPlanIo:
     """What the launcher derived from ``adscan run`` flags before the container.
 
     Reading the plan writes nothing secret: ``env_names`` lists the env:
-    references, and :meth:`with_env_secrets` materialises them, which the
-    dispatch calls only AFTER the tier gate (it may exit)
-    and inside the ``try`` whose ``finally`` calls :meth:`cleanup`.
+    references, and :meth:`with_env_secrets` reads their values, which the
+    dispatch calls only AFTER the tier gate (it may exit) and inside the ``try``
+    whose ``finally`` calls :meth:`cleanup`. The values are handed to the
+    container by the run's secret handoff (``adscan_core.secret_handoff``), one
+    0600 file each in a read-only mount, removed when the container ends.
     """
 
     passthrough: list[str]
@@ -1628,18 +1686,16 @@ class RunPlanIo:
     env_exclude_keys: tuple[str, ...] = ()
     cleanup_paths: tuple[str, ...] = ()
     env_names: tuple[str, ...] = ()
+    handoff_env: tuple[tuple[str, str], ...] = ()
 
     def with_env_secrets(self) -> "RunPlanIo":
-        """Return this I/O plan with the env: secrets written and mounted."""
+        """Return this I/O plan with the env: secrets read for the run's handoff."""
         if not self.env_names:
             return self
-        secrets_dir, secret_mounts = _materialise_env_secrets(list(self.env_names))
         return dataclasses.replace(
             self,
-            ro_mounts=list(self.ro_mounts) + secret_mounts,
-            extra_env=list(self.extra_env) + [("ADSCAN_RUN_ENV_SECRETS_DIR", RUN_ENV_SECRETS_CONTAINER_DIR)],
+            handoff_env=tuple((name, os.environ[name]) for name in self.env_names),
             env_exclude_keys=tuple(self.env_names),
-            cleanup_paths=tuple(self.cleanup_paths) + (secrets_dir,),
         )
 
     def cleanup(self) -> None:
@@ -1692,31 +1748,6 @@ def _plan_references(node: Any) -> list[str]:
 def _refuse_run(message: str) -> None:
     print_error(message)
     raise SystemExit(2)
-
-
-def _materialise_env_secrets(names: list[str]) -> tuple[str, list[tuple[str, str]]]:
-    """Write each ``env:`` secret to a 0600 file in a private 0700 directory.
-
-    ``docker run -e NAME`` would keep the value off the command line but still
-    copy it into the container's configuration, which ``docker inspect`` prints,
-    so the value travels as a file mounted read-only instead.
-    """
-    import tempfile
-
-    import shutil
-
-    directory = tempfile.mkdtemp(prefix="adscan-run-env-")
-    try:
-        os.chmod(directory, 0o700)
-        for name in names:
-            target = os.path.join(directory, name)
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(os.environ[name])
-    except BaseException:
-        shutil.rmtree(directory, ignore_errors=True)
-        raise
-    return directory, [(directory, RUN_ENV_SECRETS_CONTAINER_DIR)]
 
 
 #: System top-level directories a decision directory may never be or contain.
@@ -2892,6 +2923,39 @@ def _render_host_welcome() -> None:
     )
 
 
+#: Commands that print nothing but their own output (a version string, a
+#: machine-readable answer): the interrupted-changes line is not added there.
+_NO_INTERRUPTED_NOTICE_COMMANDS = frozenset({"version", "help", None, ""})
+
+
+def _print_interrupted_changes_notice(cmd: str | None) -> None:
+    """One line when a workspace holds changes an interrupted run did not undo.
+
+    ADscan never reverts them on its own: the engine shows them when the
+    workspace loads and the operator reverts the chosen ones with
+    ``revert_interrupted``. This line is how the operator learns about them
+    before a session starts. It is printed by the commands that reach the
+    launcher's main path (``start``, ``ci``, ``execute``, ``install``,
+    ``update``, ``check``, ``doctor``, ...), not by ``version``, ``help``,
+    ``welcome``, ``license``, ``web``, ``config`` or ``host-helper``, which exit
+    earlier. Never raises.
+    """
+    if cmd in _NO_INTERRUPTED_NOTICE_COMMANDS:
+        return
+    try:
+        from adscan_core.paths import get_workspaces_dir  # noqa: PLC0415
+        from adscan_core.reporting.interrupted_changes import (  # noqa: PLC0415
+            find_interrupted_workspaces,
+            launcher_notice,
+        )
+
+        line = launcher_notice(find_interrupted_workspaces(get_workspaces_dir()))
+        if line:
+            print_warning(line)
+    except Exception:  # noqa: BLE001 - a notice never blocks the command
+        return
+
+
 def main(argv: list[str] | None = None) -> None:
     global _SESSION_CAPTURE_FINALIZED
     _SESSION_CAPTURE_FINALIZED = False
@@ -3005,13 +3069,22 @@ def main(argv: list[str] | None = None) -> None:
 
     if cmd == "host-helper":
         try:
-            from adscan_launcher.host_privileged_helper import run_host_helper_server
+            from adscan_launcher import host_privileged_helper as host_helper_module
         except Exception as exc:
             capture_exception(exc)
             print_exception(exception=exc)
             print_error("Host helper is unavailable in this launcher build.")
             raise SystemExit(2) from exc
-        raise SystemExit(run_host_helper_server(str(getattr(ns, "socket", ""))))
+        if getattr(ns, "restore_stale_clock", False):
+            outcome = host_helper_module.restore_stale_clock()
+            print_info(f"Host clock: {outcome.message or 'no change'}.")
+            raise SystemExit(0 if outcome.ok else 1)
+        session_marker = str(getattr(ns, "session_marker", "") or "")
+        if session_marker:
+            raise SystemExit(
+                host_helper_module.run_session_helper(str(getattr(ns, "socket", "")), session_marker)
+            )
+        raise SystemExit(host_helper_module.run_host_helper_server(str(getattr(ns, "socket", ""))))
 
     if cmd == "license":
         # Host-only, no container, no update probe: the licence state lives in
@@ -3019,6 +3092,21 @@ def main(argv: list[str] | None = None) -> None:
         from adscan_launcher.license_command import run_license_command
 
         raise SystemExit(run_license_command(ns))
+
+    if cmd == "web":
+        # Host-only: the console is a compose project on this machine, so the
+        # PRO gate is the licence, not the engine image (which follows the
+        # licence's CURRENT state: an expired licence resolves LITE, yet its
+        # console opens read-only). A machine with no activated licence and no
+        # console gets the role-aware upsell and exit 42 (PRO_ONLY_COMMANDS).
+        # An installed console can always be stopped, inspected and purged.
+        from adscan_launcher.web_command import console_installed, console_licence, run_web_command
+
+        if not console_installed() and not console_licence().opens:
+            _render_pro_upsell_and_record("web")
+            print_instruction("Already have an ADscan PRO licence? Activate it with: adscan license activate")
+            raise SystemExit(PRO_GATE_EXIT_CODE)
+        raise SystemExit(run_web_command(ns))
 
     if cmd == "config":
         from adscan_launcher.edition_command import run_config_command
@@ -3092,6 +3180,8 @@ def main(argv: list[str] | None = None) -> None:
             source="launcher.offer_updates",
         )
         raise SystemExit(130)
+
+    _print_interrupted_changes_notice(cmd)
 
     if cmd == "start":
         pull_timeout = getattr(ns, "pull_timeout", 3600)
@@ -3284,6 +3374,9 @@ def main(argv: list[str] | None = None) -> None:
         report_frameworks = getattr(ns, "frameworks", None)
         if report_frameworks:
             report_args.extend(["--frameworks", str(report_frameworks)])
+        report_language = getattr(ns, "report_language", None)
+        if report_language:
+            report_args.extend(["--lang", str(report_language)])
         if bool(getattr(ns, "debug", False)):
             report_args.append("--debug")
         raise SystemExit(
@@ -3356,6 +3449,7 @@ def main(argv: list[str] | None = None) -> None:
                     extra_mounts=run_io.ro_mounts,
                     extra_rw_mounts=run_io.rw_mounts,
                     env_exclude_keys=run_io.env_exclude_keys,
+                    handoff_env=list(run_io.handoff_env),
                 ),
                 extra={"mode": "docker", "session_scope": "launcher_preflight", "entry": "run_plan"},
                 allowed_commands=set(SESSION_CAPTURE_ALLOWED_COMMANDS) | {run_io.command},
@@ -3375,7 +3469,7 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(PRO_GATE_EXIT_CODE)
         raise SystemExit(int(_run_rc))
 
-    if cmd in ("execute", "doctor", "recheck"):
+    if cmd in ("execute", "doctor", "recheck", "remediation"):
         # Container passthrough with launcher preflight + session capture.
         # The REMAINDER args were captured on the dest named "<cmd>_args"; any
         # leading option-looking token (e.g. `execute --list`) lands in

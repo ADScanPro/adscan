@@ -1,0 +1,28 @@
+Kaonashi14M, filtered (kaonashi14m_delta.txt)
+
+This file is a MODIFIED VERSION of the Kaonashi14M password list, modified on
+2026-11-18: lines already present in ADscan's own audit wordlist
+(combined_audit_base.txt) were removed. The original order (by number of
+occurrences) and the text of every remaining line are unchanged.
+
+Original work
+  Name:     Kaonashi Project, wordlist Kaonashi14M
+  Authors:  Jaime Sanchez (@segofensiva) and Pablo Caro (@pcaro90)
+  Origin:   RootedCON 2019
+  Source:   https://github.com/kaonashi-passwords/Kaonashi
+  Licence:  GNU General Public License v3.0, text in
+            kaonashi14m_delta.LICENSE-GPL-3.0.txt (next to this file)
+
+Aggregation
+  This file is distributed alongside ADscan as a separate data file. It is not
+  merged into, and does not form a single work with, the ADscan program or its
+  other wordlists, and it is read as a list of candidate passwords only. The
+  GNU GPL v3 applies to this file, and only to this file. The corresponding
+  source of this file is the list at the address above plus the filtering step
+  described here: every line of the original list that also appears in
+  ADscan's audit wordlist is removed, in one pass that keeps the original order
+  (the `rling` tool, input list, output file, list to remove).
+
+Disclaimer
+  The list is released "as is", without warranty, for lawful, ethical and
+  educational purposes, as stated by its authors.

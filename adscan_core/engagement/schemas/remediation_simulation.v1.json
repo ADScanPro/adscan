@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.remediation_simulation/1",
+  "title": "ADscan remediation simulation result v1",
+  "description": "deliverables/remediation_simulations/<digest>.json: the projection of a selected set of remediation changes onto one domain's attack graph, computed by rebuilding the graph under the changes and recomputing the canonical domain listing (adscan remediation simulate --json prints this document). Written by one writer (adscan_internal/cli/remediation_simulate.py::write_result). A projection, never a result: honesty.is_projection is always true and honesty.confirm names the adscan recheck command that verifies it. Names AD objects (labels, source/target), so it is client data. Declared objects may gain fields within the major; do not reject unknown keys.",
+  "type": "object",
+  "required": ["schema", "status", "domain", "bar", "baseline", "selected", "refused", "honesty", "computed_at"],
+  "properties": {
+    "schema": {"const": "adscan.remediation_simulation/1"},
+    "status": {"enum": ["done", "stopped"], "$comment": "stopped: the projection was not finished (a stop or the memory boundary), so projection/selection_impact/closes_bar are null and no claim is made."},
+    "domain": {"type": "string", "minLength": 1, "maxLength": 255},
+    "bar": {"enum": ["domain", "tier0"]},
+    "request": {
+      "type": "object",
+      "$comment": "The normalized adscan.remediation_simulation_request/1 the operator or the platform sent (echoed for provenance): domain, bar, selected_action_ids, cannot_change, accepted_risk, want, basis."
+    },
+    "baseline": {"$ref": "#/$defs/listing_counts"},
+    "selected": {"type": "array", "items": {"type": "string"}, "$comment": "The action ids actually applied (a selected action that was refused is listed in refused instead)."},
+    "refused": {"type": "array", "items": {"$ref": "#/$defs/refused"}},
+    "projection": {
+      "oneOf": [
+        {"type": "null"},
+        {"$ref": "#/$defs/projection"}
+      ],
+      "$comment": "null when status is stopped."
+    },
+    "selection_impact": {
+      "oneOf": [
+        {"type": "null"},
+        {"$ref": "#/$defs/impact"}
+      ]
+    },
+    "closes_bar": {"type": ["boolean", "null"], "$comment": "Whether no route to the bar's targets remains under the selection; null when stopped."},
+    "next_best": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "array", "items": {"$ref": "#/$defs/next_best_item"}}
+      ],
+      "$comment": "For each unselected action, the incremental impact of adding it to the selection; null when not requested or stopped."
+    },
+    "minimum_set": {
+      "type": ["object", "null"],
+      "$comment": "The smallest verified set recomputed under cannot_change (same shape as the stamped remediation_plan.minimum_sets.domain). null in P1 (the stamped block carries it)."
+    },
+    "honesty": {"$ref": "#/$defs/honesty"},
+    "computed_at": {"type": "string", "minLength": 10, "maxLength": 64},
+    "engine_version": {"type": "string", "maxLength": 64},
+    "plan_digest": {"type": "string", "pattern": "^[0-9a-f]{32}$", "$comment": "Digest of the normalized request plus the scan basis; names the result file."},
+    "basis": {"type": "string", "maxLength": 128, "$comment": "Which scan record, and which state of its attack graph, the simulation was computed against (an opaque identifier, compared for equality); a request made for an older scan, or for a graph that changed since, is refused before this document is written."}
+  },
+  "$defs": {
+    "listing_counts": {
+      "type": "object",
+      "required": ["routes", "sources_reaching", "reach_users", "reachable"],
+      "properties": {
+        "routes": {"type": "integer", "minimum": 0},
+        "bar_routes": {"type": "integer", "minimum": 0, "$comment": "The OPEN routes to the bar's targets (baseline only)."},
+        "exposure_bar_routes": {"type": "integer", "minimum": 0, "$comment": "The bar routes the report counts as open exposure: the figure a surface prints as open routes (baseline only)."},
+        "unassessed_bar_routes": {"type": "integer", "minimum": 0, "$comment": "The bar routes ADscan mapped but could not run itself (baseline only)."},
+        "sources_reaching": {"type": "integer", "minimum": 0},
+        "reach_users": {"type": "integer", "minimum": 0},
+        "reachable": {
+          "type": "object",
+          "required": ["domain", "tier0"],
+          "properties": {
+            "domain": {"type": "boolean"},
+            "tier0": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "impact": {
+      "type": "object",
+      "required": ["routes_closed_net", "routes_removed", "routes_revealed", "sources_cut", "reach_users_cut", "closes"],
+      "properties": {
+        "routes_closed_net": {"type": "integer"},
+        "routes_removed": {"type": "integer", "minimum": 0},
+        "routes_revealed": {"type": "integer", "minimum": 0},
+        "sources_cut": {"type": "integer", "minimum": 0},
+        "reach_users_cut": {"type": "integer", "minimum": 0},
+        "closes": {
+          "type": "object",
+          "required": ["domain", "tier0"],
+          "properties": {
+            "domain": {"type": "boolean"},
+            "tier0": {"type": "boolean"}
+          }
+        }
+      }
+    },
+    "refused": {
+      "type": "object",
+      "required": ["action_id", "reason"],
+      "properties": {
+        "action_id": {"type": "string", "minLength": 1},
+        "reason": {"enum": ["inherent", "not_remediable", "cannot_change", "not_offered"]},
+        "why_not": {"type": "string", "$comment": "The client-facing sentence for an inherent or not-remediable step; empty otherwise."},
+        "inherent": {"type": "boolean"},
+        "label": {"type": "string", "$comment": "The change in client words (what it is and where it is made). action_id carries directory identifiers and is a join key, never display text."}
+      }
+    },
+    "route_step": {
+      "type": "object",
+      "required": ["action", "from", "to"],
+      "properties": {
+        "action": {"type": "string", "$comment": "The relation key (a join key, not display text)."},
+        "action_label": {"type": "string", "$comment": "The step's client name."},
+        "from": {"type": "string", "$comment": "The source object's graph label, as the canonical listing carries it (an identifier)."},
+        "to": {"type": "string", "$comment": "The target object's graph label (an identifier)."},
+        "from_label": {"type": "string", "$comment": "The source object's client name (humanised). Display text; never join on it."},
+        "to_label": {"type": "string", "$comment": "The target object's client name (humanised)."},
+        "from_kind": {"type": "string", "$comment": "What the source object IS (User, Group, Computer, Domain...), from the graph node behind it. Display data."},
+        "to_kind": {"type": "string", "$comment": "What the target object IS, from the graph node behind it."},
+        "from_id": {"type": "string", "$comment": "The source's attack-graph node id (the id the attack paths surfaces draw it with)."},
+        "to_id": {"type": "string", "$comment": "The target's attack-graph node id."},
+        "cut_by": {"type": "array", "items": {"type": "string"}, "$comment": "In a plan's simulation cache: the plan's changes (action ids) that cut this step."},
+        "status": {"type": "string"}
+      }
+    },
+    "route": {
+      "type": "object",
+      "required": ["route_key", "source", "target", "steps"],
+      "properties": {
+        "route_key": {"type": "string", "minLength": 1},
+        "source": {"type": "string", "$comment": "The route source's graph label (an identifier)."},
+        "target": {"type": "string", "$comment": "The route target's graph label (an identifier)."},
+        "source_label": {"type": "string", "$comment": "The source's client name (humanised). Display text."},
+        "target_label": {"type": "string", "$comment": "The target's client name (humanised)."},
+        "status": {"type": "string"},
+        "target_is_domain_object": {"type": "boolean"},
+        "length": {"type": "integer", "minimum": 0},
+        "equivalent_route_count": {"type": "integer", "minimum": 0},
+        "steps": {"type": "array", "items": {"$ref": "#/$defs/route_step"}},
+        "carries_exposure": {"type": "boolean", "$comment": "Whether the report counts the route as open exposure (posture_inputs.carries_client_exposure); false for a route ADscan mapped and could not run itself."}
+      }
+    },
+    "blocked_step": {
+      "type": "object",
+      "required": ["step_index", "relation"],
+      "properties": {
+        "step_index": {"type": "integer", "minimum": 0},
+        "relation": {"type": "string"},
+        "relation_label": {"type": "string", "$comment": "The step's client name."},
+        "why_not": {"type": "string"},
+        "inherent": {"type": "boolean"},
+        "tier0_only": {"type": "boolean", "$comment": "The step starts from a Tier 0 object: the plan never proposes a change to it (why_not says so). Absent on older documents."}
+      }
+    },
+    "cuttable_point": {
+      "type": "object",
+      "required": ["route_key", "cuttable", "action_ids"],
+      "properties": {
+        "route_key": {"type": "string", "minLength": 1},
+        "cuttable": {"type": "boolean"},
+        "step_index": {"type": ["integer", "null"], "minimum": 0},
+        "relation": {"type": "string"},
+        "from": {"type": "string"},
+        "to": {"type": "string"},
+        "relation_label": {"type": "string", "$comment": "The step's client name."},
+        "from_label": {"type": "string", "$comment": "The step source's client name."},
+        "to_label": {"type": "string", "$comment": "The step target's client name."},
+        "action_ids": {"type": "array", "items": {"type": "string"}},
+        "action_labels": {"type": "array", "items": {"type": "string"}, "$comment": "One client sentence per action id, in the same order."},
+        "blocked_steps": {"type": "array", "items": {"$ref": "#/$defs/blocked_step"}}
+      }
+    },
+    "edge_state": {
+      "type": "object",
+      "required": ["from_id", "to_id", "relation", "state"],
+      "properties": {
+        "from_id": {"type": "string", "$comment": "The graph node id of the edge's source, as the served attack-path records carry it; empty when the graph index could not resolve it (a reader never joins an empty id)."},
+        "to_id": {"type": "string"},
+        "relation": {"type": "string", "$comment": "Lower-cased relation, the join key with from_id and to_id."},
+        "from": {"type": "string"},
+        "to": {"type": "string"},
+        "state": {"enum": ["open", "closed", "reduced"], "$comment": "open: a projected route still walks it. closed: no route does and a change that removes the step cuts it. reduced: a change that only raises the bar cuts it (blocked for the methods ADscan used, not removed)."}
+      }
+    },
+    "projection": {
+      "type": "object",
+      "required": ["routes", "sources_reaching", "reach_users", "reachable", "residual_route_count", "residual_routes", "revealed_route_count", "revealed_routes", "earliest_cuttable_points", "accepted_open"],
+      "properties": {
+        "routes": {"type": "integer", "minimum": 0},
+        "sources_reaching": {"type": "integer", "minimum": 0},
+        "reach_users": {"type": "integer", "minimum": 0},
+        "reachable": {
+          "type": "object",
+          "required": ["domain", "tier0"],
+          "properties": {
+            "domain": {"type": "boolean"},
+            "tier0": {"type": "boolean"}
+          }
+        },
+        "residual_route_count": {"type": "integer", "minimum": 0},
+        "residual_routes": {"type": "array", "items": {"$ref": "#/$defs/route"}},
+        "revealed_route_count": {"type": "integer", "minimum": 0},
+        "revealed_routes": {"type": "array", "items": {"$ref": "#/$defs/route"}},
+        "earliest_cuttable_points": {"type": "array", "items": {"$ref": "#/$defs/cuttable_point"}},
+        "bar_routes": {"type": "integer", "minimum": 0, "$comment": "The OPEN routes to the bar that remain under the selection."},
+        "exposure_bar_routes": {"type": "integer", "minimum": 0, "$comment": "Of them, the routes the report counts as open exposure (the figure every surface prints)."},
+        "unassessed_bar_routes": {"type": "integer", "minimum": 0, "$comment": "Of them, the routes ADscan mapped and could not run itself, stated beside the figure."},
+        "bar_route_views": {"type": "array", "items": {"$ref": "#/$defs/route"}, "$comment": "Those routes, named (capped at the plan route catalog cap, 400, so a graph can draw them)."},
+        "exposure": {"type": "number", "minimum": 0, "$comment": "The exposure of those routes: the sum of evidence x (1 + log2(accounts that can start the route))."},
+        "account_routes": {"type": "integer", "minimum": 0, "$comment": "Each open route to the bar counts once per account that can start it (inside the report's account population)."},
+        "broad_routes": {"type": "integer", "minimum": 0, "$comment": "Of them, the routes that start from a population any account belongs to."},
+        "own_route_accounts": {"type": "array", "items": {"type": "object", "required": ["account"], "properties": {"account": {"type": "string"}, "label": {"type": "string"}, "tier": {"type": "string"}, "tier_label": {"type": "string"}}}, "$comment": "The non-Tier-0 accounts the other open routes belong to."},
+        "edge_states": {"type": "array", "items": {"$ref": "#/$defs/edge_state"}, "$comment": "Additive within /1: the state of every distinct baseline edge under the selection, stamped by the engine so the graph paints it without re-deriving. Absent in a result written before it existed."},
+        "accepted_open": {"type": "array", "items": {"type": "object"}, "$comment": "Routes the client accepted as risk, counted as open exposure; a platform record, empty in P1."}
+      }
+    },
+    "next_best_item": {
+      "type": "object",
+      "required": ["action_id", "incremental", "closes_bar"],
+      "properties": {
+        "action_id": {"type": "string", "minLength": 1},
+        "lever_id": {"type": "string"},
+        "technique": {"type": "string"},
+        "incremental": {"$ref": "#/$defs/impact"},
+        "closes_bar": {"type": "boolean"}
+      }
+    },
+    "honesty": {
+      "type": "object",
+      "required": ["is_projection", "oracle", "verified", "coverage", "confirm"],
+      "properties": {
+        "is_projection": {"const": true},
+        "oracle": {"enum": ["L0", "L1"]},
+        "verified": {"type": "boolean", "$comment": "Whether an L0 evaluation of the whole selection was completed; false when stopped."},
+        "coverage": {
+          "type": "object",
+          "required": ["bounded", "stage", "evaluated_actions", "candidate_actions"],
+          "properties": {
+            "bounded": {"type": "boolean"},
+            "stage": {"type": "string"},
+            "evaluated_actions": {"type": "integer", "minimum": 0},
+            "candidate_actions": {"type": "integer", "minimum": 0}
+          }
+        },
+        "confirm": {
+          "type": "object",
+          "required": ["command", "depth"],
+          "properties": {
+            "command": {"type": "string"},
+            "depth": {"enum": ["observe", "exercise", "walk"]}
+          }
+        }
+      }
+    }
+  }
+}

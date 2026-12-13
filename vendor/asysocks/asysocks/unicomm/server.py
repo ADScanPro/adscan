@@ -17,7 +17,7 @@ from asysocks.unicomm.common.packetizers.ssl import PacketizerSSL
 from asysocks.unicomm.common.connection import UniConnection, UniUDPConnection
 from asysocks.unicomm import logger
 from asysocks.unicomm.client import UniClient
-from asysocks.unicomm.protocol.server.udp import UDPProtocol
+from asysocks.unicomm.protocol.server.udp import UDPProtocol, PktInfoUDPEndpoint
 import ipaddress
 
 
@@ -28,9 +28,170 @@ class ProxyChainError(Exception):
 		super().__init__(self.message)
 
 
+# ---------------------------------------------------------------------------
+# ADSCAN: ONE-INTERFACE SCOPE FOR THE NAME-RESOLUTION UDP SERVERS (do not remove).
+#
+# The LLMNR and mDNS servers bind the wildcard address and join their multicast
+# group on the requested interface. On Linux that is not a filter: a socket
+# bound to the wildcard address receives the datagrams of every group ANY
+# socket of the host joined, on every interface (``IP_MULTICAST_ALL`` defaults
+# to 1), and every unicast datagram to its port. A host whose own resolver
+# joined mDNS on another network therefore fed that network's queries to a
+# responder that was asked to serve one interface, and the answers left by
+# whatever route the kernel chose.
+#
+# ``scope_udp_socket_to_interface`` makes the interface a property of the
+# socket: only the groups this socket joined are delivered, the socket is bound
+# to the device (receive and send), multicast leaves by the interface, and the
+# kernel reports the arrival interface of each datagram so the consumer can
+# check it again. Each step is best effort and the result says which ones
+# held, so a consumer can state what it could not enforce. Locked by
+# tests/unit/vendor/test_asysocks_udp_interface_scope.py.
+# ---------------------------------------------------------------------------
+
+_IP_MULTICAST_ALL = 49  # linux/in.h
+_IP_PKTINFO = 8  # linux/in.h
+_IPV6_MULTICAST_ALL = 29  # linux/in6.h
+_IPV6_RECVPKTINFO = 49  # linux/in6.h
+
+
+def scope_udp_socket_to_interface(sock, interface, ips = None):
+	"""Restrict ``sock`` to one interface. Returns which restrictions held.
+
+	Works on IPv4 and IPv6 datagram sockets; ``ips`` are the interface's IPv4
+	addresses (the first usable one becomes the multicast egress of an IPv4
+	socket).
+	"""
+	import socket
+	import sys
+	applied = {
+		'own_groups_only': False,
+		'device_bound': False,
+		'arrival_interface': False,
+		'multicast_egress': False,
+	}
+	is_v6 = getattr(sock, 'family', socket.AF_INET) == socket.AF_INET6
+	if not is_v6:
+		for ip in ips or ():
+			try:
+				sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+				applied['multicast_egress'] = True
+				break
+			except (OSError, ValueError):
+				continue
+	if not sys.platform.startswith('linux'):
+		return applied
+	try:
+		if is_v6:
+			sock.setsockopt(socket.IPPROTO_IPV6, getattr(socket, 'IPV6_MULTICAST_ALL', _IPV6_MULTICAST_ALL), 0)
+		else:
+			sock.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_MULTICAST_ALL', _IP_MULTICAST_ALL), 0)
+		applied['own_groups_only'] = True
+	except OSError:
+		pass
+	try:
+		sock.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_BINDTODEVICE', 25), str(interface).encode() + b'\0')
+		applied['device_bound'] = True
+	except OSError:
+		pass
+	try:
+		if is_v6:
+			sock.setsockopt(socket.IPPROTO_IPV6, getattr(socket, 'IPV6_RECVPKTINFO', _IPV6_RECVPKTINFO), 1)
+		else:
+			sock.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_PKTINFO', _IP_PKTINFO), 1)
+		applied['arrival_interface'] = True
+	except OSError:
+		pass
+	return applied
+
+
+def interface_udp_endpoint(sock, in_queue, applied, loop):
+	"""ADSCAN: start reading an interface-scoped UDP socket.
+
+	Returns the endpoint that reports each datagram's arrival interface, or
+	``None`` when the socket does not report it or the loop has no readers
+	(``applied['arrival_interface']`` is then cleared, so the caller states it).
+	``in_queue`` only needs ``put_nowait``.
+	"""
+	if not applied.get('arrival_interface'):
+		return None
+	endpoint = PktInfoUDPEndpoint(sock, in_queue)
+	try:
+		endpoint.attach(loop)
+	except NotImplementedError:
+		applied['arrival_interface'] = False
+		return None
+	return endpoint
+
+
+def build_multicast_responder_socket(interface, ips, port, group, group6 = None, socket_factory = None):
+	"""ADSCAN: the LLMNR / mDNS socket of one interface. Returns ``(sock, applied)``.
+
+	The socket is restricted to the interface BEFORE it is bound, then bound to
+	the wildcard address and joined to the group on each of the interface's
+	IPv4 addresses. ``ips`` come from the caller when it knows them (the only
+	source on a platform without ``netifaces``).
+	"""
+	import socket
+	import struct
+	factory = socket_factory or socket.socket
+	sock = factory(socket.AF_INET, socket.SOCK_DGRAM)
+	sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+	sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+	applied = scope_udp_socket_to_interface(sock, interface, ips)
+	sock.bind(('', port))
+	for ip in ips or ():
+		mreq = socket.inet_aton(group) + socket.inet_aton(ip)
+		sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+	if group6:
+		try:
+			if_index = socket.if_nametoindex(interface)
+			mreq6 = socket.inet_pton(socket.AF_INET6, group6) + struct.pack('@I', if_index)
+			sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq6)
+		except Exception:
+			pass
+	sock.setblocking(False)
+	return sock, applied
+
+
+def build_nbtns_responder_socket(interface, ips, port = 137, socket_factory = None):
+	"""ADSCAN: the NBT-NS socket of one interface. Returns ``(sock, applied)``.
+
+	NBT-NS name queries are subnet broadcasts. On Linux a socket bound to the
+	interface's unicast address never receives a broadcast (measured: nothing
+	arrives for the subnet broadcast nor for 255.255.255.255), so a responder
+	bound that way saw no query at all. Where the socket can be tied to the
+	interface (bound to the device, or the kernel reports the arrival interface
+	so the consumer can check it) it is bound to the wildcard address, which
+	does receive the interface's broadcasts. Anywhere else the unicast bind is
+	kept: it is the only bind that cannot hear another interface.
+	"""
+	import socket
+	factory = socket_factory or socket.socket
+	sock = factory(socket.AF_INET, socket.SOCK_DGRAM)
+	sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+	applied = scope_udp_socket_to_interface(sock, interface)
+	if applied['device_bound'] or applied['arrival_interface']:
+		sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+		sock.bind(('', port))
+		applied['receives_broadcast'] = True
+	else:
+		for ip in ips or ():
+			sock.bind((ip, port))
+			break
+		applied['receives_broadcast'] = False
+	sock.setblocking(False)
+	return sock, applied
+
+
 class UniServer:
-	def __init__(self, target:UniTarget, packetizer:Packetizer, bindtype:int = None, handoff:bool = False):
+	def __init__(self, target:UniTarget, packetizer:Packetizer, bindtype:int = None, handoff:bool = False, interface_ips = None):
 		self.target = target
+		# ADSCAN: the IPv4 addresses of the interface an interface-named UDP
+		# server (LLMNR / mDNS / NBT-NS) serves, given by the caller. Without
+		# them the server asks ``netifaces``, which does not exist on Windows:
+		# there a responder joined no group and heard nothing.
+		self.interface_ips = list(interface_ips) if interface_ips else None
 		self.bindtype = bindtype
 		# ADSCAN: handoff mode. The server binds nothing; connections accepted by
 		# an external owner of the port (ADscan's listener broker) are fed in
@@ -43,6 +204,28 @@ class UniServer:
 		self.udpprotocol = None
 		self.udptransport = None
 		self.udpsocket = None
+		# ADSCAN: which one-interface restrictions the UDP socket carries
+		# (see scope_udp_socket_to_interface); empty until a server starts.
+		self.udp_interface_scope = {}
+
+	async def _interface_udp_endpoint(self, sock, in_queue):
+		"""ADSCAN: the endpoint of an interface-scoped UDP server.
+
+		Reads with the arrival interface when the socket reports it; otherwise
+		the plain asyncio datagram endpoint, and the scope record says so.
+		"""
+		loop = asyncio.get_event_loop()
+		endpoint = interface_udp_endpoint(sock, in_queue, self.udp_interface_scope, loop)
+		if endpoint is not None:
+			return endpoint, endpoint
+		protofactory = lambda: UDPProtocol(in_queue)
+		return await loop.create_datagram_endpoint(protofactory, sock=sock)
+
+	def _interface_ipv4s(self):
+		"""ADSCAN: the served interface's IPv4 addresses (caller-given first)."""
+		if self.interface_ips:
+			return list(self.interface_ips)
+		return self.get_ips_from_interface(self.target.hostname, 4)
 
 	def get_interface_from_ip(self):
 		try:
@@ -306,32 +489,10 @@ class UniServer:
 					raise err
 				return servertransport, serverproto, wsnetserver.writer, None
 			
-			import socket
-			import struct
-			sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-			sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-
-			sock.bind(('', 5355))
-			llmnr_addr = "224.0.0.252"
-			llmnr_addr6 = "FF02:0:0:0:0:0:1:3"
-
-			# IPv4
-			for ip in self.get_ips_from_interface(self.target.hostname, 4):
-				mreq = socket.inet_aton(llmnr_addr) + socket.inet_aton(ip)
-				sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-
-			# IPv6
-			try:
-				if_index = socket.if_nametoindex(self.target.hostname)
-				mreq6 = socket.inet_pton(socket.AF_INET6, llmnr_addr6) + struct.pack('@I', if_index)
-				sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq6)
-			except Exception as e:
-				pass
-			
-			sock.setblocking(False)
-			protofactory = lambda: UDPProtocol(in_queue)
-			servertransport, serverproto = await asyncio.get_event_loop().create_datagram_endpoint(protofactory, sock=sock)
+			sock, self.udp_interface_scope = build_multicast_responder_socket(
+				self.target.hostname, self._interface_ipv4s(), 5355, "224.0.0.252", "FF02:0:0:0:0:0:1:3"
+			)
+			servertransport, serverproto = await self._interface_udp_endpoint(sock, in_queue)
 			return servertransport, serverproto, sock, None
 		except Exception as e:
 			return None, None, None, e
@@ -348,31 +509,10 @@ class UniServer:
 					raise err
 				return servertransport, serverproto, wsnetserver.writer, None
 			
-			import socket
-			import struct
-			sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-			sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-			mdns_addr = "224.0.0.251"
-			mdns_addr6 = "FF02::FB"
-			sock.bind(('', 5353))
-
-			# IPv4
-			for ip in self.get_ips_from_interface(self.target.hostname, 4):
-				mreq = socket.inet_aton(mdns_addr) + socket.inet_aton(ip)
-				sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-
-			# IPv6
-			try:
-				if_index = socket.if_nametoindex(self.target.hostname)
-				mreq6 = socket.inet_pton(socket.AF_INET6, mdns_addr6) + struct.pack('@I', if_index)
-				sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, mreq6)
-			except Exception as e:
-				pass
-			
-			sock.setblocking(False)
-			protofactory = lambda: UDPProtocol(in_queue)
-			servertransport, serverproto = await asyncio.get_event_loop().create_datagram_endpoint(protofactory, sock=sock)
+			sock, self.udp_interface_scope = build_multicast_responder_socket(
+				self.target.hostname, self._interface_ipv4s(), 5353, "224.0.0.251", "FF02::FB"
+			)
+			servertransport, serverproto = await self._interface_udp_endpoint(sock, in_queue)
 			return servertransport, serverproto, sock, None
 		except Exception as e:
 			return None, None, None, e
@@ -389,16 +529,10 @@ class UniServer:
 					raise err
 				return servertransport, serverproto, wsnetserver.writer, None
 			
-			import socket
-			sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-			sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-			for ip in self.get_ips_from_interface(self.target.hostname, 4):
-				sock.bind((ip, 137))
-				break
-			
-			sock.setblocking(False)
-			protofactory = lambda: UDPProtocol(in_queue)
-			servertransport, serverproto = await asyncio.get_event_loop().create_datagram_endpoint(protofactory, sock=sock)
+			sock, self.udp_interface_scope = build_nbtns_responder_socket(
+				self.target.hostname, self._interface_ipv4s(), 137
+			)
+			servertransport, serverproto = await self._interface_udp_endpoint(sock, in_queue)
 			return servertransport, serverproto, sock, None
 		except Exception as e:
 			return None, None, None, e

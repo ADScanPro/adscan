@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from adscan_core.engagement.model import (
+    STATUS_OBJECT_REMOVED,
     STATUS_OPEN,
     STATUS_REMEDIATED,
     STATUS_REOPENED,
@@ -261,6 +262,7 @@ _STATUS_AFTER: Mapping[Transition, Optional[str]] = {
     Transition.NEW: STATUS_OPEN,
     Transition.REOPENED: STATUS_REOPENED,
     Transition.REMEDIATED: STATUS_REMEDIATED,
+    Transition.OBJECT_REMOVED: STATUS_OBJECT_REMOVED,
     Transition.STILL_PRESENT: None,  # unchanged
     Transition.NOT_REEVALUATED: None,
     Transition.TERMINAL_UNCHANGED: None,
@@ -508,7 +510,7 @@ class EngagementStore:
             )
             return 0
         new_status = _STATUS_AFTER.get(transition) or row["status"]
-        present = transition is not Transition.REMEDIATED
+        present = transition not in (Transition.REMEDIATED, Transition.OBJECT_REMOVED)
         conn.execute(
             "UPDATE items SET status=?, last_verified_run=?, last_verified_at=?, "
             "evaluation_state=?, evaluation_reason=NULL, "

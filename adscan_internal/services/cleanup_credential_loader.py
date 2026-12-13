@@ -35,6 +35,7 @@ __all__ = [
     "cleanup_account_identity",
     "cleanup_account_names",
     "cleanup_account_supplied",
+    "cleanup_secret_matches",
     "describe_cleanup_accounts",
     "ask_for_cleanup_account",
     "save_cleanup_account",
@@ -200,6 +201,15 @@ def cleanup_account_names() -> frozenset[str]:
     return frozenset(n for n in names if n)
 
 
+def cleanup_secret_matches(*, domain: str, username: str, secret: str) -> Optional[bool]:
+    """In-memory comparison of a recovered secret with the supplied cleanup secret.
+
+    ``True`` match, ``False`` stale supplied secret, ``None`` undecidable or not
+    the cleanup account. Never returns the secret.
+    """
+    return _store.supplied_secret_matches(domain=domain, username=username, secret=secret)
+
+
 def _announce_saved(domain: str) -> None:
     principal = _store.cleanup_principal(domain) or ""
     print_info(
@@ -245,7 +255,13 @@ def offer_cleanup_credential_prompt(shell: Any, *, domain: str) -> bool:
                 _announce_saved(domain)
                 setattr(shell, "_cleanup_credential_announced", True)
             return True
+        if _store.unusable_for(domain):
+            # The up-front check already told the operator why it cannot be used.
+            return False
         if _store.workspace_prompt_answered():
+            if _store.prompt_declined():
+                # The workspace said No earlier: say once what that keeps off.
+                _print_cleanup_dependent_notice(shell)
             hinted = getattr(shell, "_cleanup_credential_hinted", None)
             if not isinstance(hinted, set):
                 hinted = set()
@@ -262,6 +278,8 @@ def offer_cleanup_credential_prompt(shell: Any, *, domain: str) -> bool:
             return False
         setattr(shell, "_cleanup_credential_prompted", True)
         if is_non_interactive(shell):
+            # Nobody to ask: state once what runs without an account.
+            _print_cleanup_dependent_notice(shell)
             return False
         from adscan_internal.services.durable_change_policy import (  # noqa: PLC0415
             resolve_auto_revert,
@@ -277,6 +295,8 @@ def offer_cleanup_credential_prompt(shell: Any, *, domain: str) -> bool:
             "only to delete computer objects), ADscan uses it first and never for "
             "the assessment. It is saved in this workspace, so you are asked once."
         )
+        # What a "No" costs under the active policy, before the question.
+        _print_cleanup_dependent_notice(shell)
         if not confirm_ask("Provide a cleanup-only account now?", default=False):
             _store.record_prompt_declined()
             _save_workspace(shell)
@@ -292,6 +312,19 @@ def offer_cleanup_credential_prompt(shell: Any, *, domain: str) -> bool:
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return False
+
+
+def _print_cleanup_dependent_notice(shell: Any) -> None:
+    """The steps a missing cleanup account keeps off, once per session. Never raises."""
+    try:
+        from adscan_internal.cli.cleanup_dependent_notice import (  # noqa: PLC0415
+            print_start_notice_once,
+        )
+
+        print_start_notice_once(shell)
+    except Exception as exc:  # noqa: BLE001 - a notice never blocks a scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def save_cleanup_account(shell: Any, *, username: str, secret: str, domain: str) -> bool:

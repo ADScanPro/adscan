@@ -14,12 +14,16 @@ module — running in the container — resolves it back through the ADscan home
 and embeds it as a ``data:`` URI so it survives the HTML→PDF Chromium render
 with no external URL (CSP- and offline-safe).
 
-Persistence: the chosen logo is stored under :data:`CLIENT_LOGO_CONFIG_KEY` in
-``~/.adscan/config.json`` (the shared operator-preferences file), so a logo
-picked once is reused on every later ``deliver`` / ``ci`` run without
-re-selecting it. A relative value is stored (e.g. ``branding/acme.png``) and
-resolved against the container's ADscan home, which keeps the record valid
-across the host/container path split.
+Persistence is WORKSPACE-scoped: the logo lives at
+``<workspace>/branding/client_logo.<ext>``, so it belongs to one assessed client
+and a workspace delete removes it with everything else of that client. It is
+NEVER shared between workspaces: an earlier build kept ONE logo for the whole
+install in ``config.json`` and reused it on every later report, which put
+client A's mark on client B's cover. That legacy ``client_logo`` config value is
+only ever OFFERED (interactive runs, :func:`offer_legacy_client_logo`) and
+otherwise ignored; it is never applied silently. The launcher still stages a
+``--client-logo`` file into the mounted volume (``<home>/branding/<name>``); the
+engine moves it into the workspace and removes the staged copy.
 
 LITE-safety: this module imports nothing from ``adscan_internal.pro`` and
 nothing beyond the standard library plus ``adscan_core``. Both the LITE
@@ -35,15 +39,18 @@ from pathlib import Path
 from typing import Any
 
 from adscan_core.paths import get_adscan_home_dir
-from adscan_core.rich_output import print_exception
+from adscan_core.rich_output import print_exception, print_info
 
-#: The config.json key holding the persisted client logo path.
+#: The LEGACY config.json key (one logo per install). Read only to offer it once.
 CLIENT_LOGO_CONFIG_KEY = "client_logo"
 
-#: Sub-directory under the ADscan home where the launcher stages a copied logo.
-#: The launcher writes into the host side of this dir; the container reads the
-#: same bytes through the bind mount.
+#: Sub-directory under the ADscan home where the launcher stages a copied logo
+#: (the launcher writes the host side; the container reads the same bytes
+#: through the bind mount) AND, inside a workspace, where its own logo lives.
 CLIENT_LOGO_DIRNAME = "branding"
+
+#: File stem of a workspace's client logo (``<workspace>/branding/client_logo.png``).
+WORKSPACE_CLIENT_LOGO_STEM = "client_logo"
 
 #: Image suffixes we accept for a client logo, mapped to their data-URI MIME
 #: type. SVG stays vector (sharp at any print size); the rasters embed as-is.
@@ -125,7 +132,7 @@ def _resolve_existing_path(value: str) -> str:
 
 
 def load_client_logo_setting(*, config_path: Path | None = None) -> str:
-    """Return the persisted client-logo path string, or ``""``.
+    """Return the LEGACY install-wide client-logo value, or ``""``.
 
     Reads :data:`CLIENT_LOGO_CONFIG_KEY` from ``config.json``. Never raises;
     returns ``""`` when the file is missing, unreadable, or lacks the key.
@@ -187,22 +194,131 @@ def clear_client_logo_setting(*, config_path: Path | None = None) -> None:
         print_exception(exception=exc)
 
 
+def workspace_client_logo_path(workspace_dir: str | os.PathLike[str] | None) -> str:
+    """Return the logo stored in ``workspace_dir``, or ``""``.
+
+    Only that workspace's own ``branding/client_logo.<ext>`` is ever read; there
+    is no fallback to another workspace or to the install.
+    """
+    if not workspace_dir:
+        return ""
+    branding = Path(workspace_dir) / CLIENT_LOGO_DIRNAME
+    for suffix in _LOGO_MIME_BY_SUFFIX:
+        candidate = branding / f"{WORKSPACE_CLIENT_LOGO_STEM}{suffix}"
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+def clear_workspace_client_logo(workspace_dir: str | os.PathLike[str] | None) -> None:
+    """Remove the logo stored in ``workspace_dir`` (best-effort)."""
+    if not workspace_dir:
+        return
+    branding = Path(workspace_dir) / CLIENT_LOGO_DIRNAME
+    for suffix in _LOGO_MIME_BY_SUFFIX:
+        try:
+            (branding / f"{WORKSPACE_CLIENT_LOGO_STEM}{suffix}").unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def store_workspace_client_logo(
+    workspace_dir: str | os.PathLike[str], source: str
+) -> str:
+    """Store ``source`` as ``workspace_dir``'s client logo; return its path or ``""``.
+
+    ``source`` is a flag/picked value (absolute, or relative to the ADscan home
+    as the launcher forwards it). It is copied to
+    ``<workspace>/branding/client_logo.<ext>``, replacing any earlier logo of
+    THIS workspace. A source the launcher staged in the shared
+    ``<home>/branding/`` or the picker imported into this workspace's
+    ``branding/`` is removed once copied, so no per-client file stays outside
+    its workspace. Storing the workspace's own logo again is a no-op. Never
+    raises: a cosmetic logo must not break a scan or a delivery.
+    """
+    value = str(source or "").strip()
+    if not value or not workspace_dir or not is_supported_logo_suffix(value):
+        return ""
+    resolved = _resolve_existing_path(value)
+    if not resolved:
+        return ""
+    src = Path(resolved)
+    suffix = src.suffix.lower()
+    branding = Path(workspace_dir) / CLIENT_LOGO_DIRNAME
+    dest = branding / f"{WORKSPACE_CLIENT_LOGO_STEM}{suffix}"
+    try:
+        if src.resolve() == dest.resolve():
+            return str(dest)
+        branding.mkdir(parents=True, exist_ok=True)
+        payload = src.read_bytes()
+        clear_workspace_client_logo(workspace_dir)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_bytes(payload)
+        os.replace(tmp, dest)
+        staged_dirs = {
+            (get_adscan_home_dir() / CLIENT_LOGO_DIRNAME).resolve(),
+            branding.resolve(),
+        }
+        if src.resolve().parent in staged_dirs:
+            src.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 — cosmetic; never break a scan or delivery
+        print_exception(exception=exc)
+        return ""
+    return str(dest)
+
+
 def resolve_client_logo_path(
-    explicit: str | None = None, *, config_path: Path | None = None
+    explicit: str | None = None, *, workspace_dir: str | os.PathLike[str] | None = None
 ) -> str:
     """Resolve the client-logo file path to use, or ``""``.
 
-    Precedence: an ``explicit`` value (the ``--client-logo`` flag) first, then
-    the persisted config value. Each is resolved to an existing file (absolute
-    or home-relative). Returns ``""`` when nothing resolves.
+    Precedence: an ``explicit`` value (the ``--client-logo`` flag), then the
+    logo stored in ``workspace_dir``. The legacy install-wide config value is
+    NOT consulted: it is only offered, never applied (see
+    :func:`offer_legacy_client_logo`). With neither, ``""``: ADscan's mark only.
     """
-    for value in (explicit, load_client_logo_setting(config_path=config_path)):
-        if not value:
-            continue
-        resolved = _resolve_existing_path(str(value).strip())
+    if explicit:
+        resolved = _resolve_existing_path(str(explicit).strip())
         if resolved:
             return resolved
-    return ""
+    return workspace_client_logo_path(workspace_dir)
+
+
+def offer_legacy_client_logo(
+    workspace_dir: str | os.PathLike[str], *, config_path: Path | None = None
+) -> bool:
+    """Offer the pre-workspace install-wide logo once; return whether it was adopted.
+
+    Interactive runs only: a non-interactive run ignores the legacy value and
+    leaves it untouched. The prompt defaults to No. Whatever the answer, the
+    legacy value is cleared afterwards so it is asked about once, never applied
+    silently and never offered again for another client.
+    """
+    from adscan_core.interaction import is_non_interactive
+    from adscan_core.rich_output import confirm_ask
+
+    if is_non_interactive():
+        return False
+    legacy = load_client_logo_setting(config_path=config_path)
+    if not legacy:
+        return False
+    if not _resolve_existing_path(legacy):
+        clear_client_logo_setting(config_path=config_path)
+        return False
+    adopted = False
+    try:
+        if confirm_ask(
+            "Use the client logo from a previous run for this workspace?", default=False
+        ):
+            adopted = bool(store_workspace_client_logo(workspace_dir, legacy))
+            if adopted:
+                print_info("Client logo applied to this workspace's report cover.")
+    finally:
+        clear_client_logo_setting(config_path=config_path)
+    return adopted
 
 
 #: Branding postures under which no assessed-client logo is ever drawn. The
@@ -240,7 +356,7 @@ def client_logo_permitted(*, is_sample: bool = False, branding: str | None = Non
 def resolve_client_logo_data_uri(
     explicit: str | None = None,
     *,
-    config_path: Path | None = None,
+    workspace_dir: str | os.PathLike[str] | None = None,
     is_sample: bool = False,
     branding: str | None = None,
 ) -> str:
@@ -251,25 +367,31 @@ def resolve_client_logo_data_uri(
     (:func:`encode_client_logo_data_uri`). ``""`` means "render only ADscan's
     mark", which every template already handles. A sample or ADscan-posture
     render (:func:`client_logo_permitted`) always gets ``""``, whatever the
-    flag or the persisted config say.
+    flag or the workspace say. Without a ``workspace_dir`` only an explicit
+    flag can supply a logo.
     """
     if not client_logo_permitted(is_sample=is_sample, branding=branding):
         return ""
     return encode_client_logo_data_uri(
-        resolve_client_logo_path(explicit, config_path=config_path)
+        resolve_client_logo_path(explicit, workspace_dir=workspace_dir)
     )
 
 
 __all__ = (
     "CLIENT_LOGO_CONFIG_KEY",
     "CLIENT_LOGO_DIRNAME",
+    "WORKSPACE_CLIENT_LOGO_STEM",
     "SUPPORTED_LOGO_SUFFIXES",
     "clear_client_logo_setting",
+    "clear_workspace_client_logo",
     "client_logo_permitted",
     "encode_client_logo_data_uri",
     "is_supported_logo_suffix",
     "load_client_logo_setting",
+    "offer_legacy_client_logo",
     "resolve_client_logo_data_uri",
     "resolve_client_logo_path",
     "save_client_logo_setting",
+    "store_workspace_client_logo",
+    "workspace_client_logo_path",
 )

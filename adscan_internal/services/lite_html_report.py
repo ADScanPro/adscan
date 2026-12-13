@@ -79,7 +79,9 @@ Honesty (CLAUDE.md § Nomenclature Standard):
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+import functools
+
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from html import escape
@@ -88,8 +90,27 @@ from typing import Any, Optional
 
 from jinja2 import Environment, select_autoescape
 
+from adscan_core.rendered_reports import LITE_REPORT_FILENAME_PREFIX
 from adscan_core import telemetry
 from adscan_core.operator_role import CtaLane, resolve_cta_lane
+from adscan_core.reporting.collapsed_route_members import collapsed_route_summary
+from adscan_core.reporting.constrained_delegation import (
+    CONSTRAINED_DELEGATION_VULN_KEY,
+    finding_variant_view,
+    step_variant_view,
+)
+from adscan_core.reporting.credential_testing import (
+    CREDENTIAL_TESTING_KEY,
+    apply_credential_outcomes,
+    credential_step_phrases,
+)
+from adscan_core.reporting.affected_asset_roles import asset_status_display, role_label_display
+from adscan_core.reporting.poisoning_coverage import (
+    POISONING_COVERAGE_KEY,
+    POISONING_FINDING_KEY,
+    lite_step_line,
+    poisoning_outcome_line,
+)
 from adscan_core.reporting.cleanup_disclosures import (
     STILL_IN_PLACE_LABEL,
     cleanup_counters,
@@ -100,8 +121,23 @@ from adscan_core.reporting.cleanup_outcome import (
     OUTCOME_ORDER,
     OUTCOME_REVERTED,
     cleanup_outcome,
+    outcome_copy,
 )
+from adscan_core.reporting.cleanup_commands import GROUP_MEMBERSHIP_KINDS
 from adscan_core.reporting.cleanup_remediation import remediation_steps
+from adscan_core.reporting.i18n import (
+    _,
+    format_datetime,
+    format_percent_auto,
+    get_language,
+    gettext,
+    gettext_noop,
+    pgettext,
+    pgettext_noop,
+    tr,
+    trn,
+)
+from adscan_core.reporting.i18n.jinja import install_report_i18n
 from adscan_core.outbound_links import (
     cta_display_url,
     cta_link_style,
@@ -109,6 +145,7 @@ from adscan_core.outbound_links import (
     cta_placement_for_lane,
     cta_url,
 )
+from adscan_core.reporting.exposure_partial import exposure_partial_state
 from adscan_core.posture_score import (
     BAND_ACCEPTABLE,
     BAND_ELEVATED,
@@ -120,28 +157,13 @@ from adscan_core.posture_score import (
 )
 from adscan_core.reporting.adscan_severity import (
     authored_adscan_rating,
+    severity_band_label,
     recorded_baseline_severity,
     reported_finding_severity,
 )
 from adscan_core.reporting.attack_path_memory_gate import (
     exposure_population_reconciliation,
     merge_attack_path_coverage,
-)
-from adscan_core.reporting.chokepoint_copy import (
-    CHOKEPOINT_MAX_ROWS,
-    REMEDIATION_ORDER_CLAUSE,
-    STRUCTURAL_CHOKE_BADGE,
-    by_design_note_lead,
-    chokepoint_headline,
-    containment_block_note,
-    custody_actions_phrase,
-    is_structural_choke,
-    reach_uniform_note,
-    remediation_chain_note,
-    remediation_item_line,
-    remediation_kpi_lines,
-    remediation_order_sentence,
-    remediation_start_here_headline,
 )
 from adscan_core.reporting.endpoint_defense import merge_endpoint_defense
 from adscan_core.reporting.execution_failure_explanations import (
@@ -150,10 +172,8 @@ from adscan_core.reporting.execution_failure_explanations import (
 )
 from adscan_core.reporting.host_reach_coverage import merge_host_reach_coverage
 from adscan_core.reporting.scan_pacing_disclosure import merge_scan_pacing
-from adscan_core.scan_policy.annotate import step_reason_chip
-from adscan_core.scan_policy.annotate import (
-    META_UNLOCK_LINE_KEY as POLICY_META_UNLOCK_LINE_KEY,
-)
+from adscan_core.scan_policy.annotate import record_has_policy_exclusion, step_reason_chip
+from adscan_core.scan_policy.annotate import route_unlock_line as policy_route_unlock_line
 from adscan_core.scan_policy.coverage import merge_scan_policy_coverage
 from adscan_core.reporting.resource_coverage import (
     STAGES_DECLARED_ELSEWHERE,
@@ -163,6 +183,11 @@ from adscan_core.reporting.operator_stop_coverage import (
     merge_operator_stop_coverage,
 )
 from adscan_core.reporting.guest_access_coverage import merge_guest_access_coverage
+from adscan_core.reporting.mssql_rce_coverage import merge_mssql_rce_coverage
+from adscan_core.reporting.gpo_reach_presentation import (
+    GPO_REACH_RELATION,
+    reach_view_from_details,
+)
 from adscan_core.reporting.host_enrichment_coverage import (
     merge_host_enrichment_coverage,
 )
@@ -184,21 +209,23 @@ from adscan_core.reporting.engagement_scope import (
 from adscan_core.reporting.principal_display import (
     declares_node_identities,
     format_graph_node_label,
-    humanize_chokepoint_node_label,
     humanize_principal_for_prose,
 )
-from adscan_core.reporting.finding_aliases import collapse_finding_aliases
-from adscan_core.reporting.finding_vuln_map import is_reportable_finding
+# The SSOT of WHICH records are findings lives in adscan_core so the launcher's
+# welcome screen and the workbench count the same set this report does.
+from adscan_core.reporting.workspace_posture import iter_reportable_findings
 from adscan_core.reporting.compromise_verdict import (
-    UNEXECUTED_VERDICTS,
     aggregate_awaiting_wait_seconds,
     aggregate_reach_evidence,
+    statement_sentences,
     verdict_from_report_entry,
 )
 from adscan_core.reporting.reach_claim import (
     full_compromise_reach_phrase,
     reaches_full_compromise_clause,
+    ordinary_accounts_reach_sentence,
     tier0_reach_sub_phrase,
+    validated_accounts_sentence,
 )
 from adscan_core.reporting.severity_methodology import severity_methodology_view
 from adscan_core.reporting.share_credential_verification import (
@@ -210,7 +237,7 @@ from adscan_core.reporting.time_to_compromise import (
     TimeToCompromise,
     assessment_duration_from_summary,
     load_scan_summary,
-    time_to_compromise_from_summary,
+    time_to_compromise_figures as _time_to_compromise_figures,
 )
 from adscan_core.reporting.unauthenticated_reach import (
     UNAUTHENTICATED_REACH_BADGE,
@@ -220,7 +247,8 @@ from adscan_core.reporting.unauthenticated_reach import (
     unauthenticated_domain_breaker_present,
     unauthenticated_headline,
 )
-from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META
+from adscan_core.reporting.i18n import active_report_language
+from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META, vuln_category, vuln_title
 from adscan_core.rich_output import (
     print_error,
     print_exception,
@@ -230,9 +258,17 @@ from adscan_internal.services.adcs_path_display import (
     extract_adcs_authority_names,
     extract_adcs_template_names,
 )
+from adscan_core.reporting.file_evidence import (
+    file_evidence_omitted_line,
+    file_evidence_view,
+)
+from adscan_core.reporting.i18n.formatting import join_items, join_sentences
 from adscan_internal.services.affected_assets import (
     build_affected_assets_pair_rows,
     build_affected_assets_role_rows,
+    stored_entity_adcs_label,
+    stored_entity_metric,
+    stored_entity_tier_basis,
 )
 from adscan_internal.services.affected_asset_rules import Representation, rule_for
 from adscan_internal.services.affected_assets_struct import (
@@ -251,6 +287,8 @@ from adscan_internal.services.attack_relation_labels import (
 )
 from adscan_internal.services.attack_step_catalog import (
     get_attack_step_entry,
+    get_exploitation_relation_vuln_keys,
+    localized_step_entry,
     render_step_narrative,
 )
 from adscan_internal.services.attack_step_support_registry import (
@@ -259,16 +297,6 @@ from adscan_internal.services.attack_step_support_registry import (
 from adscan_internal.services.attack_surface_analysis import (
     compute_attack_surface_analysis,
     top_remediation_targets,
-)
-from adscan_internal.services.remediation_start_here import (
-    compute_by_design_notes,
-    containment_kind_for_technique,
-    containment_sort_rank,
-)
-from adscan_internal.services.technique_priority import (
-    TechniquePriority,
-    compute_technique_priorities,
-    domain_affected_user_total,
 )
 from adscan_internal.services.brand_assets import (
     brand_favicon_data_uri,
@@ -304,9 +332,11 @@ from adscan_internal.services.path_state import (
     client_status_label,
     client_status_tone,
 )
-from adscan_internal.services.post_compromise_obligations import (
-    load_post_compromise_obligations,
-    obligations_to_dicts,
+from adscan_core.reporting.remediation_box import (
+    EDITION_LITE,
+    ORIGIN_UNKNOWN,
+    RemediationBox,
+    sar_remediation_box,
 )
 from adscan_internal.services.report_design import embed_report_fonts, load_design_css
 
@@ -314,6 +344,12 @@ from adscan_internal.services.report_design import embed_report_fonts, load_desi
 # "N more omitted" note. A dump of every path is not an artifact anyone
 # forwards; the client-presentation ordering puts the most valuable ones first.
 MAX_RENDERED_PATHS = 15
+
+# How many attack paths with a step the scan policy excluded are printed beyond
+# the top slice. The scan-policy note says each excluded step is marked as not
+# executed; the policy-cut paths are the evidence for it, so they are printed
+# even when they rank below the top slice (up to this many).
+MAX_POLICY_CUT_EXTRA_PATHS = 15
 
 # How many steps of a single path to render inline before summarising the tail.
 MAX_RENDERED_STEPS = 10
@@ -334,7 +370,9 @@ _CONTEXT_RELATIONS: frozenset[str] = frozenset(
     str(relation).strip().lower() for relation in CONTEXT_ONLY_RELATIONS
 )
 
-_REPORT_FILENAME_PREFIX = "adscan_exposure_report"
+#: Where the report lands is declared once (adscan_core.rendered_reports): the
+#: workspace secret purge keeps it as a rendered report by that name.
+_REPORT_FILENAME_PREFIX = LITE_REPORT_FILENAME_PREFIX
 # The upgrade links inside the rendered HTML/PDF document. The terminal
 # panel that announces the report uses the ``report_ready_panel``
 # placement instead, so a click from the document and a click from the
@@ -355,9 +393,17 @@ _LITE_REPO_URL = "https://github.com/ADScanPro/adscan"
 #: accent — the same tokens the paid deliverable renders on.
 LITE_THEME = "editorial"
 
+#: Heading of the operator-stop block when the coverage SSOT supplies none.
+#: The SSOT words the heading in the report language whenever it has one; this
+#: is only the fallback, so it is translated where it is read.
+_OPERATOR_STOP_HEADING_DEFAULT = gettext_noop("Stopped by the operator")
+
 #: The label above the reference-environment note. Also the string the tests
-#: look for when they assert an ordinary render carries no such note.
-REFERENCE_ENVIRONMENT_LABEL = "About this environment"
+#: look for when they assert an ordinary render carries no such note. Marked for
+#: translation but held in English here: it is read at import time, so the
+#: render translates it (:func:`render_report_html`) rather than freezing
+#: whichever language first imported this module.
+REFERENCE_ENVIRONMENT_LABEL = gettext_noop("About this environment")
 
 #: The half of the reference-environment note the caller does NOT get to write.
 #: Whoever publishes a sample supplies the description of the environment; this
@@ -367,7 +413,7 @@ REFERENCE_ENVIRONMENT_LABEL = "About this environment"
 #: assessment ran as, and any credential it recovered: they are in the tables
 #: because the report does not special-case its own footprint, and hiding them
 #: would make the sample less honest, not more presentable.
-REFERENCE_ENVIRONMENT_ASSURANCE = (
+REFERENCE_ENVIRONMENT_ASSURANCE = gettext_noop(
     "Everything below is that scan's real output, including the account the "
     "assessment itself ran as."
 )
@@ -390,15 +436,43 @@ REFERENCE_ENVIRONMENT_ASSURANCE = (
 def status_presentation(status: object) -> tuple[str, str]:
     """Return the ``(label, tone)`` for a path/step status.
 
-    ``tone`` is a stable CSS-class token the template maps to a colour. Proven
-    statuses (the SSOT :data:`_PROVEN_STATUSES` set) return ``("Validated",
-    "proven")``; every other label comes from the shared
-    :func:`client_status_label`, defaulting to Theoretical.
+    ``tone`` is a stable CSS-class token the template maps to a colour. Both
+    halves come from the shared SSOT (:func:`client_status_label` /
+    :func:`client_status_tone`), which already answers every proven status in
+    :data:`_PROVEN_STATUSES` with ``("Validated", "proven")`` and defaults to
+    Theoretical. This used to carry its own ``"Validated"`` literal for the
+    proven case; it was byte-identical to the SSOT's, so it bought nothing and
+    was one more place a status could be worded differently (in a translated
+    report it would have printed English beside a translated chip).
     """
     token = str(status or "").strip().lower()
-    if token in _PROVEN_STATUSES:
-        return ("Validated", "proven")
     return (client_status_label(token), client_status_tone(token))
+
+
+#: The four posture bands, declared for the message extractor.
+#: :mod:`adscan_core.posture_score` answers with the English band name and sits
+#: outside the report-language scope: it computes a number, it does not write
+#: copy. This document is its only client-facing consumer, so the band's name is
+#: translated here, once, rather than in two casings at two call sites.
+_POSTURE_BAND_LABELS: tuple[str, ...] = (
+    pgettext_noop("posture band", "Healthy"),
+    pgettext_noop("posture band", "Acceptable"),
+    pgettext_noop("posture band", "Elevated"),
+    pgettext_noop("posture band", "Critical"),
+)
+
+
+def _posture_band_label(label: str) -> str:
+    """The posture band's name in the active report language.
+
+    A band name the scorer does not publish passes through as given, so an
+    older artifact is reported as recorded instead of being counted as a
+    missing translation.
+    """
+    token = str(label or "").strip()
+    if token not in _POSTURE_BAND_LABELS:
+        return token
+    return pgettext("posture band", token)
 
 
 def _score_tone(score: int) -> str:
@@ -446,6 +520,14 @@ class AssetLabel:
     #: ``unproven`` when the directory refused it for the account holding it,
     #: from the stamped entity's ``secret_status``. ``""`` elsewhere.
     secret_status: str = ""
+    #: What the two status badges read, from the shared label SSOT
+    #: (``asset_status_display``); the tokens above stay the CSS hook and the
+    #: sort key and are never printed.
+    crack_label: str = ""
+    secret_label: str = ""
+    #: For an AD CS template or authority: its state as an instance of the step
+    #: (proven, same configuration, not verified), from the stamped entity.
+    adcs_label: str = ""
     #: For a PAIRING row, the per-endpoint tiers so the client sees BOTH tiers of
     #: the ESAE violation (a Tier-0 user on a Tier-1 host), ordered as ``text``
     #: reads: ``({"text","tier","tier_basis"}, ...)``. Empty for a non-pair row.
@@ -492,6 +574,46 @@ class FindingRow:
     #: there is nothing to reconcile and the card stays one chip.
     baseline_severity: str = ""
     baseline_score: Optional[float] = None
+    #: The files this finding was read out of, each named well enough for the
+    #: client's administrator to open it on their own server: a scan may keep no
+    #: copy of them (the Production-sensitive default), so the finding carries
+    #: the locator, the host, the share and why the file was flagged. ONE
+    #: derivation, shared with the PRO report and the web
+    #: (``adscan_core.reporting.file_evidence``).
+    files: tuple[dict[str, Any], ...] = ()
+    #: One line for the files the cap left out of ``files`` (``""`` when none).
+    files_omitted_line: str = ""
+    #: Which constrained-delegation shape the finding carries
+    #: (constrained_delegation SSOT view), ``""`` for every other finding.
+    delegation_variant_heading: str = ""
+    delegation_variant_label: str = ""
+    #: The broadcast-poisoning outcome in counts ("N accounts captured from K
+    #: hosts on X of Y network interfaces, M passwords recovered"), on the
+    #: poisoning finding only. Counts and nothing else: the register of hosts,
+    #: names and interfaces is the paid report's (decided 2026-11-20). SSOT:
+    #: ``poisoning_coverage.poisoning_outcome_line``.
+    poisoning_outcome: str = ""
+    #: The one change that fixes this finding, from the attack-step catalog
+    #: (:func:`finding_fix_line`). The same one-line action the free report
+    #: printed per technique before; never a route count.
+    fix: str = ""
+
+    @property
+    def severity_label(self) -> str:
+        """The band's client label, read at render time.
+
+        :attr:`severity` stays the lowercase token the stylesheet keys its
+        colour on and the engine records; this is the word the chip PRINTS. The
+        chip is uppercased in CSS, so the template lowercases this and the ink
+        on the page is what it always was in English while a translated report
+        gets the band in its own language instead of the recorded token.
+        """
+        return severity_band_label(self.severity) or self.severity
+
+    @property
+    def baseline_severity_label(self) -> str:
+        """The baseline band's client label; ``""`` when no baseline is carried."""
+        return severity_band_label(self.baseline_severity) or self.baseline_severity
 
 
 @dataclass(frozen=True)
@@ -516,6 +638,18 @@ class PathStepRow:
     #: Why an attempted step did not complete, from the shared reason SSOT
     #: (execution_failure_explanations). Empty for any other status.
     status_reason: str = ""
+    #: Why the account's password fell on a spray or crack step (the spray
+    #: category, the cracking pass), from the reader the SAR step and the web
+    #: edge panel share. Never the password.
+    credential_phrases: tuple[str, ...] = ()
+    #: Which constrained-delegation shape the step is, as one client line
+    #: (constrained_delegation SSOT: heading and label). ``""`` for any other
+    #: relation.
+    delegation_variant_heading: str = ""
+    delegation_variant_label: str = ""
+    #: A broadcast-poisoning capture step's one line, with no host, no
+    #: requested name and no interface (``poisoning_coverage.lite_step_line``).
+    capture_line: str = ""
 
 
 @dataclass(frozen=True)
@@ -564,6 +698,17 @@ class AttackPathRow:
     #: Empty unless the policy kept the route from being walked end to end.
     #: SSOT: ``adscan_core.scan_policy.annotate.policy_unlock_line``.
     policy_unlock_line: str = ""
+    #: The route drawn as a diagram (inline SVG), by the same engine and palette
+    #: the paid deliverable draws its routes with. A picture of the steps listed
+    #: below it, nothing more. Empty when the diagram could not be drawn on this
+    #: host, and the row then reads exactly as it did before diagrams existed.
+    #: Filled by :func:`attach_route_diagrams`, never by the pure builders.
+    diagram_svg: str = ""
+    #: The route record the diagram is drawn from. Kept off the template, the
+    #: comparison and the repr: it is the input of :func:`attach_route_diagrams`.
+    diagram_source: Optional[Mapping[str, Any]] = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -575,201 +720,6 @@ class ChokePointRow:
     paths_eliminated: int
     share: int
     principals: int
-
-
-@dataclass(frozen=True)
-class ChokePointRemediationRow:
-    """One prioritized choke object: remove it, and N validated routes close.
-
-    This is the CARDINALITY-based remediation ranking (which single object, if
-    fixed, severs the most validated routes to Tier 0) — the "validated cut set"
-    signal, distinct from the path-centrality ranking in :class:`ChokePointRow`.
-    Read straight from the persisted, pre-ranked ``ranked_chokepoints`` rows, so
-    the free report, the paid deliverable and the platform agree on which fix
-    matters most.
-    """
-
-    rank: int
-    object_label: str
-    protected_target: str
-    severity: str
-    routes_severed: int
-    domain: str
-
-
-@dataclass(frozen=True)
-class ChokePointRemediation:
-    """The "Start here" prioritized choke-point section, resolved for render.
-
-    ``present`` is ``False`` on a scan whose data carries no
-    ``chokepoint_cardinality`` block (an older scan, or one that never computed
-    it): the section is then omitted and the report reads exactly as before.
-    """
-
-    present: bool
-    headline: str
-    rows: tuple[ChokePointRemediationRow, ...]
-    #: The honest redundancy note, shown when the leading choke's domain has node
-    #: chokes but no single-edge choke: cutting one permission severs nothing;
-    #: only removing the object closes the routes. Empty otherwise.
-    edge_note: str
-    bounded: bool
-    #: ``True`` when at least one row resolved a protected target. When every
-    #: row is unresolved (an older persisted block, or a genuinely
-    #: indeterminate terminal), the template omits the whole "Protected
-    #: target" column instead of rendering a column of debug-looking
-    #: placeholders — mirrors the PRO deliverable's ``has_protected_targets``.
-    has_protected_targets: bool = False
-
-
-@dataclass(frozen=True)
-class LiteRemediationStartHereRow:
-    """One ranked fix in the "Start here" lead: break the most attack paths.
-
-    The counts are framed executed-first, exactly as the PRO deliverable does:
-    a row whose technique appears in paths ADscan executed end to end (
-    :attr:`exploited_paths` > 0) is worded off its EXECUTED count against the
-    executed-path total, so "validated" is literally true; a theoretical-only
-    row is worded "mapped" off its all-status count and never claims execution.
-    """
-
-    rank: int
-    label: str
-    item_line: str
-    #: The structural-choke durability badge decorates a row whose remediation
-    #: maps to a true articulation point (a persisted node total-cut > 0). It
-    #: DECORATES; it never sets order.
-    badge: bool
-    badge_label: str
-    paths_affected: int
-    exploited_paths: int
-    executed: bool
-    #: ADscan PROVED this technique — either an end-to-end exploited path
-    #: (``executed``) OR a proven STEP on a partial route (its full chain not
-    #: walked, but the technique itself run). Drives the "PROVEN" pill and the
-    #: proven-first ordering that makes the section caption honest. A proven-but-
-    #: not-``executed`` row keeps the mapped count (denominator-safe) while its
-    #: item line reads "ADscan executed this technique", never "not yet executed".
-    proven: bool = False
-    #: The pill text for a ``proven`` row (empty otherwise).
-    proven_badge_label: str = ""
-    #: The LEAD remediation metric: distinct affected USERS this fix removes
-    #: exposure for (a set union over the technique's paths), with the domain
-    #: denominator and a self-consistent percentage. ``0`` when the workspace
-    #: carries no user population, which degrades to the path-count lead.
-    reach_users: int = 0
-    reach_total: int = 0
-    reach_pct: float = 0.0
-    #: The object kinds of the principals this fix's paths start from; the row's
-    #: sentence reads it to say where they originate.
-    source_kinds: tuple[str, ...] = ()
-    #: Findings 1a: the single fix that removes the MOST attack paths, flagged even
-    #: though the proven-first ordering does not rank it #1. Computed locally as the
-    #: row with the largest all-status blast radius (``paths_affected``); set ONLY
-    #: when a bigger lever sits BELOW the top row, so the flag never fires when the
-    #: top row already is the biggest reduction. It DECORATES; it never reorders.
-    largest_reduction: bool = False
-    #: The pill text for a ``largest_reduction`` row, e.g. "Largest single reduction
-    #: · 42 of 48" (attack paths broken of all-status total). Empty otherwise.
-    largest_reduction_label: str = ""
-    #: Which block this row belongs to: ``"containment"`` (key material left the
-    #: client's control during the assessment, ranked by time criticality) or
-    #: ``"exposure"`` (ranked by routes closed, cheapest first at a tie).
-    #: ``containment_kind`` names WHICH clock (``krbtgt`` / ``certificate`` /
-    #: ``credential``) and is ``""`` on an exposure row.
-    #:
-    #: A containment row deliberately draws NO impact bar. It is not competing on
-    #: volume: a one-route krbtgt reset outranks a thirty-route credential
-    #: rotation, and drawing a short bar beside it would say the opposite of the
-    #: order. The bars contradicting the rows is the defect this split fixes.
-    block: str = "exposure"
-    containment_kind: str = ""
-
-
-@dataclass(frozen=True)
-class LiteRemediationStartHere:
-    """The "Start here" lead section, led by the validated-paths-broken ranking.
-
-    Mirrors the PRO deliverable's ``build_remediation_start_here`` render model
-    (E4): the LITE report LEADS with the same technique ranking ADscan already
-    computes (:func:`compute_technique_priorities`) — fixes ordered by how many
-    attack paths each one closes, cheapest first on a tie, with containment
-    leading — reframed to counts and executed-framed. The order stays the
-    ranking's own; the structural-choke badge decorates but never reorders, and
-    neither does proof.
-
-    ``present`` is ``False`` on a scan with no attack paths (or none carrying
-    client exposure): the lead is omitted and the older centrality "techniques"
-    table falls back into place.
-    """
-
-    present: bool
-    headline: str
-    #: Executed-path total (the proven bucket) — the executed row's denominator.
-    total_executed_paths: int
-    #: All-status attack-path total — the mapped (theoretical-only) denominator.
-    total_mapped_paths: int
-    rows: tuple[LiteRemediationStartHereRow, ...]
-    #: The KPI-card lines for the top fix (same top row the section leads with),
-    #: so the headline card and the section can never state different numbers.
-    kpi_big: str
-    kpi_ratio: str
-    kpi_context: str
-    #: A client-safe sentence when the leading rows sit on one linear attack
-    #: chain (every fix breaks the identical path count), explaining the tie
-    #: instead of letting the per-row copy repeat an unexplained "N of N" —
-    #: mirrors the PRO deliverable's ``chain_note``. ``""`` when not tied.
-    chain_note: str = ""
-    #: True when affected-user reach is uniform across the fixes that touch any
-    #: ordinary user (every one reaches the same share). The per-row reach lead is
-    #: then dropped for the attack-path count, and ``reach_uniform_note`` carries
-    #: the one sentence stated above the table instead. Mirrors the PRO model.
-    reach_is_uniform: bool = False
-    reach_uniform_note: str = ""
-    #: Findings 1a: True when at least one row carries the largest-single-reduction
-    #: flag (a bigger lever sits below the proven-first #1). Gates the caption clause
-    #: that promises "the single fix that removes the most paths is flagged below",
-    #: so that promise is never printed when no row is flagged.
-    has_largest_reduction: bool = False
-    #: How many leading rows are containment fixes, and the one-line note that
-    #: introduces them. ``0`` / ``""`` on a clean engagement, which prints no
-    #: containment copy at all.
-    containment_count: int = 0
-    containment_note: str = ""
-    #: The order, stated ONCE: the full sentence for a section lead, and the bare
-    #: clause for a surface that embeds it. Both from the shared copy SSOT
-    #: (:func:`adscan_core.reporting.chokepoint_copy.remediation_order_sentence`),
-    #: the same source the paid deliverable renders, so the free and paid
-    #: documents cannot describe this order differently. They did: this section
-    #: stated its key three ways, one of them the pre-2026-10-07 "proven
-    #: execution first" rule that stopped being true when proof became a badge.
-    order_rule: str = ""
-    order_rule_clause: str = ""
-    #: True when at least one row EARNED the structural-choke durability badge.
-    #: The legend defined that badge unconditionally, so a table where nothing
-    #: earned it still explained a mark the reader could not find in it.
-    has_structural_badge: bool = False
-    #: Techniques the ranking leaves out because no change is needed for their
-    #: holder (how Active Directory works), each ``{"label", "why_not"}``, and the
-    #: sentence that introduces them. Same derivation as the paid report
-    #: (``remediation_start_here.compute_by_design_notes``), so the two documents
-    #: skip the same techniques for the same reason.
-    by_design: tuple[dict[str, Any], ...] = ()
-    by_design_note: str = ""
-
-
-def _lite_by_design_notes(raw_paths: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
-    """The by-design techniques of these paths, through the shared derivation.
-
-    Best-effort: a failure leaves the note out rather than the whole section.
-    """
-    try:
-        notes = compute_by_design_notes([{"name": "", "attack_paths": list(raw_paths or [])}])
-    except Exception as exc:  # noqa: BLE001 - the note never blocks the report
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        return ()
-    return tuple({"label": n["label"], "why_not": n["why_not"]} for n in notes)
 
 
 @dataclass(frozen=True)
@@ -795,6 +745,13 @@ class EnvironmentChangeRow:
     #: and the accounts it tried (``role_label``, ``account``, ``outcome_label``).
     revert_error: str = ""
     attempts: tuple[dict[str, str], ...] = ()
+    #: The object as the client reads it, from the shared derivation
+    #: (``cleanup_commands.change_object_label``): a group membership names the
+    #: member and the group. ``object_detail`` is the recorded object only when
+    #: it adds something the label does not already say.
+    object_label: str = ""
+    table_name: str = ""
+    object_detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -861,7 +818,7 @@ class ChangeDisclosure:
     @property
     def awaiting_label(self) -> str:
         """Headline of the figure, worded once for every surface."""
-        return STILL_IN_PLACE_LABEL
+        return gettext(STILL_IN_PLACE_LABEL)
 
     @property
     def awaiting_split(self) -> str:
@@ -1067,38 +1024,11 @@ class LiteReportModel:
     #: different set of routes. ``0`` leaves the clause out entirely.
     paths_withheld_for_safety: int
     choke_points: tuple[ChokePointRow, ...]
-    #: The prioritized "Start here" choke-point remediation section, ranked by the
-    #: validated cut set (which object, if fixed, severs the most validated routes
-    #: to Tier 0). Read from the persisted, pre-ranked ``ranked_chokepoints`` so
-    #: the free report, the paid deliverable and the platform agree. ``present``
-    #: is ``False`` — and the section is omitted — on a scan without the block.
-    chokepoint_remediation: ChokePointRemediation
-    #: The "Start here" lead, led by the validated-paths-broken ranking (E4). The
-    #: SAME lead as the PRO deliverable: fixes ordered by how many attack paths
-    #: each breaks, executed-framed, with the structural-choke badge. When
-    #: ``present`` it LEADS the remediation block and demotes the old centrality
-    #: "techniques" table; when ``present`` is ``False`` (no paths) the older
-    #: table falls back into the lead. Read from the tier-shared
-    #: :func:`compute_technique_priorities` + ``adscan_core`` copy SSOT — no
-    #: ``adscan_internal.pro`` import.
-    remediation_start_here: LiteRemediationStartHere
     changes: ChangeDisclosure
-    #: What the PROVEN compromise obliges the reader to do — reset krbtgt twice,
-    #: rotate every recovered credential, revoke a certificate the CA issued.
-    #: Derived by the tier-shared SSOT
-    #: :mod:`~adscan_internal.services.post_compromise_obligations`, so this
-    #: document and the paid deliverable state the same obligations from the
-    #: same proof. Empty when the engagement proved none of them, and the
-    #: section is then omitted. Withholding a safety-critical instruction is
-    #: not a tier boundary, which is why the free report carries it too.
-    obligations: tuple[dict[str, Any], ...] = ()
-    #: The client-facing NAME of the obligations count, from the copy SSOT
-    #: (:func:`~adscan_core.reporting.chokepoint_copy.custody_actions_phrase`):
-    #: "2 credential custody actions", never "2 containment actions". The ranked
-    #: "Start here" list has a containment block of its own with a different
-    #: count, and while both carried the same label this document stated two
-    #: different numbers of first things to do.
-    obligations_phrase: str = ""
+    #: Where the measured remediation plan comes from (the box that replaced the
+    #: scan-time "Start here" ranking), worded by
+    #: :func:`adscan_core.reporting.remediation_box.sar_remediation_box`.
+    remediation_box: Optional[RemediationBox] = None
     #: How many paths carry a validated segment without being proven end to end.
     #: Not rendered as its own figure today; carried so the document's own
     #: proof mix can be measured (see :func:`derive_report_content_metrics`).
@@ -1159,19 +1089,25 @@ class LiteReportModel:
     #: Hosts guest SMB access was never asked of, or empty.
     #: SSOT: :mod:`adscan_core.reporting.guest_access_coverage`.
     guest_access_coverage_statement: str = ""
+    #: SQL Server accounts not checked for OS-command execution, or empty.
+    #: SSOT: :mod:`adscan_core.reporting.mssql_rce_coverage`.
+    mssql_rce_coverage_statement: str = ""
     #: Client-facing statements for every step the operator stopped, phase
     #: skipped or scan stopped early, in order. Empty when nothing was stopped.
     #: SSOT: :mod:`adscan_core.reporting.operator_stop_coverage`.
     operator_stop_statements: tuple[str, ...] = ()
     #: Heading of that block: "Stopped by the operator", or a neutral one when
     #: the engagement scope (not an operator) ended the run. Same SSOT.
-    operator_stop_heading: str = "Stopped by the operator"
+    operator_stop_heading: str = _OPERATOR_STOP_HEADING_DEFAULT
     #: Client-facing statement of every pipeline stage that stopped at the
     #: memory ceiling (collection, graph build or export, the render), in the
     #: same words as the PRO report and the platform. Attack-path discovery is
     #: stated by ``attack_path_coverage_statement`` instead. Empty when every
     #: stage finished. SSOT: :mod:`adscan_core.reporting.resource_coverage`.
     resource_coverage_statement: str = ""
+    #: The title over that statement, from the coverage SSOT (it names a bounded
+    #: measurement instead of calling the whole assessment incomplete).
+    resource_coverage_headline: str = ""
     #: Network reach of the assessment over the enabled computers: the report-wide
     #: view from the tier-shared SSOT, with ``scope_statement`` (always, when a
     #: block was recorded), ``has_gap`` and the per-segment rows. Empty mapping
@@ -1190,6 +1126,9 @@ class LiteReportModel:
     #: Scope and method: the scan policy and the assessment pace, as the shared
     #: views (adscan_core.scan_policy.coverage / scan_pacing_disclosure).
     scan_policy: Mapping[str, Any] = field(default_factory=dict)
+    #: Routes with a step the scan policy excluded, printed after the top slice
+    #: (``_build_path_rows``), so the omitted-paths note names them.
+    paths_policy_extra: int = 0
     scan_pacing: Mapping[str, Any] = field(default_factory=dict)
     #: The "attack surface already reduced" positive callout: avenues this
     #: environment's configuration closed with certainty. Present only when the
@@ -1228,6 +1167,12 @@ class LiteReportModel:
     #: worse". Always ends with the direction cue so the card can never read as
     #: the opposite-polarity posture score beside it.
     exposure_reach_sub: str = ""
+    #: The exposure figures rest on an assessment the operator cut short (the
+    #: shared reader :mod:`adscan_core.reporting.exposure_partial`, the same one
+    #: the paid report calls). The figures are then stated as partial, with the
+    #: engine's sentence, and are not comparable with a complete scan.
+    exposure_partial: bool = False
+    exposure_partial_statement: str = ""
     #: How long this engagement took to reach proven domain compromise, resolved
     #: through the tier-shared SSOT
     #: :func:`adscan_core.reporting.time_to_compromise.time_to_compromise_from_summary`
@@ -1237,6 +1182,10 @@ class LiteReportModel:
     #: and the callout is then OMITTED entirely rather than printing a zero or a
     #: dash, which would read as an instantaneous compromise.
     time_to_compromise: Optional[TimeToCompromise] = None
+    #: Every time-to-compromise figure, one per proven starting position, the
+    #: no-account route first (``time_to_compromise_figures``). The lead one is
+    #: :attr:`time_to_compromise`.
+    time_to_compromise_figures: list[TimeToCompromise] = field(default_factory=list)
     #: How long the WHOLE assessment ran, resolved through the same tier-shared
     #: SSOT
     #: (:func:`adscan_core.reporting.time_to_compromise.assessment_duration_from_summary`).
@@ -1292,6 +1241,18 @@ class LiteReportModel:
     cta_lane: str = "pro"
     partner_url: str = _PARTNER_URL
     learn_url: str = _LEARN_URL
+    #: The key printed once, under the first route diagram: every shape and
+    #: line style any drawn route uses, so it decodes the later routes too.
+    #: Empty when no route was drawn.
+    path_diagram_legend: tuple[Any, ...] = ()
+    #: The attack-path overview block (``services.attack_path_overview``):
+    #: starts, the ranked fixes they pass through, the Tier 0 objects reached,
+    #: with route counts. ``None`` when there is no route.
+    attack_path_overview: Optional[dict[str, Any]] = field(default=None, compare=False)
+    #: The overview drawn (inline SVG) and its key, filled by
+    #: :func:`attach_route_diagrams`. Empty when it could not be drawn here.
+    attack_path_overview_svg: str = ""
+    attack_path_overview_legend: tuple[Any, ...] = ()
 
 
 # --- Pure builders ----------------------------------------------------------
@@ -1403,6 +1364,29 @@ def _entity_tier_badge(entity: dict[str, Any]) -> str:
     return text.split(":", 1)[0].strip()
 
 
+#: Affected-asset role labels the free report leaves out: the broadcasting
+#: hosts of the poisoning finding are the paid register's (decided 2026-11-20).
+_PAID_ONLY_ASSET_ROLES = frozenset({"broadcasting-host"})
+
+
+def _without_paid_only_assets(finding: Any) -> Any:
+    """``finding`` with the paid-only affected assets removed from its entities."""
+    if not isinstance(finding, dict):
+        return finding
+    details = finding.get("details")
+    entities = details.get(SERIALIZED_KEY) if isinstance(details, dict) else None
+    if not isinstance(entities, list):
+        return finding
+    kept = [
+        e
+        for e in entities
+        if not (isinstance(e, dict) and str(e.get("role_label") or "") in _PAID_ONLY_ASSET_ROLES)
+    ]
+    if len(kept) == len(entities):
+        return finding
+    return {**finding, "details": {**details, SERIALIZED_KEY: kept}}
+
+
 def _finding_asset_labels(finding: Any) -> tuple[tuple[AssetLabel, ...], int]:
     """Return the capped asset labels for a finding row plus the overflow count.
 
@@ -1428,7 +1412,7 @@ def _finding_asset_labels(finding: Any) -> tuple[tuple[AssetLabel, ...], int]:
                     tier=row.tier_badge or "",
                     tier_basis=row.tier_basis or "",
                     tier_confidence=row.tier_confidence or "",
-                    role=row.role_label or "",
+                    role=role_label_display(row.role_label),
                     metric=row.metric or "",
                     pair_endpoints=tuple(
                         {
@@ -1464,10 +1448,12 @@ def _finding_asset_labels(finding: Any) -> tuple[tuple[AssetLabel, ...], int]:
                         tier=row.tier_badge or "",
                         tier_basis=row.tier_basis or "",
                         tier_confidence=row.tier_confidence or "",
-                        role=row.role_label or "",
+                        role=role_label_display(row.role_label),
                         metric=row.metric or "",
                         crack_status=row.crack_status or "",
                         secret_status=row.secret_status or "",
+                        crack_label=asset_status_display(row.crack_status),
+                        secret_label=asset_status_display(row.secret_status),
                         scope_note=row.scope_note or "",
                         role_group=group,
                         role_group_label=row.role_group_label or "",
@@ -1484,12 +1470,15 @@ def _finding_asset_labels(finding: Any) -> tuple[tuple[AssetLabel, ...], int]:
         row = AssetLabel(
             text=label,
             tier=_entity_tier_badge(entity),
-            tier_basis=str(entity.get("tier_basis") or "").strip(),
+            tier_basis=stored_entity_tier_basis(entity),
             tier_confidence=str(entity.get("tier_confidence") or "").strip(),
-            role=str(entity.get("role_label") or "").strip(),
-            metric=str(entity.get("metric") or "").strip(),
+            role=role_label_display(entity.get("role_label")),
+            metric=stored_entity_metric(entity),
             crack_status=str(entity.get("crack_status") or "").strip(),
             secret_status=str(entity.get("secret_status") or "").strip(),
+            crack_label=asset_status_display(entity.get("crack_status")),
+            secret_label=asset_status_display(entity.get("secret_status")),
+            adcs_label=stored_entity_adcs_label(entity),
         )
         bucket = (
             fallback
@@ -1509,42 +1498,6 @@ def _finding_asset_labels(finding: Any) -> tuple[tuple[AssetLabel, ...], int]:
         )
     shown = tuple(ordered[:_INLINE_ASSET_CAP])
     return shown, max(0, len(ordered) - len(shown))
-
-
-def iter_reportable_findings(
-    domains: Any,
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield ``(domain_name, finding)`` for every record the report counts.
-
-    The single source of truth for WHICH records are findings, applied in
-    order: alias-family collapse, the reportable gate, then the empty-title
-    drop. :func:`_collect_findings` builds the document's rows from this, and
-    the scan-complete telemetry derives its findings denominator from it — so a
-    published "share of findings that reach nothing" is measured against
-    exactly the finding count the customer reads in their own report, and the
-    two cannot drift.
-
-    Args:
-        domains: The ``domains`` mapping of a ``technical_report.json`` payload
-            (``{fqdn: {"findings": [...], ...}}``). Anything else yields
-            nothing.
-    """
-    if not isinstance(domains, dict):
-        return
-    for domain_name, entry in domains.items():
-        if not isinstance(entry, dict):
-            continue
-        findings = entry.get("findings")
-        if not isinstance(findings, list):
-            continue
-        for finding in collapse_finding_aliases(findings):
-            if not isinstance(finding, dict):
-                continue
-            if not is_reportable_finding(finding):
-                continue
-            if not str(finding.get("title") or "").strip():
-                continue
-            yield str(domain_name), finding
 
 
 def reportable_finding_keys(domains: Any) -> list[str]:
@@ -1570,6 +1523,94 @@ def reportable_finding_severity_counts(domains: Any) -> dict[str, int]:
     if not isinstance(domains, dict):
         return {sev: 0 for sev in _SEVERITY_ORDER}
     return dict(_collect_findings(domains, multi_domain=len(domains) > 1)[1])
+
+
+@functools.lru_cache(maxsize=1)
+def _relations_by_finding_key() -> dict[str, tuple[str, ...]]:
+    """``{finding key: (technique relations, ...)}`` from the catalog."""
+    out: dict[str, list[str]] = {}
+    for relation, key in sorted(get_exploitation_relation_vuln_keys().items()):
+        out.setdefault(str(key).strip().lower(), []).append(relation)
+    return {key: tuple(relations) for key, relations in out.items()}
+
+
+#: The step whose remediation fixes a control right over an object of this
+#: kind, whatever the right. A write over a Group Policy object is abused only
+#: through the policy (an Immediate Scheduled Task on every computer it applies
+#: to), so its fix is the Group Policy one (take the edit rights away, or keep
+#: the policy off the computers it should not reach), never the account-takeover
+#: fix the same right carries over a user. Keyed by the lower-cased kind of the
+#: controlled object (``remediation_option_scope.finding_target_kinds``).
+_FIX_RELATION_BY_TARGET_KIND: dict[str, str] = {"gpo": "gpoimmediatetask"}
+
+
+def _instance_relations(finding: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The relations of the finding's OWN instances, in the order it lists them.
+
+    Read from the finding's attack-graph edges (the instances the finding sync
+    kept), so the fix line describes the right the client actually has to
+    remove, not the first technique that maps to the same finding key.
+    """
+    if not isinstance(finding, Mapping):
+        return ()
+    out: list[str] = []
+    for scope in (finding, finding.get("details")):
+        if not isinstance(scope, Mapping):
+            continue
+        edges = scope.get("attack_graph_edges")
+        if not isinstance(edges, list):
+            continue
+        for edge in edges:
+            relation = str((edge or {}).get("relation") or "").strip().lower() if isinstance(edge, Mapping) else ""
+            if relation and relation not in out:
+                out.append(relation)
+    return tuple(out)
+
+
+def finding_fix_line(key: str, finding: Mapping[str, Any] | None = None) -> str:
+    """The one action that fixes a finding, or ``""`` when the catalog has none.
+
+    Read from the attack-step catalog (LITE-safe) in the report language: the
+    technique whose finding this is carries a one-line remediation effort, which
+    is the change to make. It states what to change and never how many attack
+    paths that closes.
+
+    With the finding record, the line is the one of ITS instances: when every
+    object the finding controls is of a kind with its own fix (a Group Policy
+    object), that fix; otherwise the fix of the right its first instance holds.
+    The catalog's techniques for the key are the fallback, for a finding that
+    records no instance.
+    """
+    from adscan_core.reporting.remediation_option_scope import (  # noqa: PLC0415
+        finding_target_kinds,
+    )
+
+    token = str(key or "").strip().lower()
+    relations: list[str] = []
+    details = finding.get("details") if isinstance(finding, Mapping) else None
+    kinds = finding_target_kinds(details) if isinstance(details, Mapping) else frozenset()
+    kind_relations = {_FIX_RELATION_BY_TARGET_KIND.get(kind) for kind in kinds}
+    if kinds and None not in kind_relations:
+        relations.extend(sorted(r for r in kind_relations if r))
+    relations.extend(_instance_relations(finding))
+    relations.extend(_relations_by_finding_key().get(token) or ((token,) if token else ()))
+    for relation in dict.fromkeys(relations):
+        try:
+            entry = get_attack_step_entry(relation)
+            # The catalog is English; the report reads it in its own language.
+            entry = localized_step_entry(entry) if entry is not None else None
+        except Exception:  # noqa: BLE001 - a missing line never blocks the report
+            entry = None
+        if entry is None:
+            continue
+        try:
+            entry = localized_step_entry(entry)
+        except Exception:  # noqa: BLE001 - an untranslated line stays in English
+            pass
+        effort = str(getattr(entry, "remediation_effort", "") or "").strip()
+        if effort:
+            return effort
+    return ""
 
 
 def _collect_findings(
@@ -1604,13 +1645,33 @@ def _collect_findings(
     with_locator = 0
     for domain_name, finding in iter_reportable_findings(domains):
         severity = reported_finding_severity(finding)
-        title = str(finding.get("title") or "").strip()
+        # The title in the report language, from the catalog SSOT. The title
+        # stored in the artifact was worded by the scan, in English, and a
+        # translated report that printed it would show English finding names
+        # beside translated prose. An unknown key keeps the stored title.
+        key = str(finding.get("key") or "")
+        title = vuln_title(key) or str(finding.get("title") or "").strip()
+        # The category comes from the same catalog SSOT, for the same reason the
+        # title does: the artifact's value was worded by the scan in English,
+        # and the paid report reads the translated catalog, so printing the
+        # stored value here showed the two tiers different categories for one
+        # scan. A key the catalog does not carry keeps the stored value, which
+        # is all there is to show.
+        category = vuln_category(key) or str(finding.get("category") or "General").strip()
         if severity in counts:
             counts[severity] += 1
         has_assets, has_locator = finding_asset_state(finding)
         with_assets += int(has_assets)
         with_locator += int(has_locator)
-        assets, assets_overflow = _finding_asset_labels(finding)
+        # A roasted account's badge, refined from the domain's credential
+        # testing block exactly as the paid report and the platform do.
+        _entry = domains.get(domain_name) if isinstance(domains, Mapping) else None
+        finding = apply_credential_outcomes(
+            finding,
+            _entry.get(CREDENTIAL_TESTING_KEY) if isinstance(_entry, Mapping) else None,
+            key,
+        )
+        assets, assets_overflow = _finding_asset_labels(_without_paid_only_assets(finding))
         # The evidence behind the band, READ from the rating the scan authored
         # and never recomputed here. This report's own severity annex promises
         # the card carries the baseline beside the grade it is counted at, and
@@ -1624,18 +1685,33 @@ def _collect_findings(
         if rating is not None and rating.elevated:
             baseline_band = recorded_baseline_severity(finding)
             baseline_score = rating.baseline
+        _variant = (
+            finding_variant_view(finding.get("details"))
+            if key == CONSTRAINED_DELEGATION_VULN_KEY
+            else None
+        )
         rows.append(
             FindingRow(
                 title=title,
                 severity=severity if severity in counts else "low",
-                category=str(finding.get("category") or "General").strip(),
-                mitre=_finding_mitre(str(finding.get("key") or "")),
+                category=category,
+                mitre=_finding_mitre(key),
                 domain=domain_name if multi_domain else "",
                 assets=assets,
                 assets_overflow=assets_overflow,
                 score=rating.score if rating is not None else None,
                 baseline_severity=baseline_band,
                 baseline_score=baseline_score,
+                files=tuple(file_evidence_view(finding.get("details"))),
+                files_omitted_line=file_evidence_omitted_line(finding.get("details")),
+                delegation_variant_heading=(_variant or {}).get("heading", ""),
+                delegation_variant_label=(_variant or {}).get("label", ""),
+                poisoning_outcome=(
+                    poisoning_outcome_line(_entry.get(POISONING_COVERAGE_KEY))
+                    if key == POISONING_FINDING_KEY and isinstance(_entry, Mapping)
+                    else ""
+                ),
+                fix=finding_fix_line(key, finding),
             )
         )
     rows.sort(
@@ -1655,7 +1731,7 @@ def _collect_findings(
 def _humanize_relation(relation: str) -> str:
     """Split a PascalCase relation into a readable label as a last resort."""
     if not relation:
-        return "Attack step"
+        return _("Attack step")
     out: list[str] = []
     for i, ch in enumerate(relation):
         if ch.isupper() and i > 0 and not relation[i - 1].isupper():
@@ -1736,12 +1812,30 @@ def _step_affected_object(step: dict[str, Any]) -> str:
         return ""
     templates = extract_adcs_template_names(details)
     if templates:
-        plural = "s" if len(templates) > 1 else ""
-        return f"certificate template{plural} {', '.join(templates)}"
+        # Each template with its authority and instance state (proven, same
+        # configuration, not verified), from the one reader of AD CS instances.
+        from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+            finding_step_instances,
+            marked_template_names,
+        )
+
+        marked = marked_template_names(
+            finding_step_instances({**details, "status": details.get("status") or step.get("status") or ""})
+        )
+        return trn(
+            "certificate template {names}",
+            "certificate templates {names}",
+            len(templates),
+            names=", ".join(marked or templates),
+        )
     authorities = extract_adcs_authority_names(details)
     if authorities:
-        plural = "ies" if len(authorities) > 1 else "y"
-        return f"certificate authorit{plural} {', '.join(authorities)}"
+        return trn(
+            "certificate authority {names}",
+            "certificate authorities {names}",
+            len(authorities),
+            names=", ".join(authorities),
+        )
     return ""
 
 
@@ -1757,12 +1851,12 @@ def _with_source_verification(narrative: str, step: dict[str, Any]) -> str:
     """
     label = source_verification_label_for_step(step)
     if label:
-        narrative = label if not narrative else f"{narrative.rstrip()} {label}"
+        narrative = label if not narrative else join_sentences((narrative.rstrip(), label))
     # The SO-WHAT for a CISO: this step needed NO credential (proven over a null
     # session). Gated to the proven attribute only; absent => unchanged.
     if step_is_unauthenticated_reachable(step):
-        badge = f"{UNAUTHENTICATED_REACH_BADGE}. {UNAUTHENTICATED_REACH_SO_WHAT}"
-        narrative = badge if not narrative else f"{narrative.rstrip()} {badge}"
+        badge = f"{gettext(UNAUTHENTICATED_REACH_BADGE)}. {gettext(UNAUTHENTICATED_REACH_SO_WHAT)}"
+        narrative = badge if not narrative else join_sentences((narrative.rstrip(), badge))
     return narrative
 
 
@@ -1773,7 +1867,26 @@ def _step_narrative(step: dict[str, Any]) -> str:
     source verification sentence (from the shared SSOT) when the step carries one,
     so every LITE narrative fallback path inherits the label uniformly.
     """
-    return _with_source_verification(_step_narrative_base(step), step)
+    return _with_gpo_reach_pro_line(
+        _with_source_verification(_step_narrative_base(step), step), step
+    )
+
+
+def _with_gpo_reach_pro_line(narrative: str, step: dict[str, Any]) -> str:
+    """Name what the paid report adds on a writable-GPO step (the LITE/PRO split).
+
+    The free report states the GPO's reach by its counts (the step narrative
+    already carries them); the list of computers is the paid report's detail,
+    so the step closes with the one line that says so.
+    """
+    relation = str(step.get("action") or step.get("relation") or "").strip().lower()
+    if relation != GPO_REACH_RELATION or reach_view_from_details(step.get("details")) is None:
+        return narrative
+    line = _(
+        "The PRO report lists each computer the policy applies to, with the commands to fix "
+        "and verify."
+    )
+    return join_sentences((narrative.rstrip(), line)) if narrative else line
 
 
 def _step_narrative_base(step: dict[str, Any]) -> str:
@@ -1797,6 +1910,7 @@ def _step_narrative_base(step: dict[str, Any]) -> str:
         return text.strip()
 
     entry = get_attack_step_entry(relation)
+    entry = localized_step_entry(entry) if entry is not None else None
     description = (
         str(entry.description).strip()
         if entry is not None and entry.description
@@ -1876,6 +1990,7 @@ def _build_path_steps(
         phrase = _technique_phrase(relation)
         if phrase and phrase not in techniques:
             techniques.append(phrase)
+        _variant = step_variant_view(relation, step.get("details"))
         rows.append(
             PathStepRow(
                 order=order,
@@ -1885,6 +2000,14 @@ def _build_path_steps(
                 status_tone=tone,
                 not_executed_label=step_reason_chip(step.get("details")),
                 status_reason=_step_status_reason(step, relation),
+                credential_phrases=tuple(
+                    phrase
+                    for phrase in credential_step_phrases(step.get("details")).values()
+                    if phrase
+                ),
+                delegation_variant_heading=(_variant or {}).get("heading", ""),
+                delegation_variant_label=(_variant or {}).get("label", ""),
+                capture_line=lite_step_line(relation),
             )
         )
     extra = 0
@@ -1910,10 +2033,14 @@ def _reach_label_short(compromise_class: str) -> str:
 
 def _build_path_rows(
     raw_paths: list[dict[str, Any]], *, multi_domain: bool
-) -> tuple[list[AttackPathRow], int, int, int, int]:
+) -> tuple[list[AttackPathRow], int, int, int, int, tuple[int, int]]:
     """Order paths PROVEN-first (SSOT), fold same-story origins, build render rows.
 
-    Returns ``(rows, total, proven, partial, rendered_routes)``. ``total`` /
+    Returns ``(rows, total, proven, partial, rendered_routes, policy_extra)``.
+    ``policy_extra`` is ``(printed, left_out)``: how many routes with a step the
+    scan policy excluded were printed beyond the top slice
+    (:data:`MAX_POLICY_CUT_EXTRA_PATHS`), and how many such routes the cap left
+    out of the document. ``total`` /
     ``proven`` / ``partial`` are counted on the CANONICAL, UNFOLDED path set, so
     every count the headline / KPIs / omitted-count arithmetic reads stays
     byte-identical — only the RENDERED rows fold (guardrail #1). ``rendered_routes``
@@ -1956,6 +2083,16 @@ def _build_path_rows(
     # byte-identical: the routes represented in the render are exactly the same
     # top slice as before, now shown as fewer, non-duplicated findings.
     rendered_slice = [p for p in ordered[:MAX_RENDERED_PATHS] if isinstance(p, dict)]
+    # The routes a scan-policy exclusion kept from running are printed too, after
+    # the top slice: they are what "each excluded step is marked as not
+    # executed" refers to.
+    policy_cut_tail = [
+        p
+        for p in ordered[MAX_RENDERED_PATHS:]
+        if isinstance(p, dict) and record_has_policy_exclusion(p)
+    ]
+    policy_extra_routes = policy_cut_tail[:MAX_POLICY_CUT_EXTRA_PATHS]
+    rendered_slice.extend(policy_extra_routes)
     rendered_routes = len(rendered_slice)
     folded_slice = fold_origin_stories([dict(p) for p in rendered_slice])
 
@@ -2015,59 +2152,54 @@ def _build_path_rows(
                 also_reaches_summary=also_reaches_domains_line(
                     path.get("also_reaches_domains")
                 ),
-                policy_unlock_line=str(
-                    (path.get("meta") if isinstance(path.get("meta"), dict) else {}).get(
-                        POLICY_META_UNLOCK_LINE_KEY
-                    )
-                    or ""
-                ),
+                policy_unlock_line=policy_route_unlock_line(path.get("meta")),
+                diagram_source=path,
             )
         )
-    return rows, len(ordered), proven, partial, rendered_routes
+    return (
+        rows,
+        len(ordered),
+        proven,
+        partial,
+        rendered_routes,
+        (len(policy_extra_routes), len(policy_cut_tail) - len(policy_extra_routes)),
+    )
+
+
+def _scan_policy_for_printed_paths(
+    view: Mapping[str, Any], left_out: int, policy_cut_total: int
+) -> Mapping[str, Any]:
+    """The scan-policy view, its routes line worded for the paths this document prints.
+
+    The shared line says each policy-cut route "is shown"; when the print cap
+    left some out, it states how many the document prints instead.
+    """
+    if left_out <= 0 or not isinstance(view, Mapping) or not view.get("routes_line"):
+        return view
+    from adscan_core.reporting.scan_policy_copy import routes_line  # noqa: PLC0415
+
+    if policy_cut_total <= 0:
+        return view
+    return {
+        **view,
+        "routes_line": routes_line(policy_cut_total, shown=max(0, policy_cut_total - left_out)),
+    }
 
 
 def _format_via_accounts_note(path: dict[str, Any], report_domain: str = "") -> str:
-    """Name the interchangeable accounts a collapsed sibling-pivot row stands for.
+    """The sentence under a collapsed route: who stands behind it, with each outcome.
 
-    The engine folds many paths that differ only in their pivot account into one
-    row and records the full set (``via_accounts_count``) plus a sample
-    (``via_accounts``). Surfacing the count and the names tells the reader every
-    credential that opens this route, so none is missed when rotating.
-
-    Each sampled account is named through the humanization SSOT
-    (:func:`humanize_principal_for_prose`) so a raw / shouting / machine-account
-    label never reaches the client — an all-caps machine account ``APPSRV2$@CORP.EXAMPLE``
-    reads ``appsrv2$``, exactly as the PRO side (``attack_path_render._via_accounts_line``)
-    and every other principal-label surface do.
+    The shared derivation the PRO report and the web CTEM print too
+    (:func:`adscan_core.reporting.collapsed_route_members.collapsed_route_summary`):
+    for a fold through several accounts or computers it names which one ADscan
+    walked end to end and which it did not (for a password to recover: recovered,
+    or not recovered), and it never lists a group as a member. ``""`` for a route
+    that is not a fold.
     """
-    count = path.get("via_accounts_count")
-    if not isinstance(count, int) or count <= 1:
+    try:
+        return collapsed_route_summary(path, report_domain=str(report_domain or ""))
+    except Exception:  # noqa: BLE001 - a sentence never breaks the render
         return ""
-    proven = path.get("via_accounts_proven_count")
-    sample = path.get("via_accounts")
-    note = f"Opened by any of {count} interchangeable accounts"
-    if isinstance(proven, int) and proven > 0:
-        note += f" ({proven} validated)"
-    if isinstance(sample, list) and sample:
-        names: list[str] = []
-        for raw in sample[:5]:
-            text = str(raw).strip()
-            if not text:
-                continue
-            try:
-                names.append(
-                    humanize_principal_for_prose(
-                        label=text, report_domain=str(report_domain or "")
-                    )
-                    or text
-                )
-            except Exception:  # noqa: BLE001 - a label never breaks the render
-                names.append(text)
-        if names:
-            extra = count - len(names)
-            suffix = f", +{extra} more" if extra > 0 else ""
-            note += f": {', '.join(names)}{suffix}"
-    return note
 
 
 #: How many techniques the path spine names before it elides. Three is what
@@ -2180,615 +2312,6 @@ def build_choke_points(
     return tuple(rows)
 
 
-#: How many prioritized choke objects the "Start here" section shows. Kept short
-#: for the same reason as the technique ranking: a head of high-impact fixes, not
-#: a second full table. Aliased to the shared cross-tier cap so LITE, PRO, and the
-#: web CTEM show the SAME number of choke rows for one scan (no cross-tier drift).
-MAX_CHOKEPOINT_REMEDIATIONS = CHOKEPOINT_MAX_ROWS
-
-#: Display casing for the persisted severity string of a choke's protected
-#: target. Mirrors the PRO renderer's map so the two tiers word severity the same.
-_CHOKEPOINT_SEVERITY_LABELS: dict[str, str] = {
-    "CRITICAL": "Critical",
-    "HIGH": "High",
-    "MEDIUM": "Medium",
-    "LOW": "Low",
-    "INFO": "Informational",
-}
-
-#: The honest note when a domain has node chokes but no single-edge choke: on a
-#: dense directory graph no lone permission is the bottleneck, so removing the
-#: OBJECT is what closes the routes. Vendor-neutral, client-facing prose; matches
-#: the PRO renderer's wording so both tiers say the same thing.
-_CHOKEPOINT_EDGE_REDUNDANCY_NOTE = (
-    "Fixing an individual permission severs 0 routes here because the paths are "
-    "redundant; only removing the object itself closes them."
-)
-
-
-def _node_cardinality_map(domains: dict[str, Any]) -> dict[str, int]:
-    """Build the node total-cut map used only for the structural-choke badge.
-
-    Keyed for the badge by BOTH node id (from the persisted
-    ``top_node_chokepoints``) AND node label (from the enriched
-    ``ranked_chokepoints`` when present), so a priority row whose choke id is a
-    label or an id resolves either way. Mirrors the PRO caller's derivation so
-    the badge decision is identical across tiers.
-    """
-    card: dict[str, int] = {}
-    if not isinstance(domains, dict):
-        return card
-    for domain_data in domains.values():
-        if not isinstance(domain_data, dict):
-            continue
-        block = domain_data.get("chokepoint_cardinality")
-        if not isinstance(block, dict):
-            continue
-        for node in block.get("top_node_chokepoints") or []:
-            if not isinstance(node, dict):
-                continue
-            nid = str(node.get("node_id") or "").strip()
-            try:
-                value = int(node.get("cardinality") or 0)
-            except (TypeError, ValueError):
-                value = 0
-            if nid and value > 0:
-                card[nid] = max(card.get(nid, 0), value)
-        for ranked in block.get("ranked_chokepoints") or []:
-            if not isinstance(ranked, dict):
-                continue
-            try:
-                value = int(ranked.get("cardinality") or 0)
-            except (TypeError, ValueError):
-                value = 0
-            if value <= 0:
-                continue
-            for id_key in ("node_id", "node_label"):
-                id_val = str(ranked.get(id_key) or "").strip()
-                if id_val:
-                    card[id_val] = max(card.get(id_val, 0), value)
-    return card
-
-
-#: The pill on a "Start here" row ADscan PROVED — the visual signal of the
-#: "validated, not estimated" wedge, and what makes the proven-first ordering
-#: legible at a glance.
-_PROVEN_TECHNIQUE_BADGE = "PROVEN"
-
-
-def _proven_step_technique_keys(raw_paths: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Delegate to the shared derivation (``remediation_start_here``)."""
-    from adscan_internal.services.remediation_start_here import (  # noqa: PLC0415
-        proven_step_technique_keys,
-    )
-
-    return proven_step_technique_keys(raw_paths)
-
-
-def _step_technique_key(step: Mapping[str, Any]) -> str:
-    """Return the lower-cased technique key of one step, or ``""``."""
-    for key in ("action", "relation", "type"):
-        value = step.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip().lower()
-    return ""
-
-
-def _proven_terminal_technique_keys(
-    raw_paths: Sequence[Mapping[str, Any]],
-) -> set[str]:
-    """Return the technique keys proven as a route's domain-compromise TERMINAL.
-
-    A refinement of :func:`_proven_step_technique_keys` that isolates the terminal
-    role: a technique is included when it is the EFFECTIVE LAST step of a path (its
-    tail, skipping pure graph-context relations like ``memberof`` / ``hassession``)
-    AND that step's own status is proven (:data:`_PROVEN_STATUSES`).
-
-    This is what tells a proven TERMINAL technique's remediation prose apart from a
-    genuinely mid-chain partial one. DCSync, for example, is never a path's ENTRY
-    technique, so its end-to-end ``exploited_paths`` count is 0 and it reads as a
-    proven STEP; but when it TERMINATES a route as the step that reaches domain
-    compromise (proven), its impact line must read that win instead of "mapped, not
-    yet walked end to end" — regardless of whether the FULL route into it was walked
-    (a route may be ``partial`` on a theoretical entry prefix while its DCSync
-    terminal is validated). A technique proven only MID-chain on a partial route is
-    absent here, so its prose keeps the honest partial stance.
-
-    Keys match :func:`_proven_step_technique_keys` (the lower-cased edge tokens), so
-    a caller tests membership directly.
-    """
-    proven_terminal: set[str] = set()
-    for path in raw_paths:
-        if not isinstance(path, Mapping):
-            continue
-        steps = path.get("steps")
-        if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
-            continue
-        # The effective terminal: the last step whose relation is a real technique,
-        # skipping trailing pure-context relations so a trailing MemberOf/HasSession
-        # never masks the true domain-compromise step.
-        terminal: Mapping[str, Any] | None = None
-        terminal_key = ""
-        for step in reversed([s for s in steps if isinstance(s, Mapping)]):
-            key = _step_technique_key(step)
-            if not key or key in _CONTEXT_RELATIONS:
-                continue
-            terminal, terminal_key = step, key
-            break
-        if terminal is None:
-            continue
-        if str(terminal.get("status") or "").strip().lower() in _PROVEN_STATUSES:
-            proven_terminal.add(terminal_key)
-    return proven_terminal
-
-
-def build_lite_remediation_start_here(
-    raw_paths: list[dict[str, Any]],
-    domains: dict[str, Any],
-    *,
-    total_executed_paths: int,
-    total_mapped_paths: int,
-    bounded: bool = False,
-    limit: int = MAX_CHOKEPOINT_REMEDIATIONS,
-) -> LiteRemediationStartHere:
-    """Build the "Start here" lead led by the validated-paths-broken ranking.
-
-    This is the LITE mirror of the PRO deliverable's
-    ``build_remediation_start_here`` (E4). It leads the remediation block with the
-    technique ranking ADscan already computes — fixes ordered by how many of the
-    client's attack paths each one breaks, weighting executed over theoretical and
-    remediation effort (:func:`compute_technique_priorities`). It does NOT reorder
-    that ranking: it consumes the rows in the order given, reframes the copy to
-    counts through the shared ``adscan_core.reporting.chokepoint_copy`` SSOT, and
-    attaches the structural-choke badge as an independent decoration.
-
-    The displayed COUNT is scoped to what ADscan actually EXECUTED, so the
-    "validated / executed" wording is literally true (the "validated, not
-    estimated" wedge). A row is worded off its EXECUTED count
-    (``exploited_paths``) against the executed-path total; a row whose technique
-    appears only in THEORETICAL paths (executed count 0) is worded "mapped" off
-    its all-status count against the mapped-path total, and never claims execution.
-    The ORDER stays the ranking's regardless.
-
-    The node total-cut ("choke cardinality") is not the lead here — it survives
-    only as the :data:`STRUCTURAL_CHOKE_BADGE` on a row whose remediation maps to
-    a true articulation point (a node whose persisted total-cut cardinality is
-    positive). The badge decorates; it never sets order.
-
-    Pure / side-effect-free. It uses NOTHING from ``adscan_internal.pro`` — the
-    ranking lives under ``services/`` and the copy under ``adscan_core`` (the tier
-    boundary), so both tiers derive the same lead without a shared PRO import.
-
-    Args:
-        raw_paths: The union of every domain's attack-path records — the same
-            paths the report renders. Passed to ``compute_technique_priorities``.
-        domains: The technical report's ``domains`` mapping, read only for the
-            persisted node total-cut used by the structural-choke badge.
-        total_executed_paths: Attack paths ADscan executed end to end (the proven
-            bucket) — the denominator for an executed-framed row.
-        total_mapped_paths: The total attack paths (all statuses) — the
-            denominator for a theoretical-only ("mapped") row.
-        bounded: Whether route discovery was bounded or sampled, which caveats
-            the headline.
-        limit: Maximum ranked rows to surface.
-
-    Returns:
-        A resolved :class:`LiteRemediationStartHere`. ``present`` is ``False`` —
-        and the lead is omitted — when there are no priorities to lead with (no
-        paths, or none carrying client exposure).
-    """
-    _empty = LiteRemediationStartHere(
-        present=False,
-        headline="",
-        total_executed_paths=int(total_executed_paths),
-        total_mapped_paths=int(total_mapped_paths),
-        rows=(),
-        kpi_big="",
-        kpi_ratio="",
-        kpi_context="",
-    )
-    if not raw_paths:
-        return _empty
-
-    priorities: list[TechniquePriority] = compute_technique_priorities(
-        raw_paths, total_paths=total_mapped_paths
-    )
-    if not priorities:
-        return _empty
-
-    # CONTAINMENT-first prefix, replacing the proven-first one.
-    #
-    # Proof is no longer a sort key in either tier. It inverted the work order:
-    # proven-versus-theoretical says whether ADscan WALKED the route, not whether
-    # the fix works, so ranking the client's WORK by the quality of our own
-    # evidence put a fix closing 7 of 47 routes above the one closing 42 of 47.
-    # Here it was worse than in the paid report, because the impact BARS followed
-    # the counts while the ROWS followed proof: the three widest bars sat at the
-    # bottom of the table, and prose does not beat a bar chart.
-    #
-    # What leads instead is containment: key material that left the client's
-    # control during the assessment, sorted by TIME CRITICALITY. Within each
-    # block the base ``compute_technique_priorities`` order is preserved (Python's
-    # sort is stable), which is already the exposure rule the decision calls for
-    # (``-paths_affected`` then remediation complexity, cheapest first). The
-    # documented LITE-vs-PRO within-block divergence therefore stands: PRO adds an
-    # ``_impact_score`` tiebreaker LITE cannot import across the tier boundary.
-    #
-    # Proof survives as the PROVEN pill on the row, which is where it belongs.
-    proven_step_techniques = _proven_step_technique_keys(raw_paths)
-    # Techniques proven as a route's domain-compromise TERMINAL (e.g. a DCSync that
-    # ends the route). Distinguishes a proven terminal from a mid-chain partial one,
-    # so the impact line reads the terminal role as the win it is instead of "mapped,
-    # not yet walked end to end" (findings 2).
-    proven_terminal_techniques = _proven_terminal_technique_keys(raw_paths)
-
-    def _is_proven(entry: TechniquePriority) -> bool:
-        return entry.exploited_paths > 0 or (
-            str(entry.technique or "").strip().lower() in proven_step_techniques
-        )
-
-    def _containment_kind(entry: TechniquePriority) -> str:
-        return containment_kind_for_technique(
-            str(entry.technique or ""), int(entry.exploited_paths)
-        )
-
-    priorities = sorted(
-        priorities,
-        key=lambda entry: (
-            0 if _containment_kind(entry) else 1,
-            containment_sort_rank(_containment_kind(entry))
-            if _containment_kind(entry)
-            else 0,
-        ),
-    )
-
-    card_map = _node_cardinality_map(domains)
-    # The affected-USER reach denominator (domain union of meta.affected_users),
-    # from the SAME source as each technique's reach_users so the percentage is
-    # self-consistent. 0 on a workspace with no user population -> path-count lead.
-    reach_total = domain_affected_user_total(raw_paths)
-
-    # Uniform-reach detection over the surfaced fixes that touch ANY ordinary user.
-    # On a bridged domain every ordinary account funnels through the same chains, so
-    # each such fix reaches the identical share (usually 100%) — a per-row reach
-    # lead then discriminates nothing, so it is stated ONCE above the table and each
-    # row leads with the attack-path count. Mirrors the PRO builder.
-    _shares: set[float] = set()
-    _reach_bearing = 0
-    for entry in priorities[:limit]:
-        _ru = int(entry.reach_users)
-        if _ru > 0:
-            _reach_bearing += 1
-            _shares.add(min(round(_ru / max(reach_total, 1) * 100, 1), 100.0))
-    reach_is_uniform = _reach_bearing >= 2 and len(_shares) == 1
-    uniform_reach_pct = next(iter(_shares)) if reach_is_uniform else 0.0
-
-    rows: list[LiteRemediationStartHereRow] = []
-    for entry in priorities[:limit]:
-        exploited = int(entry.exploited_paths)
-        affected = int(entry.paths_affected)
-        reach_users = int(entry.reach_users)
-        reach_pct = min(round(reach_users / max(reach_total, 1) * 100, 1), 100.0)
-        # The count is scoped to what was EXECUTED so "executed" is literally
-        # true. A technique that only appears in theoretical paths (executed
-        # count 0) is worded "mapped" and never claims execution.
-        row_executed = exploited > 0
-        # A technique proven only as a STEP on a partial route (its full chain not
-        # walked end to end) is still validated evidence: it must not read "not yet
-        # executed", it leads under the proven-first prefix, and it carries the
-        # PROVEN pill. Its COUNT stays in the mapped register (denominator-safe).
-        row_proven = row_executed or (
-            str(entry.technique or "").strip().lower() in proven_step_techniques
-        )
-        proven_step_only = row_proven and not row_executed
-        # A proven-step technique that is a route's domain-compromise TERMINAL (a
-        # DCSync ending the route) reads its terminal role as the win, not "mapped,
-        # not yet walked end to end" — even when the route into it is partial
-        # (findings 2).
-        proven_terminal = proven_step_only and (
-            str(entry.technique or "").strip().lower() in proven_terminal_techniques
-        )
-        item_line = remediation_item_line(
-            paths_broken=exploited if row_executed else affected,
-            total_validated_paths=(
-                int(total_executed_paths) if row_executed else int(total_mapped_paths)
-            ),
-            executed=row_executed,
-            mapped=not row_executed,
-            proven_step=proven_step_only,
-            proven_terminal=proven_terminal,
-            # For an executed row, also state the broader mapped blast radius so
-            # a high-leverage fix (few executed, many mapped) does not read as
-            # narrower than a lower mapped row (MED-1). Parity with PRO.
-            mapped_breadth=affected if row_executed else None,
-            total_mapped=int(total_mapped_paths) if row_executed else None,
-            # The affected-USER reach LEAD (falls back to the path count when the
-            # workspace carries no user population, or when reach is uniform).
-            reach_users=reach_users,
-            reach_total=reach_total,
-            reach_pct=reach_pct,
-            reach_is_uniform=reach_is_uniform,
-            source_kinds=entry.source_kinds,
-        )
-        choke_id = entry.top_choke_point_id.strip() or None
-        badge = bool(is_structural_choke(choke_id, card_map))
-        rows.append(
-            LiteRemediationStartHereRow(
-                rank=len(rows) + 1,
-                label=str(entry.label or entry.technique or ""),
-                item_line=item_line,
-                badge=badge,
-                badge_label=STRUCTURAL_CHOKE_BADGE if badge else "",
-                paths_affected=affected,
-                exploited_paths=exploited,
-                executed=row_executed,
-                proven=row_proven,
-                proven_badge_label=_PROVEN_TECHNIQUE_BADGE if row_proven else "",
-                reach_users=reach_users,
-                reach_total=reach_total,
-                reach_pct=reach_pct,
-                source_kinds=tuple(entry.source_kinds),
-                block=(
-                    "containment" if _containment_kind(entry) else "exposure"
-                ),
-                containment_kind=_containment_kind(entry),
-            )
-        )
-
-    if not rows:
-        return _empty
-
-    # Largest-single-reduction flag. This existed because the list LED
-    # proven-first, which BURIED the single fix that removes the most attack
-    # paths (an ESC1 breaking 42 of 48 sat at #4 while a proven #1 broke 8 of
-    # 48), so the biggest lever was flagged where the order could not show it.
-    #
-    # The exposure block is now ordered by exactly that figure, so within it the
-    # biggest lever IS the first row and the flag cannot fire. It is scoped to the
-    # exposure rows and kept rather than deleted: it is the detector that proves
-    # the ordering holds. If a future change ever buries a bigger lever again,
-    # this fires and the badge reappears on its own.
-    has_largest_reduction = False
-    _exposure_idx = [i for i, row in enumerate(rows) if row.block != "containment"]
-    if int(total_mapped_paths) > 0 and _exposure_idx:
-        largest_idx = max(_exposure_idx, key=lambda i: rows[i].paths_affected)
-        first_exposure = _exposure_idx[0]
-        if (
-            largest_idx != first_exposure
-            and rows[largest_idx].paths_affected > rows[first_exposure].paths_affected
-        ):
-            biggest = rows[largest_idx]
-            rows[largest_idx] = replace(
-                biggest,
-                largest_reduction=True,
-                largest_reduction_label=(
-                    f"Largest single reduction · {biggest.paths_affected:,} "
-                    f"of {int(total_mapped_paths):,}"
-                ),
-            )
-            has_largest_reduction = True
-
-    # The headline claims execution only when the top fix touches an executed
-    # path. If the top fix is theoretical-only it speaks of MAPPED paths so the
-    # lead never overstates.
-    top = rows[0]
-    top_executed = top.executed
-    top_paths_broken = top.exploited_paths if top_executed else top.paths_affected
-    top_denominator = (
-        int(total_executed_paths) if top_executed else int(total_mapped_paths)
-    )
-    # Containment leads the whole section, so the headline states that and why
-    # before it states the ordering rule for the fixes below it. Same copy SSOT
-    # the paid deliverable uses, so the two tiers cannot word it differently.
-    containment_count = sum(1 for row in rows if row.block == "containment")
-    headline = remediation_start_here_headline(
-        top_paths_broken=top_paths_broken,
-        total_validated_paths=top_denominator,
-        bounded=bounded,
-        mapped=not top_executed,
-        reach_users=top.reach_users,
-        reach_total=top.reach_total,
-        reach_pct=top.reach_pct,
-        reach_is_uniform=reach_is_uniform,
-        containment_count=containment_count,
-    )
-    kpi = remediation_kpi_lines(
-        top_paths_broken=top_paths_broken,
-        total_validated_paths=top_denominator,
-        executed=top_executed,
-        mapped=not top_executed,
-        bounded=bounded,
-        reach_users=top.reach_users,
-        reach_total=top.reach_total,
-        reach_pct=top.reach_pct,
-        reach_is_uniform=reach_is_uniform,
-    )
-    # A single linear attack chain leaves the leading rows tied on the exact
-    # same paths-broken count. LITE's ranking (``compute_technique_priorities``)
-    # already breaks that tie by ascending remediation-complexity rank (cheapest
-    # first) as its OWN sort key, so no reordering happens here — this only
-    # explains the tie to the client instead of repeating an unexplained "N of
-    # N" across every leading row, mirroring the PRO deliverable's chain_note.
-    tie_size = 0
-    for row in rows:
-        if (
-            row.paths_affected == top.paths_affected
-            and row.exploited_paths == top.exploited_paths
-        ):
-            tie_size += 1
-        else:
-            break
-    chain_note = remediation_chain_note(tie_size) if tie_size > 1 else ""
-    by_design = _lite_by_design_notes(raw_paths)
-    return LiteRemediationStartHere(
-        present=True,
-        headline=headline,
-        chain_note=chain_note,
-        total_executed_paths=int(total_executed_paths),
-        total_mapped_paths=int(total_mapped_paths),
-        rows=tuple(rows),
-        kpi_big=kpi["big"],
-        kpi_ratio=kpi["ratio"],
-        kpi_context=kpi["context"],
-        reach_is_uniform=reach_is_uniform,
-        # The uniform-case section lead carries the people STAKES prominently (the
-        # affected-user population + share), so the buyer's number leads instead of
-        # sitting in a quiet aside while the rows show only path counts.
-        reach_uniform_note=(
-            reach_uniform_note(
-                uniform_reach_pct,
-                reach_total=reach_total,
-                containment_count=containment_count,
-                # Derived from the rows shown, so the note never claims "every fix
-                # below" over rows that each say no ordinary account runs through.
-                reach_fixes=_reach_bearing,
-                foothold_fixes=sum(1 for row in rows if int(row.reach_users) <= 0),
-            )
-            if reach_is_uniform
-            else ""
-        ),
-        by_design=by_design,
-        by_design_note=by_design_note_lead(len(by_design)),
-        has_largest_reduction=has_largest_reduction,
-        containment_count=containment_count,
-        containment_note=containment_block_note(containment_count),
-        # The order, from the SAME copy SSOT the paid deliverable renders, so the
-        # free and paid reports cannot word this key differently.
-        order_rule=remediation_order_sentence(containment_count),
-        order_rule_clause=REMEDIATION_ORDER_CLAUSE,
-        has_structural_badge=any(row.badge for row in rows),
-    )
-
-
-def build_chokepoint_remediation(
-    domains: dict[str, Any], *, limit: int = MAX_CHOKEPOINT_REMEDIATIONS
-) -> ChokePointRemediation:
-    """Build the "Start here" prioritized choke-point section from the persisted block.
-
-    A choke point is a directory object whose removal severs the most validated
-    attack routes to high-value (Tier 0) targets. This is the CARDINALITY-based
-    remediation ranking mandated by the project doctrine (rank by validated cut
-    set, never by materialized-path centrality), read straight from each domain's
-    persisted ``chokepoint_cardinality["ranked_chokepoints"]`` — already
-    severity-led, blast-radius-tied, JSON-safe and labelled at the one seam that
-    HAS the graph. LITE therefore needs NO graph access and NO ranking here: it
-    reads the pre-ranked rows, aggregates them across domains, and renders.
-
-    The rows are sorted by the persisted ``(severity_rank, -cardinality)`` key —
-    the same two-axis order the paid deliverable and the platform use — so all
-    three surfaces agree on which fix matters most. The headline's routes number
-    is the TOP single choke's OWN cardinality (the "fix 1 object" carry-forward),
-    never the aggregate of the shown rows. The bounded caveat and the honest
-    edge-cuts-0 note both ride on the domain that owns that leading choke.
-
-    Args:
-        domains: The technical report's ``domains`` mapping (domain → data dict).
-        limit: Maximum choke rows to render.
-
-    Returns:
-        A resolved :class:`ChokePointRemediation`. ``present`` is ``False`` — and
-        the section is omitted — when no domain carries a
-        ``chokepoint_cardinality`` block with pre-ranked rows (a scan predating
-        this signal renders exactly as before).
-    """
-    _empty = ChokePointRemediation(
-        present=False, headline="", rows=(), edge_note="", bounded=False
-    )
-    if not isinstance(domains, dict):
-        return _empty
-
-    # Gather every domain's pre-ranked choke rows, tagged with the domain and its
-    # block so the leading choke's caveat/edge-note can be resolved after sorting.
-    gathered: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
-    for domain_name, domain_data in domains.items():
-        if not isinstance(domain_data, dict):
-            continue
-        block = domain_data.get("chokepoint_cardinality")
-        if not isinstance(block, dict):
-            continue
-        ranked = block.get("ranked_chokepoints")
-        if not isinstance(ranked, list):
-            continue
-        for entry in ranked:
-            if isinstance(entry, dict):
-                gathered.append((entry, str(domain_name), block))
-
-    if not gathered:
-        return _empty
-
-    # Sort by the persisted two-axis key: severity leads (lower rank = more
-    # severe), then blast radius descending. This mirrors the stamp seam's order
-    # so a cross-domain report keeps the same "which fix first" verdict.
-    gathered.sort(
-        key=lambda g: (
-            int(g[0].get("severity_rank") or 0),
-            -int(g[0].get("cardinality") or 0),
-        )
-    )
-
-    rows: list[ChokePointRemediationRow] = []
-    for entry, domain_name, _block in gathered[:limit]:
-        severity_value = str(entry.get("severity") or "").upper()
-        rows.append(
-            ChokePointRemediationRow(
-                rank=len(rows) + 1,
-                # The persisted node_label / protected_terminal_label are raw
-                # attack-graph labels; humanize both through the shared choke-point
-                # SSOT (de-shout the node-label, strip @WELLKNOWN / @domain, keep a
-                # localized built-in in its OWN directory language) so the free and
-                # paid choke-point tables name the same object identically and never
-                # leak a shouting UPN / machine account / @WELLKNOWN sentinel.
-                object_label=humanize_chokepoint_node_label(
-                    str(entry.get("node_label") or entry.get("node_id") or ""),
-                    domain_name,
-                ),
-                protected_target=humanize_chokepoint_node_label(
-                    str(entry.get("protected_terminal_label") or ""),
-                    domain_name,
-                ),
-                severity=_CHOKEPOINT_SEVERITY_LABELS.get(
-                    severity_value, severity_value.title()
-                ),
-                routes_severed=int(entry.get("cardinality") or 0),
-                domain=domain_name,
-            )
-        )
-
-    if not rows:
-        return _empty
-
-    has_protected_targets = any(row.protected_target for row in rows)
-
-    # The leading choke owns the caveat and the honest edge-note. The block that
-    # produced the top gathered row is the second tuple element's source.
-    _top_entry, _top_domain, top_block = gathered[0]
-    bounded = bool(top_block.get("bounded"))
-
-    # The copy says "fix 1 object", so the headline number is the TOP single
-    # choke's OWN blast radius, never the aggregate of the shown rows.
-    headline = chokepoint_headline(
-        top_object_count=len(rows),
-        routes_severed=rows[0].routes_severed,
-        bounded=bounded,
-    )
-
-    # Honest edge-cuts-0 note: node chokes present, but no single-edge choke, so
-    # only removing the object closes the routes. Keyed on the leading choke's
-    # OWN domain block (top_chokepoints holds the edge chokes).
-    top_edges = top_block.get("top_chokepoints")
-    has_edge_choke = isinstance(top_edges, list) and bool(top_edges)
-    edge_note = "" if has_edge_choke else _CHOKEPOINT_EDGE_REDUNDANCY_NOTE
-
-    return ChokePointRemediation(
-        present=True,
-        headline=headline,
-        rows=tuple(rows),
-        edge_note=edge_note,
-        bounded=bounded,
-        has_protected_targets=has_protected_targets,
-    )
-
-
 #: Status tones for the change ledger, mapped from the cleanup taxonomy's
 #: buckets onto the design system's chip tones. ``manual`` is the one the
 #: client must act on, so it carries the same weight as an unresolved finding.
@@ -2817,7 +2340,7 @@ def _display_timestamp(value: Any) -> str:
         return raw
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc)
-    return parsed.strftime("%B %d, %Y · %H:%M UTC")
+    return format_datetime(parsed)
 
 
 def _change_rows(
@@ -2853,7 +2376,12 @@ def _change_rows(
             entry.get("outcome")
             or cleanup_outcome({"bucket": bucket, "manual_reason": entry.get("manual_reason")})
         )
-        copy = OUTCOME_COPY.get(outcome)
+        # Read through the accessor, which answers in the active report
+        # language; ``OUTCOME_COPY`` itself keeps its English (the platform
+        # serves it as is). Membership is still tested against the table, so an
+        # unrecognised outcome falls back to the ledger's own label exactly as
+        # before rather than to the accessor's in-progress default.
+        copy = outcome_copy(outcome) if outcome in OUTCOME_COPY else None
         chip = (
             str(entry.get("status_label") or "")
             if bucket == "kept"
@@ -2869,6 +2397,15 @@ def _change_rows(
             if isinstance(a, dict)
         )
         detail = label
+        object_dn = str(entry.get("object_dn") or "")
+        target = str(entry.get("target") or "")
+        # The shared label (object first, a group membership as "member added to
+        # group"). The Undone table names a change by its target, and a group
+        # membership by the shared label, with the object below when it adds
+        # something.
+        object_label = str(entry.get("object_label") or object_dn or target)
+        membership = str(entry.get("kind") or "").strip().lower() in GROUP_MEMBERSHIP_KINDS
+        table_name = object_label if membership else (target or object_label)
         performed_at = _display_timestamp(
             entry.get("verified_at")
             or entry.get("reverted_at")
@@ -2879,6 +2416,11 @@ def _change_rows(
                 kind=str(entry.get("kind_display") or entry.get("kind") or "Change"),
                 target=str(entry.get("target") or ""),
                 object_dn=str(entry.get("object_dn") or ""),
+                object_label=object_label,
+                table_name=table_name,
+                object_detail=(
+                    object_dn if object_dn and object_dn not in table_name else ""
+                ),
                 domain=str(entry.get("domain") or ""),
                 status_label=str(entry.get("status_label") or ""),
                 status_tone=tone,
@@ -2919,7 +2461,7 @@ def _outcome_groups(
         members = tuple(r for r in rows if r.outcome == key)
         if not members:
             continue
-        copy = OUTCOME_COPY[key]
+        copy = outcome_copy(key)
         tone = _OUTCOME_CHIP_TONE.get(copy.tone, "gap")
         groups.append(
             ChangeOutcomeGroup(
@@ -3053,67 +2595,91 @@ def build_bottom_line(
     #    other way (100 is healthy), and calling a 2 an "exposure score" in a
     #    document titled Exposure Report reads as "2% exposed, we are fine".
     parts.append(
-        f"The posture score is {score.score} of 100, in the {score.label.lower()} band."
+        tr(
+            "The posture score is {score} of 100, in the {band} band.",
+            score=score.score,
+            band=_posture_band_label(score.label).lower(),
+        )
     )
 
     # 2. WHY it sits there — lead with the dominant driver.
     if paths_to_da > 0:
         parts.append(
-            f"{paths_to_da} attack path{'' if paths_to_da == 1 else 's'} "
-            f"reach{'es' if paths_to_da == 1 else ''} full domain compromise, "
-            "which is the finding that matters most here regardless of how the "
-            "severity counts read."
+            trn(
+                "{n} attack path reaches full domain compromise, which is the "
+                "finding that matters most here regardless of how the severity "
+                "counts read.",
+                "{n} attack paths reach full domain compromise, which is the "
+                "finding that matters most here regardless of how the severity "
+                "counts read.",
+                paths_to_da,
+            )
         )
     elif tier0_exposed > 0:
         parts.append(
-            f"{tier0_exposed} Tier 0 asset{'' if tier0_exposed == 1 else 's'} "
-            f"{'is' if tier0_exposed == 1 else 'are'} reachable, which drives the "
-            "score more than the severity counts do."
+            trn(
+                "{n} Tier 0 asset is reachable, which drives the score more "
+                "than the severity counts do.",
+                "{n} Tier 0 assets are reachable, which drives the score more "
+                "than the severity counts do.",
+                tier0_exposed,
+            )
         )
     elif priority > 0:
         parts.append(
-            f"{priority} high-priority finding{'' if priority == 1 else 's'} "
-            f"({critical} critical, {high} high) drive the score."
+            trn(
+                "{n} high-priority finding ({critical} critical, {high} high) "
+                "drive the score.",
+                "{n} high-priority findings ({critical} critical, {high} high) "
+                "drive the score.",
+                priority,
+                critical=critical,
+                high=high,
+            )
         )
     else:
         parts.append(
-            "No paths to domain compromise and no high-priority findings were identified."
+            _("No paths to domain compromise and no high-priority findings were identified.")
         )
 
     # 3. The floor, stated plainly, with what lifts the cap.
     if floored:
         parts.append(
-            f"While any of those remain, the score is capped at {CRITICAL_BAND_TOP} "
-            "no matter how many findings are closed, so closing them is what lets "
-            "the number move at all."
+            tr(
+                "While any of those remain, the score is capped at {cap} no "
+                "matter how many findings are closed, so closing them is what "
+                "lets the number move at all.",
+                cap=CRITICAL_BAND_TOP,
+            )
         )
 
-    # 4. WHAT lifts it — concrete, ordered, and honest about what LITE can point
-    # at. It says "from the top" and nothing about proof: the ranked list is
-    # ordered by how many paths each fix closes, and proof is a badge on a row
-    # that orders nothing (CLAUDE.md, three-block decision 2026-10-07). Both of
-    # these sentences used to tell the reader proven fixes lead, which contradicts
-    # the order the very section they point at prints above its own table.
+    # 4. WHAT lifts it, concrete and honest about what LITE can point at. The
+    # findings are ordered by severity and no scan-time figure says how many
+    # routes a fix closes (founder decision 2026-11-28: only a generated plan
+    # makes that claim), so this never points at a route ranking.
     if paths_to_da > 0 or tier0_exposed > 0:
         if priority > 0:
             parts.append(
-                f"Cut the paths first by closing the {priority} high-priority "
-                f"finding{'' if priority == 1 else 's'} ({critical} critical, "
-                f"{high} high) listed below; the paths overlap heavily, so work "
-                "the fixes ranked overleaf from the top, which is where the one "
-                "that closes the most paths sits."
+                trn(
+                    "Cut the paths first by closing the {n} high-priority "
+                    "finding ({critical} critical, {high} high), listed below "
+                    "in order of severity.",
+                    "Cut the paths first by closing the {n} high-priority "
+                    "findings ({critical} critical, {high} high), listed below "
+                    "in order of severity.",
+                    priority,
+                    critical=critical,
+                    high=high,
+                )
             )
         else:
-            parts.append(
-                "Work the fixes ranked overleaf from the top, which is where the "
-                "one that closes the most paths sits."
-            )
+            parts.append(_("Work through the findings listed below, most severe first."))
     elif priority > 0:
         parts.append(
-            "Closing the critical and high findings below is what moves the score."
+            _("Closing the critical and high findings below is what moves the score.")
         )
 
-    return " ".join(parts)
+    return join_sentences(parts)
 
 
 def reach_walked_end_to_end(raw_paths: Sequence[Mapping[str, Any]]) -> bool:
@@ -3142,7 +2708,7 @@ def reach_walked_end_to_end(raw_paths: Sequence[Mapping[str, Any]]) -> bool:
 #: back to SAMPLED coverage (a control mega-hub). The headline figure stays a
 #: ROUTE count; the note states the coverage boundary that route count was found
 #: within. (No em-dash: this is client-facing prose.)
-_SAMPLED_COVERAGE_NOTE = (
+_SAMPLED_COVERAGE_NOTE = gettext_noop(
     "sampled coverage: every reachable Tier-0 target represented"
 )
 
@@ -3234,11 +2800,15 @@ def build_verdict(
     ):
         reachable = headline.reachable
         if reachable > 0:
-            plural = "" if reachable == 1 else "s"
-            suffix = " (sampled coverage)" if headline.sampled else ""
+            suffix = _(" (sampled coverage)") if headline.sampled else ""
             return (
                 str(reachable),
-                f"reachable route{plural} to full domain compromise{suffix}.",
+                trn(
+                    "reachable route to full domain compromise{suffix}.",
+                    "reachable routes to full domain compromise{suffix}.",
+                    reachable,
+                    suffix=suffix,
+                ),
                 "critical",
             )
         if headline.compromised:
@@ -3246,20 +2816,21 @@ def build_verdict(
             # survived the fallback: state the compromise, never a bare "0".
             return (
                 "",
-                "full domain compromise was achieved in this environment.",
+                _("full domain compromise was achieved in this environment."),
                 "critical",
             )
     if paths_total <= 0:
-        return ("0", "attack paths were identified in this environment.", "ok")
+        return ("0", _("attack paths were identified in this environment."), "ok")
     if paths_to_da <= 0:
-        plural = "" if paths_total == 1 else "s"
         return (
             "0",
-            f"of the {paths_total} identified attack path{plural} reaches full "
-            "domain compromise.",
+            trn(
+                "of the {n} identified attack path reaches full domain compromise.",
+                "of the {n} identified attack paths reaches full domain compromise.",
+                paths_total,
+            ),
             "ok",
         )
-    plural = "" if paths_total == 1 else "s"
     clause = reaches_full_compromise_clause(
         end_to_end_proven,
         plural=paths_to_da != 1,
@@ -3271,7 +2842,12 @@ def build_verdict(
     )
     return (
         str(paths_to_da),
-        f"of {paths_total} identified attack path{plural} {clause}.",
+        trn(
+            "of {n} identified attack path {clause}.",
+            "of {n} identified attack paths {clause}.",
+            paths_total,
+            clause=clause,
+        ),
         "critical",
     )
 
@@ -3284,6 +2860,7 @@ def _build_sprawl_lead(
     reach_evidence: str | None = None,
     reach_reason: str = "",
     reach_awaiting_wait: int = 0,
+    partial_routes: int = 0,
 ) -> str:
     """Compose the SPRAWL headline, with path exposure demoted to its tail.
 
@@ -3311,18 +2888,43 @@ def _build_sprawl_lead(
     total = int(sprawl.get("domain_user_count", 0) or 0)
     ordinary_total = int(sprawl.get("ordinary_count", 0) or 0)
     pct = round(float(sprawl.get("pct", 0.0) or 0.0))
-    accounts = "account" if total == 1 else "accounts"
-    holds = "holds" if count == 1 else "hold"
-    lead = (
-        f"{count} of {total} domain user {accounts} ({pct}%) already "
-        f"{holds} Tier 0 privilege by group membership: none of them needs an "
-        f"attack path; each one is the destination."
-    )
+    # Two agreement axes in one sentence: the noun agrees with the POPULATION,
+    # the verb with the HOLDERS. One plural message cannot carry both, so the
+    # verb is branched in code and the noun pluralised by the language's own
+    # rules, which is how the paid report's template states the same sentence.
+    share_pct = format_percent_auto(pct)
+    if count == 1:
+        lead = trn(
+            "{holders} of {n} domain user account ({pct}) already holds Tier 0 "
+            "privilege by group membership: none of them needs an attack path; "
+            "each one is the destination.",
+            "{holders} of {n} domain user accounts ({pct}) already holds Tier 0 "
+            "privilege by group membership: none of them needs an attack path; "
+            "each one is the destination.",
+            total,
+            holders=count,
+            pct=share_pct,
+        )
+    else:
+        lead = trn(
+            "{holders} of {n} domain user account ({pct}) already hold Tier 0 "
+            "privilege by group membership: none of them needs an attack path; "
+            "each one is the destination.",
+            "{holders} of {n} domain user accounts ({pct}) already hold Tier 0 "
+            "privilege by group membership: none of them needs an attack path; "
+            "each one is the destination.",
+            total,
+            holders=count,
+            pct=share_pct,
+        )
     if sprawl.get("degenerate") or ordinary_total <= 0:
-        return (
-            f"{lead} No account sits outside the administrative tier, so there "
-            f"is no ordinary population left for path exposure to be measured "
-            f"against."
+        return "{lead} {tail}".format(
+            lead=lead,
+            tail=_(
+                "No account sits outside the administrative tier, so there is "
+                "no ordinary population left for path exposure to be measured "
+                "against."
+            ),
         )
     # Cap at the population that is genuinely ordinary. The reach figure counts
     # accounts observed on a path; if its Tier 0 attribution is lower than the
@@ -3330,22 +2932,59 @@ def _build_sprawl_lead(
     # ordinary accounts exposed than exist.
     affected = min(reach.ordinary_affected, ordinary_total)
     if reach.ordinary_available and affected > 0:
-        remaining = "account" if ordinary_total == 1 else "accounts"
-        also = "has" if affected == 1 else "have"
+        phrase = full_compromise_reach_phrase(
+            end_to_end_proven,
+            evidence=reach_evidence,
+            reason=reach_reason,
+            awaiting_wait_seconds=reach_awaiting_wait,
+        )
         # "8 of the remaining 8" reads as a typo: say "all" when it is all.
         if affected == ordinary_total:
-            share = "The 1 remaining" if ordinary_total == 1 else f"All {ordinary_total} remaining"
+            body = trn(
+                "The 1 remaining ordinary (non-administrative) account also "
+                "has {phrase}.",
+                "All {n} remaining ordinary (non-administrative) accounts also "
+                "have {phrase}.",
+                ordinary_total,
+                phrase=phrase,
+            )
+        elif affected == 1:
+            # Fewer affected than remain, so at least two remain: the noun is
+            # plural here whatever the language's rules, and only the verb
+            # agrees with the affected count.
+            body = tr(
+                "{affected} of the remaining {n} ordinary (non-administrative) "
+                "accounts also has {phrase}.",
+                affected=affected,
+                n=ordinary_total,
+                phrase=phrase,
+            )
         else:
-            share = f"{affected} of the remaining {ordinary_total}"
-        return (
-            f"{lead} {share} ordinary "
-            f"(non-administrative) {remaining} also {also} "
-            f"{full_compromise_reach_phrase(end_to_end_proven, evidence=reach_evidence, reason=reach_reason, awaiting_wait_seconds=reach_awaiting_wait)}."
-            f"{_tier1_remainder(sprawl)}"
-        )
-    return (
-        f"{lead} Tier separation is the finding here; path exposure is measured "
-        f"against what remains of it."
+            body = tr(
+                "{affected} of the remaining {n} ordinary (non-administrative) "
+                "accounts also have {phrase}.",
+                affected=affected,
+                n=ordinary_total,
+                phrase=phrase,
+            )
+        # The proof half of the account pair, only when the tail counts the
+        # same accounts the proof count is drawn from (the same gate the paid
+        # report applies).
+        if affected == reach.ordinary_affected:
+            proof = validated_accounts_sentence(
+                reach.ordinary_validated,
+                reach.ordinary_affected,
+                partial_routes=partial_routes,
+            )
+            if proof:
+                body = join_sentences((body, proof))
+        return f"{lead} {body}{_tier1_remainder(sprawl)}"
+    return "{lead} {tail}".format(
+        lead=lead,
+        tail=_(
+            "Tier separation is the finding here; path exposure is measured "
+            "against what remains of it."
+        ),
     )
 
 
@@ -3386,14 +3025,34 @@ def _build_sprawl_tail(sprawl: Mapping[str, Any] | None) -> str:
     if count <= 0 or total <= 0:
         return ""
     pct = round(float(sprawl.get("pct", 0.0) or 0.0))
-    accounts = "account" if total == 1 else "accounts"
-    holds = "holds" if count == 1 else "hold"
-    excluded = "is" if count == 1 else "are"
-    return (
-        f" A further {count} of the {total} {accounts} assessed ({pct}%) "
-        f"already {holds} Tier 0 privilege by group membership and {excluded} "
-        f"excluded from the figure above."
-    )
+    # Same two axes as the lead sentence: the noun agrees with the population,
+    # the two verbs with the holders.
+    share_pct = format_percent_auto(pct)
+    if count == 1:
+        body = trn(
+            "A further {holders} of the {n} account assessed ({pct}) already "
+            "holds Tier 0 privilege by group membership and is excluded from "
+            "the figure above.",
+            "A further {holders} of the {n} accounts assessed ({pct}) already "
+            "holds Tier 0 privilege by group membership and is excluded from "
+            "the figure above.",
+            total,
+            holders=count,
+            pct=share_pct,
+        )
+    else:
+        body = trn(
+            "A further {holders} of the {n} account assessed ({pct}) already "
+            "hold Tier 0 privilege by group membership and are excluded from "
+            "the figure above.",
+            "A further {holders} of the {n} accounts assessed ({pct}) already "
+            "hold Tier 0 privilege by group membership and are excluded from "
+            "the figure above.",
+            total,
+            holders=count,
+            pct=share_pct,
+        )
+    return f" {body}"
 
 
 def build_verdict_reach(
@@ -3404,6 +3063,7 @@ def build_verdict_reach(
     reach_evidence: str | None = None,
     reach_reason: str = "",
     reach_awaiting_wait: int = 0,
+    partial_routes: int = 0,
 ) -> str:
     """Compose the account-population line that sits under the verdict.
 
@@ -3447,30 +3107,57 @@ def build_verdict_reach(
             reach_evidence=reach_evidence,
             reach_reason=reach_reason,
             reach_awaiting_wait=reach_awaiting_wait,
+            partial_routes=partial_routes,
         )
     if not reach.available or reach.affected <= 0 or reach.total <= 0:
         return ""
     if reach.ordinary_available and reach.ordinary_affected > 0:
-        accounts = "account" if reach.ordinary_total == 1 else "accounts"
-        has_or_have = "has" if reach.ordinary_affected == 1 else "have"
-        lead = (
-            f"{reach.ordinary_affected} of {reach.ordinary_total} ordinary "
-            f"(non-administrative) domain user {accounts} {has_or_have} "
-            f"{full_compromise_reach_phrase(end_to_end_proven, evidence=reach_evidence, reason=reach_reason, awaiting_wait_seconds=reach_awaiting_wait)}"
+        phrase = full_compromise_reach_phrase(
+            end_to_end_proven,
+            evidence=reach_evidence,
+            reason=reach_reason,
+            awaiting_wait_seconds=reach_awaiting_wait,
         )
-        if reach.ordinary_affected >= reach.ordinary_total:
-            sentence = f"{lead}."
-        else:
-            sentence = f"{lead} ({reach.ordinary_pct:g}% of them)."
-        return f"{sentence}{_build_sprawl_tail(sprawl)}"
-    accounts = "account" if reach.total == 1 else "accounts"
-    lead = (
-        f"{reach.affected} of {reach.total} domain user {accounts} "
-        f"hold a path to full domain compromise"
-    )
+        sentence = ordinary_accounts_reach_sentence(
+            reach.ordinary_affected,
+            reach.ordinary_total,
+            pct=reach.ordinary_pct,
+            phrase=phrase,
+        )
+        # The proof half of the account pair: of these ordinary accounts, how
+        # many hold a route ADscan executed end to end. Worded by the shared
+        # SSOT the paid report and the web Overview print; empty on a scan
+        # that did not record the count.
+        proof = validated_accounts_sentence(
+            reach.ordinary_validated,
+            reach.ordinary_affected,
+            partial_routes=partial_routes,
+        )
+        if proof:
+            sentence = join_sentences((sentence, proof))
+        # The ordinary figure is the Tier 2 population and the tail counts the
+        # Tier 0 holders; the Tier 1 accounts are named so the three add up to
+        # the accounts assessed, as the paid report states it.
+        tier1 = _tier1_remainder(sprawl) if sprawl and sprawl.get("available") else ""
+        return f"{sentence}{_build_sprawl_tail(sprawl)}{tier1}"
     if reach.is_every_account:
-        return f"{lead}: every account in the domain."
-    return f"{lead} ({reach.pct:g}% of the directory)."
+        return trn(
+            "{affected} of {n} domain user account hold a path to full domain "
+            "compromise: every account in the domain.",
+            "{affected} of {n} domain user accounts hold a path to full domain "
+            "compromise: every account in the domain.",
+            reach.total,
+            affected=reach.affected,
+        )
+    return trn(
+        "{affected} of {n} domain user account hold a path to full domain "
+        "compromise ({pct} of the directory).",
+        "{affected} of {n} domain user accounts hold a path to full domain "
+        "compromise ({pct} of the directory).",
+        reach.total,
+        affected=reach.affected,
+        pct=format_percent_auto(reach.pct),
+    )
 
 
 @dataclass(frozen=True)
@@ -3523,17 +3210,22 @@ def build_exposure_figure(
         return ExposureFigure(
             available=True,
             pct=reach.ordinary_pct,
-            label="Ordinary accounts exposed",
-            sub=(
-                f"{tier0_reach_sub_phrase(end_to_end_proven, evidence=reach_evidence, reason=reach_reason, awaiting_wait_seconds=reach_awaiting_wait)}"
-                " · higher is worse"
+            label=_("Ordinary accounts exposed"),
+            sub=tr(
+                "{phrase} · higher is worse",
+                phrase=tier0_reach_sub_phrase(
+                    end_to_end_proven,
+                    evidence=reach_evidence,
+                    reason=reach_reason,
+                    awaiting_wait_seconds=reach_awaiting_wait,
+                ),
             ),
         )
     return ExposureFigure(
         available=True,
         pct=reach.pct,
-        label="Domain accounts exposed",
-        sub="hold a path to full domain compromise · higher is worse",
+        label=_("Domain accounts exposed"),
+        sub=_("hold a path to full domain compromise · higher is worse"),
     )
 
 
@@ -3549,7 +3241,10 @@ def build_severity_slices(counts: dict[str, int]) -> tuple[SeveritySlice, ...]:
     return tuple(
         SeveritySlice(
             key=sev,
-            label=sev.capitalize(),
+            # The band's client label from the shared SSOT, which answers in the
+            # report language. ``sev.capitalize()`` produced the same four words
+            # in English and would have printed them untranslated.
+            label=severity_band_label(sev) or sev.capitalize(),
             count=counts.get(sev, 0),
             share=round(counts.get(sev, 0) / denominator * 100, 2),
         )
@@ -3562,20 +3257,20 @@ def build_severity_slices(counts: dict[str, int]) -> tuple[SeveritySlice, ...]:
 #: correct and English, but written for an operator; these read as the positive
 #: fact the callout is about, and they NEVER attribute the close to a defensive
 #: product. Any unmapped reason falls through unchanged (already client-safe).
-_HARDENING_REASON_PHRASES: tuple[tuple[str, str], ...] = (
-    (
-        "channel binding",
-        "LDAP signing and channel binding are enforced, defeating an NTLM relay to LDAP",
+#: Keys are substrings of the engine's own ``blocked_reason``, matched in order
+#: and never shown; values are the client sentences they select, marked for
+#: translation and translated where they are read.
+_HARDENING_REASON_PHRASES: dict[str, str] = {
+    "channel binding": gettext_noop(
+        "LDAP signing and channel binding are enforced, defeating an NTLM relay to LDAP"
     ),
-    (
-        "signing is enforced",
-        "LDAP signing is enforced, defeating an NTLM relay to LDAP",
+    "signing is enforced": gettext_noop(
+        "LDAP signing is enforced, defeating an NTLM relay to LDAP"
     ),
-    (
-        "reflection",
-        "the single-domain-controller topology mitigates NTLM self-relay",
+    "reflection": gettext_noop(
+        "the single-domain-controller topology mitigates NTLM self-relay"
     ),
-)
+}
 
 
 def _hardening_reason_phrase(reason: str) -> str:
@@ -3589,14 +3284,16 @@ def _hardening_reason_phrase(reason: str) -> str:
     text = str(reason or "").strip()
     lowered = text.lower()
     chosen = ""
-    for needle, phrase in _HARDENING_REASON_PHRASES:
+    for needle, phrase in _HARDENING_REASON_PHRASES.items():
         if needle in lowered:
-            chosen = phrase
+            chosen = gettext(phrase)
             break
     # Unmapped: keep the engine's own English, tidied. It is already client-safe
-    # (an observed configuration/topology fact), just written tersely.
+    # (an observed configuration/topology fact), just written tersely — and a
+    # reason only the engine's operator vocabulary has words for is reported as
+    # recorded rather than guessed at in another language.
     if not chosen:
-        chosen = text.lstrip("-— ").strip() or "Closed by configuration"
+        chosen = text.lstrip("-— ").strip() or _("Closed by configuration")
     # Rendered as its own sentence after the technique lead-in, so it opens with a
     # capital.
     return chosen[:1].upper() + chosen[1:] if chosen else chosen
@@ -3611,18 +3308,24 @@ def _hardening_reason_phrase(reason: str) -> str:
 _HARDENING_AVENUE_OUTCOME: tuple[tuple[str, str], ...] = (
     (
         "shadowcred",
-        "Relaying the captured authentication would have written shadow credentials "
-        "to seize the target account",
+        gettext_noop(
+            "Relaying the captured authentication would have written shadow "
+            "credentials to seize the target account"
+        ),
     ),
     (
         "rbcd",
-        "Relaying the captured authentication would have granted resource-based "
-        "delegation over the target host",
+        gettext_noop(
+            "Relaying the captured authentication would have granted "
+            "resource-based delegation over the target host"
+        ),
     ),
     (
         "constraineddeleg",
-        "Relaying the captured authentication would have added a "
-        "constrained-delegation path onto the target host",
+        gettext_noop(
+            "Relaying the captured authentication would have added a "
+            "constrained-delegation path onto the target host"
+        ),
     ),
 )
 
@@ -3645,7 +3348,11 @@ def _hardening_avenue_reason(relation: str, reason: str) -> str:
             # the avenue, the shared root cause (lower-cased into the clause)
             # states the observed fact that closes it.
             root_body = root[:1].lower() + root[1:] if root else root
-            return f"{outcome}, but {root_body}"
+            return tr(
+                "{outcome}, but {cause}",
+                outcome=gettext(outcome),
+                cause=root_body,
+            )
     return root
 
 
@@ -3746,22 +3453,7 @@ def build_tier_glossary_rows() -> tuple[TierGlossaryRow, ...]:
 
 def _now_display() -> str:
     """Return a human-readable UTC timestamp for the report footer/cover."""
-    return datetime.now(timezone.utc).strftime("%B %d, %Y · %H:%M UTC")
-
-
-def _with_runbook_steps(obligation: dict[str, Any]) -> dict[str, Any]:
-    """An obligation carrying its procedure as command steps.
-
-    The document prints a procedure through ``terminal_block``, one block per
-    command with its prose outside, so an obligation that arrives with only the
-    flat ``runbook`` lines is split the same way the ledger splits it.
-    """
-    if not isinstance(obligation, dict) or obligation.get("runbook_steps"):
-        return obligation
-    lines = [str(line) for line in (obligation.get("runbook") or [])]
-    if not any(line.strip() for line in lines):
-        return obligation
-    return {**obligation, "runbook_steps": remediation_steps("\n".join(lines))}
+    return format_datetime(datetime.now(timezone.utc))
 
 
 def _no_framework_decision(technical_report: Any) -> bool:
@@ -3783,10 +3475,10 @@ def build_report_model(
     generated_at: Optional[str] = None,
     environment_changes: Optional[EnvironmentChangeResolution] = None,
     client_logo_uri: str = "",
-    obligations: Sequence[dict[str, Any]] = (),
     reference_environment: str = "",
     scan_summary: Optional[Mapping[str, Any]] = None,
     engagement_scope: Optional[Mapping[str, Any]] = None,
+    account_population: Iterable[str] | None = None,
 ) -> LiteReportModel:
     """Build the fully-resolved, client-safe report model from loaded data.
 
@@ -3804,14 +3496,9 @@ def build_report_model(
     model falls back to that block alone, which yields "record unavailable"
     rather than a clean run when it is missing.
 
-    ``obligations`` carries what the proven compromise obliges the client to do
-    (see :func:`~adscan_internal.services.post_compromise_obligations.load_post_compromise_obligations`).
-    It is a parameter for the same reason: deriving it reads the workspace
-    credential store, and this builder stays pure.
-
     ``scan_summary`` is the parsed ``scan_summary.json`` record for this run
     (:func:`~adscan_core.reporting.time_to_compromise.load_scan_summary`). It is
-    a parameter for the same reason as the two above: reading it is I/O and this
+    a parameter for the same reason as ``environment_changes``: reading it is I/O and this
     builder stays pure. Omit it and the document simply carries no time to
     compromise, which is the correct behaviour for a run that never produced one.
 
@@ -3838,8 +3525,8 @@ def build_report_model(
     findings, counts, finding_assets = _collect_findings(
         domains, multi_domain=multi_domain
     )
-    path_rows, paths_total, proven, partial, rendered_routes = _build_path_rows(
-        raw_paths, multi_domain=multi_domain
+    path_rows, paths_total, proven, partial, rendered_routes, (policy_extra, policy_left_out) = (
+        _build_path_rows(raw_paths, multi_domain=multi_domain)
     )
     # Any rendered row that stands for >1 origin route is an Axis-D fold. Gates the
     # routes-vs-findings wording so a no-fold document (the common case) stays
@@ -3872,10 +3559,13 @@ def build_report_model(
     )
 
     if not domain_names:
-        domain_label = "the assessed environment"
+        domain_label = _("the assessed environment")
     elif multi_domain:
-        domain_label = (
-            f"{len(domain_names)} domains ({', '.join(sorted(domain_names))})"
+        domain_label = trn(
+            "{n} domain ({names})",
+            "{n} domains ({names})",
+            len(domain_names),
+            names=join_items(sorted(domain_names)),
         )
     else:
         domain_label = domain_names[0]
@@ -3910,9 +3600,7 @@ def build_report_model(
     # Why the routes did not run, in the shared not-executed vocabulary (the
     # operator's "no", the policy's exclusion, the missing approval), the same
     # sentence the paid report states beside its headline.
-    verdict_not_executed = " ".join(
-        v.sentence() for v in domain_verdicts if v.kind in UNEXECUTED_VERDICTS
-    )
+    verdict_not_executed = join_sentences(statement_sentences(domain_verdicts))
     # Reach beyond the engagement scope, from each domain's stamped KPI block
     # (the same view the paid report and the web read).
     beyond_scope_view = beyond_scope_reach_view(
@@ -3954,10 +3642,11 @@ def build_report_model(
     # this document's ``domain_label``: the duration and the name then come from
     # one measurement, and a multi-domain label ("2 domains (a, b)") can never be
     # interpolated into a sentence that is about the one domain that fell.
-    time_to_compromise = time_to_compromise_from_summary(
+    time_to_compromise_figures = _time_to_compromise_figures(
         scan_summary,
         unauthenticated_start=_unauth_present,
     )
+    time_to_compromise = time_to_compromise_figures[0] if time_to_compromise_figures else None
     # The whole assessment's runtime, off the SAME persisted record. Resolved
     # unconditionally: unlike the figure above it does not depend on the
     # engagement having reached anything, and on a clean run it is the only time
@@ -3976,6 +3665,7 @@ def build_report_model(
         reach_evidence=reach_evidence,
         reach_reason=reach_reason,
         reach_awaiting_wait=reach_awaiting_wait,
+        partial_routes=sum(v.entry_proven for v in domain_verdicts),
     )
     # The headline exposure figure, LABELLED distinctly from the posture score.
     # Resolved from the SAME shared DomainUserReach SSOT and the SAME branch the
@@ -3984,6 +3674,9 @@ def build_report_model(
     # sentence can never quote different numbers — and the figure appears
     # whenever the prose states a reach, not only on the subset of artifacts
     # whose Tier split happens to reconcile.
+    _exposure_partial = exposure_partial_state(
+        domains[name] for name in domain_names
+    )
     exposure_figure = build_exposure_figure(
         domain_user_reach,
         end_to_end_proven=reach_end_to_end_proven,
@@ -4014,7 +3707,25 @@ def build_report_model(
     _report_lane = resolve_cta_lane()
     cta_lane_enterprise = _report_lane is CtaLane.ENTERPRISE
 
-    return LiteReportModel(
+    # Re-derive each domain's cleanup-account revert verdict counts from the FINAL
+    # change ledger before the scan-policy view is built, so the policy prose
+    # ("made N changes, of which M are confirmed reverted") reads the same ledger
+    # the environment-change disclosure does, not the scan-time counter captured
+    # before the final revert pass confirmed the reverts. SSOT:
+    # revert_permission.reconcile_report_coverage_verdicts. Mirrors the PRO SAR.
+    from adscan_internal.services.revert_permission import (  # noqa: PLC0415
+        reconcile_report_coverage_verdicts,
+    )
+
+    _lite_change_block = technical_report.get("environment_changes")
+    reconcile_report_coverage_verdicts(
+        domains.values(),
+        _lite_change_block.get("changes")
+        if isinstance(_lite_change_block, dict)
+        else None,
+    )
+
+    model = LiteReportModel(
         workspace_name=workspace_name,
         domain_label=domain_label,
         domain_count=len(domain_names),
@@ -4035,14 +3746,14 @@ def build_report_model(
         tier0_exposed=inputs.tier0_exposed,
         bottom_line=bottom_line,
         paths_coverage_sampled=coverage_sampled,
-        paths_coverage_note=_SAMPLED_COVERAGE_NOTE if coverage_sampled else "",
+        paths_coverage_note=gettext(_SAMPLED_COVERAGE_NOTE) if coverage_sampled else "",
         # Charcoal-ink master mark: the document is set on warm bone paper.
         # ``brand_assets`` names its variants after the BACKGROUND, so the
         # light-paper mark is "light".
         brand_logo_svg=brand_logo_svg_markup("light"),
         favicon_data_uri=brand_favicon_data_uri("light"),
         score=score.score,
-        score_label=score.label,
+        score_label=_posture_band_label(score.label),
         score_tone=_score_tone(score.score),
         severity_counts=counts,
         severity_slices=build_severity_slices(counts),
@@ -4056,25 +3767,19 @@ def build_report_model(
         # into fewer rendered rows, never moves this figure (guardrail #1).
         paths_omitted=max(0, paths_total - rendered_routes),
         paths_rendered_routes=rendered_routes,
+        paths_policy_extra=policy_extra,
         paths_folded=paths_folded,
         proven_paths=proven,
         paths_withheld_for_safety=sum(
             1 for _p in raw_paths if path_is_safety_abstention(_p)
         ),
         choke_points=build_choke_points(raw_paths),
-        chokepoint_remediation=build_chokepoint_remediation(domains),
-        # The "Start here" LEAD (E4): the same validated-paths-broken ranking the
-        # PRO deliverable leads with. Counts scoped to what ADscan EXECUTED
-        # (``proven``) so "validated" is literally true; the all-status
-        # ``paths_total`` is the mapped denominator for a theoretical-only fix.
-        # Route discovery being bounded/sampled caveats the headline.
-        remediation_start_here=build_lite_remediation_start_here(
-            raw_paths,
-            domains,
-            total_executed_paths=proven,
-            total_mapped_paths=paths_total,
-            bounded=bool(merge_attack_path_coverage(domains.values()).get("has_gap")),
-        ),
+        # Where the measured remediation plan comes from: the box that replaced
+        # the scan-time "Start here" ranking (no route-cut figure, no
+        # containment advice). TODO(WP-F): resolve the scan origin through
+        # ``adscan_core.reporting.scan_origin`` once it lands; the LITE row is
+        # the same for every origin, so the box does not depend on it here.
+        remediation_box=sar_remediation_box(ORIGIN_UNKNOWN, EDITION_LITE, None),
         changes=build_change_disclosure(
             environment_changes
             if environment_changes is not None
@@ -4085,8 +3790,6 @@ def build_report_model(
         partial_paths=partial,
         finding_assets=finding_assets,
         client_logo_uri=client_logo_uri,
-        obligations=tuple(_with_runbook_steps(ob) for ob in obligations),
-        obligations_phrase=custody_actions_phrase(len(tuple(obligations))),
         reference_environment=str(reference_environment or "").strip(),
         attack_path_coverage_statement=(_lite_coverage_view.get("statement") or ""),
         attack_path_coverage_reconciliation=attack_path_coverage_reconciliation,
@@ -4096,12 +3799,15 @@ def build_report_model(
         guest_access_coverage_statement=(
             merge_guest_access_coverage(domains.values()).get("statement") or ""
         ),
+        mssql_rce_coverage_statement=(
+            merge_mssql_rce_coverage(domains.values()).get("statement") or ""
+        ),
         operator_stop_statements=tuple(
             merge_operator_stop_coverage(domains.values()).get("statements") or ()
         ),
         operator_stop_heading=str(
             merge_operator_stop_coverage(domains.values()).get("heading")
-            or "Stopped by the operator"
+            or gettext(_OPERATOR_STOP_HEADING_DEFAULT)
         ),
         resource_coverage_statement=(
             merge_resource_coverage(
@@ -4109,20 +3815,33 @@ def build_report_model(
             ).get("statement")
             or ""
         ),
+        resource_coverage_headline=(
+            merge_resource_coverage(
+                domains, exclude_stages=STAGES_DECLARED_ELSEWHERE
+            ).get("headline")
+            or ""
+        ),
         host_reach_coverage=merge_host_reach_coverage(domains.values()),
         asset_scope_coverage=merge_asset_scope_coverage(domains) or {},
-        scan_policy=merge_scan_policy_coverage(domains.values()),
+        scan_policy=_scan_policy_for_printed_paths(
+            merge_scan_policy_coverage(domains.values()),
+            policy_left_out,
+            sum(1 for _p in raw_paths if record_has_policy_exclusion(_p)),
+        ),
         scan_pacing=merge_scan_pacing(domains.values()),
         hardening=build_hardening_observed(domains, raw_paths),
         exposure_reach_pct=exposure_figure.pct,
         exposure_reach_available=exposure_figure.available,
         exposure_reach_label=exposure_figure.label,
         exposure_reach_sub=exposure_figure.sub,
+        exposure_partial=_exposure_partial.partial,
+        exposure_partial_statement=_exposure_partial.statement,
         # Most Exposed Accounts (IA v2): the transpose of the affected-user data,
         # from the SAME ``raw_paths`` (carrying ``meta.affected_users``) the reach
         # metric reads, via the import-safe ranking SSOT. The template omits the
         # sub-block when ``top_users`` is empty (no path carries an affected user).
         time_to_compromise=time_to_compromise,
+        time_to_compromise_figures=time_to_compromise_figures,
         assessment_duration=assessment_duration,
         user_exposure=build_user_exposure_ranking(
             raw_paths, excluded_users=population_exclusions(domains)
@@ -4142,6 +3861,20 @@ def build_report_model(
         cta_lane_enterprise=cta_lane_enterprise,
         cta_lane=str(getattr(_report_lane, "value", "pro")),
     )
+    # The attack-path overview that opens the paths section: where the routes
+    # start and the Tier 0 object each reaches. The same derivation the
+    # deliverable and the platform use, over the same records.
+    try:
+        from adscan_internal.services.attack_path_overview import (  # noqa: PLC0415
+            build_overview,
+        )
+
+        overview = build_overview(raw_paths, domain="")
+    except Exception as exc:  # noqa: BLE001 - the overview never blocks the report
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        overview = None
+    return replace(model, attack_path_overview=overview) if overview else model
 
 
 # --- What the document says (measurement, never content) --------------------
@@ -4221,6 +3954,24 @@ def derive_report_content_metrics(model: LiteReportModel) -> ReportContentMetric
 # --- Rendering --------------------------------------------------------------
 
 
+def figure_digits(value: float) -> str:
+    """The digits of a percentage figure, in the active language's notation.
+
+    ``45`` and ``12.5`` in English, ``45`` and ``12,5`` in Spanish: the shortest
+    form that carries the value, which is what ``'%g'|format`` gave before the
+    document had a language.
+
+    The percent sign is NOT included. It lives in the template's own ``<small>``
+    element, set smaller than the figure, so
+    :func:`~adscan_core.reporting.i18n.format_percent_auto` cannot be used here:
+    it returns the sign inside the string, which would move it out of that
+    element and change the English render. The separator comes from the language
+    registry, the same datum ``format_percent_auto`` reads.
+    """
+    separator = get_language(active_report_language()).numbers.decimal_separator
+    return f"{float(value):g}".replace(".", separator)
+
+
 def render_report_html(model: LiteReportModel) -> str:
     """Render the model to a single self-contained HTML string.
 
@@ -4236,14 +3987,87 @@ def render_report_html(model: LiteReportModel) -> str:
         One HTML document with all CSS inline.
     """
     from adscan_internal.services.report_design.terminal import install_terminal  # noqa: PLC0415
+    from adscan_internal.services.report_design.vendor_icon_catalog import install_vendor_icon  # noqa: PLC0415
 
-    env = install_terminal(Environment(autoescape=select_autoescape(["html", "xml"])))
+    env = install_vendor_icon(
+        install_report_i18n(
+            install_terminal(Environment(autoescape=select_autoescape(["html", "xml"])))
+        )
+    )
     template = env.from_string(_TEMPLATE)
     return template.render(
         m=model,
         design_css=load_design_css(LITE_THEME),
-        reference_environment_label=REFERENCE_ENVIRONMENT_LABEL,
-        reference_environment_assurance=REFERENCE_ENVIRONMENT_ASSURANCE,
+        # Translated here, at render time, not where the constants are declared:
+        # they are module-level, so translating at import would freeze whichever
+        # language first imported this module.
+        reference_environment_label=gettext(REFERENCE_ENVIRONMENT_LABEL),
+        reference_environment_assurance=gettext(REFERENCE_ENVIRONMENT_ASSURANCE),
+        figure_digits=figure_digits,
+    )
+
+
+def _attach_overview_diagram(model: LiteReportModel) -> LiteReportModel:
+    """The model with its attack-path overview drawn, when it can be here."""
+    if not model.attack_path_overview:
+        return model
+    try:
+        from adscan_internal.services.report_diagrams.route_diagrams import (  # noqa: PLC0415
+            render_overview_diagram,
+        )
+
+        svg, legend = render_overview_diagram(model.attack_path_overview)
+    except Exception as exc:  # noqa: BLE001 - the report keeps its tables
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return model
+    if not svg:
+        return model
+    return replace(
+        model, attack_path_overview_svg=svg, attack_path_overview_legend=tuple(legend)
+    )
+
+
+def attach_route_diagrams(model: LiteReportModel) -> LiteReportModel:
+    """Return the model with each printed route drawn as a diagram.
+
+    Only the routes the document already prints are drawn (at most
+    :data:`MAX_RENDERED_PATHS`), each from the record its row was built from,
+    through the renderer the paid deliverable uses
+    (``services/report_diagrams``). A route that cannot be drawn on this host
+    keeps its row exactly as before: the step list is the content, the diagram
+    a picture of it. Never raises.
+
+    Args:
+        model: A model from :func:`build_report_model`.
+
+    Returns:
+        The model with ``diagram_svg`` set on every drawn row and the key in
+        ``path_diagram_legend``; the same model when nothing could be drawn.
+    """
+    model = _attach_overview_diagram(model)
+    sources = [row.diagram_source for row in model.paths]
+    if not model.paths or any(source is None for source in sources):
+        return model
+    try:
+        from adscan_internal.services.report_diagrams.route_diagrams import (  # noqa: PLC0415
+            merge_route_legends,
+            render_route_diagrams,
+        )
+
+        diagrams = render_route_diagrams(sources)  # type: ignore[arg-type]
+    except Exception as exc:  # noqa: BLE001 - the report keeps its step lists
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return model
+    if not any(diagrams):
+        return model
+    paths = tuple(
+        replace(row, diagram_svg=diagram.svg) if diagram is not None else row
+        for row, diagram in zip(model.paths, diagrams)
+    )
+    return replace(
+        model, paths=paths, path_diagram_legend=merge_route_legends(diagrams)
     )
 
 
@@ -4273,7 +4097,15 @@ def _pdf_footer_template(domain_label: str) -> str:
         "letter-spacing:0.09em;text-transform:uppercase;"
         "display:flex;justify-content:space-between;align-items:center;"
         '-webkit-print-color-adjust:exact;">'
-        f"<span>ADscan &middot; Active Directory Exposure Report &middot; {escape(domain_label)}</span>"
+        # The running footer's own line. ``&middot;`` is an entity Chromium
+        # renders, so the message carries it as written and only the domain is
+        # escaped before it goes in.
+        + "<span>"
+        + tr(
+            "ADscan &middot; Active Directory Exposure Report &middot; {domain}",
+            domain=escape(domain_label),
+        )
+        + "</span>"
         '<span><span class="pageNumber"></span> / <span class="totalPages"></span></span>'
         "</div>"
     )
@@ -4648,54 +4480,28 @@ class LiteReportArtifacts:
     content: Optional[ReportContentMetrics] = None
 
 
-def generate_lite_report_artifacts(
-    shell: Any,
-    *,
-    report_file: Optional[str] = None,
-    output_path: Optional[str] = None,
-    asked_for_the_kit: bool = False,
-) -> Optional[LiteReportArtifacts]:
-    """Generate the LITE exposure report as both HTML and PDF.
+def _stamp_report_sources(
+    tr_path: Path, workspace_dir: str
+) -> Optional[tuple[dict[str, Any], list[str], list[dict[str, Any]]]]:
+    """Reconcile, compute and persist the report-time blocks the LITE model reads.
 
-    Resolves the technical report + per-domain attack-path snapshots from the
-    active workspace, builds the client-safe model, renders one self-contained
-    ``.html`` file plus the paginated ``.pdf`` beside it, and prints a success
-    panel with a short pointer to PRO. This is the single LITE render entry
-    point behind the REPL ``generate_report`` / ``deliver`` verbs and
-    ``adscan ci``.
-
-    Args:
-        shell: The active CLI shell (workspace context).
-        report_file: Explicit path to ``technical_report.json``; defaults to the
-            shell's resolved technical-report path.
-        output_path: Explicit output ``.html`` path; defaults to a timestamped
-            file at the workspace root. The PDF is written alongside it with a
-            ``.pdf`` suffix.
-        asked_for_the_kit: The operator typed ``deliver``, so the panel spells
-            out what the paid kit adds instead of the one-line pointer.
+    Runs in the SOURCE language whatever language the report renders in:
+    ``technical_report.json`` is a versioned contract the web platform and
+    integrators read in English, and the blocks stamped here (affected assets,
+    exposure KPIs, choke points, kit facts) carry prose. The document
+    translates them on read, the way every kit document reading the file does.
 
     Returns:
-        The produced artifacts, or ``None`` on failure (no workspace,
-        unreadable report, or an HTML render/write error).
+        ``(technical_report, domain_names, raw_paths)``, or ``None`` when the
+        report is unreadable.
     """
-    try:
-        from adscan_internal.workspaces import read_json_file
+    from adscan_core.reporting.i18n import (  # noqa: PLC0415
+        SOURCE_LANGUAGE,
+        report_language_scope,
+    )
+    from adscan_internal.workspaces import read_json_file
 
-        tr_path = (
-            Path(report_file)
-            if report_file
-            else Path(_get_technical_report_path(shell))
-        )
-        if not tr_path.exists():
-            print_error(
-                "No scan data found yet. Run a scan first, then generate the report."
-            )
-            return None
-
-        workspace_dir = str(
-            getattr(shell, "current_workspace_dir", None) or tr_path.parent
-        )
-
+    with report_language_scope(SOURCE_LANGUAGE):
         # Reconcile the findings against the attack graph BEFORE reading them.
         # The per-save sync during a scan normally leaves the two artifacts in
         # agreement; this is the backstop for a workspace produced by an earlier
@@ -4793,6 +4599,60 @@ def generate_lite_report_artifacts(
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
 
+        return technical_report, domain_names, raw_paths
+
+
+def generate_lite_report_artifacts(
+    shell: Any,
+    *,
+    report_file: Optional[str] = None,
+    output_path: Optional[str] = None,
+    asked_for_the_kit: bool = False,
+) -> Optional[LiteReportArtifacts]:
+    """Generate the LITE exposure report as both HTML and PDF.
+
+    Resolves the technical report + per-domain attack-path snapshots from the
+    active workspace, builds the client-safe model, renders one self-contained
+    ``.html`` file plus the paginated ``.pdf`` beside it, and prints a success
+    panel with a short pointer to PRO. This is the single LITE render entry
+    point behind the REPL ``generate_report`` / ``deliver`` verbs and
+    ``adscan ci``.
+
+    Args:
+        shell: The active CLI shell (workspace context).
+        report_file: Explicit path to ``technical_report.json``; defaults to the
+            shell's resolved technical-report path.
+        output_path: Explicit output ``.html`` path; defaults to a timestamped
+            file at the workspace root. The PDF is written alongside it with a
+            ``.pdf`` suffix.
+        asked_for_the_kit: The operator typed ``deliver``, so the panel spells
+            out what the paid kit adds instead of the one-line pointer.
+
+    Returns:
+        The produced artifacts, or ``None`` on failure (no workspace,
+        unreadable report, or an HTML render/write error).
+    """
+    try:
+        tr_path = (
+            Path(report_file)
+            if report_file
+            else Path(_get_technical_report_path(shell))
+        )
+        if not tr_path.exists():
+            print_error(
+                "No scan data found yet. Run a scan first, then generate the report."
+            )
+            return None
+
+        workspace_dir = str(
+            getattr(shell, "current_workspace_dir", None) or tr_path.parent
+        )
+
+        stamped = _stamp_report_sources(tr_path, workspace_dir)
+        if stamped is None:
+            return None
+        technical_report, domain_names, raw_paths = stamped
+
         workspace_name = str(
             getattr(shell, "current_workspace", None)
             or (domain_names[0] if domain_names else Path(workspace_dir).name)
@@ -4804,7 +4664,7 @@ def generate_lite_report_artifacts(
         # simply not there — reading it alone made a scan that minted machine
         # accounts and mutated templates tell the client nothing was touched.
         # Co-brand the masthead with the assessed client's own logo when one has
-        # been picked/persisted (config or --client-logo). Shared SSOT resolves +
+        # been stored for THIS workspace (--client-logo or the deliver picker). Shared SSOT resolves +
         # embeds it as a data-URI; empty string renders only the ADscan mark.
         from adscan_internal.services.client_logo import resolve_client_logo_data_uri
 
@@ -4813,35 +4673,43 @@ def generate_lite_report_artifacts(
             workspace_dir=workspace_dir,
             report_block=technical_report.get("environment_changes"),
         )
+        # The account population (union across in-scope domains) the remediation
+        # reach filters to, so the free report's Start-Here reach counts the SAME
+        # population the exposure KPI headlines and the paid/web surfaces use
+        # (trust and managed service accounts excluded). Best-effort.
+        from adscan_internal.services.chokepoint_cardinality import (  # noqa: PLC0415
+            resolve_account_population_keys,
+        )
+
+        _lite_population: set[str] = set()
+        for _dn in domain_names:
+            _lite_population.update(resolve_account_population_keys(shell, _dn) or [])
         model = build_report_model(
             workspace_name=workspace_name,
             technical_report=technical_report,
             raw_paths=raw_paths,
+            account_population=_lite_population or None,
             engagement_scope=load_engagement_scope(workspace_dir),
             environment_changes=changes_resolution,
-            client_logo_uri=resolve_client_logo_data_uri(),
-            # What the proven compromise obliges. Same SSOT the paid kit reads,
-            # so a reader who sees the free report and later the deliverable is
-            # told the same thing to do.
-            obligations=obligations_to_dicts(
-                load_post_compromise_obligations(
-                    workspace_dir,
-                    environment_changes=changes_resolution.block,
-                    domain_order=domain_names,
-                )
-            ),
+            client_logo_uri=resolve_client_logo_data_uri(workspace_dir=workspace_dir),
             # How long this run took to reach proven domain compromise. The same
             # persisted record the paid kit reads, so the two tiers state one
             # duration. Absent on a workspace produced before the scan-outcome
             # seam wrote it, and the callout is then omitted.
             scan_summary=load_scan_summary(workspace_dir),
         )
+        # Drawn here, not in the pure builder: laying a route out needs the
+        # headless browser, and a host without one keeps the step lists.
+        model = attach_route_diagrams(model)
         html_text = render_report_html(model)
 
         if output_path:
             out_path = Path(output_path)
         else:
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            # A sortable machine stamp for the filename, not a date anyone
+            # reads: the document's own dates go through ``format_datetime``
+            # and filenames stay identical in every report language.
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
             out_path = Path(workspace_dir) / f"{_REPORT_FILENAME_PREFIX}_{stamp}.html"
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4911,6 +4779,54 @@ def _write_report_pdf(model: LiteReportModel, html_path: Path) -> Optional[str]:
         return None
 
 
+#: The post-generation panel's copy. Lines on the OPERATOR's terminal, which
+#: stays English in every report language (spec § 6.8, § 12): the report is the
+#: translated artifact, the shell that produced it is not. Held here as one
+#: table, the same shape every other operator-facing copy block in the reporting
+#: layer uses, so the report-language guards can see at a glance that none of it
+#: is client copy.
+_OPERATOR_COPY: dict[str, str] = {
+    "panel_title": "Exposure report ready",
+    "two_copies": (
+        "Two copies of the same report. The PDF is the one that gets past a "
+        "mail gateway and in front of a board; the HTML is self-contained and "
+        "opens anywhere with no reader."
+    ),
+    "html_only": (
+        "Self-contained HTML: no external files, so it survives being "
+        "forwarded or attached to an email."
+    ),
+    "what_it_carries": (
+        "It carries the exposure score, every finding with its severity and "
+        "ATT&CK mapping, and the attack paths ADscan proved by executing them."
+    ),
+    "send_it": (
+        "Send it to whoever owns the domain. Those paths stay open until "
+        "someone closes them."
+    ),
+    "kit_lead": "This is the free exposure report. The client kit adds:",
+    # "or", not "and": the kit carries the regimes the operator selects, never
+    # all of them. Kept under 70 characters so the bullet does not wrap on an
+    # 80-column terminal (see the same note on adscan_core.pro_upsell._KIT_ITEMS).
+    "kit_item_report": "  Security Assessment Report mapped to DORA, NIS2, ENS or ISO 27001",
+    "kit_item_remediation": "  Per-finding remediation your client's sysadmin can execute",
+    "kit_item_playbook": "  AD Hardening Playbook",
+    "kit_item_coverage": "  AD Control Coverage Report",
+    "kit_item_branding": "  Your branding, not ours",
+    "kit_close": "An evening of writing, or a ZIP at the end of the engagement.",
+    "lane_enterprise": (
+        "Validated continuously on your own domain, with a report your board "
+        "and auditors can read: "
+    ),
+    "lane_partner": "Deliver this from your own platform or service: ",
+    "lane_learn": "Step-by-step walkthroughs on public practice labs: ",
+    "lane_pro": (
+        "Client-ready version mapped to your engagement's regime, per-finding "
+        "remediation and your own branding: "
+    ),
+}
+
+
 def _print_report_ready_panel(
     path: str,
     pdf_path: Optional[str] = None,
@@ -4947,34 +4863,16 @@ def _print_report_ready_panel(
     lines.append(Text(path, style="bold"))
     lines.append(Text(""))
 
-    if pdf_path:
-        lines.append(
-            Text(
-                "Two copies of the same report. The PDF is the one that gets "
-                "past a mail gateway and in front of a board; the HTML is "
-                "self-contained and opens anywhere with no reader."
-            )
-        )
-    else:
-        lines.append(
-            Text(
-                "Self-contained HTML: no external files, so it survives being "
-                "forwarded or attached to an email."
-            )
-        )
+    lines.append(
+        Text(_OPERATOR_COPY["two_copies" if pdf_path else "html_only"])
+    )
 
     lines.extend(
         [
             Text(""),
-            Text(
-                "It carries the exposure score, every finding with its severity and "
-                "ATT&CK mapping, and the attack paths ADscan proved by executing them."
-            ),
+            Text(_OPERATOR_COPY["what_it_carries"]),
             Text(""),
-            Text(
-                "Send it to whoever owns the domain. Those paths stay open until "
-                "someone closes them."
-            ),
+            Text(_OPERATOR_COPY["send_it"]),
             Text(""),
         ]
     )
@@ -4986,21 +4884,15 @@ def _print_report_ready_panel(
         # artifact, fuller answer, because the intent expressed was different.
         lines.extend(
             [
-                Text("This is the free exposure report. The client kit adds:"),
+                Text(_OPERATOR_COPY["kit_lead"]),
                 Text(""),
-                # "or", not "and": the kit carries the regimes the operator
-                # selects, never all of them. Kept under 70 characters so the
-                # bullet does not wrap on an 80-column terminal (see the same
-                # note on adscan_core.pro_upsell._KIT_ITEMS).
-                Text(
-                    "  Security Assessment Report mapped to DORA, NIS2, ENS or ISO 27001"
-                ),
-                Text("  Per-finding remediation your client's sysadmin can execute"),
-                Text("  AD Hardening Playbook"),
-                Text("  AD Control Coverage Report"),
-                Text("  Your branding, not ours"),
+                Text(_OPERATOR_COPY["kit_item_report"]),
+                Text(_OPERATOR_COPY["kit_item_remediation"]),
+                Text(_OPERATOR_COPY["kit_item_playbook"]),
+                Text(_OPERATOR_COPY["kit_item_coverage"]),
+                Text(_OPERATOR_COPY["kit_item_branding"]),
                 Text(""),
-                Text("An evening of writing, or a ZIP at the end of the engagement."),
+                Text(_OPERATOR_COPY["kit_close"]),
                 Text(""),
                 Text(
                     cta_display_url(placement),
@@ -5011,19 +4903,13 @@ def _print_report_ready_panel(
     else:
         # One dim line naming the next step for THIS operator's lane.
         if lane is CtaLane.ENTERPRISE:
-            lead = (
-                "Validated continuously on your own domain, with a report your "
-                "board and auditors can read: "
-            )
+            lead = _OPERATOR_COPY["lane_enterprise"]
         elif lane is CtaLane.PARTNER:
-            lead = "Deliver this from your own platform or service: "
+            lead = _OPERATOR_COPY["lane_partner"]
         elif lane is CtaLane.LEARN:
-            lead = "Step-by-step walkthroughs on public practice labs: "
+            lead = _OPERATOR_COPY["lane_learn"]
         else:
-            lead = (
-                "Client-ready version mapped to your engagement's regime, "
-                "per-finding remediation and your own branding: "
-            )
+            lead = _OPERATOR_COPY["lane_pro"]
         lines.append(
             Text.from_markup(
                 lead + cta_markup(placement, cta_display_url(placement)),
@@ -5031,7 +4917,9 @@ def _print_report_ready_panel(
             )
         )
 
-    print_panel(Group(*lines), title="Exposure report ready", border_style="green")
+    print_panel(
+        Group(*lines), title=_OPERATOR_COPY["panel_title"], border_style="green"
+    )
 
 
 def find_latest_exposure_report(shell: Any) -> Optional[str]:
@@ -5058,12 +4946,12 @@ def find_latest_exposure_report(shell: Any) -> Optional[str]:
 # --- Template (self-contained, inline CSS + inline SVG) ---------------------
 
 _TEMPLATE = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{{ report_lang }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ADscan Exposure Report - {{ m.domain_label }} - {{ m.generated_at }}</title>
-<meta name="description" content="Active Directory exposure report for {{ m.domain_label }}, generated {{ m.generated_at }} with ADscan.">
+<title>{% trans domain=m.domain_label, generated=m.generated_at %}ADscan Exposure Report - {{ domain }} - {{ generated }}{% endtrans %}</title>
+<meta name="description" content="{% trans domain=m.domain_label, generated=m.generated_at %}Active Directory exposure report for {{ domain }}, generated {{ generated }} with ADscan.{% endtrans %}">
 {% if m.favicon_data_uri %}<link rel="icon" href="{{ m.favicon_data_uri }}">{% endif %}
 <style>
 {# The shared design system: theme tokens, reset and base type, the component
@@ -5215,7 +5103,14 @@ _TEMPLATE = r"""<!DOCTYPE html>
 /* The lead statement already took the top gap, so the elements under it tuck in
    rather than both claiming 12mm. */
 .lede .ds-ttc + .ds-verdict-lead,
-.lede .ds-ttc + .ds-verdict { margin-top: 6mm; }
+.lede .ds-ttc + .ds-verdict,
+.lede .ds-ttc-group + .ds-verdict-lead,
+.lede .ds-ttc-group + .ds-verdict { margin-top: 6mm; }
+/* Two proven starting positions: side by side, so the lede still fits its page. */
+.lede .ds-ttc-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm; margin-top: 12mm; }
+.lede .ds-ttc-pair .ds-ttc { margin-top: 0; max-width: none; }
+.lede .ds-ttc-pair .ds-ttc-t { font-size: 11pt; line-height: 1.3; letter-spacing: -0.2px; }
+.lede .ds-ttc-pair .ds-ttc-q { margin-top: 2mm; font-size: 7pt; }
 .lede .ds-verdict { max-width: 30ch; margin-top: 12mm; }
 .lede .ds-cols { margin-top: 12mm; }
 .lede .ds-col { padding-top: 5mm; }
@@ -5260,6 +5155,12 @@ _TEMPLATE = r"""<!DOCTYPE html>
   font-size: 7pt; letter-spacing: 0.1em; text-transform: uppercase;
   color: var(--text-4); margin-top: 0.8mm;
 }
+/* The one change that fixes the finding (catalog action line). */
+.finding-fix { font-size: 8pt; color: var(--text-2); line-height: 1.45; margin-top: 1mm; }
+.finding-fix-k {
+  font-size: 6.5pt; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--text-3); margin-right: 1mm;
+}
 /* The objects a finding is about. Set in the mono stack because these are
    identifiers a reader copies into a console, and allowed to wrap mid-token so
    a long UNC path or FQDN cannot push the column open. */
@@ -5271,6 +5172,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   content: "·"; color: var(--text-4); margin: 0 1.2mm;
 }
 .finding-assets-more { color: var(--text-4); margin-left: 1.2mm; }
+/* Broadcast poisoning: the outcome in counts, under the finding name. */
+.finding-poisoning { margin-top: 1.2mm; font-size: 7.2pt; line-height: 1.5; color: var(--text-2); }
 /* Attack-step role group (who can exploit it / what it exposes / where the
    weakness lives): starts its own line, in the sans eyebrow style. */
 .finding-asset-group {
@@ -5298,8 +5201,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
   background: rgba(148,163,184,0.14); color: var(--text-4);
   border: 1px solid var(--line-2);
 }
-.crack-badge.crack-cracked { background: var(--critical-bg); color: var(--critical); border-color: var(--critical-bd); }
+.crack-badge.crack-cracked, .crack-badge.crack-recovered_elsewhere { background: var(--critical-bg); color: var(--critical); border-color: var(--critical-bd); }
 .crack-badge.crack-attempted { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
+.crack-badge.crack-time_capped { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
 /* Directory-attribute secret, per row: AUTHENTICATED is the working credential;
    UNPROVEN is the value the directory refused for the account holding it. Shown
    only when one finding carries both. */
@@ -5484,47 +5388,6 @@ ul.hardening-list > li {
 .empty { font-size: 8.5pt; color: var(--text-3); font-style: italic; }
 .omitted a, .ds-fineprint a { color: var(--accent); font-weight: 600; text-decoration: none; }
 
-/* ── Containment obligations ────────────────────────────────────────────
-   What the proven compromise obliges. One card per obligation.
-
-   Pagination here needs two different rules, because `break-inside: avoid`
-   has a hard limit: Chromium drops the hint entirely once the box is taller
-   than the page box, and the certificate-revocation card is exactly that —
-   its procedure alone runs past a full page whenever the CA issued more than
-   one certificate. Asking a card that size to stay whole buys nothing, and
-   relying on it is how the caveat heading shipped alone at the foot of a page
-   with its two-line body stranded on the next.
-
-   So: a card asks to stay whole (it usually can), and separately EVERY
-   heading inside it carries `break-after: avoid`, which Chromium does honour
-   even when the block that follows is taller than a page — measured, not
-   assumed. Blocks short enough to fit a page also ask to stay whole. Between
-   them a heading can no longer be the last thing on a page, at any card
-   length. */
-.oblig {
-  border-top: 2pt solid var(--critical); padding-top: 4mm; margin-top: 6mm;
-  page-break-inside: avoid; break-inside: avoid;
-}
-.oblig-k {
-  font-family: var(--font-mono); font-size: 6.5pt; font-weight: 700;
-  letter-spacing: 0.18em; text-transform: uppercase; color: var(--critical);
-  margin-bottom: 1.4mm;
-  page-break-after: avoid; break-after: avoid;
-}
-.oblig-t {
-  font-family: var(--font-display); font-size: 12pt; font-weight: 600;
-  color: var(--text); line-height: 1.25; margin-bottom: 2mm;
-  page-break-after: avoid; break-after: avoid;
-}
-.oblig p { font-size: 8.5pt; color: var(--text-2); line-height: 1.55; margin: 0 0 2mm; }
-.oblig-proof { color: var(--text) !important; }
-ol.oblig-steps { margin: 1mm 0 2mm; padding-left: 5mm; }
-ol.oblig-steps > li {
-  font-size: 8.5pt; color: var(--text-2); line-height: 1.5; margin: 0 0 2.5mm;
-  page-break-inside: avoid; break-inside: avoid;
-}
-/* Where and as whom a step's commands run: prose above them. */
-.oblig-where { font-size: 7.6pt; color: var(--text-3); line-height: 1.45; margin-top: 1.4mm; }
 /* Every command this document prints renders through terminal_block()
    (adscan_internal/services/report_design/terminal.py), the shared client
    command block; terminal_css() emits its stylesheet below the design system. */
@@ -5546,21 +5409,6 @@ ol.oblig-steps > li {
 }
 .change-fail b { color: var(--text); }
 .change-fail ol { margin: 0.6mm 0 0 4mm; padding: 0; }
-.oblig-runbook-k {
-  font-size: 6.5pt; font-weight: 700; letter-spacing: 0.2em;
-  text-transform: uppercase; color: var(--text-4); margin-top: 3mm;
-  page-break-after: avoid; break-after: avoid;
-}
-.oblig-caveat {
-  border-top: 1px solid var(--line); padding-top: 2.2mm; margin-top: 3mm;
-  page-break-inside: avoid; break-inside: avoid;
-}
-.oblig-caveat b {
-  display: block; font-size: 6.5pt; font-weight: 700; letter-spacing: 0.2em;
-  text-transform: uppercase; color: var(--text-4); margin-bottom: 1mm;
-  page-break-after: avoid; break-after: avoid;
-}
-
 /* ── Change disclosure ──────────────────────────────────────────────────── */
 .changes-caption {
   font-size: 6.5pt; font-weight: 700; letter-spacing: 0.2em;
@@ -5648,16 +5496,16 @@ ol.oblig-steps > li {
       <div class="masthead-mark">
         {# Trusted, bundled brand asset (adscan_internal/assets/logos), resolved
            through the shared brand_assets SSOT — safe to inline unescaped. #}
-        {% if m.brand_logo_svg %}{{ m.brand_logo_svg | safe }}{% else %}<span class="wordmark">ADscan</span>{% endif %}
+        {% if m.brand_logo_svg %}{{ m.brand_logo_svg | safe }}{% else %}<span class="wordmark" translate="no">ADscan</span>{% endif %}
         {# Assessed client's own logo, ALONGSIDE the ADscan mark (never replacing
            it — full white-label is a separate paid boundary). A data-URI, so the
            file stays self-contained and the mark survives the Chromium render. #}
-        {% if m.client_logo_uri %}<span class="cobrand-divider" aria-hidden="true"></span><img class="client-logo" src="{{ m.client_logo_uri }}" alt="Client logo">{% endif %}
+        {% if m.client_logo_uri %}<span class="cobrand-divider" aria-hidden="true"></span><img class="client-logo" src="{{ m.client_logo_uri }}" alt="{% trans %}Client logo{% endtrans %}">{% endif %}
       </div>
-      <div class="masthead-tag">Confidential</div>
+      <div class="masthead-tag">{% trans %}Confidential{% endtrans %}</div>
     </div>
 
-    <div class="ds-eyebrow">Active Directory Exposure Report</div>
+    <div class="ds-eyebrow">{% trans %}Active Directory Exposure Report{% endtrans %}</div>
     <h1 class="doc-title">{{ m.domain_label }}</h1>
     {# The second sentence must stay true for a THEORETICAL path as well as a
        validated one. It once read "every path below was walked by the scanner",
@@ -5666,27 +5514,27 @@ ol.oblig-steps > li {
        what is actually guaranteed: the paths are derived from this directory,
        and each step is labelled with how far it was taken. #}
     <p class="doc-standfirst">
-      Where an attacker can get to from inside this environment, and how far.
+      {% trans %}Where an attacker can get to from inside this environment, and how far.
       Every path below was mapped from the directory's own configuration; each
-      step is labelled with what was proven and what was not.
+      step is labelled with what was proven and what was not.{% endtrans %}
     </p>
 
     <div class="ds-meta">
       <div>
-        <div class="ds-meta-k">Report date</div>
+        <div class="ds-meta-k">{% trans %}Report date{% endtrans %}</div>
         <div class="ds-meta-v">{{ m.generated_at }}</div>
       </div>
       <div>
-        <div class="ds-meta-k">Scope</div>
-        <div class="ds-meta-v">{{ m.domain_count }} domain{{ '' if m.domain_count == 1 else 's' }} assessed</div>
+        <div class="ds-meta-k">{% trans %}Scope{% endtrans %}</div>
+        <div class="ds-meta-v">{% trans n=m.domain_count %}{{ n }} domain assessed{% pluralize n %}{{ n }} domains assessed{% endtrans %}</div>
       </div>
       <div>
-        <div class="ds-meta-k">Findings</div>
+        <div class="ds-meta-k">{% trans %}Findings{% endtrans %}</div>
         <div class="ds-meta-v">{{ m.total_findings }}</div>
       </div>
       <div>
-        <div class="ds-meta-k">Produced with</div>
-        <div class="ds-meta-v">ADscan LITE</div>
+        <div class="ds-meta-k">{% trans %}Produced with{% endtrans %}</div>
+        <div class="ds-meta-v" translate="no">ADscan LITE</div>
       </div>
     </div>
   </header>
@@ -5701,7 +5549,7 @@ ol.oblig-steps > li {
   {% if m.reference_environment %}
   <section class="refenv">
     <div class="refenv-k">{{ reference_environment_label }}</div>
-    <p class="refenv-t">{{ m.reference_environment }} {{ reference_environment_assurance }}</p>
+    <p class="refenv-t">{{ m.reference_environment }}{{ sentence_gap }}{{ reference_environment_assurance }}</p>
   </section>
   {% endif %}
 
@@ -5714,11 +5562,15 @@ ol.oblig-steps > li {
        time to compromise, and a zero or a dash in this slot would read as an
        instantaneous one. The emphasis uses the SSOT's own split of its sentence
        around the duration, so no wording and no string surgery lives here. #}
-    {% if m.time_to_compromise %}
-    {% set _ttc = m.time_to_compromise %}
+    {% set _ttc_figures = m.time_to_compromise_figures or ([m.time_to_compromise] if m.time_to_compromise else []) %}
+    {% if _ttc_figures %}
+    <div class="ds-ttc-group{% if _ttc_figures | length > 1 %} ds-ttc-pair{% endif %}">
+    {% for _ttc in _ttc_figures %}
     <div class="ds-ttc">
       <p class="ds-ttc-t">{{ _ttc.headline_before }}<b>{{ _ttc.duration_text }}</b>{{ _ttc.headline_after }}</p>
       <p class="ds-ttc-q">{{ _ttc.qualifier }}</p>
+    </div>
+    {% endfor %}
     </div>
     {% endif %}
     {# The zero-credential lead: the single most severe fact, when a path to full
@@ -5745,23 +5597,23 @@ ol.oblig-steps > li {
          Omitted only when there is no reach to state at all. #}
       {% if m.exposure_reach_available %}
       <div class="ds-col">
-        <div class="ds-figure-v{% if m.exposure_reach_pct %} critical{% endif %}">{{ '%g'|format(m.exposure_reach_pct) }}<small>%</small></div>
+        <div class="ds-figure-v{% if m.exposure_reach_pct %} critical{% endif %}">{{ figure_digits(m.exposure_reach_pct) }}<small>%</small></div>
         <div class="ds-figure-k">{{ m.exposure_reach_label }}</div>
         <div class="ds-figure-sub">{{ m.exposure_reach_sub }}</div>
       </div>
       {% endif %}
       <div class="ds-col">
         <div class="ds-figure-v{% if m.priority_findings %} critical{% endif %}">{{ m.priority_findings }}</div>
-        <div class="ds-figure-k">High-priority findings</div>
-        <div class="ds-figure-sub">{{ m.severity_counts['critical'] }} critical &middot; {{ m.severity_counts['high'] }} high</div>
+        <div class="ds-figure-k">{% trans %}High-priority findings{% endtrans %}</div>
+        <div class="ds-figure-sub">{% trans critical=m.severity_counts['critical'], high=m.severity_counts['high'] %}{{ critical }} critical &middot; {{ high }} high{% endtrans %}</div>
       </div>
       <div class="ds-col">
         <div class="ds-figure-v{% if m.paths_to_domain_compromise %} critical{% endif %}">{{ m.paths_to_domain_compromise }}</div>
-        <div class="ds-figure-k">Paths to full domain compromise</div>
+        <div class="ds-figure-k">{% trans %}Paths to full domain compromise{% endtrans %}</div>
         {% if m.paths_coverage_sampled %}
         <div class="ds-figure-sub">{{ m.paths_coverage_note }}</div>
         {% else %}
-        <div class="ds-figure-sub">of {{ m.paths_total }} identified attack path{{ '' if m.paths_total == 1 else 's' }}</div>
+        <div class="ds-figure-sub">{% trans n=m.paths_total %}of {{ n }} identified attack path{% pluralize n %}of {{ n }} identified attack paths{% endtrans %}</div>
         {% endif %}
       </div>
       {# Posture, not exposure: this scale runs the other way (100 is healthy).
@@ -5770,15 +5622,24 @@ ol.oblig-steps > li {
          the exposure reading beside it so the two are never confused. #}
       <div class="ds-col">
         <div class="ds-figure-v{% if m.score_tone == 'critical' %} critical{% else %} accent{% endif %}">{{ m.score }}<small>/100</small></div>
-        <div class="ds-figure-k">Posture score</div>
-        <div class="ds-figure-sub">{{ m.score_label }} &middot; higher is safer</div>
+        <div class="ds-figure-k">{% trans %}Posture score{% endtrans %}</div>
+        <div class="ds-figure-sub">{% trans band=m.score_label %}{{ band }} &middot; higher is safer{% endtrans %}</div>
       </div>
     </div>
   </section>
 
+  {% if m.exposure_partial %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Bottom line</div>
+      <div class="ds-note-k"><span class="chip info">{% trans %}Partial assessment{% endtrans %}</span> {% trans %}Not comparable with a complete scan{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.exposure_partial_statement }}</div>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="ds-section">
+    <div class="ds-note">
+      <div class="ds-note-k">{% trans %}Bottom line{% endtrans %}</div>
       <div class="ds-note-t">{{ m.bottom_line }}</div>
     </div>
   </section>
@@ -5791,8 +5652,8 @@ ol.oblig-steps > li {
   {% if m.user_exposure and m.user_exposure.top_users %}
   <section class="ds-section">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Exposure</div>
-      <h2 class="ds-section-title">Most exposed accounts</h2>
+      <div class="ds-eyebrow">{% trans %}Exposure{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}Most exposed accounts{% endtrans %}</h2>
       {% if m.user_exposure.uniform %}
       {# Uniform exposure: every ordinary account shares the identical profile, so
          a per-account ranking discriminates nothing and naming accounts to harden
@@ -5801,27 +5662,30 @@ ol.oblig-steps > li {
       <p class="ds-section-lead">{{ m.user_exposure.population_statement }}</p>
       {% else %}
       <p class="ds-section-lead">
-        Of {{ m.user_exposure.total_exposed_users }} account{{ '' if m.user_exposure.total_exposed_users == 1 else 's' }} a
+        {% trans n=m.user_exposure.total_exposed_users %}Of {{ n }} account a
         compromise path can reach, these are the most exposed. Make them a monitoring and hardening
-        priority: add them to Protected Users, enforce administrative tiering, rotate their
-        credentials, and deploy LAPS on the hosts they can reach.
+        priority: add them to Protected Users, enforce administrative tiering, and deploy LAPS on
+        the hosts they can reach.{% pluralize n %}Of {{ n }} accounts a
+        compromise path can reach, these are the most exposed. Make them a monitoring and hardening
+        priority: add them to Protected Users, enforce administrative tiering, and deploy LAPS on
+        the hosts they can reach.{% endtrans %}
       </p>
       {% endif %}
     </div>
     {% if m.user_exposure.uniform %}
     <div class="ds-fineprint">
-      Because every ordinary account is equally exposed, the fix is not a per-account
+      {% trans %}Because every ordinary account is equally exposed, the fix is not a per-account
       control list: break the shared chain the whole population funnels through (see the
-      prioritised remediation below), enforce administrative tiering, and deploy LAPS on
-      the hosts these accounts can reach.
+      attack paths in this report), enforce administrative tiering, and deploy LAPS on
+      the hosts these accounts can reach.{% endtrans %}
     </div>
     {% else %}
     <table class="adscan-table remediation-table">
       <thead>
         <tr>
           <th class="col-rank">#</th>
-          <th class="col-object">Account</th>
-          <th class="col-routes">Compromise paths that reach it</th>
+          <th class="col-object">{% trans %}Account{% endtrans %}</th>
+          <th class="col-routes">{% trans %}Compromise paths that reach it{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
@@ -5829,14 +5693,14 @@ ol.oblig-steps > li {
         <tr>
           <td class="ds-rank">{{ loop.index }}</td>
           <td><div class="choke-tech">{{ u.name }}</div></td>
-          <td>Can reach {{ u.reachable_paths }} compromise path{{ '' if u.reachable_paths == 1 else 's' }}{% if u.proven_paths > 0 %}, {{ u.proven_paths }} validated end to end{% endif %}.</td>
+          <td>{% trans n=u.reachable_paths %}Can reach {{ n }} compromise path{% pluralize n %}Can reach {{ n }} compromise paths{% endtrans %}{% if u.proven_paths > 0 %}{% trans proven=u.proven_paths %}, {{ proven }} validated end to end{% endtrans %}{% endif %}.</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     {% if m.user_exposure.buckets %}
     <div class="ds-fineprint">
-      {% for b in m.user_exposure.buckets %}{% if b.users %}{{ b.users | join(', ') }}{% else %}{{ b.user_count }} further account{{ '' if b.user_count == 1 else 's' }}{% endif %} each reach {{ b.route_count }} compromise route{{ '' if b.route_count == 1 else 's' }}{% if b.has_proven %}, some validated{% endif %}.{% if not loop.last %} {% endif %}{% endfor %}
+      {% for b in m.user_exposure.buckets %}{% if b.users %}{{ b.users | join(', ') }}{% else %}{% trans n=b.user_count %}{{ n }} further account{% pluralize n %}{{ n }} further accounts{% endtrans %}{% endif %}{% trans n=b.route_count %} each reach {{ n }} compromise route{% pluralize n %} each reach {{ n }} compromise routes{% endtrans %}{% if b.has_proven %}{% trans %}, some validated{% endtrans %}{% endif %}.{% if not loop.last %} {% endif %}{% endfor %}
     </div>
     {% endif %}
     {% endif %}
@@ -5846,10 +5710,10 @@ ol.oblig-steps > li {
        totals can differ by a small margin. Stated so the reader does not read the
        gap as a rounding error. #}
     <div class="ds-fineprint">
-      &ldquo;Accounts a compromise path can reach&rdquo; counts the ordinary
+      {% trans %}&ldquo;Accounts a compromise path can reach&rdquo; counts the ordinary
       (non-administrative) accounts on at least one compromise route of any kind.
       The exposure figure at the top of this report counts the same accounts, but
-      only those whose route reaches full domain compromise.
+      only those whose route reaches full domain compromise.{% endtrans %}
     </div>
   </section>
   {% endif %}
@@ -5880,15 +5744,15 @@ ol.oblig-steps > li {
   {% if m.scan_policy and m.scan_policy.present %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Scan policy</div>
-      <div class="ds-note-t">{% if m.scan_policy.prominent %}{{ m.scan_policy.statement }}{% if m.scan_policy.cleared_line %} {{ m.scan_policy.cleared_line }}{% endif %}{% if m.scan_policy.families %} The families it narrowed are {% for f in m.scan_policy.families %}{{ f.label }} ({{ f.excluded }} of {{ f.total }}){{ ', ' if not loop.last else '.' }}{% endfor %}{% endif %}{% if m.scan_policy.routes_line %} {{ m.scan_policy.routes_line }}{% endif %}{% if m.scan_policy.execution_line and not m.scan_policy.map_only %} {{ m.scan_policy.execution_line }}{% endif %}{% else %}{{ m.scan_policy.headline }}{% endif %}{% if m.scan_policy.agreed_policy_line %} {{ m.scan_policy.agreed_policy_line }}{% endif %}{% if m.scan_policy.new_checks_line %} {{ m.scan_policy.new_checks_line }}{% endif %}{% if m.scan_policy.password_attempts_line %} {{ m.scan_policy.password_attempts_line }}{% endif %}{% if m.scan_policy.settings_line %} {{ m.scan_policy.settings_line }}{% endif %}{% if m.scan_policy.revert_permission_line %} {{ m.scan_policy.revert_permission_line }}{% endif %}{% if m.scan_policy.reversal_capability and m.scan_policy.reversal_capability.present %}{% for forest in m.scan_policy.reversal_capability.forests %}{% for line in forest.lines %} {{ line }}{% endfor %}{% endfor %}{% for line in m.scan_policy.reversal_capability.lines %} {{ line }}{% endfor %}{% endif %}</div>
+      <div class="ds-note-k">{% trans %}Scan policy{% endtrans %}</div>
+      <div class="ds-note-t">{% if m.scan_policy.prominent %}{{ m.scan_policy.statement }}{% if m.scan_policy.cleared_line %}{{ sentence_gap }}{{ m.scan_policy.cleared_line }}{% endif %}{% if m.scan_policy.families %}{{ sentence_gap }}{% trans %}The families it narrowed are{% endtrans %}{{ sentence_gap }}{% for f in m.scan_policy.families %}{{ f.label }} ({% trans excluded=f.excluded, total=f.total %}{{ excluded }} of {{ total }}{% endtrans %}){{ list_separator if not loop.last else full_stop }}{% endfor %}{% endif %}{% if m.scan_policy.routes_line %}{{ sentence_gap }}{{ m.scan_policy.routes_line }}{% endif %}{% if m.scan_policy.execution_line and not m.scan_policy.map_only %}{{ sentence_gap }}{{ m.scan_policy.execution_line }}{% endif %}{% else %}{{ m.scan_policy.headline }}{% endif %}{% if m.scan_policy.agreed_policy_line %}{{ sentence_gap }}{{ m.scan_policy.agreed_policy_line }}{% endif %}{% if m.scan_policy.scheduled_execution_line %}{{ sentence_gap }}{{ m.scan_policy.scheduled_execution_line }}{% endif %}{% if m.scan_policy.new_checks_line %}{{ sentence_gap }}{{ m.scan_policy.new_checks_line }}{% endif %}{% if m.scan_policy.password_attempts_line %}{{ sentence_gap }}{{ m.scan_policy.password_attempts_line }}{% endif %}{% if m.scan_policy.settings_line %}{{ sentence_gap }}{{ m.scan_policy.settings_line }}{% endif %}{% if m.scan_policy.operator_changes_line %}{{ sentence_gap }}{{ m.scan_policy.operator_changes_line }}{% endif %}{% if m.scan_policy.revert_permission_line %}{{ sentence_gap }}{{ m.scan_policy.revert_permission_line }}{% endif %}{% if m.scan_policy.reversal_capability and m.scan_policy.reversal_capability.present %}{% for forest in m.scan_policy.reversal_capability.forests %}{% for line in forest.lines %}{{ sentence_gap }}{{ line }}{% endfor %}{% endfor %}{% for line in m.scan_policy.reversal_capability.lines %}{{ sentence_gap }}{{ line }}{% endfor %}{% endif %}</div>
     </div>
     {# The excluded checks, one row each, from the same shared view the paid
        report renders, so both reports name the same excluded steps. #}
     {% if m.scan_policy.prominent and m.scan_policy.excluded %}
     <table class="adscan-table excluded-checks-table">
       <thead>
-        <tr><th>Excluded check</th><th>Family</th><th>Group</th><th>What it means</th></tr>
+        <tr><th>{% trans %}Excluded check{% endtrans %}</th><th>{% trans %}Family{% endtrans %}</th><th>{% trans %}Group{% endtrans %}</th><th>{% trans %}What it means{% endtrans %}</th></tr>
       </thead>
       <tbody>
         {% for row in m.scan_policy.excluded %}
@@ -5897,15 +5761,31 @@ ol.oblig-steps > li {
       </tbody>
     </table>
     {% if m.scan_policy.excluded_omitted %}
-    <p class="ds-note-t">{{ m.scan_policy.excluded_omitted }} further excluded check{{ '' if m.scan_policy.excluded_omitted == 1 else 's' }} {{ 'is' if m.scan_policy.excluded_omitted == 1 else 'are' }} counted in the family table and not listed one by one.</p>
+    <p class="ds-note-t">{% trans n=m.scan_policy.excluded_omitted %}{{ n }} further excluded check is counted in the family table and not listed one by one.{% pluralize n %}{{ n }} further excluded checks are counted in the family table and not listed one by one.{% endtrans %}</p>
     {% endif %}
+    {% endif %}
+    {# Every attack step an operator decision kept from running, each with its
+       own reason, from the same shared view the paid report renders. #}
+    {% set ds = m.scan_policy.operator_decided_steps %}
+    {% if ds and ds.present %}
+    <p class="ds-note-t">{{ ds.summary }}</p>
+    <table class="adscan-table excluded-checks-table">
+      <thead>
+        <tr><th>{% trans %}Attack step{% endtrans %}</th><th>{% trans %}From{% endtrans %}</th><th>{% trans %}To{% endtrans %}</th><th>{% trans %}Why it did not run{% endtrans %}</th></tr>
+      </thead>
+      <tbody>
+        {% for row in ds.rows %}
+        <tr><td>{{ row.title }}</td><td>{{ row.source }}</td><td>{{ row.target }}</td><td>{{ row.outcome }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
     {% endif %}
   </section>
   {% endif %}
   {% if m.scan_pacing and m.scan_pacing.present %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Assessment pace</div>
+      <div class="ds-note-k">{% trans %}Assessment pace{% endtrans %}</div>
       <div class="ds-note-t">{{ m.scan_pacing.headline }}</div>
     </div>
   </section>
@@ -5920,8 +5800,8 @@ ol.oblig-steps > li {
   {% if m.host_reach_coverage and m.host_reach_coverage.scope_statement %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Network reach</div>
-      <div class="ds-note-t">{{ m.host_reach_coverage.scope_statement }}{% if m.host_reach_coverage.vantage_label %} {{ m.host_reach_coverage.vantage_label }}{% endif %}{% if m.host_reach_coverage.idle_interfaces_label %} {{ m.host_reach_coverage.idle_interfaces_label }}{% endif %}</div>
+      <div class="ds-note-k">{% trans %}Network reach{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.host_reach_coverage.scope_statement }}{% if m.host_reach_coverage.vantage_label %}{{ sentence_gap }}{{ m.host_reach_coverage.vantage_label }}{% endif %}{% if m.host_reach_coverage.idle_interfaces_label %}{{ sentence_gap }}{{ m.host_reach_coverage.idle_interfaces_label }}{% endif %}{% if m.host_reach_coverage.excluded_interfaces_label %}{{ sentence_gap }}{{ m.host_reach_coverage.excluded_interfaces_label }}{% endif %}</div>
     </div>
   </section>
   {% endif %}
@@ -5935,13 +5815,13 @@ ol.oblig-steps > li {
   {% if m.asset_scope_coverage and m.asset_scope_coverage.present and m.asset_scope_coverage.statement %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Engagement scope</div>
-      <div class="ds-note-t">{{ m.asset_scope_coverage.statement }}{% if m.asset_scope_coverage.dc_statement %} {{ m.asset_scope_coverage.dc_statement }}{% endif %}{% if m.asset_scope_coverage.routes_statement %} {{ m.asset_scope_coverage.routes_statement }}{% endif %}</div>
+      <div class="ds-note-k">{% trans %}Engagement scope{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.asset_scope_coverage.statement }}{% if m.asset_scope_coverage.dc_statement %}{{ sentence_gap }}{{ m.asset_scope_coverage.dc_statement }}{% endif %}{% if m.asset_scope_coverage.routes_statement %}{{ sentence_gap }}{{ m.asset_scope_coverage.routes_statement }}{% endif %}</div>
     </div>
     {% if m.asset_scope_coverage.rows %}
     <table class="ds-table">
       <thead>
-        <tr><th>Excluded object</th><th>Type</th><th>Status</th></tr>
+        <tr><th>{% trans %}Excluded object{% endtrans %}</th><th>{% trans %}Type{% endtrans %}</th><th>{% trans %}Status{% endtrans %}</th></tr>
       </thead>
       <tbody>
         {% for row in m.asset_scope_coverage.rows %}
@@ -5950,7 +5830,7 @@ ol.oblig-steps > li {
       </tbody>
     </table>
     {% if m.asset_scope_coverage.rows_omitted %}
-    <p class="ds-note-t">{{ m.asset_scope_coverage.rows_omitted }} further excluded object{{ '' if m.asset_scope_coverage.rows_omitted == 1 else 's' }} {{ 'is' if m.asset_scope_coverage.rows_omitted == 1 else 'are' }} counted in the figures above and not listed here.</p>
+    <p class="ds-note-t">{% trans n=m.asset_scope_coverage.rows_omitted %}{{ n }} further excluded object is counted in the figures above and not listed here.{% pluralize n %}{{ n }} further excluded objects are counted in the figures above and not listed here.{% endtrans %}</p>
     {% endif %}
     {% endif %}
     {# Objects ADscan could not confirm as within the scope and left alone: a
@@ -5958,17 +5838,17 @@ ol.oblig-steps > li {
        settle it. #}
     {% if m.asset_scope_coverage.unconfirmed_statement %}
     <div class="ds-note">
-      <div class="ds-note-k">Not confirmed as within the scope</div>
-      <div class="ds-note-t">{{ m.asset_scope_coverage.unconfirmed_statement }}{% if m.asset_scope_coverage.unconfirmed_routes_statement %} {{ m.asset_scope_coverage.unconfirmed_routes_statement }}{% endif %}</div>
+      <div class="ds-note-k">{% trans %}Not confirmed as within the scope{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.asset_scope_coverage.unconfirmed_statement }}{% if m.asset_scope_coverage.unconfirmed_routes_statement %}{{ sentence_gap }}{{ m.asset_scope_coverage.unconfirmed_routes_statement }}{% endif %}</div>
     </div>
     {% if m.asset_scope_coverage.unconfirmed_rows %}
     <table class="ds-table">
       <thead>
-        <tr><th>Object left alone</th><th>What was missing</th><th>What would settle it</th></tr>
+        <tr><th>{% trans %}Object left alone{% endtrans %}</th><th>{% trans %}What was missing{% endtrans %}</th><th>{% trans %}What would settle it{% endtrans %}</th></tr>
       </thead>
       <tbody>
         {% for row in m.asset_scope_coverage.unconfirmed_rows %}
-        <tr><td>{{ row.object }}</td><td>{{ row.cause_label }}{% if row.correlation %} {{ row.correlation }}{% endif %}</td><td>{{ row.remedy }}</td></tr>
+        <tr><td>{{ row.object }}</td><td>{{ row.cause_label }}{% if row.correlation %}{{ sentence_gap }}{{ row.correlation }}{% endif %}</td><td>{{ row.remedy }}</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -5982,16 +5862,16 @@ ol.oblig-steps > li {
     {% if m.asset_scope_coverage.entry_table %}
     <table class="ds-table">
       <thead>
-        <tr><th>Scope entry, as written</th><th>List</th><th>What it matched</th><th>Outcome</th></tr>
+        <tr><th>{% trans %}Scope entry, as written{% endtrans %}</th><th>{% trans %}List{% endtrans %}</th><th>{% trans %}What it matched{% endtrans %}</th><th>{% trans %}Outcome{% endtrans %}</th></tr>
       </thead>
       <tbody>
         {% for row in m.asset_scope_coverage.entry_table %}
-        <tr><td>{{ row.value }}</td><td>{{ row.list_label }}</td><td>{{ row.matched_text }}</td><td><strong>{% if row.is_error %}Check this entry: {% endif %}{{ row.outcome_label }}</strong>. {{ row.statement }}</td></tr>
+        <tr><td>{{ row.value }}</td><td>{{ row.list_label }}</td><td>{{ row.matched_text }}</td><td><strong>{% if row.is_error %}{% trans %}Check this entry:{% endtrans %}{{ sentence_gap }}{% endif %}{{ row.outcome_label }}</strong>{{ full_stop }}{{ sentence_gap }}{{ row.statement }}</td></tr>
         {% endfor %}
       </tbody>
     </table>
     {% if m.asset_scope_coverage.entry_rows_omitted %}
-    <p class="ds-note-t">{{ m.asset_scope_coverage.entry_rows_omitted }} further scope entr{{ 'y is' if m.asset_scope_coverage.entry_rows_omitted == 1 else 'ies are' }} not listed here.</p>
+    <p class="ds-note-t">{% trans n=m.asset_scope_coverage.entry_rows_omitted %}{{ n }} further scope entry is not listed here.{% pluralize n %}{{ n }} further scope entries are not listed here.{% endtrans %}</p>
     {% endif %}
     {% endif %}
   </section>
@@ -6006,9 +5886,9 @@ ol.oblig-steps > li {
   {% if m.beyond_scope_reach %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Reach beyond your scope</div>
+      <div class="ds-note-k">{% trans %}Reach beyond your scope{% endtrans %}</div>
       {% for bs in m.beyond_scope_reach %}
-      <div class="ds-note-t">{{ bs.sentence }} {{ bs.gravity }} ({{ bs.routes_label }}.)</div>
+      <div class="ds-note-t">{{ bs.sentence }}{{ sentence_gap }}{{ bs.gravity }}{{ sentence_gap }}({{ bs.routes_label }}{{ full_stop }})</div>
       {% endfor %}
     </div>
   </section>
@@ -6017,7 +5897,7 @@ ol.oblig-steps > li {
   {% if m.discovered_domains_note %}
   <section class="ds-section">
     <div class="ds-note">
-      <div class="ds-note-k">Not assessed</div>
+      <div class="ds-note-k">{% trans %}Not assessed{% endtrans %}</div>
       <div class="ds-note-t">{{ m.discovered_domains_note }}</div>
     </div>
   </section>
@@ -6025,7 +5905,7 @@ ol.oblig-steps > li {
 
   <section class="ds-section">
     <div class="sev-bar-wrap">
-      <div class="sev-bar-label">Severity distribution &middot; {{ m.total_findings }} finding{{ '' if m.total_findings == 1 else 's' }}</div>
+      <div class="sev-bar-label">{% trans n=m.total_findings %}Severity distribution &middot; {{ n }} finding{% pluralize n %}Severity distribution &middot; {{ n }} findings{% endtrans %}</div>
       <div class="sev-bar">
         {% for s in m.severity_slices %}{% if s.count %}<div class="sev-bar-seg {{ s.key }}" style="width: {{ s.share }}%"></div>{% endif %}{% endfor %}
       </div>
@@ -6051,21 +5931,21 @@ ol.oblig-steps > li {
   {% if m.tier_glossary %}
   <section class="ds-section">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Reference</div>
-      <h2 class="ds-section-title">How assets are tiered</h2>
+      <div class="ds-eyebrow">{% trans %}Reference{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}How assets are tiered{% endtrans %}</h2>
       <p class="ds-section-lead">
-        The Microsoft tiered administration model. A tier is a containment boundary:
+        {% trans %}The Microsoft tiered administration model. A tier is a containment boundary:
         compromise of any Tier&nbsp;0 asset can lead to control of the whole domain, whether
         directly or through one known escalation. This is how every object and path in this
-        report is classified.
+        report is classified.{% endtrans %}
       </p>
     </div>
     <table class="adscan-table tier-table">
       <thead>
         <tr>
-          <th class="col-tier">Tier</th>
-          <th class="col-tier-groups">Who is in it</th>
-          <th class="col-tier-meaning">What that means</th>
+          <th class="col-tier">{% trans %}Tier{% endtrans %}</th>
+          <th class="col-tier-groups">{% trans %}Who is in it{% endtrans %}</th>
+          <th class="col-tier-meaning">{% trans %}What that means{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
@@ -6083,13 +5963,13 @@ ol.oblig-steps > li {
        vocabulary, is the trust move — and it fills the lower band of this page
        rather than opening the evidence on a half-empty one. #}
     <div class="ds-fineprint">
-      <b>Why this matters to your audit.</b> An assessor's first question is how each
+      {% trans %}<b>Why this matters to your audit.</b> An assessor's first question is how each
       object was classified. Two splits above answer it in advance: an escalation-capable
       Tier&nbsp;0 group (for example Backup or Account Operators) sits inside the same
       containment boundary as Domain Admins, because one known technique carries it to
       the domain; and a standard account with a validated path to Tier&nbsp;0 is the
       finding that matters, since that is your tiering being crossed rather than the
-      directory's own hierarchy restated.
+      directory's own hierarchy restated.{% endtrans %}
     </div>
   </section>
   {% endif %}
@@ -6107,7 +5987,7 @@ ol.oblig-steps > li {
   {% if m.severity_methodology and m.severity_methodology.finding %}
   <section class="ds-section">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Reference</div>
+      <div class="ds-eyebrow">{% trans %}Reference{% endtrans %}</div>
       <h2 class="ds-section-title">{{ m.severity_methodology.finding.heading }}</h2>
       {# The lead is the SSOT's own. The "what the counts group by" sentence it
          used to carry here is already on the third input below, two inches
@@ -6118,8 +5998,8 @@ ol.oblig-steps > li {
     <table class="adscan-table sevmeth-table">
       <thead>
         <tr>
-          <th class="col-sevmeth-k">Input</th>
-          <th class="col-sevmeth-b">What it reads</th>
+          <th class="col-sevmeth-k">{% trans %}Input{% endtrans %}</th>
+          <th class="col-sevmeth-b">{% trans %}What it reads{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
@@ -6135,8 +6015,8 @@ ol.oblig-steps > li {
     <table class="adscan-table sevmeth-table">
       <thead>
         <tr>
-          <th class="col-sevmeth-k">Band</th>
-          <th class="col-sevmeth-b">Score</th>
+          <th class="col-sevmeth-k">{% trans %}Band{% endtrans %}</th>
+          <th class="col-sevmeth-b">{% trans %}Score{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
@@ -6151,8 +6031,7 @@ ol.oblig-steps > li {
     {% endif %}
     {% if m.severity_methodology.finding.rules %}
     <div class="ds-fineprint">
-      <b>What follows from it.</b>
-      {% for rule in m.severity_methodology.finding.rules %}{{ rule }} {% endfor %}
+      <b>{% trans %}What follows from it.{% endtrans %}</b>{{ sentence_gap }}{% for rule in m.severity_methodology.finding.rules %}{{ rule }}{{ sentence_gap if not loop.last }}{% endfor %}
     </div>
     {% endif %}
     {# The paid report's "why no CVSS column appears" annex is deliberately NOT
@@ -6187,17 +6066,19 @@ ol.oblig-steps > li {
      orphaned onto its own blank page): it deliberately opens the page and the
      next section flows beneath it. #}
   {% if m.hardening.present %}
-  {% set _one_hd = m.hardening.count == 1 %}
   <section class="ds-section section-new-page">
     {% set _page2.broken = True %}
     <div class="hardening">
-      <div class="hardening-k">Attack surface already reduced</div>
+      <div class="hardening-k">{% trans %}Attack surface already reduced{% endtrans %}</div>
       <p class="hardening-lead">
-        {{ m.hardening.count }} attacker {{ 'avenue' if _one_hd else 'avenues' }}
-        that would otherwise appear below {{ 'is' if _one_hd else 'are' }} already
+        {% trans n=m.hardening.count %}{{ n }} attacker avenue that would otherwise appear below is already
         closed by this environment's own configuration. ADscan observed the closure
-        directly at the protocol level, so the {{ 'avenue is' if _one_hd else 'avenues are' }}
-        not presently exploitable. This is hardening you already have.
+        directly at the protocol level, so the avenue is
+        not presently exploitable. This is hardening you already have.{% pluralize n %}{{ n }} attacker avenues
+        that would otherwise appear below are already
+        closed by this environment's own configuration. ADscan observed the closure
+        directly at the protocol level, so the avenues are
+        not presently exploitable. This is hardening you already have.{% endtrans %}
       </p>
       {% if m.hardening.rows %}
       <ul class="hardening-list">
@@ -6232,8 +6113,8 @@ ol.oblig-steps > li {
   <section class="ds-section{% if not _page2.broken %} section-new-page{% endif %}">
     {% set _page2.broken = True %}
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Your own defences</div>
-      <h2 class="ds-section-title">Endpoint defence, as observed</h2>
+      <div class="ds-eyebrow">{% trans %}Your own defences{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}Endpoint defence, as observed{% endtrans %}</h2>
       <p class="ds-section-lead">
         {{ m.endpoint_defense.coverage_statement }}
       </p>
@@ -6241,45 +6122,45 @@ ol.oblig-steps > li {
     <table class="adscan-table tier-table">
       <thead>
         <tr>
-          <th class="col-tier">Observed state</th>
-          <th class="col-tier-groups">Hosts</th>
-          <th class="col-tier-meaning">What that means</th>
+          <th class="col-tier">{% trans %}Observed state{% endtrans %}</th>
+          <th class="col-tier-groups">{% trans %}Hosts{% endtrans %}</th>
+          <th class="col-tier-meaning">{% trans %}What that means{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
         {% if m.endpoint_defense.posture_counts.active %}
         <tr>
-          <td><div class="tier-label">Observed active</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(m.endpoint_defense.posture_counts.active) }}</td>
-          <td class="tier-meaning">A product was running with real-time protection on when it was examined.</td>
+          <td><div class="tier-label">{% trans %}Observed active{% endtrans %}</div></td>
+          <td class="tier-groups">{{ format_int(m.endpoint_defense.posture_counts.active) }}</td>
+          <td class="tier-meaning">{% trans %}A product was running with real-time protection on when it was examined.{% endtrans %}</td>
         </tr>
         {% endif %}
         {% if m.endpoint_defense.posture_counts.installed_inactive %}
         <tr>
-          <td><div class="tier-label">Installed, not active</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(m.endpoint_defense.posture_counts.installed_inactive) }}</td>
-          <td class="tier-meaning">Present but not protecting the host: the service is disabled, or real-time protection is off. This is protection the host appears to have and does not.</td>
+          <td><div class="tier-label">{% trans %}Installed, not active{% endtrans %}</div></td>
+          <td class="tier-groups">{{ format_int(m.endpoint_defense.posture_counts.installed_inactive) }}</td>
+          <td class="tier-meaning">{% trans %}Present but not protecting the host: the service is disabled, or real-time protection is off. This is protection the host appears to have and does not.{% endtrans %}</td>
         </tr>
         {% endif %}
         {% if m.endpoint_defense.posture_counts.none_detected %}
         <tr>
-          <td><div class="tier-label">None detected</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(m.endpoint_defense.posture_counts.none_detected) }}</td>
-          <td class="tier-meaning">Examined, and no product was found. Not a statement that the host has none: a product ADscan does not recognise reads the same way.</td>
+          <td><div class="tier-label">{% trans %}None detected{% endtrans %}</div></td>
+          <td class="tier-groups">{{ format_int(m.endpoint_defense.posture_counts.none_detected) }}</td>
+          <td class="tier-meaning">{% trans %}Examined, and no product was found. Not a statement that the host has none: a product ADscan does not recognise reads the same way.{% endtrans %}</td>
         </tr>
         {% endif %}
         {% if m.endpoint_defense.posture_counts.undetermined %}
         <tr>
-          <td><div class="tier-label">Undetermined</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(m.endpoint_defense.posture_counts.undetermined) }}</td>
-          <td class="tier-meaning">The check did not complete, so protection here is unknown. Deliberately not counted as unprotected.</td>
+          <td><div class="tier-label">{% trans %}Undetermined{% endtrans %}</div></td>
+          <td class="tier-groups">{{ format_int(m.endpoint_defense.posture_counts.undetermined) }}</td>
+          <td class="tier-meaning">{% trans %}The check did not complete, so protection here is unknown. Deliberately not counted as unprotected.{% endtrans %}</td>
         </tr>
         {% endif %}
         {% if m.endpoint_defense.posture_counts.not_assessed %}
         <tr>
-          <td><div class="tier-label">Not examined</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(m.endpoint_defense.posture_counts.not_assessed) }}</td>
-          <td class="tier-meaning">No technique in this assessment needed to reach these hosts, so nothing here says anything about them.</td>
+          <td><div class="tier-label">{% trans %}Not examined{% endtrans %}</div></td>
+          <td class="tier-groups">{{ format_int(m.endpoint_defense.posture_counts.not_assessed) }}</td>
+          <td class="tier-meaning">{% trans %}ADscan did not examine endpoint protection on these hosts in this assessment, so nothing here says anything about them.{% endtrans %}</td>
         </tr>
         {% endif %}
       </tbody>
@@ -6293,23 +6174,23 @@ ol.oblig-steps > li {
     <table class="adscan-table tier-table">
       <thead>
         <tr>
-          <th class="col-tier">Active on the host</th>
-          <th class="col-tier-groups">Hosts</th>
-          <th class="col-tier-meaning">What that means</th>
+          <th class="col-tier">{% trans %}Active on the host{% endtrans %}</th>
+          <th class="col-tier-groups">{% trans %}Hosts{% endtrans %}</th>
+          <th class="col-tier-meaning">{% trans %}What that means{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
         {% for row in m.endpoint_defense.capability_rows %}
         <tr>
           <td><div class="tier-label">{{ row.label }}</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(row.hosts) }}</td>
+          <td class="tier-groups">{{ format_int(row.hosts) }}</td>
           <td class="tier-meaning">{{ row.meaning }}</td>
         </tr>
         {% endfor %}
         {% for idle in m.endpoint_defense.inactive_rows %}
         <tr>
           <td><div class="tier-label">{{ idle.label }}</div></td>
-          <td class="tier-groups">{{ '{:,}'.format(idle.hosts) }}</td>
+          <td class="tier-groups">{{ format_int(idle.hosts) }}</td>
           <td class="tier-meaning">{{ idle.meaning }}</td>
         </tr>
         {% endfor %}
@@ -6319,13 +6200,13 @@ ol.oblig-steps > li {
     {% endif %}
     {% if m.endpoint_defense.tier0_edr_recommendation.text %}
     <div class="ds-note">
-      <p style="margin:0"><b>Recommendation.</b> {{ m.endpoint_defense.tier0_edr_recommendation.text }}</p>
+      <p style="margin:0"><b>{% trans %}Recommendation.{% endtrans %}</b>{{ sentence_gap }}{{ m.endpoint_defense.tier0_edr_recommendation.text }}</p>
     </div>
     {% endif %}
     {% if m.endpoint_defense.has_efficacy %}
     <div class="ds-fineprint">
-      <b>What the active products did.</b> {{ m.endpoint_defense.efficacy_statement }}
-      A technique that completed recovered credential material from a host whose
+      <b>{% trans %}What the active products did.{% endtrans %}</b>{{ sentence_gap }}{{ m.endpoint_defense.efficacy_statement }}{{ sentence_gap }}
+      {%- trans n=m.endpoint_defense.pairs_on_protected_hosts, hosts=format_int(m.endpoint_defense.pairs_on_protected_hosts) %}A technique that completed recovered credential material from a host whose
       product was active at the time, so the product did not stop it. A technique
       recorded as interrupted was cut off on every attempt, at the point where it
       read credential material; that is assessed with high confidence as the
@@ -6334,209 +6215,70 @@ ol.oblig-steps > li {
       say which host was which, nor whether either of them controls your
       domain, and confirming any of it in your own console needs the host and
       the time. The paid Client Deliverable Kit carries the
-      {{ '{:,}'.format(m.endpoint_defense.pairs_on_protected_hosts) }} host
-      {{ 'row' if m.endpoint_defense.pairs_on_protected_hosts == 1 else 'rows' }}
+      {{ hosts }} host
+      row
       behind these figures, each with that host's privilege tier and the
-      UTC window to search.
+      UTC window to search.{% pluralize n %}A technique that completed recovered credential material from a host whose
+      product was active at the time, so the product did not stop it. A technique
+      recorded as interrupted was cut off on every attempt, at the point where it
+      read credential material; that is assessed with high confidence as the
+      product interrupting it, which is neither a claim that the attack was
+      blocked nor a detection. These figures count what happened; they do not
+      say which host was which, nor whether either of them controls your
+      domain, and confirming any of it in your own console needs the host and
+      the time. The paid Client Deliverable Kit carries the
+      {{ hosts }} host
+      rows
+      behind these figures, each with that host's privilege tier and the
+      UTC window to search.{% endtrans %}
     </div>
     {% endif %}
   </section>
   {% endif %}
 
-  {# What the assessment PROVED, and therefore what has to happen regardless of
-     which finding gets fixed first. Same derivation as the paid deliverable
-     (services/post_compromise_obligations): withholding a safety-critical
-     instruction is not a tier boundary. Rendered only when the engagement
-     actually reached these outcomes — a scan that recovered nothing must never
-     tell a reader to reset krbtgt. Placed straight after the executive page so
-     it is read before the evidence, not after it. #}
-  {% if m.obligations %}
-  {% set _one = (m.obligations | length) == 1 %}
+  {# Where the scan-time "Start here" ranking used to be. This report diagnoses;
+     how many attack paths each fix closes is measured only by a generated
+     remediation plan, a PRO capability. Worded once by
+     ``adscan_core.reporting.remediation_box`` for this report, the paid kit and
+     the platform; no route-cut figure and no containment advice. #}
+  {% if m.remediation_box %}
+  {% set _plan_url = m.enterprise_url if m.cta_lane_enterprise else m.pro_url %}
   <section class="ds-section{% if not _page2.broken %} section-new-page{% endif %}">
     {% set _page2.broken = True %}
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Do this first</div>
-      <h2 class="ds-section-title">What the proof obliges</h2>
-      {# NAMED "credential custody", never "containment": the "Fixes to apply
-         first" section below has a containment block of its own with a
-         different count, and while both carried one label this page stated two
-         different numbers of first things to do. Count from the copy SSOT
-         (``m.obligations_phrase``). #}
-      <p class="ds-section-lead">
-        The {{ m.obligations_phrase }} below
-        {{ 'is' if _one else 'are' }} not {{ 'a finding' if _one else 'findings' }}.
-        {{ 'It exists' if _one else 'They exist' }} because the assessment succeeded:
-        material that authenticates against your directory is now outside your control,
-        and only your team can take it back. Nothing else in this report is effective
-        while {{ 'it is' if _one else 'they are' }} outstanding.
-        {{ 'This one is' if _one else 'These are' }} separate from the ranked fixes later
-        in this report: a fix closes the route the material came out through, and
-        {{ 'this one takes' if _one else 'these take' }} the material itself back.
-      </p>
-    </div>
-
-    {% for ob in m.obligations %}
-    <div class="oblig">
-      <div class="oblig-k">Custody action {{ loop.index }} of {{ m.obligations | length }}</div>
-      <div class="oblig-t">{{ ob.title }}</div>
-      <p class="oblig-proof">{{ ob.proof }}</p>
-      {% if ob.rationale %}<p>{{ ob.rationale }}</p>{% endif %}
-      {% if ob.steps %}
-      <ol class="oblig-steps">
-        {% for step in ob.steps %}
-        <li>
-          {{ step.text }}
-          {% if step.where and step.commands %}<div class="oblig-where">{{ step.where }}</div>{% endif %}
-          {% for cmd in step.commands %}{{ terminal_block({'command': cmd, 'platform': 'windows'}) }}{% endfor %}
-        </li>
-        {% endfor %}
-      </ol>
-      {% endif %}
-      {# The procedure the change ledger already rendered for this obligation.
-         The paid kit prints it in full in its own section and points at it
-         from here; this document has no such section, so it carries it. #}
-      {% if ob.runbook_steps %}
-      <div class="oblig-runbook-k">The procedure, with this engagement's values</div>
-      {% for rs in ob.runbook_steps %}{{ terminal_block(rs) }}{% endfor %}
-      {% endif %}
-      {% if ob.caveat %}
-      <p class="oblig-caveat"><b>What stays true afterwards</b>{{ ob.caveat }}</p>
+      <div class="ds-eyebrow">{% trans %}Remediation plan{% endtrans %}</div>
+      <h2 class="ds-section-title">{{ m.remediation_box.title }}</h2>
+      <p class="ds-section-lead">{{ m.remediation_box.body }}</p>
+      {% if m.remediation_box.offer_pro %}
+      <p class="ds-section-lead"><a href="{{ _plan_url }}" translate="no">ADscan PRO</a></p>
       {% endif %}
     </div>
-    {% endfor %}
+    <div class="ds-fineprint">{% trans %}Each finding below names the change that fixes it. They are ordered by severity, and no figure here claims how many attack paths a fix closes.{% endtrans %}</div>
   </section>
   {% endif %}
 
-  {% if m.remediation_start_here.present %}
-  <section class="ds-section{% if not _page2.broken %} section-new-page{% endif %}">
-    {% set _page2.broken = True %}
-    <div class="ds-section-head">
-      <div class="ds-eyebrow">Start here</div>
-      <h2 class="ds-section-title">Fixes to apply first</h2>
-      {# The order, from the ONE copy SSOT (``order_rule``), so this lead, the
-         "How to read this" note below it and the paid report's spread all state
-         the same key. It used to state the pre-2026-10-07 rule ("proven execution
-         first"), which stopped being true when proof became a badge and never a
-         sort key, while the note below already described the real order: the free
-         report told the reader two different things on one page. #}
-      <p class="ds-section-lead">
-        {{ m.remediation_start_here.order_rule }} A
-        <span class="ds-proven-badge">PROVEN</span> fix is one ADscan executed
-        against your directory, which tells you the attack is demonstrated rather
-        than that the fix is bigger, so it is marked on the row and never ranked
-        by.{% if m.remediation_start_here.has_largest_reduction %} The single fix
-        that removes the most attack paths is flagged below, wherever it
-        sits.{% endif %} Work them in this order.
-      </p>
-    </div>
-    {% if m.remediation_start_here.reach_uniform_note %}
-    {# Uniform domain: the people-stakes is identical for every fix, so it LEADS
-       prominently here (the buyer's dream outcome, client-verifiable), and the
-       path-count framing drops to the secondary line where the per-row path count
-       is the real discriminator. In the non-uniform case the headline already
-       leads with the per-fix affected-user reach, so it stays the prominent lead. #}
-    <p class="ds-headline">{{ m.remediation_start_here.reach_uniform_note }}</p>
-    <p class="ds-section-lead">{{ m.remediation_start_here.headline }}</p>
-    {% else %}
-    <p class="ds-headline">{{ m.remediation_start_here.headline }}</p>
-    {% endif %}
-    {% if m.remediation_start_here.chain_note %}
-    <p class="ds-section-lead">{{ m.remediation_start_here.chain_note }}</p>
-    {% endif %}
-    {# Bar widths are normalised to the largest all-status blast radius across the
-       rows, so the single biggest lever reads as the longest bar regardless of
-       where the proven-first order ranks it (guard against a zero maximum). #}
-    {% set _max_paths = (m.remediation_start_here.rows | map(attribute='paths_affected') | max) or 1 %}
-    <table class="adscan-table remediation-table">
-      <thead>
-        <tr>
-          <th class="col-rank">#</th>
-          <th class="col-object">Fix</th>
-          <th class="col-routes">Impact</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for c in m.remediation_start_here.rows %}
-        <tr>
-          <td class="ds-rank">{{ c.rank }}</td>
-          <td>
-            <div class="choke-tech">{{ c.label }}{% if c.proven %} <span class="ds-proven-badge">{{ c.proven_badge_label }}</span>{% endif %}</div>
-            {% if c.largest_reduction %}<div class="ds-largest-badge">{{ c.largest_reduction_label }}</div>{% endif %}
-            {% if c.badge %}<div class="ds-choke-badge">{{ c.badge_label }}</div>{% endif %}
-          </td>
-          <td>
-            {# A CONTAINMENT row draws no bar. It is ranked by how long the
-               exposure survives the client's default response, not by volume, so
-               a short bar beside a krbtgt reset would contradict its position.
-               Bars contradicting the order is the defect the block split fixes:
-               prose does not beat a bar chart. #}
-            {% if c.block != 'containment' and c.paths_affected %}<div class="impact-bar" aria-hidden="true"><span style="width: {{ ((c.paths_affected / _max_paths * 100) | round(0, 'ceil')) | int }}%"></span></div>{% endif %}
-            {{ c.item_line }}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    <div class="ds-fineprint">
-      {# The containment clause comes from the copy SSOT (``containment_note``),
-         not from a sentence written here: this note used to say the leading rows
-         "contain key material", the same words the custody-actions section uses
-         for a DIFFERENT count, so the page named two first things to do. #}
-      <b>How to read this.</b>{% if m.remediation_start_here.containment_count %} {{ m.remediation_start_here.containment_note }} The rest
-      are{% else %} The fixes are{% endif %} ordered by
-      {{ m.remediation_start_here.order_rule_clause }}, so the one at the top is the one
-      to fund first. Each fix eliminates the
-      count of attack paths shown: &ldquo;validated&rdquo; paths are ones ADscan executed
-      end to end, &ldquo;mapped&rdquo; paths are ones it identified but did not run. Paths
-      overlap, so the counts are not meant to add up.{% if m.remediation_start_here.has_structural_badge %} A
-      &ldquo;{{ m.remediation_start_here.rows | selectattr('badge') | map(attribute='badge_label') | first }}&rdquo;
-      badge marks an object with no alternate route around it, so the fix holds as the
-      directory changes.{% endif %} The step-by-step remediation for each one, written for the
-      administrator who has to apply it, is part of <a href="{{ m.pro_url }}">ADscan PRO</a>.
-    </div>
-    {% if m.remediation_start_here.by_design %}
-    <div class="ds-fineprint">
-      {{ m.remediation_start_here.by_design_note }}
-      {% for note in m.remediation_start_here.by_design %}<br><b>{{ note.label }}.</b> {{ note.why_not }}{% endfor %}
-    </div>
-    {% endif %}
-  </section>
-  {% endif %}
-
-  {# Structural choke points are no longer a standalone ranked section (IA v2).
-     The node total-cut is a DURABILITY BADGE on the "Start here" rows above
-     (the "No alternate route - durable fix" tag, explained in that section's
-     "How to read this" note), not a competing ranked table. The
-     m.chokepoint_remediation model is still built for the badge lookup; do NOT
-     reintroduce a ranked "objects to fix first" section here. #}
-
-  {# The former "Supporting detail — The techniques that carry the most paths"
-     section is REMOVED (IA v2): it was a SECOND ranking of the same techniques the
-     "Start here" section above already ranks, so LITE now has ONE remediation
-     section. The doctrine is "Start Here is THE priority list, the ONLY one"; the
-     paths-carried/principals arithmetic is already expressed in each Start Here
-     row's Impact line. The m.choke_points model is still built (harmless), but is
-     no longer rendered as a competing ranked table. #}
+  {# No ranked fix list and no choke-point table: no scan-time surface ranks
+     fixes by the routes they close (founder decision 2026-11-28). #}
 
   {# The tier legend now closes the executive summary page (moved up, above), so
      the evidence sections open a clean "Evidence" page of their own. #}
   <section class="ds-section section-new-page">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Evidence</div>
-      <h2 class="ds-section-title">Findings</h2>
+      <div class="ds-eyebrow">{% trans %}Evidence{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}Findings{% endtrans %}</h2>
       <p class="ds-section-lead">
-        Each finding names the objects it affects and the MITRE ATT&amp;CK techniques it enables.
-        A finding that names only the domain is one where no single object carries it.
+        {% trans %}Each finding names the objects it affects and the MITRE ATT&amp;CK techniques it enables.
+        A finding that names only the domain is one where no single object carries it.{% endtrans %}
       </p>
     </div>
     {% if m.findings %}
     <table class="adscan-table findings-table">
       <thead>
         <tr>
-          <th class="col-finding">Finding &amp; affected assets</th>
-          <th class="col-sev">Severity</th>
-          <th class="col-attck">ATT&amp;CK</th>
-          {% if m.findings[0].domain %}<th class="col-domain">Domain</th>{% endif %}
+          <th class="col-finding">{% trans %}Finding &amp; affected assets{% endtrans %}</th>
+          <th class="col-sev">{% trans %}Severity{% endtrans %}</th>
+          <th class="col-attck" translate="no">ATT&amp;CK</th>
+          {% if m.findings[0].domain %}<th class="col-domain">{% trans %}Domain{% endtrans %}</th>{% endif %}
         </tr>
       </thead>
       <tbody>
@@ -6545,11 +6287,30 @@ ol.oblig-steps > li {
           <td>
             <div class="finding-name">{{ f.title }}</div>
             <div class="finding-cat">{{ f.category }}</div>
+            {% if f.fix %}<div class="finding-fix"><span class="finding-fix-k">{% trans %}Fix{% endtrans %}</span> {{ f.fix }}</div>{% endif %}
+            {% if f.delegation_variant_label %}<div class="finding-cat"><b>{{ f.delegation_variant_heading }}</b>{{ sentence_gap }}{{ f.delegation_variant_label }}</div>{% endif %}
             {% if f.assets %}
             <div class="finding-assets">
-              {%- for a in f.assets %}{% if a.role_group_label and (loop.first or a.role_group != loop.previtem.role_group) %}<span class="finding-asset-group">{{ a.role_group_label }}</span>{% endif %}<span class="finding-asset">{% if a.pair_endpoints and a.pair_endpoints|length == 2 %}{% for ep in a.pair_endpoints %}{% if ep.tier %}<span class="asset-tier {% if ep.tier == 'Tier 0' %}t0{% elif ep.tier == 'Tier 1' %}t1{% endif %}"{% if ep.tier_basis %} title="{{ ep.tier_basis }}"{% endif %}>{{ ep.tier }}</span>{% endif %}{{ ep.text }}{% if not loop.last %}{{ a.pair_connector }}{% endif %}{% endfor %}{% else %}{% if a.tier %}<span class="asset-tier {% if a.tier == 'Tier 0' %}t0{% elif a.tier == 'Tier 1' %}t1{% endif %}"{% if a.tier_basis %} title="{{ a.tier_basis }}"{% endif %}>{{ a.tier }}</span>{% endif %}{{ a.text }}{% endif %}{% if a.scope_note %}<span class="asset-metric">&middot; {{ a.scope_note }}</span>{% endif %}{% if a.metric %}<span class="asset-metric">&middot; {{ a.metric }}</span>{% endif %}{% if a.crack_status %}<span class="crack-badge crack-{{ a.crack_status }}">{{ a.crack_status }}</span>{% endif %}{% if a.secret_status %}<span class="secret-badge secret-{{ a.secret_status }}">{{ a.secret_status }}</span>{% endif %}{% if a.role %}<span class="asset-role">{{ a.role }}</span>{% endif %}</span>{% endfor -%}
-              {%- if f.assets_overflow %}<span class="finding-assets-more">and {{ f.assets_overflow }} more</span>{% endif -%}
+              {%- for a in f.assets %}{% if a.role_group_label and (loop.first or a.role_group != loop.previtem.role_group) %}<span class="finding-asset-group">{{ a.role_group_label }}</span>{% endif %}<span class="finding-asset">{% if a.pair_endpoints and a.pair_endpoints|length == 2 %}{% for ep in a.pair_endpoints %}{% if ep.tier %}<span class="asset-tier {% if ep.tier == 'Tier 0' %}t0{% elif ep.tier == 'Tier 1' %}t1{% endif %}"{% if ep.tier_basis %} title="{{ ep.tier_basis }}"{% endif %}>{{ ep.tier }}</span>{% endif %}{{ ep.text }}{% if not loop.last %}{{ a.pair_connector }}{% endif %}{% endfor %}{% else %}{% if a.tier %}<span class="asset-tier {% if a.tier == 'Tier 0' %}t0{% elif a.tier == 'Tier 1' %}t1{% endif %}"{% if a.tier_basis %} title="{{ a.tier_basis }}"{% endif %}>{{ a.tier }}</span>{% endif %}{{ a.text }}{% endif %}{% if a.scope_note %}<span class="asset-metric">&middot; {{ a.scope_note }}</span>{% endif %}{% if a.metric %}<span class="asset-metric">&middot; {{ a.metric }}</span>{% endif %}{% if a.crack_label %}<span class="crack-badge crack-{{ a.crack_status }}">{{ a.crack_label }}</span>{% endif %}{% if a.secret_label %}<span class="secret-badge secret-{{ a.secret_status }}">{{ a.secret_label }}</span>{% endif %}{% if a.adcs_label %}<span class="asset-metric">&middot; {{ a.adcs_label }}</span>{% endif %}{% if a.role %}<span class="asset-role">{{ a.role }}</span>{% endif %}</span>{% endfor -%}
+              {%- if f.assets_overflow %}<span class="finding-assets-more">{% trans n=f.assets_overflow %}and {{ n }} more{% pluralize n %}and {{ n }} more{% endtrans %}</span>{% endif -%}
             </div>
+            {% endif %}
+            {# The files this finding was read out of. ADscan may hold no copy of
+               them, so the locator, the server and the reason are what lets the
+               administrator open the file themselves. #}
+            {# Broadcast poisoning: the outcome in counts only. The register of
+               hosts, the names they looked up and the interfaces tested is the
+               paid report's. #}
+            {% if f.poisoning_outcome %}
+            <div class="finding-poisoning">{{ f.poisoning_outcome }}{{ sentence_gap }}{% trans url=m.pro_url %}The <a href="{{ url }}">ADscan PRO</a> report lists each broadcasting host, the names it was looking for and the interfaces tested.{% endtrans %}</div>
+            {% endif %}
+            {% if f.files %}
+            <ul class="finding-files">
+              {%- for file in f.files %}
+              <li><code>{{ file.locator }}</code>{{ file.suffix }}{{ full_stop }}{{ sentence_gap }}{{ file.reason }}{% if file.readers and file.readers.line %}{{ sentence_gap }}{{ file.readers.line }}{% endif %}</li>
+              {%- endfor %}
+              {%- if f.files_omitted_line %}<li class="finding-files-more">{{ f.files_omitted_line }}</li>{% endif -%}
+            </ul>
             {% endif %}
           </td>
           {# The grade the finding is COUNTED at, with the figure behind it, and
@@ -6562,9 +6323,9 @@ ol.oblig-steps > li {
              prints. An artifact written before the rating existed carries no
              score and renders the band alone. #}
           <td>
-            <span class="chip {{ f.severity }}">{{ f.severity }}{% if f.score is not none %} {{ '%.1f' % f.score }}{% endif %}</span>
+            <span class="chip {{ f.severity }}">{{ f.severity_label|lower }}{% if f.score is not none %} {{ format_decimal(f.score, 1) }}{% endif %}</span>
             {% if f.baseline_severity and f.baseline_score is not none %}
-            <div class="finding-baseline-ref">baseline {{ f.baseline_severity }} {{ '%.1f' % f.baseline_score }}</div>
+            <div class="finding-baseline-ref">{% trans band=f.baseline_severity_label|lower, score=format_decimal(f.baseline_score, 1) %}baseline {{ band }} {{ score }}{% endtrans %}</div>
             {% endif %}
           </td>
           <td>
@@ -6577,43 +6338,50 @@ ol.oblig-steps > li {
       </tbody>
     </table>
     {% else %}
-    <p class="empty">No findings were recorded for this scan.</p>
+    <p class="empty">{% trans %}No findings were recorded for this scan.{% endtrans %}</p>
     {% endif %}
   </section>
 
   <section class="ds-section">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Evidence</div>
-      <h2 class="ds-section-title">Attack paths</h2>
+      <div class="ds-eyebrow">{% trans %}Evidence{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}Attack paths{% endtrans %}</h2>
       <p class="ds-section-lead">
-        {% if m.proven_paths %}{{ m.proven_paths }} path{{ '' if m.proven_paths == 1 else 's' }}
-        validated end to end. {% endif %}{% if m.paths_withheld_for_safety %}{{ m.paths_withheld_for_safety }} path{{ '' if m.paths_withheld_for_safety == 1 else 's' }}
-        confirmed and deliberately not executed, to avoid disrupting production. {% endif %}Each step
+        {% if m.proven_paths %}{% trans n=m.proven_paths %}{{ n }} path validated end to end.{% pluralize n %}{{ n }} paths
+        validated end to end.{% endtrans %}{{ sentence_gap }}{% endif %}{% if m.paths_withheld_for_safety %}{% trans n=m.paths_withheld_for_safety %}{{ n }} path
+        confirmed and deliberately not executed, to avoid disrupting production.{% pluralize n %}{{ n }} paths
+        confirmed and deliberately not executed, to avoid disrupting production.{% endtrans %}{{ sentence_gap }}{% endif %}{% trans %}Each step
         carries its honest outcome. A step that did
-        not succeed is never attributed to a defensive control.
+        not succeed is never attributed to a defensive control.{% endtrans %}
       </p>
     </div>
     {% if m.attack_path_coverage_statement %}
     <div class="ds-note">
-      <div class="ds-note-k">Coverage limit</div>
-      <div class="ds-note-t">{{ m.attack_path_coverage_statement }}{% if m.attack_path_coverage_reconciliation %} {{ m.attack_path_coverage_reconciliation }}{% endif %}</div>
+      <div class="ds-note-k">{% trans %}Coverage limit{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.attack_path_coverage_statement }}{% if m.attack_path_coverage_reconciliation %}{{ sentence_gap }}{{ m.attack_path_coverage_reconciliation }}{% endif %}</div>
     </div>
     {% endif %}
     {% if m.host_enrichment_coverage_statement %}
     <div class="ds-note">
-      <div class="ds-note-k">Host enrichment scope</div>
+      <div class="ds-note-k">{% trans %}Host enrichment scope{% endtrans %}</div>
       <div class="ds-note-t">{{ m.host_enrichment_coverage_statement }}</div>
     </div>
     {% endif %}
     {% if m.guest_access_coverage_statement %}
     <div class="ds-note">
-      <div class="ds-note-k">Guest access scope</div>
+      <div class="ds-note-k">{% trans %}Guest access scope{% endtrans %}</div>
       <div class="ds-note-t">{{ m.guest_access_coverage_statement }}</div>
+    </div>
+    {% endif %}
+    {% if m.mssql_rce_coverage_statement %}
+    <div class="ds-note">
+      <div class="ds-note-k">{% trans %}Database server scope{% endtrans %}</div>
+      <div class="ds-note-t">{{ m.mssql_rce_coverage_statement }}</div>
     </div>
     {% endif %}
     {% if m.resource_coverage_statement %}
     <div class="ds-note">
-      <div class="ds-note-k">Assessment not completed</div>
+      <div class="ds-note-k">{% if m.resource_coverage_headline %}{{ m.resource_coverage_headline }}{% else %}{% trans %}Assessment not completed{% endtrans %}{% endif %}</div>
       <div class="ds-note-t">{{ m.resource_coverage_statement }}</div>
     </div>
     {% endif %}
@@ -6630,23 +6398,45 @@ ol.oblig-steps > li {
        with no fan-out is unchanged. #}
     {% if m.paths_folded %}
     <div class="ds-note">
-      <div class="ds-note-k">Routes vs findings</div>
+      <div class="ds-note-k">{% trans %}Routes vs findings{% endtrans %}</div>
       <div class="ds-note-t">
-        Some findings below are reachable from several different footholds by the
+        {% trans %}Some findings below are reachable from several different footholds by the
         same chain to the same target. ADscan groups each such fan-out into one
         finding and names every foothold it opens from, so a single finding can
-        represent more than one attack route.
+        represent more than one attack route.{% endtrans %}
       </div>
     </div>
     {% endif %}
+    {# The overview: where the routes start and the Tier 0 object each reaches,
+       with how many routes run along each line. The same derivation and drawing
+       as the paid deliverable. #}
+    {% if m.attack_path_overview_svg %}
+    <div class="ds-overview">
+      <div class="ds-diagram">{{ m.attack_path_overview_svg|safe }}</div>
+      <p class="ds-diagram-key-ref">{% trans %}Each line carries the attack paths that run from a starting point to the Tier 0 object they reach.{% endtrans %}</p>
+      {% if m.attack_path_overview_legend %}
+      <div class="ds-diagram-key">
+        <div class="ds-diagram-key-row">
+          {% for item in m.attack_path_overview_legend if item.kind == 'node' %}
+          <div class="ds-diagram-key-item">{% if item.swatch %}<span class="ds-swatch-svg">{{ item.swatch|safe }}</span>{{ item.label }}{% else %}<span class="ds-swatch is-{{ item.form }}{{ ' is-ring' if item.ring }}" style="{% if item.ring %}border: 0.55mm solid {{ item.ring }}{% else %}background: {{ item.color }}{% endif %}"></span>{{ item.label }}{% endif %}</div>
+          {% endfor %}
+          {% for item in m.attack_path_overview_legend if item.kind == 'edge' %}
+          <div class="ds-diagram-key-item">{% if item.swatch %}<span class="ds-swatch-svg">{{ item.swatch|safe }}</span>{% else %}<span class="ds-swatch-line" style="border-top: {{ '%.1f'|format(item.width) }}px {{ item.form }} {{ item.color }}; color: {{ item.color }}"></span>{% endif %}{{ item.label }}</div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
     {% if m.paths %}
+    {% set diagram_key = namespace(shown=false) %}
     {% for p in m.paths %}
     <div class="path">
       <div class="path-head">
         <div>
-          <div class="path-ix">Path {{ '%02d'|format(p.index) }}</div>
+          <div class="path-ix">{% trans index='%02d'|format(p.index) %}Path {{ index }}{% endtrans %}</div>
           <div class="ds-route">{{ p.source }}<span class="ds-arrow">&rarr;</span>{{ p.target }}</div>
-          {% if p.via %}<div class="path-via">{% if p.steps %}{{ p.steps|length }}{% if p.extra_steps %}+{% endif %} step{{ '' if p.steps|length == 1 and not p.extra_steps else 's' }}, via {% else %}Via {% endif %}{{ p.via }}</div>{% endif %}
+          {% if p.via %}<div class="path-via">{% if p.steps %}{% set _steps = p.steps|length %}{% trans n=(_steps if not p.extra_steps else _steps + 1), count='%s%s'|format(_steps, '+' if p.extra_steps else '') %}{{ count }} step, via{% pluralize n %}{{ count }} steps, via{% endtrans %}{{ sentence_gap }}{% else %}{% trans %}Via{% endtrans %}{{ sentence_gap }}{% endif %}{{ p.via }}</div>{% endif %}
           {# SHORT reach label only. The full SSOT sentence opens with
              "Validated path to …" and would contradict the status chip on the
              same line for a theoretical or partially-validated path. #}
@@ -6658,6 +6448,29 @@ ol.oblig-steps > li {
         </div>
         <span class="chip {{ p.status_tone }}">{{ p.status_label }}</span>
       </div>
+      {# The route drawn as a chain: a picture of the steps listed below it,
+         by the engine and palette the paid deliverable uses. The first drawn
+         route carries the key for every shape and line any route draws; the
+         later ones point back at it rather than repeat it. #}
+      {% if p.diagram_svg %}
+      <div class="ds-diagram">{{ p.diagram_svg|safe }}</div>
+      {% if not diagram_key.shown and m.path_diagram_legend %}
+      {% set diagram_key.shown = true %}
+      <div class="ds-diagram-key">
+        <div class="ds-diagram-key-row">
+          {% for item in m.path_diagram_legend if item.kind == 'node' %}
+          <div class="ds-diagram-key-item">{% if item.swatch %}<span class="ds-swatch-svg">{{ item.swatch|safe }}</span>{{ item.label }}{% else %}<span class="ds-swatch is-{{ item.form }}{{ ' is-ring' if item.ring }}{{ ' is-in-place' if item.in_place }}{{ ' is-state-' ~ item.state if item.state }}" style="{% if item.ring %}border: 0.55mm solid {{ item.ring }}{% elif item.state in ('access', 'access_mapped') %}border-color: {{ item.color }}{% elif not item.in_place and not item.state %}background: {{ item.color }}{% endif %}"></span>{{ item.label }}{% endif %}</div>
+          {% endfor %}
+          {% for item in m.path_diagram_legend if item.kind == 'edge' %}
+          <div class="ds-diagram-key-item">{% if item.swatch %}<span class="ds-swatch-svg">{{ item.swatch|safe }}</span>{% else %}<span class="ds-swatch-line{{ ' is-tee' if item.marker == 'tee' }}" style="border-top: {{ '%.1f'|format(item.width) }}px {{ item.form }} {{ item.color }}; color: {{ item.color }}"></span>{% endif %}{{ item.label }}</div>
+          {% endfor %}
+        </div>
+        <div class="ds-diagram-key-ref">{% trans %}Every route diagram in this report uses these shapes and lines.{% endtrans %}</div>
+      </div>
+      {% elif diagram_key.shown %}
+      <div class="ds-diagram-key-ref">{% trans %}Shapes and lines are explained under the first route diagram.{% endtrans %}</div>
+      {% endif %}
+      {% endif %}
       {% if p.steps %}
       <ol class="ds-steps">
         {% for s in p.steps %}
@@ -6666,32 +6479,35 @@ ol.oblig-steps > li {
           <span class="chip {{ s.status_tone }} ds-step-status">{{ s.status_label }}</span>
           {% if s.not_executed_label %}<span class="chip ds-step-status">{{ s.not_executed_label }}</span>{% endif %}
           {% if s.status_reason %}<div class="ds-step-reason">{{ s.status_reason }}</div>{% endif %}
+          {%- for c in s.credential_phrases %}<div class="ds-step-reason">{{ c }}</div>{% endfor %}
+          {% if s.delegation_variant_label %}<div class="ds-step-reason"><b>{{ s.delegation_variant_heading }}</b>{{ sentence_gap }}{{ s.delegation_variant_label }}</div>{% endif %}
+          {%- if s.capture_line %}<div class="ds-step-reason">{{ s.capture_line }}</div>{% endif %}
         </li>
         {% endfor %}
       </ol>
-      {% if p.extra_steps %}<div class="path-more">+ {{ p.extra_steps }} further step{{ '' if p.extra_steps == 1 else 's' }} in this path.</div>{% endif %}
+      {% if p.extra_steps %}<div class="path-more">{% trans n=p.extra_steps %}+ {{ n }} further step in this path.{% pluralize n %}+ {{ n }} further steps in this path.{% endtrans %}</div>{% endif %}
       {% endif %}
     </div>
     {% endfor %}
     {% if m.paths_omitted %}
     <div class="omitted">
-      <b>{{ m.paths_omitted }} further path{{ '' if m.paths_omitted == 1 else 's' }} {{ 'is' if m.paths_omitted == 1 else 'are' }} not printed here.</b>
-      {% if m.paths_folded %}This document shows the {{ m.paths_rendered_routes }} highest-impact route{{ '' if m.paths_rendered_routes == 1 else 's' }} of {{ m.paths_total }}, grouped into the {{ m.paths|length }} finding{{ '' if m.paths|length == 1 else 's' }} above (routes reaching the same target from different footholds are shown once);{% else %}This document shows the {{ m.paths|length }} highest-impact of {{ m.paths_total }};{% endif %}
-      the rest reach the same or lower severity and reuse the techniques already ranked above,
-      so they close with the same fixes. Every one of them is in the scan data on disk,
+      <b>{% trans n=m.paths_omitted %}{{ n }} further path is not printed here.{% pluralize n %}{{ n }} further paths are not printed here.{% endtrans %}</b>{{ sentence_gap }}
+      {%- if m.paths_folded %}{% trans routes=m.paths_rendered_routes - m.paths_policy_extra, total=m.paths_total, grouped=m.paths|length %}This document shows the {{ routes }} highest-impact routes of {{ total }}, grouped into the {{ grouped }} findings above (routes reaching the same target from different footholds are shown once);{% endtrans %}{% else %}{% trans shown=m.paths_rendered_routes - m.paths_policy_extra, total=m.paths_total %}This document shows the {{ shown }} highest-impact of {{ total }};{% endtrans %}{% endif %}{{ sentence_gap }}
+      {%- if m.paths_policy_extra %}{% trans n=m.paths_policy_extra %}it also prints {{ n }} more path that includes a step your scan policy excluded;{% pluralize n %}it also prints {{ n }} more paths that include a step your scan policy excluded;{% endtrans %}{{ sentence_gap }}{% endif %}
+      {%- trans url=m.pro_url %}the rest reach the same or lower severity. Every one of them is in the scan data on disk,
       and the full set is enumerated path by path in the
-      <a href="{{ m.pro_url }}">ADscan PRO</a> deliverable.
+      <a href="{{ url }}">ADscan PRO</a> deliverable.{% endtrans %}
     </div>
     {% endif %}
     {% else %}
-    <p class="empty">No attack paths were materialised for this scan.</p>
+    <p class="empty">{% trans %}No attack paths were materialised for this scan.{% endtrans %}</p>
     {% endif %}
     <div class="ds-fineprint">
-      <b>Status legend.</b> Validated: proven end to end. Partially Validated: at
+      {% trans %}<b>Status legend.</b> Validated: proven end to end. Partially Validated: at
       least one step proven. Attempted: tried, did not complete. Not Executed for Safety:
       deliberately not run to avoid disruption. Attack Surface Reduced: an avenue
       observed closed by configuration. Not Assessed: outside this scan's coverage.
-      Theoretical: derived from configuration, not executed.
+      Theoretical: derived from configuration, not executed.{% endtrans %}
     </div>
   </section>
 
@@ -6702,49 +6518,49 @@ ol.oblig-steps > li {
      ledger SSOT. #}
   <section class="ds-section">
     <div class="ds-section-head">
-      <div class="ds-eyebrow">Accountability</div>
-      <h2 class="ds-section-title">Changes made to your environment</h2>
+      <div class="ds-eyebrow">{% trans %}Accountability{% endtrans %}</div>
+      <h2 class="ds-section-title">{% trans %}Changes made to your environment{% endtrans %}</h2>
       <p class="ds-section-lead">
-        Proving an attack path sometimes requires writing to Active Directory: enrolling a
+        {% trans %}Proving an attack path sometimes requires writing to Active Directory: enrolling a
         certificate, creating an account, changing a permission. Reading credentials off a
         server also means writing a temporary file on it. Every write is recorded as it
-        happens and undone at the end, and this is the complete record for this scan.
+        happens and undone at the end, and this is the complete record for this scan.{% endtrans %}
       </p>
     </div>
 
     {% if not m.changes.determined %}
     <div class="ds-note">
-      <div class="ds-note-k">Record not available</div>
+      <div class="ds-note-k">{% trans %}Record not available{% endtrans %}</div>
       <div class="ds-note-t">
-        The write record for this scan could not be read, so this report cannot state whether
-        anything was changed. Check <code>environment_changes.json</code> in the workspace before
-        treating the directory as untouched.
+        {% trans %}The write record for this scan could not be read, so this report cannot state whether
+        anything was changed. Check <code translate="no">environment_changes.json</code> in the workspace before
+        treating the directory as untouched.{% endtrans %}
       </div>
     </div>
     {% elif m.changes.total == 0 %}
     <div class="ds-note">
-      <div class="ds-note-k">Nothing was changed</div>
+      <div class="ds-note-k">{% trans %}Nothing was changed{% endtrans %}</div>
       <div class="ds-note-t">
-        This scan made no writes to the directory and left no files on your hosts. Nothing
-        needs to be undone.
+        {% trans %}This scan made no writes to the directory and left no files on your hosts. Nothing
+        needs to be undone.{% endtrans %}
       </div>
     </div>
     {% else %}
     <div class="ds-cols">
       <div class="ds-col">
         <div class="ds-figure-v">{{ m.changes.total }}</div>
-        <div class="ds-figure-k">Changes made</div>
-        <div class="ds-figure-sub">recorded as they happened</div>
+        <div class="ds-figure-k">{% trans %}Changes made{% endtrans %}</div>
+        <div class="ds-figure-sub">{% trans %}recorded as they happened{% endtrans %}</div>
       </div>
       <div class="ds-col">
         <div class="ds-figure-v">{{ m.changes.reverted }}</div>
-        <div class="ds-figure-k">Undone and confirmed</div>
-        <div class="ds-figure-sub">re-read afterwards to verify</div>
+        <div class="ds-figure-k">{% trans %}Undone and confirmed{% endtrans %}</div>
+        <div class="ds-figure-sub">{% trans %}re-read afterwards to verify{% endtrans %}</div>
       </div>
       <div class="ds-col">
         <div class="ds-figure-v{% if m.changes.needs_action %} critical{% endif %}">{{ m.changes.awaiting_client }}</div>
         <div class="ds-figure-k">{{ m.changes.awaiting_label }}</div>
-        <div class="ds-figure-sub">{% if m.changes.awaiting_client %}{{ m.changes.awaiting_split }}{% else %}nothing outstanding{% endif %}</div>
+        <div class="ds-figure-sub">{% if m.changes.awaiting_client %}{{ m.changes.awaiting_split }}{% else %}{% trans %}nothing outstanding{% endtrans %}{% endif %}</div>
       </div>
     </div>
 
@@ -6765,16 +6581,16 @@ ol.oblig-steps > li {
           {% if c.chip %}<span class="chip {{ c.status_tone }}">{{ c.chip }}</span>{% endif %}
           {% if c.domain %}<span class="finding-cat">{{ c.domain }}</span>{% endif %}
         </div>
-        <div class="change-obj">{{ c.object_dn or c.target }}</div>
+        <div class="change-obj">{{ c.object_label or c.object_dn or c.target }}</div>
         {% if c.outcome == 'revert_failed' %}
         <div class="change-fail">
-          <b>{{ c.detail or 'The revert did not complete' }}.</b>
-          {% if c.revert_error %}<br><b>Recorded reason.</b> {{ c.revert_error }}{% endif %}
-          {% if c.attempts %}<br><b>Accounts ADscan tried</b>
+          <b>{{ c.detail or _('The revert did not complete') }}{{ full_stop }}</b>
+          {% if c.revert_error %}<br><b>{% trans %}Recorded reason.{% endtrans %}</b>{{ sentence_gap }}{{ c.revert_error }}{% endif %}
+          {% if c.attempts %}<br><b>{% trans %}Accounts ADscan tried{% endtrans %}</b>
           <ol>{% for a in c.attempts %}<li>{{ a.role_label }}{% if a.account %} ({{ a.account }}){% endif %}, {{ a.outcome_label }}</li>{% endfor %}</ol>{% endif %}
         </div>
         {% elif c.detail and c.outcome != 'kept_by_decision' %}
-        <div class="change-detail">{{ c.detail }}.</div>
+        <div class="change-detail">{{ c.detail }}{{ full_stop }}</div>
         {% endif %}
         {% for step in c.steps %}{{ terminal_block(step) }}{% endfor %}
       </div>
@@ -6783,13 +6599,13 @@ ol.oblig-steps > li {
     {% endfor %}
 
     {% if m.changes.reverted_rows %}
-    <div class="changes-caption">Undone</div>
+    <div class="changes-caption">{% trans %}Undone{% endtrans %}</div>
     <table class="adscan-table changes-table">
       <thead>
         <tr>
-          <th class="col-change">Change</th>
-          <th class="col-object">Object</th>
-          <th class="col-state">Undone at</th>
+          <th class="col-change">{% trans %}Change{% endtrans %}</th>
+          <th class="col-object">{% trans %}Object{% endtrans %}</th>
+          <th class="col-state">{% trans %}Undone at{% endtrans %}</th>
         </tr>
       </thead>
       <tbody>
@@ -6800,8 +6616,8 @@ ol.oblig-steps > li {
             {% if c.domain %}<div class="finding-cat">{{ c.domain }}</div>{% endif %}
           </td>
           <td>
-            <div class="finding-name">{{ c.target }}</div>
-            {% if c.object_dn %}<div class="change-obj">{{ c.object_dn }}</div>{% endif %}
+            <div class="finding-name">{{ c.table_name or c.target }}</div>
+            {% if c.object_detail %}<div class="change-obj">{{ c.object_detail }}</div>{% endif %}
           </td>
           <td>
             <span class="chip {{ c.status_tone }}">{{ c.status_label }}</span>
@@ -6816,24 +6632,24 @@ ol.oblig-steps > li {
 
     <div class="ds-fineprint">
       {% if not m.changes.determined %}
-      <b>Nothing is being claimed here.</b> This section reports the write ledger, and the ledger
+      {% trans %}<b>Nothing is being claimed here.</b> This section reports the write ledger, and the ledger
       could not be read for this scan. Absence of a record is not evidence that the directory was
-      left untouched.
+      left untouched.{% endtrans %}
       {% elif m.changes.needs_action %}
-      <b>Action required.</b> Some changes above could not be undone automatically. Each one names
+      {% trans %}<b>Action required.</b> Some changes above could not be undone automatically. Each one names
       the exact object and the command that reverses it. Until that is done, the change is still
-      in place.
+      in place.{% endtrans %}
       {% elif m.changes.kept %}
-      <b>Action required.</b> Nothing failed to revert, but the changes above were left in place on
+      {% trans %}<b>Action required.</b> Nothing failed to revert, but the changes above were left in place on
       purpose and are still in your directory. Remove each one with the command shown, or record
-      that your team accepts it.
+      that your team accepts it.{% endtrans %}
       {% elif m.changes.total %}
-      <b>Nothing is outstanding.</b> Every change was reversed and then re-read to confirm the
-      object was back to its original state.
+      {% trans %}<b>Nothing is outstanding.</b> Every change was reversed and then re-read to confirm the
+      object was back to its original state.{% endtrans %}
       {% else %}
-      This section is written on every scan, including this one. When a change cannot be undone
+      {% trans %}This section is written on every scan, including this one. When a change cannot be undone
       automatically it appears here with the exact object, so it is never left to be discovered
-      later.
+      later.{% endtrans %}
       {% endif %}
     </div>
   </section>
@@ -6843,30 +6659,30 @@ ol.oblig-steps > li {
     {# The operator would build ADscan into a platform or service they sell
        (PTaaS, MSSP): the next step is partner terms, not a seat of the CLI. #}
     <div class="close">
-      <div class="close-k">Where to take this</div>
-      <h2 class="close-title">Deliver this from your own service.</h2>
+      <div class="close-k">{% trans %}Where to take this{% endtrans %}</div>
+      <h2 class="close-title">{% trans %}Deliver this from your own service.{% endtrans %}</h2>
       <p class="close-lead">
-        Platforms and MSSPs run this same engine inside the service they sell:
+        {% trans %}Platforms and MSSPs run this same engine inside the service they sell:
         their runner starts the assessment at the client site, and their dashboard
-        reads the results from versioned files with a published schema.
+        reads the results from versioned files with a published schema.{% endtrans %}
       </p>
       <p class="close-action">
-        Partner terms and how platforms integrate:
-        <a href="{{ m.partner_url }}">ADscan for partners</a>.
+        {% trans %}Partner terms and how platforms integrate:{% endtrans %}
+        <a href="{{ m.partner_url }}">{% trans %}ADscan for partners{% endtrans %}</a>.
       </p>
     </div>
     {% elif m.cta_lane == "learn" %}
     {# A student, CTF player or learner: no sales ask. Point at the lab
        walkthroughs that take each technique apart. #}
     <div class="close">
-      <div class="close-k">Where to take this</div>
-      <h2 class="close-title">See how each step works.</h2>
+      <div class="close-k">{% trans %}Where to take this{% endtrans %}</div>
+      <h2 class="close-title">{% trans %}See how each step works.{% endtrans %}</h2>
       <p class="close-lead">
-        The lab walkthroughs run ADscan on public practice domains, from a fresh
-        box to Domain Admin, with the reasoning behind each step.
+        {% trans %}The lab walkthroughs run ADscan on public practice domains, from a fresh
+        box to Domain Admin, with the reasoning behind each step.{% endtrans %}
       </p>
       <p class="close-action">
-        Start with the <a href="{{ m.learn_url }}">lab walkthroughs</a>.
+        {% trans url=m.learn_url %}Start with the <a href="{{ url }}">lab walkthroughs</a>.{% endtrans %}
       </p>
     </div>
     {% elif m.cta_lane_enterprise %}
@@ -6874,50 +6690,50 @@ ol.oblig-steps > li {
        Enterprise platform that validates it continuously, and name the PRO CLI
        kit second for the consultant case. #}
     <div class="close">
-      <div class="close-k">Where to take this</div>
-      <h2 class="close-title">Prove your domain stays closed, every quarter.</h2>
+      <div class="close-k">{% trans %}Where to take this{% endtrans %}</div>
+      <h2 class="close-title">{% trans %}Prove your domain stays closed, every quarter.{% endtrans %}</h2>
       <p class="close-lead">
-        This report is one snapshot. Your directory changes every week, and the
+        {% trans %}This report is one snapshot. Your directory changes every week, and the
         next change can reopen a path you just closed. ADscan Enterprise re-runs
         this validation continuously against your own domain and turns every
         finding into a board-ready and auditor-ready report your team keeps
-        current, mapped to DORA, NIS2, ENS, ISO 27001 or PCI DSS.
+        current, mapped to DORA, NIS2, ENS, ISO 27001 or PCI DSS.{% endtrans %}
       </p>
       <p class="close-action">
-        See it run on your own domain:
-        <a href="{{ m.enterprise_url }}">ADscan Enterprise</a>.
+        {% trans %}See it run on your own domain:{% endtrans %}
+        <a href="{{ m.enterprise_url }}" translate="no">ADscan Enterprise</a>.
       </p>
       <p class="close-secondary">
-        Running this for a client instead? <a href="{{ m.pro_url }}">ADscan PRO</a>
+        {% trans pro=m.pro_url %}Running this for a client instead? <a href="{{ pro }}">ADscan PRO</a>
         packages it as the deliverable you hand them, with the step-by-step
-        remediation each fix above needs.
+        remediation each fix above needs.{% endtrans %}
       </p>
     </div>
     {% else %}
     {# Pentester/consultant (or unknown role, non-Windows): lead with the PRO client
        kit, and name the Enterprise platform second for the domain-owner case. #}
     <div class="close">
-      <div class="close-k">Where to take this</div>
-      <h2 class="close-title">Turn this into the report your client acts on.</h2>
+      <div class="close-k">{% trans %}Where to take this{% endtrans %}</div>
+      <h2 class="close-title">{% trans %}Turn this into the report your client acts on.{% endtrans %}</h2>
       <p class="close-lead">
-        ADscan PRO packages this assessment as the deliverable you hand over: how
+        {% trans %}ADscan PRO packages this assessment as the deliverable you hand over: how
         to close each technique above, written for the administrator who applies
         it, and the same evidence mapped to the regime the engagement answers to,
-        whether that is DORA, NIS2, ENS, ISO 27001 or PCI DSS.
+        whether that is DORA, NIS2, ENS, ISO 27001 or PCI DSS.{% endtrans %}
       </p>
       <p class="close-action">
-        Package your next engagement:
-        <a href="{{ m.pro_url }}">ADscan PRO</a>.
+        {% trans %}Package your next engagement:{% endtrans %}
+        <a href="{{ m.pro_url }}" translate="no">ADscan PRO</a>.
       </p>
       <p class="close-secondary">
-        Assessing your own directory? <a href="{{ m.enterprise_url }}">ADscan Enterprise</a>
-        runs these checks continuously and reports the trend over time.
+        {% trans ent=m.enterprise_url %}Assessing your own directory? <a href="{{ ent }}">ADscan Enterprise</a>
+        runs these checks continuously and reports the trend over time.{% endtrans %}
       </p>
     </div>
     {% endif %}
     <div class="colophon-sign">
-      Generated with ADscan LITE, the free Active Directory exposure scanner:
-      <a href="{{ m.repo_url }}">{{ m.repo_url }}</a>.
+      {% trans %}Generated with ADscan LITE, the free Active Directory exposure scanner:{% endtrans %}
+      <a href="{{ m.repo_url }}" translate="no">{{ m.repo_url }}</a>.
     </div>
   </footer>
 
@@ -6930,8 +6746,6 @@ ol.oblig-steps > li {
 __all__ = (
     "AttackPathRow",
     "ChangeDisclosure",
-    "ChokePointRemediation",
-    "ChokePointRemediationRow",
     "ChokePointRow",
     "EnvironmentChangeRow",
     "ExposureFigure",
@@ -6941,12 +6755,9 @@ __all__ = (
     "HardeningObserved",
     "LITE_PDF_MARGIN",
     "LITE_THEME",
-    "LiteRemediationStartHere",
-    "LiteRemediationStartHereRow",
     "LiteReportArtifacts",
     "LiteReportModel",
     "MAX_CHOKE_POINTS",
-    "MAX_CHOKEPOINT_REMEDIATIONS",
     "MAX_RENDERED_PATHS",
     "PathStepRow",
     "ReportContentMetrics",
@@ -6955,10 +6766,8 @@ __all__ = (
     "build_bottom_line",
     "build_change_disclosure",
     "build_choke_points",
-    "build_chokepoint_remediation",
     "build_exposure_figure",
     "build_hardening_observed",
-    "build_lite_remediation_start_here",
     "build_pdf_options",
     "build_report_model",
     "build_severity_slices",

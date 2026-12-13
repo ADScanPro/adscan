@@ -515,11 +515,19 @@ def cleanup_workspace_ligolo_artifacts(
             str(record.get("remote_artifact_change_id") or "") or None
         )
         _unc_agent_path = remote_agent_path.replace("/", "\\")
+        _unc_target = f"\\\\{pivot_host}\\{_unc_agent_path}"
+        if ledger is not None and _ledger_change_id is None and remote_agent_path:
+            # A FAILED earlier cleanup attempt must not grow the ledger: reuse the
+            # retryable (failed / revert_failed) record for this exact artifact if
+            # one exists, instead of appending a new one each pass. This is the
+            # ledger-growth bug (file_uploaded entries accreting on an unreachable
+            # DC) fixed at root; ``find_and_reset_failed`` is the SSOT dedup.
+            _ledger_change_id = ledger.find_and_reset_failed("file_uploaded", _unc_target)
         if ledger is not None and _ledger_change_id is None and remote_agent_path:
             _ledger_change_id = ledger.register_change(
                 kind="file_uploaded",
                 domain=str(domain or ""),
-                target=f"\\\\{pivot_host}\\{_unc_agent_path}",
+                target=_unc_target,
                 detail={
                     "host": str(pivot_host or ""),
                     "path": str(remote_agent_path or ""),
@@ -528,6 +536,17 @@ def cleanup_workspace_ligolo_artifacts(
                 },
                 method="Ligolo pivot tunnel agent",
             )
+        # Persist the change id back onto the tunnel record so the preferred path
+        # (``remote_artifact_change_id``) reuses it next pass and the fallback
+        # above never fires twice for the same artifact.
+        if tunnel_id and _ledger_change_id and not record.get("remote_artifact_change_id"):
+            try:
+                service.update_tunnel_record(
+                    tunnel_id=tunnel_id,
+                    updates={"remote_artifact_change_id": _ledger_change_id},
+                )
+            except Exception as exc:  # noqa: BLE001 - best effort, never block cleanup
+                print_info_debug(f"[ligolo-cleanup] could not persist change id: {exc}")
 
         result = cleanup_remote_ligolo_artifact(
             domain=domain,
@@ -545,7 +564,6 @@ def cleanup_workspace_ligolo_artifacts(
 
         # Settle the record with the non-deprecated terminals.
         if ledger is not None and _ledger_change_id:
-            _unc_target = f"\\\\{pivot_host}\\{_unc_agent_path}"
             _native_rm = (
                 "Delete the staged pivot agent, then confirm it is gone. The check "
                 "should print False.\n"

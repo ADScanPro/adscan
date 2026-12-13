@@ -59,6 +59,24 @@ def code_for_identity(key: bytes, identity: ForestIdentity) -> tuple[str, str]:
     return compute_domain_code(key, BASIS_NAME, identity.label), BASIS_NAME
 
 
+_TRUST_NAME_SEPARATOR = "adscan-trust-name/1"
+
+
+def trust_name_tag(key: bytes, name: str) -> str:
+    """A one-way tag of a domain DNS name under the licence's key, or ``""``.
+
+    Kept on a registered code's local register entry so a later session can
+    tell that a forest it reaches through a trust belongs to the trial's
+    environment, without the licence directory (which outlives a workspace)
+    holding any client domain name.
+    """
+    text = str(name or "").strip().rstrip(".").lower()
+    if not text:
+        return ""
+    digest = hmac.new(key, f"{_TRUST_NAME_SEPARATOR}|{text}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return digest[:24]
+
+
 def is_domain_code(value: object) -> bool:
     """True when ``value`` has the shape of a domain code."""
     if not isinstance(value, str) or not value.startswith(CODE_PREFIX):
@@ -76,4 +94,5 @@ __all__ = [
     "code_for_identity",
     "compute_domain_code",
     "is_domain_code",
+    "trust_name_tag",
 ]

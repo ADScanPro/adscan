@@ -50,7 +50,10 @@ class InterfaceManager(ABC):
 		try:
 			try:
 				await self.cleanup()
-			except:
+			except Exception:
+				# Not a bare except: a CancelledError raised while the
+				# interface closes must propagate, or the cancelled task
+				# keeps running.
 				pass
 			await self.dce.disconnect()
 			if self._smb_connection_to_close is not None:

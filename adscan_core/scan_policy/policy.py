@@ -44,7 +44,12 @@ from adscan_core.scan_policy.model import (
     LOCKOUT_NOT_APPLICABLE,
     CheckDefinition,
 )
-from adscan_core.scan_policy.settings import PolicySettingError, parse_settings
+from adscan_core.scan_policy.settings import (
+    PolicySettingError,
+    effective_settings,
+    parse_settings,
+    settings_coupling_error,
+)
 
 # ── Bases ────────────────────────────────────────────────────────────────────
 BASE_LAB_CTF = "lab_ctf"
@@ -91,8 +96,10 @@ EXECUTION_MODE_DESCRIPTIONS: dict[str, str] = {
         "asking. Turning a step on means you want it to run on its own."
     ),
     EXECUTION_ATTENDED: (
-        "No step is preselected. An operator decides each attack step as the scan "
-        "reaches it. A run with no operator maps the steps and executes none."
+        "No step is preselected. During the scan an operator approves each attack "
+        "step before it runs, because it acts on the accounts and hosts the scan "
+        "discovers, and chooses which trusted domains to include. Everything else "
+        "follows this policy. A run with no operator maps the steps and executes none."
     ),
 }
 
@@ -577,49 +584,15 @@ def password_attempts_line(
 ) -> str:
     """One client-facing sentence stating the password-attempt rule a run used.
 
-    ``sends_password_attempts`` is whether any check the policy runs sends a
-    password attempt (``summary.policy_sends_password_attempts``). When it is
-    ``False`` the rule is stated as conditional ("If you turn on a
-    password-guessing check, it stops ..."): printed flat, it sat under
-    "Nothing it runs sends password attempts" and read as a contradiction.
-    ``None`` (not known) keeps the flat wording.
+    Worded once, in the report language, in
+    :func:`adscan_core.reporting.scan_policy_copy.password_attempts_line`
+    (English outside a report render, so the CLI and the web read it unchanged).
     """
-    if not isinstance(rules, Mapping) or not rules:
-        return ""
-    scoped = sends_password_attempts is False
-    if rules.get("ignore_threshold"):
-        if scoped:
-            return (
-                "The scan policy is for a lab and ignores the account lockout threshold, "
-                "so a password-guessing check, if you turn one on, may lock accounts."
-            )
-        return (
-            "The scan policy is for a lab and ignores the account lockout threshold, "
-            "so password guessing may lock accounts."
-        )
-    margin = int(rules.get("reserve_margin") or 0)
-    subject = "If you turn on a password-guessing check, it" if scoped else "Password guessing"
-    if margin > 0:
-        head = (
-            f"{subject} stops {margin} attempt{'s' if margin != 1 else ''} short "
-            "of each account's lockout threshold."
-        )
-    else:
-        head = (
-            f"{subject} may reach each account's lockout threshold, which the "
-            "scan policy allows because it is for a lab."
-        )
-    if rules.get("unknown_threshold") == UNKNOWN_THRESHOLD_ATTEMPT_ANYWAY:
-        tail = (
-            " Where the threshold cannot be read, the lab policy lets guessing go ahead "
-            "without the one-attempt-per-hour limit."
-        )
-    else:
-        tail = (
-            " Where the threshold cannot be read, ADscan assumes a threshold of "
-            f"{CONSERVATIVE_ASSUMED_THRESHOLD} and makes one attempt per account per hour."
-        )
-    return head + tail
+    from adscan_core.reporting.scan_policy_copy import (  # noqa: PLC0415
+        password_attempts_line as _line,
+    )
+
+    return _line(rules, sends_password_attempts=sends_password_attempts)
 
 
 def builtin_definition(base: str) -> ScanPolicyDefinition:
@@ -732,6 +705,17 @@ def parse_policy_definition(data: Any) -> ScanPolicyDefinition:
         revision=revision,
         modified_for_this_scan=bool(raw_identity.get("modified_for_this_scan", False)),
     )
+    settings_environment = environment or BASE_ENVIRONMENTS.get(base, ENVIRONMENT_REAL)
+    settings = _parse_settings(data.get("settings"), environment=settings_environment)
+    # Cross-setting coupling (the ONE place): the post-compromise route phase may
+    # be on only with full DCSync. Checked on the EFFECTIVE values the policy
+    # resolves to (its base's defaults where it sets none), so inheriting an
+    # invalid combination is refused exactly as setting it is.
+    coupling = settings_coupling_error(
+        effective_settings(settings, environment=settings_environment, base=base)
+    )
+    if coupling:
+        raise ScanPolicyError(coupling)
     return ScanPolicyDefinition(
         base=base,
         enabled=_selector_list(data.get("enabled"), where="checks.enabled"),
@@ -746,10 +730,7 @@ def parse_policy_definition(data: Any) -> ScanPolicyDefinition:
             data.get("password_attempts"),
             environment=environment or BASE_ENVIRONMENTS.get(base, ENVIRONMENT_REAL),
         ),
-        settings=_parse_settings(
-            data.get("settings"),
-            environment=environment or BASE_ENVIRONMENTS.get(base, ENVIRONMENT_REAL),
-        ),
+        settings=settings,
     )
 
 

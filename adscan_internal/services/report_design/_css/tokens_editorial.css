@@ -55,6 +55,9 @@
   --red-bg:      rgba(184,67,31,0.09);
   --red-bd:      rgba(184,67,31,0.34);
   --amber:       #9a6b00;
+  /* The "Partially validated" gold of the proof chips (components.css) and the
+     route diagrams' "entry step proven" line. */
+  --partial:     #B8860B;
   --amber-bg:    rgba(154,107,0,0.10);
   --amber-bd:    rgba(154,107,0,0.36);
   --blue:        #3f6f8f;

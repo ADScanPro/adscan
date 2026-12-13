@@ -797,6 +797,7 @@ def _log_prompt_answer(
     telemetry(f"{answer_tag} {prompt_message}: {marked_answer}")
     if debug is not None:
         debug(f"[prompt] Answer for '{prompt_message}': {marked_answer}")
+        _record_answer_in_transcript(prompt_message, marked_answer, password=password_mode)
 
 
 def _log_confirm_answer(
@@ -810,3 +811,21 @@ def _log_confirm_answer(
     telemetry(f"[confirm][answer] {prompt_message}: {answer_text}")
     if debug is not None:
         debug(f"[confirm] Answer for '{prompt_message}': {answer_text}")
+        _record_answer_in_transcript(prompt_message, answer_text)
+
+
+def _record_answer_in_transcript(question: str, answer: str, *, password: bool = False) -> None:
+    """Write an answered prompt to the console transcript as the terminal showed it.
+
+    Only interactive answers (the callers pass ``debug`` exactly then): a
+    non-interactive default never reached the screen, and auto mode already
+    printed its own ``(auto: ...)`` line through the console.
+    """
+    if _PROMPT_AUTO_MODE_ACTIVE:
+        return
+    try:
+        from adscan_core.output._transcript import record_prompt_answer  # noqa: PLC0415
+
+        record_prompt_answer(question, answer, password=password)
+    except Exception:  # noqa: BLE001
+        return

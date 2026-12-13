@@ -60,7 +60,7 @@ from __future__ import annotations
 
 from adscan_core.async_bridge import run_on_new_loop
 import os
-import uuid
+import socket
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -74,7 +74,7 @@ from adscan_internal.services.graph_queries.inventories import (
     ENABLED_REAL_COMPUTERS_LDAP_FILTER,
     ENABLED_REAL_USERS_LDAP_FILTER,
 )
-from adscan_core.rich_output import print_exception
+from adscan_core.rich_output import print_exception, print_info_debug
 from adscan_internal.services.scan_config import (
     TRUST_POLICY_ALL,
     TRUST_POLICY_INTERACTIVE,
@@ -520,6 +520,9 @@ class DoctorConfig:
     # ``trust_domains``). Same vocabulary as the scan's trust policy.
     trust_scope: str = TRUST_POLICY_ORIGIN_ONLY
     trust_domains: tuple[str, ...] = ()
+    # Check only what the cleanup account needs (the web form's "Test cleanup
+    # account"): connectivity, the scan credential, then the account itself.
+    cleanup_account_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -1020,6 +1023,316 @@ def _describe_auth_failure(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+# Kerberos refuses a sign-in whose timestamps differ from the domain
+# controller's by more than this (the Windows default, "Maximum tolerance for
+# computer clock synchronization").
+_KERBEROS_MAX_SKEW_SECONDS = 300
+
+
+def _host_noun() -> str:
+    """How the check names the machine it runs on."""
+    try:
+        from adscan_core.tier import is_enterprise_edition  # noqa: PLC0415
+
+        return "this appliance" if is_enterprise_edition() else "this machine"
+    except Exception:  # noqa: BLE001 - wording only
+        return "this machine"
+
+
+def _format_offset(seconds: float) -> str:
+    """``1 h``, ``1 h 5 min``, ``12 min`` or ``40 s`` for an absolute offset.
+
+    From one minute up the offset is rounded to the NEAREST minute: the domain
+    controller's time is read a moment before it is compared, so a one-hour
+    difference arrives as 3599.6 s and must read "1 h", not "59 min".
+    """
+    total = int(round(abs(seconds)))
+    if total < 60:
+        return f"{total} s"
+    hours, minutes = divmod(int(round(abs(seconds) / 60)), 60)
+    if hours and minutes:
+        return f"{hours} h {minutes} min"
+    if hours:
+        return f"{hours} h"
+    if minutes:
+        return f"{minutes} min"
+    return f"{total} s"
+
+
+def _format_utc(moment: Any) -> str:
+    try:
+        from datetime import timezone  # noqa: PLC0415
+
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except Exception:  # noqa: BLE001
+        return str(moment)
+
+
+def _clock_difference_sentence(offset_seconds: float, dc_time_utc: Any) -> str:
+    """One sentence stating the difference, its direction and both times."""
+    from datetime import timedelta  # noqa: PLC0415
+
+    host = _host_noun()
+    direction = "ahead of" if offset_seconds > 0 else "behind"
+    host_time = dc_time_utc - timedelta(seconds=offset_seconds)
+    return (
+        f"The domain controller's clock is {_format_offset(offset_seconds)} {direction} "
+        f"{host}'s (domain controller {_format_utc(dc_time_utc)}, "
+        f"{host} {_format_utc(host_time)})."
+    )
+
+
+def _clock_fix_sentence() -> str:
+    try:
+        from adscan_core.tier import is_enterprise_edition  # noqa: PLC0415
+
+        enterprise = is_enterprise_edition()
+    except Exception:  # noqa: BLE001
+        enterprise = False
+    if enterprise:
+        return (
+            "If this appliance's time is wrong, set it from the appliance console "
+            "(option 14). If the domain controller's is wrong, correct it there, "
+            "then validate again."
+        )
+    return (
+        "Correct the time of whichever machine is wrong, this one or the domain "
+        "controller, then validate again."
+    )
+
+
+def _check_clock(report: Any, shell: Any, config: DoctorConfig, dc_ip: str) -> None:
+    """Measure the domain controller's clock and compensate before signing in.
+
+    Goes through the clock-sync SSOT (``dc_time.ensure_clock_synced_fresh``),
+    the guard every Kerberos transport also calls at its connect seam. The
+    session forbids a clock step (``run_doctor``), so a measured difference is
+    corrected in memory for every Kerberos sign-in that follows and the host
+    clock is left alone. Silent within tolerance and when there is nothing to
+    sign in with; an ``info`` row when the clocks differ, which never fails the
+    check. Best-effort: a failed read leaves Kerberos' own recovery in place.
+    """
+    domain = (config.domain or "").strip()
+    if not (domain and dc_ip and (config.username or "").strip() and config.password):
+        return
+    try:
+        from adscan_internal.services.dc_time import (  # noqa: PLC0415
+            do_ensure_clock_synced_fresh,
+            last_clock_measurement,
+        )
+
+        do_ensure_clock_synced_fresh(shell, domain, str(dc_ip))
+        measured = last_clock_measurement(shell, domain)
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return
+    if measured is None or measured.offset_seconds is None or measured.dc_time_utc is None:
+        print_info_debug("doctor: the domain controller's clock could not be read")
+        return
+    if not measured.compensated_in_memory:
+        return
+    report.add(
+        "Clock",
+        "info",
+        _clock_difference_sentence(measured.offset_seconds, measured.dc_time_utc)
+        + " The check compensated for it, and a scan does too.",
+    )
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    current: Any = exc
+    while isinstance(current, BaseException) and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _kerberos_error_name(exc: BaseException) -> str:
+    """The Kerberos error code name anywhere in the chain, or ``""``."""
+    for item in _exception_chain(exc):
+        code = getattr(item, "errorcode", None)
+        if code is not None:
+            name = str(getattr(code, "name", code) or "").strip().upper()
+            if name:
+                return name
+    return ""
+
+
+def _kdc_time_from_error(exc: BaseException) -> Any:
+    """The domain controller's time a KRB-ERROR carried (``stime``), or ``None``."""
+    for item in _exception_chain(exc):
+        message = getattr(item, "krb_err_msg", None)
+        try:
+            stime = message.get("stime") if message is not None else None
+        except Exception:  # noqa: BLE001
+            stime = None
+        if stime is not None and getattr(stime, "tzinfo", None) is not None:
+            return stime
+    return None
+
+
+def _measured_offset(shell: Any, domain: str) -> Any:
+    try:
+        from adscan_internal.services.dc_time import last_clock_measurement  # noqa: PLC0415
+
+        return last_clock_measurement(shell, domain)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _clock_difference_text(exc: BaseException, measured: Any) -> str:
+    """The difference sentence from the measurement, else from the KDC's error."""
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    if measured is not None and measured.offset_seconds is not None and measured.dc_time_utc:
+        return _clock_difference_sentence(measured.offset_seconds, measured.dc_time_utc)
+    kdc_time = _kdc_time_from_error(exc)
+    if kdc_time is not None:
+        offset = (kdc_time - datetime.now(timezone.utc)).total_seconds()
+        return _clock_difference_sentence(offset, kdc_time)
+    return (
+        f"The domain controller's clock differs from {_host_noun()}'s by more "
+        f"than {_KERBEROS_MAX_SKEW_SECONDS // 60} minutes "
+        f"({_host_noun()} {_format_utc(datetime.now(timezone.utc))})."
+    )
+
+
+def _auth_failure_detail(
+    exc: BaseException, shell: Any, domain: str, user: str, password: str
+) -> str:
+    """Why the origin sign-in failed, in the order the evidence deserves.
+
+    1. The account's state, as the domain controller reported it (sign-in
+       ledger, ``auth_attempt_guard``).
+    2. A Kerberos code that answers for the credential (wrong secret, unknown,
+       disabled or expired account), named.
+    3. The KDC said its service is not available (``KDC_ERR_SVC_UNAVAILABLE``,
+       a domain controller that is still starting): the credential was not
+       judged, and an NTLM refusal in the same window says nothing about it.
+    4. The ledger recorded that the domain rejected this exact secret, or an
+       LDAP bind carried a credential sub-status (``definitive_credential_rejection``).
+       Whatever reaches here last (a fallback's error, the guard declining to
+       resend a rejected secret) cannot hide it, and the clock never takes the
+       blame for it.
+    5. A sign-in the guard withheld for another reason: its own sentence.
+    6. Kerberos said the time is wrong (skew, ticket not yet valid).
+    7. An NTLM or LDAP refusal that does not say why (a bare
+       ``SEC_E_LOGON_DENIED``): said as such, never blamed on the clock, which
+       NTLM does not use.
+    8. No explicit answer, and the measured difference exceeds Kerberos'
+       tolerance: the clock, as the likely cause.
+    """
+    from adscan_core import auth_attempt_guard  # noqa: PLC0415
+    from adscan_internal.cli.kerberos import detect_kerberos_time_error  # noqa: PLC0415
+    from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+        CREDENTIAL_REJECTION_KERBEROS_CODES,
+        definitive_credential_rejection,
+        is_credential_rejection_error,
+        is_kdc_service_unavailable,
+    )
+
+    name = _kerberos_error_name(exc)
+    measured = _measured_offset(shell, domain)
+    over_tolerance = (
+        measured is not None
+        and measured.offset_seconds is not None
+        and abs(measured.offset_seconds) > _KERBEROS_MAX_SKEW_SECONDS
+    )
+
+    def _with_clock_note(detail: str) -> str:
+        if over_tolerance and measured is not None:
+            detail += (
+                f" The {_format_offset(measured.offset_seconds)} clock difference with the "
+                "domain controller was corrected for and is not the cause."
+            )
+        return detail
+
+    def _rejected(why: str) -> str:
+        return _with_clock_note(
+            "The domain controller rejected the credential"
+            + (f" ({why})" if why else "")
+            + ". Check the username and password."
+        )
+
+    unusable = auth_attempt_guard.unusable_reason(domain, user)
+    if unusable:
+        return _with_clock_note(f"The domain controller reported the account as {unusable}.")
+    if name in CREDENTIAL_REJECTION_KERBEROS_CODES.values():
+        return _rejected(name)
+    if is_kdc_service_unavailable(exc):
+        return (
+            "The domain controller's Kerberos service is not answering yet "
+            "(KDC_ERR_SVC_UNAVAILABLE), so the credential was not checked. A domain "
+            "controller answers this for a few minutes after it starts. Wait a minute "
+            "and validate again. If it persists, check that the Kerberos Key "
+            "Distribution Center service is running on the domain controller."
+        )
+    rejection = auth_attempt_guard.secret_rejection(domain, user, password)
+    if rejection is not None:
+        return _rejected(rejection)
+    bind_rejection = definitive_credential_rejection(exc)
+    if bind_rejection:
+        return _rejected(bind_rejection)
+
+    refusal = auth_attempt_guard.refusal_in_chain(exc)
+    if refusal is not None:
+        return f"The sign-in was not attempted. {refusal}"
+
+    said_clock = name in {"KRB_AP_ERR_SKEW", "KRB_AP_ERR_TKT_NYV"} or detect_kerberos_time_error(
+        " ".join(str(e) for e in _exception_chain(exc)), ""
+    )
+    if said_clock:
+        return _clock_failure(
+            "The domain controller refused the sign-in because of the time difference, "
+            "so the credential was not checked. ",
+            exc,
+            measured,
+        )
+
+    if is_credential_rejection_error(exc):
+        # An NTLM or LDAP refusal without the sub-status that would say why: it
+        # is what a wrong password returns, and also what a domain controller
+        # returns while it starts or when NTLM is off. Not a clock matter.
+        marker = next(
+            (
+                token
+                for token in ("SEC_E_LOGON_DENIED", "STATUS_LOGON_FAILURE")
+                if token in " ".join(str(e) for e in _exception_chain(exc)).upper()
+            ),
+            "invalidCredentials",
+        )
+        return (
+            f"The domain controller refused the sign-in ({marker}) without saying "
+            "whether the credential is wrong. Check the username and password. A "
+            "domain controller that has just started can also answer this for a few "
+            "minutes."
+        )
+
+    if over_tolerance:
+        return _clock_failure(
+            "The sign-in failed, most likely because of the time difference. "
+            "The domain controller did not reject the credential. ",
+            exc,
+            measured,
+        )
+
+    return (
+        "Credential did not authenticate against the DC "
+        f"({name or type(exc).__name__})."
+    )
+
+
+def _clock_failure(lead: str, exc: BaseException, measured: Any) -> str:
+    return (
+        lead
+        + _clock_difference_text(exc, measured)
+        + f" Kerberos allows {_KERBEROS_MAX_SKEW_SECONDS // 60} minutes by default. "
+        + _clock_fix_sentence()
+    )
+
+
 def _check_auth(
     report: Any,
     shell: Any,
@@ -1098,8 +1411,7 @@ def _check_auth(
         report.add(
             "Authentication",
             "fail",
-            "Credential did not authenticate against the DC "
-            f"({type(exc).__name__}).",
+            _auth_failure_detail(exc, shell, domain, user, password),
         )
         return False
 
@@ -1304,7 +1616,87 @@ def _read_cleanup_check_inputs(shell: Any, config: DoctorConfig, dc_ip: str) -> 
             hosts = _extract_attribute_values([ca_entry], "dNSHostName")
             if names and hosts:
                 cas.append({"name": names[0], "dns_hostname": hosts[0]})
+        for ca in cas:
+            ca["is_orphaned_ca"] = _doctor_ca_is_orphaned(conn, ldap_cfg.domain_dn, ca["dns_hostname"])
         entry["enterprise_cas"] = cas
+
+
+def _doctor_ca_is_orphaned(conn: Any, domain_dn: str, ca_host: str) -> bool:
+    """Whether an enterprise CA is decommissioned, by the collector's own decision.
+
+    The scan stamps ``is_orphaned_ca`` through ``ca_host_is_orphaned`` (the host
+    name does not resolve AND no computer object owns it). The doctor collects
+    nothing, so it observes the same two facts itself and asks the same function,
+    which keeps the form's checklist and the scan's report on one CA set. Any
+    uncertainty (a lookup that fails) answers False: the CA stays listed.
+    """
+    from adscan_internal.services.adcs_ca_orphan import (  # noqa: PLC0415
+        ca_host_is_orphaned,
+        owning_computer_hostnames,
+    )
+
+    host = str(ca_host or "").strip().rstrip(".")
+    if not host:
+        return False
+    try:
+        socket.getaddrinfo(host, None)
+        return False
+    except socket.gaierror:
+        pass
+    except Exception as exc:  # noqa: BLE001 - an unknown lookup failure is not NXDOMAIN
+        telemetry.capture_exception(exc)
+        return False
+    owners = owning_computer_hostnames(conn, domain_dn, host)
+    if owners is None:
+        return False
+    return ca_host_is_orphaned(ca_host=host, name_unresolvable=True, computer_hostnames=owners)
+
+
+def _check_cleanup_account_sign_in(
+    report: Any, shell: Any, config: DoctorConfig, domain: str
+) -> bool:
+    """Whether the cleanup account works: the directory read, then at most one sign-in.
+
+    Adds the "Cleanup account sign-in" row with the precise verdict and what to
+    do about it (``cleanup_account_check`` words it). Returns False when the
+    account cannot be used, so the capability rows are not computed for it. An
+    unusable account fails the row only in ``--cleanup-account-only`` (the form's
+    "Test cleanup account"); in a full check a scan still runs without it.
+    """
+    from adscan_core.reporting.cleanup_account_check import (  # noqa: PLC0415
+        STATUS_VERIFIED,
+        cleanup_account_check_view,
+    )
+    from adscan_internal.services.cleanup_account_verification import (  # noqa: PLC0415
+        verify_cleanup_accounts,
+    )
+
+    records = verify_cleanup_accounts(
+        shell,
+        domains=[domain],
+        auth_username=config.username or None,
+        auth_password=config.password or None,
+        announce=not config.json_output,
+    )
+    if not records:
+        report.add(
+            "Cleanup account sign-in",
+            "skip",
+            "The cleanup account is checked once the scan credential can read the directory.",
+        )
+        return True
+    usable = True
+    for record in records:
+        view = cleanup_account_check_view(record)
+        if record.get("status") == STATUS_VERIFIED:
+            status = "pass"
+        elif not view.get("usable", True):
+            usable = False
+            status = "fail" if config.cleanup_account_only else "info"
+        else:
+            status = "info"
+        report.add("Cleanup account sign-in", status, view.get("line", ""))
+    return usable
 
 
 def _check_cleanup_capability(
@@ -1334,6 +1726,12 @@ def _check_cleanup_capability(
 
     load_cleanup_credential_for_run(shell)
     if not cleanup_account_supplied():
+        if config.cleanup_account_only:
+            report.add(
+                "Cleanup account sign-in",
+                "fail",
+                "No cleanup account was provided to check. Enter its name and password, then check it again.",
+            )
         return
     if not authed or not dc_ip:
         report.add(
@@ -1348,6 +1746,8 @@ def _check_cleanup_capability(
             shell.domain = domain
         _read_cleanup_check_inputs(shell, config, dc_ip)
         set_directory_reader(shell, domain, config.username or "", config.password or "")
+        if not _check_cleanup_account_sign_in(report, shell, config, domain):
+            return
         view = reversal_capability_view(check_cleanup_capability(shell, refresh=True))
         root_report = getattr(report, "report", report)
         root_report.cleanup_capability = view
@@ -2054,7 +2454,22 @@ def add_doctor_subparser(subparsers: Any) -> Any:
         help="Comma-separated trusted domains to validate (with --trusts selected).",
     )
     parser.add_argument("-u", "--username", help="Auth username (enables the auth check).")
-    parser.add_argument("-p", "--password", help="Auth password or hash.")
+    parser.add_argument(
+        "-p",
+        "--password",
+        help="Auth password or hash. `-` reads it from standard input, so it stays off the command line.",
+    )
+    parser.add_argument(
+        "--cleanup-account-only",
+        dest="cleanup_account_only",
+        action="store_true",
+        help=(
+            "Check only the cleanup account (ADSCAN_CLEANUP_USERNAME and "
+            "ADSCAN_CLEANUP_SECRET in the environment): connectivity, the scan "
+            "credential, then one sign-in as the account. Skips the inventory, "
+            "trust and posture checks."
+        ),
+    )
     parser.add_argument(
         "-w", "--workspace",
         help=(
@@ -2089,6 +2504,7 @@ def config_from_args(args: Any) -> DoctorConfig:
         json_output=bool(getattr(args, "json_output", False)),
         trust_scope=_normalize_trust_scope(getattr(args, "trust_scope", None)),
         trust_domains=_parse_trust_domains(getattr(args, "trust_domains", None)),
+        cleanup_account_only=bool(getattr(args, "cleanup_account_only", False)),
     )
 
 
@@ -2110,6 +2526,32 @@ def _parse_trust_domains(value: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def sweep_doctor_leftovers(workspaces_dir: str) -> int:
+    """Delete connection-check throwaways left behind; return how many went.
+
+    A check killed before its cleanup (SIGKILL after a timeout, a crash) leaves
+    its hidden ``.doctor-<hex>``; earlier versions left a visible
+    ``doctor-<hex>`` after every check. Recognition (name, content and idle
+    time, so a running check is never taken) is
+    :func:`adscan_core.doctor_workspace.find_doctor_leftovers`; deletion is the
+    workspace SSOT, residue included. Best-effort: never blocks the check.
+    """
+    from adscan_core.doctor_workspace import find_doctor_leftovers  # noqa: PLC0415
+    from adscan_internal.workspaces.manager import delete_workspace_dir  # noqa: PLC0415
+
+    removed = 0
+    for name in find_doctor_leftovers(workspaces_dir):
+        try:
+            delete_workspace_dir(workspaces_dir, name)
+            removed += 1
+        except Exception as exc:  # noqa: BLE001 - a leftover must not stop the check
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    if removed:
+        print_info_debug(f"doctor: removed {removed} connection-check leftover workspace(s)")
+    return removed
+
+
 def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
     """Run the doctor health check. Returns a process exit code."""
     # Non-interactive by construction.
@@ -2120,6 +2562,15 @@ def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
     shell = deps.create_shell(deps.console, license_mode)
     shell.session_command_type = "doctor"
     shell.auto = True
+    # A connection check leaves the machine as it found it, the clock included.
+    # When the domain controller's clock differs, the clock guard measures the
+    # difference and corrects Kerberos in memory (every caller of the guard in
+    # this process inherits that), instead of stepping the host clock the way a
+    # scan does for its whole run. The check makes no certificate (PKINIT)
+    # sign-in, the one case only a stepped clock can fix.
+    from adscan_internal.services.dc_time import forbid_clock_step  # noqa: PLC0415
+
+    forbid_clock_step(shell)
     if config.interface:
         shell.interface = config.interface
 
@@ -2135,7 +2586,16 @@ def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
         )
         shell.load_workspace_data(ws_dir)
     else:
-        ws = f"doctor-{uuid.uuid4().hex[:6]}"
+        # A connection check is not an assessment: it works in a HIDDEN
+        # throwaway (no list shows it) and deletes it when it ends, whatever
+        # the verdict. Leftovers of checks killed before they could clean up,
+        # and the visible ones earlier versions left, go first.
+        from adscan_core.doctor_workspace import (  # noqa: PLC0415
+            new_doctor_workspace_name,
+        )
+
+        sweep_doctor_leftovers(shell.workspaces_dir)
+        ws = new_doctor_workspace_name()
         ws_dir = os.path.join(shell.workspaces_dir, ws)
         os.makedirs(ws_dir, exist_ok=True)
         activate_workspace(shell, workspaces_dir=shell.workspaces_dir, workspace_name=ws)
@@ -2184,8 +2644,19 @@ def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
         # corrected IP flows into every downstream check so they probe the RIGHT
         # host — never the entered IP when it was not actually the PDC.
         dc_ip = _check_dns(origin, shell, config)
-        _check_connectivity(origin, shell, dc_ip)
+        reachable = _check_connectivity(origin, shell, dc_ip)
+        # Before the first sign-in: measure the domain controller's clock and
+        # compensate for it, so a DC hours off this machine does not fail the
+        # credential check a scan would pass.
+        if reachable:
+            _check_clock(origin, shell, config, dc_ip)
         authed = _check_auth(origin, shell, config)
+        if config.cleanup_account_only:
+            # "Test cleanup account": the account needs the scan credential's
+            # session and nothing from the inventory, trust or posture checks.
+            report.origin_dc_ip = dc_ip
+            _check_cleanup_capability(origin, shell, config, dc_ip, authed=authed)
+            return report.exit_code
         # Probe the domain security posture BEFORE the LDAP inventory so the
         # enabled-count and trust queries below build their transport config
         # posture-aware (Kerberos vs NTLM, AES etypes, LDAP signing, channel
@@ -2219,10 +2690,12 @@ def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
         else:
             render_doctor_report(report, domain=domain)
             _maybe_emit_widget(report, domain)
-        # doctor is a health check: its throwaway workspace always goes (a
-        # failed check keeps only logs/), a named -w workspace always stays.
-        # Same disposal SSOT as ci/execute, silent so the matrix/JSON is the
-        # whole output.
+        # doctor is a health check: its throwaway workspace always goes, a
+        # failed check included (the matrix or the JSON document says what
+        # failed; the web streams the log), and a named -w workspace always
+        # stays. Same disposal SSOT as ci/execute, silent so the matrix/JSON is
+        # the whole output. The disposal also retires the directory, so the
+        # shutdown below (autosave, ledger flush) cannot write it back.
         from adscan_internal.workspaces.retention import (  # noqa: PLC0415
             close_run_workspace,
         )
@@ -2234,6 +2707,7 @@ def run_doctor(*, config: DoctorConfig, deps: DoctorDeps) -> int:
             ephemeral=created,
             failed=int(getattr(report, "exit_code", 1) or 0) != 0,
             announce=False,
+            keep_failure_logs=False,
         )
         try:
             shell.do_exit(exit=False)

@@ -211,34 +211,23 @@ def decide_revert_permission(
     )
 
 
-# ── client-facing wording (one place; pass the adscan-writing gate) ───────────
-
-
-def _n(count: int, singular: str, plural: str) -> str:
-    return f"{count} {singular if count == 1 else plural}"
-
-
-def _names(titles: list[str]) -> str:
-    shown = titles[:4]
-    text = ", ".join(shown)
-    if len(titles) > 4:
-        text += f" and {len(titles) - 4} more"
-    return text
+# ── client-facing wording (worded in adscan_core.reporting.scan_policy_copy) ──
+# Stored in English by the safety summary; a render rebuilds each line in its
+# language from the coverage block (``scan_policy_copy.localized_revert_permission_lines``).
 
 
 def conditional_line(titles: list[str]) -> str:
-    """Checks included because a cleanup account was supplied, or ``""``."""
-    if not titles:
-        return ""
-    one = len(titles) == 1
-    return (
-        f"{_n(len(titles), 'attack step', 'attack steps')} "
-        f"{'runs' if one else 'run'} because a cleanup account was supplied "
-        f"({_names(titles)}). In each domain ADscan first confirms, without changing "
-        f"anything, that the account is an administrator there, then undoes "
-        f"{'its' if one else 'their'} change with it and re-reads to confirm. Where "
-        f"it cannot confirm that, {'the step does' if one else 'those steps do'} not run."
-    )
+    """Checks on by default because the cleanup account can undo them, or ``""``."""
+    from adscan_core.reporting import scan_policy_copy as copy  # noqa: PLC0415
+
+    return copy.english(lambda: copy.revert_conditional_line(titles))
+
+
+def explicit_unrevertable_line(titles: list[str]) -> str:
+    """Checks the user turned on although no known account can undo them, or ``""``."""
+    from adscan_core.reporting import scan_policy_copy as copy  # noqa: PLC0415
+
+    return copy.english(lambda: copy.revert_explicit_unrevertable_line(titles))
 
 
 def conditional_ca_line(titles: list[str]) -> str:
@@ -248,86 +237,19 @@ def conditional_ca_line(titles: list[str]) -> str:
     lives on each certification authority, not in a directory group, so the
     sentence names the CA check rather than the administrator check.
     """
-    if not titles:
-        return ""
-    one = len(titles) == 1
-    return (
-        f"{_n(len(titles), 'attack step', 'attack steps')} that request a certificate "
-        f"from your certification authority {'runs' if one else 'run'} because a "
-        f"cleanup account was supplied ({_names(titles)}). Before requesting one, "
-        "ADscan confirms on that CA, without changing anything, that the account can "
-        "revoke it, then revokes it with that account and re-reads the CA database to "
-        f"confirm. Where it cannot confirm that, {'the step does' if one else 'those steps do'} "
-        "not run."
-    )
+    from adscan_core.reporting import scan_policy_copy as copy  # noqa: PLC0415
 
-
-def excluded_line(titles: list[str], *, run_context: bool) -> str:
-    """Checks left out for lack of a cleanup account, or ``""``.
-
-    ``run_context`` False is a policy read on its own (the editor, an export):
-    it states the condition rather than a fact about a run.
-    """
-    if not titles:
-        return ""
-    one = len(titles) == 1
-    subject = _n(len(titles), "attack step", "attack steps")
-    if run_context:
-        return (
-            f"{subject} {'was' if one else 'were'} left out because undoing "
-            f"{'its' if one else 'their'} change needs a cleanup account and none was "
-            f"supplied ({_names(titles)})."
-        )
-    return (
-        f"{subject} {'runs' if one else 'run'} only when a cleanup account is supplied "
-        f"for the scan, because only such an account can undo "
-        f"{'its' if one else 'their'} change ({_names(titles)})."
-    )
+    return copy.english(lambda: copy.revert_conditional_ca_line(titles))
 
 
 def verdict_line(verdict: RevertPermissionVerdict) -> str:
-    """What the run established for one domain, in one sentence."""
-    domain = verdict.domain or "this domain"
-    who = f"the cleanup account {verdict.principal}" if verdict.principal else "the cleanup account"
-    if verdict.state == STATE_PERMITTED:
-        lead = (
-            f"In {domain}, {who} was confirmed as an administrator, so the steps whose "
-            "change only it can undo were allowed to run there"
-        )
-        made, reverted = verdict.changes_made, verdict.changes_reverted
-        if made is None:
-            # The run did not record what happened: claim nothing beyond the permission.
-            return f"{lead}."
-        if made == 0:
-            return f"{lead}, but none of them made a change in this scan."
-        if reverted is not None and reverted >= made:
-            return f"{lead}. They ran there and were reverted with it."
-        return (
-            f"{lead}. They ran there and made {_n(made, 'change', 'changes')}, of which "
-            f"{reverted or 0} {'is' if (reverted or 0) == 1 else 'are'} confirmed reverted. "
-            "The change ledger records the status of each."
-        )
-    if verdict.reason == REASON_NO_CLEANUP_ACCOUNT:
-        return (
-            f"In {domain}, no cleanup account was supplied, so the steps whose change "
-            "only such an account can undo did not run there."
-        )
-    if verdict.reason == REASON_OTHER_FOREST:
-        return (
-            f"In {domain}, {who} belongs to another forest, and an administrator of one "
-            "forest holds nothing across a forest trust, so the steps whose change only "
-            "such an account can undo did not run there."
-        )
-    if verdict.reason == REASON_LACKS_RIGHT:
-        return (
-            f"In {domain}, {who} is not an administrator of the domain, so the steps "
-            "whose change only such an account can undo did not run there."
-        )
-    return (
-        f"In {domain}, ADscan could not confirm that {who} is an administrator of the "
-        "domain, so the steps whose change only such an account can undo did not run "
-        "there."
-    )
+    """What the run established for one domain, in one sentence, in the report language.
+
+    Worded in :func:`adscan_core.reporting.scan_policy_copy.revert_verdict_line`.
+    """
+    from adscan_core.reporting.scan_policy_copy import revert_verdict_line  # noqa: PLC0415
+
+    return revert_verdict_line(verdict)
 
 
 __all__ = (
@@ -348,6 +270,5 @@ __all__ = (
     "conditional_ca_line",
     "conditional_line",
     "decide_revert_permission",
-    "excluded_line",
     "verdict_line",
 )

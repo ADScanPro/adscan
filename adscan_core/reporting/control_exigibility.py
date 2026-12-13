@@ -57,6 +57,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from adscan_core.reporting.i18n import gettext, gettext_noop
+
 #: The resolver shape: a requirement/measure id in, the serialized
 #: applicability block out, ``None`` when the framework does not carry that
 #: requirement. Identical to the ``applicability_resolver`` the compliance
@@ -66,11 +68,12 @@ ApplicabilityResolver = Callable[[str], Optional[Mapping[str, Any]]]
 #: The marker a not-exigible control carries. Same vocabulary as the Security
 #: Assessment Report's conformity label for the same state, so the two paid
 #: documents name one thing one way.
-NOT_APPLICABLE_MARKER: str = "not applicable"
+#: English source; :func:`citation_from_block` prints it in the report language.
+NOT_APPLICABLE_MARKER: str = gettext_noop("not applicable")
 
 #: The marker for a measure the client declares satisfied by a substitute under
 #: art. 28.3. It IS exigible, which is why it does not share the marker above.
-COMPENSATORY_MARKER: str = "compensatory measure"
+COMPENSATORY_MARKER: str = gettext_noop("compensatory measure")
 
 #: The states that put a control outside what the client's declared scope
 #: requires. Mirrors ``ens_applicability.NOT_APPLICABLE_STATES`` by VALUE rather
@@ -85,7 +88,7 @@ COMPENSATORY_STATE_VALUE: str = "compensatory_measure"
 
 #: The sentence a document prints ONCE, wherever annotated controls appear. It
 #: explains the marker without restating the norm on every chip.
-EXIGIBILITY_FOOTNOTE: str = (
+EXIGIBILITY_FOOTNOTE: str = gettext_noop(
     "A control marked not applicable sits outside the measures this system's "
     "declared categorisation requires, so it cannot be a non-conformity. It is "
     "still listed, because the technique maps to it and closing it may still be "
@@ -93,7 +96,7 @@ EXIGIBILITY_FOOTNOTE: str = (
 )
 
 #: The same sentence for the compensatory case, printed only when one appears.
-COMPENSATORY_FOOTNOTE: str = (
+COMPENSATORY_FOOTNOTE: str = gettext_noop(
     "A control marked compensatory measure is exigible, and this system declares "
     "it satisfied by a substitute measure rather than by the measure itself."
 )
@@ -192,7 +195,7 @@ def _annotate_one(
             code=code,
             state=state,
             exigible=False,
-            marker=NOT_APPLICABLE_MARKER,
+            marker=gettext(NOT_APPLICABLE_MARKER),
             reason=reason,
             citation=citation,
             measure_name=measure_name,
@@ -204,7 +207,7 @@ def _annotate_one(
             code=code,
             state=state,
             exigible=True,
-            marker=COMPENSATORY_MARKER,
+            marker=gettext(COMPENSATORY_MARKER),
             reason=reason,
             citation=citation,
             measure_name=measure_name,
@@ -265,9 +268,9 @@ def footnotes_for(
     }
     out: list[str] = []
     if states & NOT_APPLICABLE_STATE_VALUES:
-        out.append(EXIGIBILITY_FOOTNOTE)
+        out.append(gettext(EXIGIBILITY_FOOTNOTE))
     if COMPENSATORY_STATE_VALUE in states:
-        out.append(COMPENSATORY_FOOTNOTE)
+        out.append(gettext(COMPENSATORY_FOOTNOTE))
     return out
 
 

@@ -119,6 +119,12 @@ class CvssContext:
             method an auditor can falsify. Reachability is locked by
             ``tests/unit/core/test_severity_methodology_annex.py``; wire the
             producer and that test tells you to publish the bullet again.
+        tier_zero_exploitation_confirmed: The outcome was materialised ON a
+            Tier-0 entity itself, not merely somewhere in the finding: for a
+            roasting finding, the ticket of a Tier-0 account was cracked. Set
+            only from per-account evidence (``adscan_core.cvss.roasting``), so
+            a cracked standard account never makes an uncracked Tier-0 one
+            count as cracked.
     """
 
     has_tier_zero_targets: bool = False
@@ -128,6 +134,13 @@ class CvssContext:
     total_affected: int = 0
     exploitation_confirmed: bool = False
     relay_confirmed: bool = False
+    tier_zero_exploitation_confirmed: bool = False
+    #: This finding is the precondition another finding of the SAME assessment
+    #: depends on (the machine account quota that a noPac or an ESC14 enrollment
+    #: needs). Stamped across findings by
+    #: :func:`adscan_core.reporting.finding_enablement.stamp_finding_enablement`
+    #: as ``details["enables_findings"]``; never set by the finding alone.
+    enables_present_finding: bool = False
 
     @classmethod
     def empty(cls) -> "CvssContext":
@@ -141,6 +154,8 @@ class CvssContext:
             or self.has_dc_targets
             or self.exploitation_confirmed
             or self.relay_confirmed
+            or self.tier_zero_exploitation_confirmed
+            or self.enables_present_finding
         )
 
 
@@ -149,6 +164,11 @@ CONDITION_TIER_ZERO = "has_tier_zero_targets"
 CONDITION_DC_TARGETS = "has_dc_targets"
 CONDITION_EXPLOITATION = "exploitation_confirmed"
 CONDITION_RELAY_CONFIRMED = "relay_confirmed"
+CONDITION_TIER_ZERO_EXPLOITATION = "tier_zero_exploitation_confirmed"
+CONDITION_ENABLES_PRESENT_FINDING = "enables_present_finding"
+#: The finding-details key that carries, per finding, the keys of the other
+#: findings of the same assessment it is the precondition of.
+ENABLES_FINDINGS_DETAIL_KEY = "enables_findings"
 
 
 @dataclass

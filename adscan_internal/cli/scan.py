@@ -195,6 +195,21 @@ def do_unauth_scan(self, domain: str) -> None:
         enrichment_results=enrichment_results,
     )
 
+    # Checkpoint: the broadcast poisoning that runs through an unauthenticated
+    # scan is its main source of a first credential, and it cracks off the scan
+    # flow. Surface (interactive) or activate (unattended) a cracked credential
+    # here, while the scan is still running, instead of only at the prompt or at
+    # scan end. A no-op when nothing finished.
+    try:
+        from adscan_internal.cli.widgets.credential_harvest_panel import (  # noqa: PLC0415
+            maybe_surface_high_value_cracks_between_phases,
+        )
+
+        maybe_surface_high_value_cracks_between_phases(self, domain)
+    except Exception as exc:  # noqa: BLE001 — the checkpoint never breaks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
 
 def _null_share_preview(probe_results: Any, *, max_names: int = 3) -> str:
     """Return a compact share-name preview from null-session probe results.
@@ -1339,6 +1354,20 @@ def _apply_unauth_probe_results(self: Any, *, domain: str, results: Any) -> None
     inventory, attack-graph edges, technical findings) are dispatched here.
     """
     domain_data = self.domains_data.setdefault(domain, {})
+
+    # Coverage: each probe family records what the domain controller answered,
+    # and a probe without a definitive answer (a timeout, an unreachable
+    # controller, the engagement scope) as a declared gap, so an anonymous-bind
+    # or null-session finding of an earlier run never reads as fixed on a probe
+    # that learned nothing. A probe the config skipped records nothing.
+    from adscan_internal.services.engagement.source_gap_observations import (  # noqa: PLC0415
+        CHECK_LDAP_ANONYMOUS,
+        CHECK_SMB_NULL_SESSION,
+        observe_dc_probe,
+    )
+
+    observe_dc_probe(self, domain, CHECK_SMB_NULL_SESSION, results.smb_null or None)
+    observe_dc_probe(self, domain, CHECK_LDAP_ANONYMOUS, results.ldap_anonymous)
 
     # ── SMB null session ──────────────────────────────────────────────────
     if results.smb_null:

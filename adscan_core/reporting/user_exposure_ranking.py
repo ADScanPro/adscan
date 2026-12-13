@@ -30,6 +30,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.runtime import tr, trn
+from adscan_core.reporting.principal_display import humanize_principal_for_prose
+
 #: Path display statuses that count as PROVEN (ADscan actually executed the
 #: route end to end). Mirrors the proven-token set used across the reporting
 #: layer; kept local so this module stays dependency-free.
@@ -142,10 +146,39 @@ def _build_domain_tier2_set(paths: Iterable[Mapping[str, Any]]) -> set[str] | No
     return result if saw_tier_data else None
 
 
+def _path_domain(path: Mapping[str, Any], fallback: str = "") -> str:
+    """The domain a path record belongs to (``_domain`` tag, then ``domain``)."""
+    for key in ("_domain", "domain"):
+        value = path.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback
+
+
+def _display_account(name: str, domain: str) -> str:
+    """How an affected account is SHOWN: the humanization SSOT, lower-cased.
+
+    ``ADSCAN@CORP.EXAMPLE`` in a ``corp.example`` record reads ``adscan``: the
+    realm of the report's own domain is noise in a client table, and the same
+    account was printed bare on one row and ``adscan@corp.example`` on the next.
+    A realm that differs from the record's domain is kept, since that is
+    information. With no domain to compare against the name is kept as written.
+    """
+    text = name.strip()
+    if not domain or "@" not in text:
+        return text.lower()
+    try:
+        shown = humanize_principal_for_prose(label=text, kind="User", report_domain=domain)
+    except Exception:  # noqa: BLE001 - a label never breaks the ranking
+        shown = text
+    return (shown or text).strip().lower()
+
+
 def _affected_users(
     path: Mapping[str, Any],
     tier2_set: set[str] | None = None,
     excluded: frozenset[str] = frozenset(),
+    report_domain: str = "",
 ) -> dict[str, str]:
     """Extract the ordinary **Tier-2** affected users from ``meta``, by account key.
 
@@ -174,17 +207,67 @@ def _affected_users(
     if not isinstance(raw, (list, tuple, set)):
         return {}
     names: dict[str, str] = {}
+    domain = _path_domain(path, report_domain)
     for entry in raw:
         if not isinstance(entry, str) or not entry.strip():
             continue
         key = affected_user_key(entry)
         if key in excluded or (tier2_set is not None and key not in tier2_set):
             continue
-        shown = entry.strip().lower()
-        # The realm-qualified form says more than the bare one; keep it.
+        shown = _display_account(entry, domain)
+        # A FOREIGN realm (kept by the humanizer only when it differs from the
+        # record's domain) says more than the bare form; keep it.
         if key not in names or ("@" in shown and "@" not in names[key]):
             names[key] = shown
     return names
+
+
+def count_validated_accounts(
+    paths: Iterable[Mapping[str, Any]],
+    *,
+    compromise_classes: Iterable[str] = ("domain_breaker",),
+    excluded_users: Iterable[str] | None = None,
+) -> int | None:
+    """Count the ordinary Tier 2 accounts holding a route ADscan VALIDATED end to end.
+
+    The proof half of the headline account pair ("K of those N, validated end to
+    end"). It counts the same population as :func:`build_user_exposure_ranking`
+    (the domain-level Tier 2 set, minus ``excluded_users``) and the same notion
+    of proof (:data:`_PROVEN_STATUSES`: a route executed end to end). A route
+    proven only in part (``partial``) never counts.
+
+    Only routes of ``compromise_classes`` count, so the figure pairs with the
+    reach figure of the same class (``domain_breaker``: full domain compromise).
+    The domain-level Tier 2 set is still built from every path, because only the
+    broad-group paths carry a tier map.
+
+    Returns ``None`` when the count cannot be stated rather than an undercount:
+    the paths carry no tier data at all (an older snapshot), or a validated
+    route's accounts were never named (a broad group whose membership did not
+    resolve). A reader then states no proof count.
+    """
+    classes = {str(c).strip().lower() for c in compromise_classes if str(c).strip()}
+    materialized = [p for p in paths if isinstance(p, Mapping)]
+    tier2_set = _build_domain_tier2_set(materialized)
+    if tier2_set is None:
+        return None
+    excluded = frozenset(
+        _account_key(name)
+        for name in (excluded_users or ())
+        if isinstance(name, str) and name.strip()
+    )
+    validated: set[str] = set()
+    for path in materialized:
+        if str(path.get("compromise_class") or "").strip().lower() not in classes:
+            continue
+        if not _path_is_proven(path):
+            continue
+        meta = path.get("meta")
+        named = meta.get("affected_users") if isinstance(meta, Mapping) else None
+        if not named and isinstance(meta, Mapping) and meta.get("affected_users_all_enabled"):
+            return None
+        validated.update(_affected_users(path, tier2_set, excluded))
+    return len(validated)
 
 
 def build_user_exposure_ranking(
@@ -193,6 +276,7 @@ def build_user_exposure_ranking(
     top_n: int = 15,
     name_bucket_max: int = 5,
     excluded_users: Iterable[str] | None = None,
+    report_domain: str = "",
 ) -> dict[str, Any]:
     """Rank accounts by how many distinct compromise paths can reach them.
 
@@ -216,6 +300,10 @@ def build_user_exposure_ranking(
         name_bucket_max: A collapsed bucket lists its member names only when it
             holds this many accounts or fewer; larger buckets collapse to a
             count with ``users=None``.
+        report_domain: The domain the records belong to, for a caller that
+            passes one domain's untagged list. A record's own ``_domain`` /
+            ``domain`` tag wins. An account of that domain is shown without its
+            realm; one of another domain keeps it.
 
     Returns:
         A pure JSON-safe render model:
@@ -266,7 +354,7 @@ def build_user_exposure_ranking(
     )
 
     for path in materialized:
-        users = _affected_users(path, tier2_set, excluded)
+        users = _affected_users(path, tier2_set, excluded, report_domain)
         if not users:
             continue
         is_proven = _path_is_proven(path)
@@ -382,26 +470,36 @@ def _build_population_statement(
     """
     # Always plural: the caller builds this only when exposure is uniform, which
     # requires at least two exposed accounts (one account is a ranking of one).
-    routes_noun = "compromise route" if route_count == 1 else "compromise routes"
-    population = (
-        f"{total_exposed:,} ordinary, non-administrative accounts with at least "
-        f"one route"
+    population = tr(
+        "{total} ordinary, non-administrative accounts with at least one route",
+        total=format_int(total_exposed),
     )
     proven_clause = ""
     if proven_count > 0:
         # "them" already refers to the routes, so the noun is not repeated:
         # "2 of them validated end to end", not "2 of them routes validated".
-        proven_clause = f", {proven_count:,} of them validated end to end"
-    if route_count == 1:
-        return (
-            f"All {population} hold the same route{proven_clause}, so none of "
-            f"them is less exposed than another and ranking them would separate "
-            f"nothing. A single shared chain carries the whole population, and "
-            f"closing it clears the exposure for all {total_exposed:,}."
+        proven_clause = trn(
+            ", {n} of them validated end to end",
+            ", {n} of them validated end to end",
+            proven_count,
+            n=format_int(proven_count),
         )
-    return (
-        f"There is no low-risk ordinary account here: all {population} reach the "
-        f"same {route_count:,} {routes_noun}{proven_clause}. Harden the shared "
-        f"chains the whole population funnels through rather than any single "
-        f"account."
+    if route_count == 1:
+        return tr(
+            "All {population} hold the same route{proven}, so none of "
+            "them is less exposed than another and ranking them would separate "
+            "nothing. A single shared chain carries the whole population, and "
+            "closing it clears the exposure for all {total}.",
+            population=population,
+            proven=proven_clause,
+            total=format_int(total_exposed),
+        )
+    return tr(
+        "There is no low-risk ordinary account here: all {population} reach the "
+        "same {routes}{proven}. Harden the shared "
+        "chains the whole population funnels through rather than any single "
+        "account.",
+        population=population,
+        routes=trn("{n} compromise route", "{n} compromise routes", route_count, n=format_int(route_count)),
+        proven=proven_clause,
     )

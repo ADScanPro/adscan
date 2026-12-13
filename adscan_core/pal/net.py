@@ -59,9 +59,11 @@ class InterfaceKind(StrEnum):
     #: A local-only L2 bridge with no physical port: ``docker0``, a compose
     #: ``br-<id>``, ``virbr0``, a Kubernetes ``cni0``/``cbr0``.
     BRIDGE = "bridge"
-    #: Virtual plumbing that reaches nothing outside this host: a veth pair end
-    #: (which is what a bridge-mode container's own ``eth0`` is), an overlay
-    #: encapsulation device, a dummy, a VMware ``vmnet`` host-only adapter.
+    #: A virtual device with no physical backing: a veth pair end (which is what
+    #: a bridge-mode container's own ``eth0`` is), an overlay encapsulation
+    #: device, a dummy, a VMware ``vmnet`` host-only adapter. The KIND only; a
+    #: ``vmnet`` the lab domain controllers sit on still receives callbacks
+    #: (``adscan_core.callback_interfaces.kind_can_receive_callback``).
     VIRTUAL_OTHER = "virtual_other"
     #: The loopback device.
     LOOPBACK = "loopback"
@@ -338,6 +340,124 @@ def interface_ipv4_addresses_for(interface_name: str) -> list[str]:
         return values
     except Exception:
         return []
+
+
+def interface_ipv4_networks_for(interface_name: str) -> list[str]:
+    """Return the IPv4 networks (CIDR, ``192.0.2.0/24``) one named interface sits on.
+
+    Built from each address and its netmask: POSIX reads ``netifaces``,
+    Windows ``psutil``. An address without a readable netmask is left out
+    rather than guessed. Returns an empty list on any error.
+    """
+
+    if not interface_name:
+        return []
+    import ipaddress
+
+    pairs: list[tuple[str, str]] = []
+    try:
+        if is_windows():
+            import socket
+
+            import psutil
+
+            for entry in psutil.net_if_addrs().get(interface_name) or []:
+                if entry.family == socket.AF_INET:
+                    pairs.append((str(entry.address or ""), str(entry.netmask or "")))
+        else:
+            import netifaces
+
+            for entry in netifaces.ifaddresses(interface_name).get(netifaces.AF_INET) or []:
+                pairs.append((str(entry.get("addr", "")), str(entry.get("netmask", ""))))
+    except Exception:
+        return []
+    networks: list[str] = []
+    for address, netmask in pairs:
+        address, netmask = address.strip(), netmask.strip()
+        if not address or not netmask or not _is_valid_ipv4(address):
+            continue
+        try:
+            network = str(ipaddress.IPv4Network(f"{address}/{netmask}", strict=False))
+        except ValueError:
+            continue
+        if network not in networks:
+            networks.append(network)
+    return networks
+
+
+def interface_ipv6_networks_for(interface_name: str) -> list[str]:
+    """Return the IPv6 networks (CIDR, ``2001:db8::/64``) one named interface sits on.
+
+    Built from each IPv6 address and its prefix: POSIX reads ``netifaces``
+    (netmask as ``ffff:ffff:ffff:ffff::/64``), Windows ``psutil`` (netmask
+    often absent). The ``%scope`` suffix of a link-local address is dropped,
+    an address without a readable prefix is left out rather than guessed, and
+    link-local networks are included. Returns an empty list on any error.
+    """
+
+    if not interface_name:
+        return []
+    import ipaddress
+
+    pairs: list[tuple[str, str]] = []
+    try:
+        if is_windows():
+            import socket
+
+            import psutil
+
+            for entry in psutil.net_if_addrs().get(interface_name) or []:
+                if entry.family == socket.AF_INET6:
+                    pairs.append((str(entry.address or ""), str(entry.netmask or "")))
+        else:
+            import netifaces
+
+            for entry in netifaces.ifaddresses(interface_name).get(netifaces.AF_INET6) or []:
+                pairs.append((str(entry.get("addr", "")), str(entry.get("netmask", ""))))
+    except Exception:
+        return []
+    networks: list[str] = []
+    for address, netmask in pairs:
+        address = address.strip().split("%", 1)[0]
+        netmask = netmask.strip()
+        if not address or not netmask:
+            continue
+        try:
+            if "/" in netmask:
+                prefix = int(netmask.rsplit("/", 1)[1])
+            else:
+                mask_bits = int(ipaddress.IPv6Address(netmask))
+                prefix = bin(mask_bits).count("1")
+                if mask_bits != ((1 << 128) - 1) ^ ((1 << (128 - prefix)) - 1):
+                    continue
+            network = str(ipaddress.IPv6Network(f"{address}/{prefix}", strict=False))
+        except ValueError:
+            continue
+        if network not in networks:
+            networks.append(network)
+    return networks
+
+
+def interface_index(interface_name: str) -> int | None:
+    """Return the kernel index of one named interface, or ``None``.
+
+    The index is what the kernel reports as the arrival interface of a
+    datagram, so a listener serving one interface compares against it. POSIX
+    asks ``socket.if_nametoindex``. Windows returns ``None``: the interface
+    names this layer hands out there are adapter friendly names, which that
+    call does not accept, and no per-datagram arrival interface is read on
+    Windows; a caller treats ``None`` as "arrival interface not checkable".
+    """
+
+    if not interface_name or is_windows():
+        return None
+    try:
+        import socket
+
+        index = int(socket.if_nametoindex(interface_name))
+    except Exception:
+        return None
+    return index if index > 0 else None
 
 
 def interface_ipv4_for(interface_name: str) -> str | None:

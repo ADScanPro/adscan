@@ -131,7 +131,8 @@ class TSCHRPC:
 			'Minute' : res['pLastRuntime']['wMinute'],
 			'Second' : res['pLastRuntime']['wSecond'],
 			'Miliseconds' : res['pLastRuntime']['wMilliseconds'],
-			'LastReturnCode' : res['pLastRuntime']
+			# ADscan vendor fix: the task's last result code, not the run time again.
+			'LastReturnCode' : res['pLastReturnCode']
 		}
 		return t, err
 

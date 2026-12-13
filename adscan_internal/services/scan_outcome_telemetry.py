@@ -53,6 +53,10 @@ from adscan_internal.services.session_compromise_state_service import (
     session_reached_domain_compromise,
 )
 from adscan_core.rich_output import print_exception
+from adscan_internal.services.scan_route_timing import (
+    build_time_to_compromise_by_start,
+    scan_entry,
+)
 from adscan_internal.workspaces.io import read_json_file
 
 # Per-scan outcome tiers (PostHog-queryable enum).
@@ -497,6 +501,46 @@ def _read_flags(ws_dir: str) -> dict[str, bool]:
     return out
 
 
+def _resolve_account_population_stamp(shell: Any, ws_dir: str) -> dict[str, dict[str, int]]:
+    """Per-domain enabled-account population for ``scan_summary.json``.
+
+    The same resolver the exposure KPIs use (``account_population``), stamped by
+    the scan itself so the web reads it even when no report step ran. A domain
+    whose population could not be read is left out, never written as zero.
+    Never raises.
+    """
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from adscan_core.reporting.account_population_stamp import (  # noqa: PLC0415
+        account_population_entry,
+    )
+
+    out: dict[str, dict[str, int]] = {}
+    if not ws_dir:
+        return out
+    try:
+        from adscan_internal.services.account_population import (  # noqa: PLC0415
+            resolve_account_population,
+        )
+
+        domains_data = getattr(shell, "domains_data", None) or {}
+        workspace_shell = SimpleNamespace(current_workspace_dir=ws_dir, domains_dir="domains")
+        for domain in sorted(str(d) for d in domains_data if str(d or "").strip()):
+            if not os.path.isdir(os.path.join(ws_dir, "domains", domain)):
+                continue
+            population = resolve_account_population(workspace_shell, domain)
+            if not population.available:
+                continue
+            out[domain.lower()] = account_population_entry(
+                accounts=population.total,
+                managed_service_accounts=len(population.excluded),
+            )
+    except Exception as exc:  # noqa: BLE001 - a summary field is never worth a crash
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return out
+
+
 def build_scan_summary(shell: Any, command_name: str) -> dict[str, Any]:
     """Assemble the secret-free ``scan_summary.json`` payload for the proof battery.
 
@@ -526,7 +570,22 @@ def build_scan_summary(shell: Any, command_name: str) -> dict[str, Any]:
         "attack_paths_count": _resolve_attack_paths_count(shell, ws_dir),
         "path_state": path_state,
         "flags": _read_flags(ws_dir),
+        # The enabled-account population per domain (scan_summary 1.1), read by
+        # every surface that says how many accounts a domain has.
+        "account_population": _resolve_account_population_stamp(shell, ws_dir),
+        # How the scan started and the time to compromise of each starting
+        # position it proved (scan_summary 1.4), so no surface pairs one
+        # route's time with another route's starting position.
+        "scan_entry": scan_entry(shell),
+        "time_to_compromise_by_start": build_time_to_compromise_by_start(
+            shell, ws_dir, domain_compromised=domain_compromised
+        ),
     }
+
+
+#: Shell attribute naming the summary file THIS process wrote, so the duration
+#: restamp below never touches a summary an earlier run left in the workspace.
+_SUMMARY_PATH_ATTR = "_scan_summary_written_path"
 
 
 def write_scan_summary(shell: Any, command_name: str, ws_dir: str) -> str | None:
@@ -536,7 +595,93 @@ def write_scan_summary(shell: Any, command_name: str, ws_dir: str) -> str | None
         path = os.path.join(ws_dir, "scan_summary.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=2, sort_keys=True)
+        try:
+            setattr(shell, _SUMMARY_PATH_ATTR, path)
+        except Exception:  # noqa: BLE001 - a minimal shell stand-in has no attributes
+            pass
         return path
     except Exception as exc:  # noqa: BLE001 - best effort
         print_exception(exception=exc)
+        return None
+
+
+#: Key of the "Finish now" record in ``scan_summary.json`` (since 1.3).
+OPERATOR_FINISH_KEY = "operator_finish"
+
+
+def stamp_operator_finish(shell: Any, *, requested_by: str = "", source: str = "") -> bool:
+    """Record in THIS run's ``scan_summary.json`` that the operator finished it early.
+
+    The platform's worker lands an ``adscan ci`` exit 3 ("incomplete") as a
+    completed assessment ONLY when this record is present
+    (``tasks._operator_finished_run``). It lives in the summary because that file
+    is per run: written by this process into the run's own execution workspace,
+    and never copied by a resume seed, so a finish recorded by an earlier run of
+    the workspace can never turn a later failed run green. Only a summary this
+    process wrote is touched. Best-effort, never raises; returns whether it wrote.
+    """
+    try:
+        path = getattr(shell, _SUMMARY_PATH_ATTR, None)
+        if not isinstance(path, str) or not path or not os.path.isfile(path):
+            return False
+        with open(path, encoding="utf-8") as fh:
+            summary = json.load(fh)
+        if not isinstance(summary, dict):
+            return False
+        summary[OPERATOR_FINISH_KEY] = {
+            "requested_by": str(requested_by or ""),
+            "source": str(source or ""),
+        }
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a missing record only lands the run failed
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc, visible=False)
+        return False
+
+
+def restamp_scan_summary_duration(shell: Any) -> float | None:
+    """Bring ``duration_minutes`` of this run's summary up to NOW.
+
+    The summary is written when the scan body returns, and an unattended run
+    then keeps working for minutes: the technical report, the final cleanup
+    pass, the deliverables and the removals owed at exit. ``duration_minutes``
+    is documented as how long the whole assessment ran, so the figure written
+    at that first moment understated it (54 minutes for a run of 69). This
+    restamps the ONE field, from the same monotonic start the first write used
+    (``shell.scan_start_time``), so it is unaffected by the clock step ADscan
+    makes for Kerberos. Called before the deliverables are rendered (they read
+    the figure) and again as the run exits (the file and the platform keep the
+    whole run).
+
+    Only a summary this process wrote is touched, and only an unattended run
+    calls it: an interactive session can sit at the prompt long after its scan
+    ended. Best-effort, never raises. Returns the minutes written, or ``None``.
+    """
+    try:
+        path = getattr(shell, _SUMMARY_PATH_ATTR, None)
+        if not isinstance(path, str) or not path or not os.path.isfile(path):
+            return None
+        minutes = _elapsed_minutes(getattr(shell, "scan_start_time", None), time.monotonic())
+        if minutes is None:
+            return None
+        with open(path, encoding="utf-8") as fh:
+            summary = json.load(fh)
+        if not isinstance(summary, dict):
+            return None
+        previous = summary.get("duration_minutes")
+        if isinstance(previous, (int, float)) and previous > minutes:
+            return None
+        summary["duration_minutes"] = minutes
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+        return minutes
+    except Exception as exc:  # noqa: BLE001 - a timing refresh never breaks the run
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc, visible=False)
         return None

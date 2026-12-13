@@ -40,9 +40,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from adscan_core.reporting.i18n import npgettext, trn
+
 from adscan_core.reporting.affected_asset_roles import (
     PRINCIPAL_TYPES,
     ROLE_SOURCE,
+    ROLE_TARGET,
     entity_role,
     is_attack_step,
     is_counted_object,
@@ -241,6 +244,69 @@ def path_node_identity_keys(nodes: Any, steps: Any) -> frozenset[str]:
             keys |= _step_endpoint_keys(details, "source")
             keys |= _step_endpoint_keys(details, "target")
     return frozenset(keys)
+
+
+def _dn_key(value: Any) -> str:
+    raw = _clean(value)
+    return f"dn:{raw.casefold()}" if raw.upper().startswith(("CN=", "OU=", "DC=")) else ""
+
+
+def _step_side_keys(details: Mapping[str, Any], side: str) -> set[str]:
+    """Typed keys of one step endpoint, for any object class (its DN included)."""
+    keys = set(_step_endpoint_keys(details, side))
+    sid = _sid_key(details.get(f"{side}_sid"))
+    if sid:
+        keys.add(sid)
+    dn = _dn_key(details.get(f"{side}_dn"))
+    if dn:
+        keys.add(dn)
+    return keys
+
+
+def _entity_keys_with_dn(entity: Mapping[str, Any]) -> set[str]:
+    keys = set(entity_identity_keys(entity))
+    dn = _dn_key(entity.get("dn"))
+    if dn:
+        keys.add(dn)
+    return keys
+
+
+def step_is_finding_instance(step_details: Any, finding: Any) -> bool | None:
+    """Whether ONE attack-path step is one of the instances a finding reports.
+
+    A finding groups the instances the finding sync kept (a tier-gated control
+    right is reported only where it crosses a tier boundary), so a step whose
+    technique maps to the finding is not necessarily one of them: the scan
+    account adding itself to a group of its own tier is a step of a route and
+    no instance of "Excessive Rights Across a Tier Boundary". Matched by typed
+    identity keys (SID, sAMAccountName, DN) of the step's two endpoints against
+    each source/target pair the finding stamped, never by display label.
+
+    Returns:
+        ``True`` when a pair matches both endpoints, ``False`` when the finding
+        names its pairs and none matches, ``None`` when either side carries
+        nothing to compare (the caller keeps its previous behaviour).
+    """
+    if not isinstance(step_details, Mapping):
+        return None
+    step_source = _step_side_keys(step_details, "source")
+    step_target = _step_side_keys(step_details, "target")
+    if not step_source or not step_target:
+        return None
+    pairs: dict[str, dict[str, set[str]]] = {}
+    for entity in stamped_entities(finding):
+        role = entity_role(entity)
+        if role not in (ROLE_SOURCE, ROLE_TARGET):
+            continue
+        pair = pairs.setdefault(_clean(entity.get("pairing_id")) or "*", {ROLE_SOURCE: set(), ROLE_TARGET: set()})
+        pair[role] |= _entity_keys_with_dn(entity)
+    pairs = {k: v for k, v in pairs.items() if v[ROLE_SOURCE] and v[ROLE_TARGET]}
+    if not pairs:
+        return None
+    return any(
+        pair[ROLE_SOURCE] & step_source and pair[ROLE_TARGET] & step_target
+        for pair in pairs.values()
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -507,14 +573,25 @@ def summarize_findings(findings: Iterable[FindingExposureInput]) -> dict[str, An
 # --------------------------------------------------------------------------- #
 
 
-def _plural(count: int, singular: str, plural: str) -> str:
-    return f"{count} {singular if count == 1 else plural}"
+def _severity_count(level: str, count: int) -> str:
+    """``"2 critical"``: one severity's finding count, worded for its number."""
+    if level == "critical":
+        text = npgettext("finding severity count", "{n} critical", "{n} critical", count)
+    elif level == "high":
+        text = npgettext("finding severity count", "{n} high", "{n} high", count)
+    elif level == "medium":
+        text = npgettext("finding severity count", "{n} medium", "{n} medium", count)
+    elif level == "low":
+        text = npgettext("finding severity count", "{n} low", "{n} low", count)
+    else:
+        text = npgettext("finding severity count", "{n} info", "{n} info", count)
+    return text.format(n=count)
 
 
 def severity_mix_label(counts: Mapping[str, int], *, include_low: bool = False) -> str:
     """Return ``"2 critical · 3 high"`` for the non-zero severities, most severe first."""
     levels = SEVERITY_ORDER[:4] if include_low else SEVERITY_ORDER[:3]
-    parts = [f"{int(counts.get(level, 0))} {level}" for level in levels if int(counts.get(level, 0)) > 0]
+    parts = [_severity_count(level, int(counts.get(level, 0))) for level in levels if int(counts.get(level, 0)) > 0]
     return " · ".join(parts)
 
 
@@ -522,19 +599,23 @@ def exposure_labels(exposure: AssetFindingExposure) -> dict[str, str]:
     """The client labels of one asset's exposure (empty strings for empty sides)."""
     exposed, holds = exposure.exposed.count, exposure.holds.count
     return {
-        "exposed_by": f"Exposed by {_plural(exposed, 'finding', 'findings')}" if exposed else "",
+        "exposed_by": trn("Exposed by {n} finding", "Exposed by {n} findings", exposed) if exposed else "",
         "exposed_mix": severity_mix_label(exposure.exposed.severities),
-        "holds": f"Holds {_plural(holds, 'risky right', 'risky rights')}" if holds else "",
+        "holds": trn("Holds {n} risky right", "Holds {n} risky rights", holds) if holds else "",
         "holds_mix": severity_mix_label(exposure.holds.severities),
     }
 
 
 def findings_summary_label(total: int, exploitable: int) -> str:
     """Return ``"30 findings · 15 with an exploitable route"`` (domain card copy)."""
-    head = _plural(total, "finding", "findings")
     if exploitable <= 0:
-        return head
-    return f"{head} · {exploitable} with an exploitable route"
+        return trn("{n} finding", "{n} findings", total)
+    return trn(
+        "{n} finding · {exploitable} with an exploitable route",
+        "{n} findings · {exploitable} with an exploitable route",
+        total,
+        exploitable=exploitable,
+    )
 
 
 __all__ = [
@@ -558,5 +639,6 @@ __all__ = [
     "normalize_severity",
     "path_node_identity_keys",
     "severity_mix_label",
+    "step_is_finding_instance",
     "summarize_findings",
 ]

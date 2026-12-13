@@ -133,9 +133,40 @@ def show_github_star_cta(
     promoter branch and the domain-compromise euphoria block. Respects the
     shared ``github_star`` victory-hint cooldown so the star never fires twice.
 
+    The star is a LITE ask, and only LITE. Decided here so no caller can
+    reintroduce it anywhere else:
+
+    * **A paid tier (PRO, and the Enterprise appliance built on it).** A
+      customer who paid settled the give-and-ask ledger in cash, and asking
+      again in another currency reads as cheap inside a product they bought.
+      The arithmetic says the same: a paying customer's star buys exactly the
+      reach a free user's star buys, and paying customers are a small share of
+      the audience that sees the repository, so the reach gained is a rounding
+      error while the goodwill spent lands on the people who pay. What a paid
+      customer can give that a free one cannot is a reference, a case or an
+      introduction, and that ask belongs in a conversation, not in a terminal.
+      On the appliance there is a second reason: it ships with zero egress, so
+      the link would not open from the machine that printed it.
+    * **A non-interactive run** (``adscan ci``, the platform's scan worker).
+      Nobody is at the terminal to act on it, and the platform shows the live
+      console transcript to the client, so the ask lands in front of the
+      person paying for the assessment. The euphoria block used to treat
+      non-interactive as the fallback path that still deserved the star; it is
+      the one place the star is worst, not a gap to cover.
+
+    A LITE session keeps it: the tool is free and stays free, so the ledger is
+    overwhelmingly in the user's favour, and a free user's star is what brings
+    the next free user.
+
     Returns:
-        True if the CTA was rendered, False if the cooldown suppressed it.
+        True if the CTA was rendered, False if anything suppressed it.
     """
+    from adscan_core.tier import is_enterprise_edition, is_pro
+    from adscan_internal.interaction import is_non_interactive
+
+    if is_pro() or is_enterprise_edition() or is_non_interactive(shell):
+        return False
+
     mark_shown = None
     if respect_cooldown:
         try:

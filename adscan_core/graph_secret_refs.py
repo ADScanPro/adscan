@@ -171,6 +171,14 @@ def read_fingerprint_key(workspace_root: str | os.PathLike[str]) -> bytes | None
         data = key_path.read_bytes()
     except OSError:
         return None
+    from adscan_core import workspace_sealing as _sealing
+
+    try:
+        # Sealed on the Enterprise appliance; a reader without the workspace key
+        # (the web backend) gets no key, the same as a workspace that has none.
+        data = _sealing.open_bytes(data, _sealing.CTX_KEY)
+    except _sealing.WorkspaceSealedError:
+        return None
     return data if len(data) >= 16 else None
 
 
@@ -193,9 +201,12 @@ def ensure_fingerprint_key(workspace_root: str | os.PathLike[str]) -> bytes | No
     except OSError:
         return None
     key = _secrets.token_bytes(_KEY_BYTES)
+    from adscan_core import workspace_sealing as _sealing
+
     try:
+        stored = _sealing.seal_bytes(key, _sealing.CTX_KEY) if _sealing.sealing_active() else key
         with os.fdopen(fd, "wb") as handle:
-            handle.write(key)
+            handle.write(stored)
     except OSError:
         return None
     return key
@@ -396,8 +407,7 @@ def sidecar_path_for_graph(graph_path: str | os.PathLike[str]) -> Path:
     return Path(graph_path).with_name(GRAPH_SECRET_SIDECAR_FILENAME)
 
 
-def read_secret_sidecar(path: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
-    """Return ``{fingerprint: record}`` from a sidecar, ``{}`` when absent."""
+def _read_sidecar_records(path: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -406,7 +416,26 @@ def read_secret_sidecar(path: str | os.PathLike[str]) -> dict[str, dict[str, Any
     secrets_map = payload.get("secrets") if isinstance(payload, dict) else None
     if not isinstance(secrets_map, dict):
         return {}
-    return {str(k): v for k, v in secrets_map.items() if isinstance(v, dict)}
+    return {str(k): dict(v) for k, v in secrets_map.items() if isinstance(v, dict)}
+
+
+def read_secret_sidecar(path: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
+    """Return ``{fingerprint: record}`` from a sidecar, ``{}`` when absent.
+
+    Values sealed on the Enterprise appliance are returned opened.
+
+    Raises:
+        adscan_core.workspace_sealing.WorkspaceSealedError: a sealed value this
+            process cannot open (never returned as an absent value).
+    """
+    from adscan_core import workspace_sealing as _sealing
+
+    records = _read_sidecar_records(path)
+    for record in records.values():
+        value = record.get("value")
+        if isinstance(value, str):
+            record["value"] = _sealing.open_value(value, _sealing.CTX_GRAPH_SECRET)
+    return records
 
 
 def retain_extracted_secrets(
@@ -440,6 +469,15 @@ def retain_extracted_secrets(
             changed = True
     if not changed:
         return complete
+    from adscan_core import workspace_sealing as _sealing
+
+    if _sealing.sealing_active():
+        current = {
+            fp: {**record, "value": _sealing.seal_value(str(record.get("value") or ""), _sealing.CTX_GRAPH_SECRET)}
+            if record.get("value")
+            else record
+            for fp, record in current.items()
+        }
     target = Path(path)
     tmp = target.with_name(f".{target.name}.tmp")
     try:

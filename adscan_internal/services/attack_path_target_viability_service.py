@@ -176,7 +176,7 @@ def _summarize_computer_viability(
             matched_hostnames=matched_hostnames,
             vantage_mode=vantage_mode,
             operator_summary=(
-                "Not present in ADscan's enabled computer inventory. BloodHound may be stale, "
+                "Not present in ADscan's enabled computer inventory. The graph collection may be stale, "
                 "or the host may have been disabled, removed from DNS, or decommissioned."
             ),
             execution_advisory=(

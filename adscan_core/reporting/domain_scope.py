@@ -50,14 +50,19 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
+from adscan_core.reporting.i18n import trn
 from adscan_core.workspace_domain_buckets import is_reserved_domain_bucket
+from adscan_core.reporting.i18n.formatting import join_sentences
 
 #: Top-level keys in the renderer ``report_data`` mapping (and in
 #: ``technical_report.json`` ``domains``) that are NOT domains. The mapping is
 #: otherwise ``{domain_name: {...}}``; these ride alongside as workspace-scoped
 #: blocks. Every loop that treats each value as a domain must skip them.
+#: ``post_compromise_obligations`` is no longer produced (no post-assessment
+#: containment advice); it stays reserved so a report payload written by an
+#: older engine is never read as a domain.
 RESERVED_REPORT_DATA_KEYS = frozenset(
     {"environment_changes", "attack_fanout_rollup", "post_compromise_obligations"}
 )
@@ -300,6 +305,234 @@ def resolve_workspace_domain_scope(
     return DomainScope(assessed=tuple(assessed), discovered=tuple(discovered))
 
 
+# ── One scan's split, persisted, and the estate over several scans ──────────
+#
+# A workspace is assessed again and again (CTEM), often one domain at a time: a
+# client scans one domain today and another tomorrow, for less noise and more
+# speed. The split above answers the question for ONE report, and the logical
+# workspace on disk only ever holds the LATEST scan's report, so a surface that
+# read the split from disk showed only the domains of the latest scan, and an
+# older scan viewed later was judged by a newer scan's scope.
+#
+# Two rules, decided 2026-12-04:
+#
+# * Each scan keeps its own split (``domain_scope_record``, stamped on the
+#   web's scan snapshot at ingestion). A scan's own page, its figures and the
+#   comparison of two scans read THAT split.
+# * The workspace Overview is the state of the ESTATE: every domain some scan
+#   assessed, each with its MOST RECENT assessment
+#   (``estate_domain_scope``). A domain the latest scan did not include, or
+#   only named across a trust, keeps its earlier assessment and its date; it
+#   is never demoted and never dropped. Its figures simply carry their date,
+#   and past ``ESTATE_FRESHNESS_DAYS`` it is marked as due for re-assessment
+#   (``assessment_age``). Only an explicit removal from the workspace scope
+#   would take it out, and no such mechanism exists yet. Domains that were only
+#   mapped, and never assessed, still never enter the figures.
+
+#: Snapshot-summary key the scan's own assessed / discovered split is stored under.
+DOMAIN_SCOPE_RECORD_KEY = "domain_scope"
+#: Version of :func:`domain_scope_record`.
+DOMAIN_SCOPE_RECORD_VERSION = 1
+
+#: Days after its last assessment that a domain's figures are marked as due for
+#: re-assessment. The ONE place this threshold lives (a candidate scan-policy
+#: setting): marking a domain never hides it or removes it from the figures.
+ESTATE_FRESHNESS_DAYS = 30
+
+#: How the latest scan met a domain it did not assess.
+LATEST_STATE_ASSESSED = "assessed"
+LATEST_STATE_MAPPED_ONLY = "mapped_only"
+LATEST_STATE_ABSENT = "absent"
+
+
+def _domain_key(name: Any) -> str:
+    return str(name or "").strip().rstrip(".").lower()
+
+
+def _clean_names(values: Any) -> tuple[str, ...]:
+    if not isinstance(values, (list, tuple)):
+        return ()
+    seen: dict[str, str] = {}
+    for value in values:
+        label = str(value or "").strip().rstrip(".")
+        if label and not is_reserved_domain_bucket(label):
+            seen.setdefault(label.lower(), label)
+    return tuple(seen.values())
+
+
+def domain_scope_record(scope: DomainScope) -> dict[str, Any]:
+    """The JSON record of one scan's split, as stored with the scan."""
+    return {
+        "version": DOMAIN_SCOPE_RECORD_VERSION,
+        "assessed": list(scope.assessed),
+        "discovered": list(scope.discovered),
+    }
+
+
+def domain_scope_from_record(record: Any) -> DomainScope | None:
+    """Read a stored :func:`domain_scope_record` back, or ``None`` when absent or unreadable.
+
+    ``None`` means "this scan did not record its split", never "nothing was
+    assessed": a reader then keeps its previous behaviour rather than guessing.
+    """
+    if not isinstance(record, Mapping):
+        return None
+    version = record.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        return None
+    if version < 1 or version > DOMAIN_SCOPE_RECORD_VERSION:
+        return None
+    if "assessed" not in record:
+        return None
+    assessed = _clean_names(record.get("assessed"))
+    assessed_keys = {_domain_key(n) for n in assessed}
+    discovered = tuple(
+        n for n in _clean_names(record.get("discovered")) if _domain_key(n) not in assessed_keys
+    )
+    return DomainScope(assessed=assessed, discovered=discovered)
+
+
+@dataclass(frozen=True)
+class ScanDomainScope:
+    """One scan of a workspace with the split it recorded (``None`` when it recorded none)."""
+
+    scan_id: str
+    assessed_at: str
+    scope: DomainScope | None
+
+
+@dataclass(frozen=True)
+class EstateDomain:
+    """One domain of the estate and the most recent scan that assessed it.
+
+    ``last_assessed_at`` / ``last_scan_id`` name that scan: the domain's figures
+    and findings are as of it. ``latest_state`` says how the workspace's latest
+    scan met the domain (``assessed``, ``mapped_only`` or ``absent``), which is
+    context for the date, never a reason to drop the domain.
+    """
+
+    domain: str
+    last_assessed_at: str
+    last_scan_id: str
+    latest_state: str
+
+
+@dataclass(frozen=True)
+class EstateDomainScope:
+    """The estate: every domain some scan assessed, each with its latest assessment.
+
+    ``domains`` is in name order. ``discovered`` is the domains scans only
+    named (typically across a trust) and none assessed: still never part of
+    any figure. ``known`` is False when the workspace's latest scan recorded no
+    split, and then nothing is derived: the caller keeps its previous behaviour.
+    """
+
+    known: bool = False
+    latest_scan_id: str | None = None
+    domains: tuple[EstateDomain, ...] = ()
+    discovered: tuple[str, ...] = ()
+
+    @property
+    def assessed(self) -> tuple[str, ...]:
+        """The names of the estate's assessed domains."""
+        return tuple(d.domain for d in self.domains)
+
+    def domain(self, name: str) -> EstateDomain | None:
+        """The estate record of *name* (case-insensitive), if some scan assessed it."""
+        key = _domain_key(name)
+        return next((d for d in self.domains if _domain_key(d.domain) == key), None)
+
+    @property
+    def assessed_between(self) -> tuple[str, str] | None:
+        """The earliest and the latest of the domains' last-assessment dates."""
+        stamps = sorted(d.last_assessed_at for d in self.domains if d.last_assessed_at)
+        return (stamps[0], stamps[-1]) if stamps else None
+
+
+def estate_domain_scope(scans: Sequence[ScanDomainScope]) -> EstateDomainScope:
+    """Derive the estate from each scan's own recorded split.
+
+    ``scans`` is the workspace's scans, oldest first; the last one is the
+    latest. Every domain a scan assessed is in the estate with the MOST RECENT
+    scan that assessed it, whatever later scans did with it (not included, or
+    only named across a trust): a later scan that did not look at a domain says
+    nothing new about it. A scan that recorded no split contributes nothing,
+    and when the latest scan recorded none the estate is not derived at all
+    (``known`` False): the caller keeps its previous behaviour.
+    """
+    if not scans or scans[-1].scope is None:
+        return EstateDomainScope(latest_scan_id=scans[-1].scan_id if scans else None)
+    latest = scans[-1].scope
+    latest_assessed = {_domain_key(n) for n in latest.assessed}
+    latest_mapped = {_domain_key(n) for n in latest.discovered}
+    last: dict[str, tuple[str, ScanDomainScope]] = {}
+    named: dict[str, str] = {}
+    for scan in scans:
+        if scan.scope is None:
+            continue
+        for name in scan.scope.assessed:
+            key = _domain_key(name)
+            if key:
+                # Later scans overwrite earlier ones: the most recent assessment wins.
+                last[key] = (name, scan)
+        for name in scan.scope.discovered:
+            named.setdefault(_domain_key(name), name)
+
+    def _state(key: str) -> str:
+        if key in latest_assessed:
+            return LATEST_STATE_ASSESSED
+        return LATEST_STATE_MAPPED_ONLY if key in latest_mapped else LATEST_STATE_ABSENT
+
+    domains = tuple(
+        sorted(
+            (
+                EstateDomain(
+                    domain=name,
+                    last_assessed_at=scan.assessed_at,
+                    last_scan_id=scan.scan_id,
+                    latest_state=_state(key),
+                )
+                for key, (name, scan) in last.items()
+            ),
+            key=lambda d: d.domain.lower(),
+        )
+    )
+    discovered = tuple(
+        sorted((n for k, n in named.items() if k and k not in last), key=str.lower)
+    )
+    return EstateDomainScope(
+        known=True,
+        latest_scan_id=scans[-1].scan_id,
+        domains=domains,
+        discovered=discovered,
+    )
+
+
+def assessment_age(
+    last_assessed_at: str | None,
+    now: Any,
+    *,
+    freshness_days: int = ESTATE_FRESHNESS_DAYS,
+) -> tuple[int | None, bool]:
+    """``(days since the assessment, due for re-assessment)`` for one domain.
+
+    ``now`` is an aware ``datetime``. An unreadable date returns ``(None,
+    False)``: a domain is never marked stale on a date nobody can read.
+    """
+    from datetime import datetime, timezone  # noqa: PLC0415
+
+    if not last_assessed_at:
+        return None, False
+    try:
+        stamp = datetime.fromisoformat(str(last_assessed_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None, False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    days = max(0, (now - stamp).days)
+    return days, days > freshness_days
+
+
 def format_domain_scope_label(scope: DomainScope) -> str:
     """Return the cover/footer label for a scope, e.g. ``"1 assessed · 2 discovered"``.
 
@@ -307,9 +540,10 @@ def format_domain_scope_label(scope: DomainScope) -> str:
     coverage. Discovered domains are named as a separate, smaller fact rather
     than folded into the same total.
     """
-    label = f"{scope.assessed_count} assessed"
+    label = trn("{n} assessed", "{n} assessed", scope.assessed_count)
     if scope.discovered_count:
-        label = f"{label} · {scope.discovered_count} discovered"
+        discovered = trn("{n} discovered", "{n} discovered", scope.discovered_count)
+        label = f"{label} · {discovered}"
     return label
 
 
@@ -332,23 +566,18 @@ def format_discovered_domains_note(
     scope_note = format_engagement_scope_note(engagement_scope)
     if not scope.discovered:
         return scope_note
-    return " ".join(
+    return join_sentences(
         part for part in (_discovered_sentence(scope), scope_note) if part
     )
 
 
 def _discovered_sentence(scope: DomainScope) -> str:
     """The sentence naming the trusted domains reached but not enumerated."""
-    names = ", ".join(scope.discovered)
-    if scope.discovered_count == 1:
-        return (
-            "One further domain was reached through a trust relationship but not "
-            f"enumerated in this engagement: {names}. Its exposure is unmeasured "
-            "and is not reflected in any figure in this report."
-        )
-    return (
-        f"{scope.discovered_count} further domains were reached through trust "
-        "relationships but not enumerated in this engagement: "
-        f"{names}. Their exposure is unmeasured and is not reflected in any "
-        "figure in this report."
+    return trn(
+        "One further domain was reached through a trust relationship but not enumerated in this engagement: "
+        "{names}. Its exposure is unmeasured and is not reflected in any figure in this report.",
+        "{n} further domains were reached through trust relationships but not enumerated in this engagement: "
+        "{names}. Their exposure is unmeasured and is not reflected in any figure in this report.",
+        scope.discovered_count,
+        names=", ".join(scope.discovered),
     )

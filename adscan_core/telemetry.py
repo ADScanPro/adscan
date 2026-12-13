@@ -48,7 +48,7 @@ from adscan_core.telemetry_identity import (
     is_valid_legacy_id as _is_valid_legacy_id,
     mark_rotation_announced as _mark_rotation_announced,
 )
-from adscan_core.outbound_links import ADSCAN_SITE_HOST
+from adscan_core.outbound_links import ADSCAN_FIRST_PARTY_DOMAINS, ADSCAN_SESSIONS_HOST
 from adscan_core.lab_context import (
     build_lab_slug,
     build_lab_telemetry_fields,
@@ -177,9 +177,11 @@ _PUBLIC_URL_PASSTHROUGH_ALLOWLIST: tuple[str, ...] = (
 # recording that renders the docs link as
 # ``https://jult.ezxzetvti.lis/pubz/degqodr-jzoklep/ifcfomvukueg`` hides which
 # instruction the user was given. Unlike the URL allowlist above, a match here
-# also covers any SUBDOMAIN and any path/query, so ``docs.adscanpro.com/docs/...``
-# and ``sessions.adscanpro.com/sessions/<id>`` survive intact.
-_FIRST_PARTY_PUBLIC_DOMAINS: tuple[str, ...] = (ADSCAN_SITE_HOST,)
+# also covers any SUBDOMAIN and any path/query, so ``adscan.eu/docs/...``
+# and ``sessions.adscanpro.com/sessions/<id>`` survive intact. Both the website
+# (``adscan.eu``) and the legacy domain (``adscanpro.com``, which keeps every
+# infrastructure host and the ``/go`` links) are listed.
+_FIRST_PARTY_PUBLIC_DOMAINS: tuple[str, ...] = ADSCAN_FIRST_PARTY_DOMAINS
 
 _PASSTHROUGH_MARKERS = PASSTHROUGH_MARKERS["passthrough"]
 
@@ -1888,6 +1890,28 @@ def _cleanup_account_secrets(variables: dict[str, Any]) -> list[str]:
     return found
 
 
+def _open_learned_values(variables: dict[str, Any]) -> dict[str, Any]:
+    """The document with its sealed values opened, to learn what to mask.
+
+    On the Enterprise appliance the credential store is sealed
+    (:mod:`adscan_core.workspace_sealing`). The engine holds the key and learns
+    the clear values; a process without it learns nothing from the file (it has
+    no value to mask either) and keeps the document as read.
+    """
+    from adscan_core.workspace_sealing import WorkspaceSealedError  # noqa: PLC0415
+    from adscan_core.workspace_sealing_document import (  # noqa: PLC0415
+        is_sealed_document,
+        open_variables,
+    )
+
+    if not is_sealed_document(variables):
+        return variables
+    try:
+        return open_variables(variables)
+    except WorkspaceSealedError:
+        return variables
+
+
 def _load_workspace_passwords_from_dir(
     workspace_dir: Path, domains: list[str]
 ) -> list[str]:
@@ -1901,6 +1925,7 @@ def _load_workspace_passwords_from_dir(
         return passwords
     if not isinstance(variables, dict):
         return passwords
+    variables = _open_learned_values(variables)
     domains_data = variables.get("domains_data")
     if isinstance(domains_data, dict):
         for domain in domains:
@@ -1916,19 +1941,11 @@ def _load_workspace_passwords_from_dir(
                     if isinstance(cred_value, str) and cred_value:
                         passwords.append(cred_value)
     passwords.extend(_cleanup_account_secrets(variables))
-    spraying_history = variables.get("password_spraying_history")
-    if isinstance(spraying_history, dict):
-        for domain_hist in spraying_history.values():
-            if not isinstance(domain_hist, dict):
-                continue
-            password_section = domain_hist.get("password")
-            if not isinstance(password_section, dict):
-                continue
-            passwords_dict = password_section.get("passwords")
-            if isinstance(passwords_dict, dict):
-                for pwd in passwords_dict.keys():
-                    if isinstance(pwd, str) and pwd:
-                        passwords.append(pwd)
+    # Every password the spraying tried, in the history's current shape
+    # (domain -> account -> password) and the older one, through the one reader.
+    from adscan_core.spray_history import SPRAY_HISTORY_KEY, spray_history_passwords  # noqa: PLC0415
+
+    passwords.extend(sorted(spray_history_passwords(variables.get(SPRAY_HISTORY_KEY))))
     return passwords
 
 
@@ -2534,18 +2551,25 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         "adcs_not_discovered",
         "asreproast_no_users_found",
         "asyncio_cross_loop_escape",
+        "asyncio_task_abandoned_at_teardown",
         "asreproast_started",
         "asreproast_users_found",
         "asset_scope_backstop_hit",
         "attack_path_compute_performance",
         "attack_path_discovery_started",
         "attack_step_unexplained_failure",
+        # A walk that ended with steps left and no recorded stop (a defect of
+        # the walk; carries only how many steps were not reached).
+        "attack_path_walk_ended_without_stop",
         "attribution_source",
         "audit_wordlist_cracked",
         "binary_deploy",
         "computers_enumerated",
         "container_runtime_launcher_contract_missing",
         "cracking_started",
+        # credential_recovery_telemetry.py: one summary per run and domain;
+        # properties limited to its whitelist (closed vocabularies, counts).
+        "credential_recovery_summary",
         "creds_save_requires_start_auth",
         "credsweeper_numpy_baseline_unsupported",
         "ctf_flags.collection",
@@ -2565,6 +2589,7 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         "dns_resolv_conf_not_local_first",
         "docker_host_autoremediation_applied",
         "docker_host_autoremediation_declined",
+        "docker_host_helper_session_unavailable",
         "docker_host_helper_unavailable",
         "docker_host_resources_context",
         "docker_install_buildx_conflict",
@@ -2645,11 +2670,16 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         "poisoning_capture",
         "poisoning_skipped_no_interface",
         "post_scan_report_moment",
+        # A paid document refused because the installed licence was altered
+        # (adscan_internal/pro/licence_integrity.py). Properties: the document
+        # surface (sar, playbook, ...) and the fixed reason; no path or name.
+        "paid_output_refused",
         "pro_domain_admission",
         "pro_license_checked",
         "rdp_scan_started",
         "reinstall",
-        # Properties limited to report_options.REPORT_THEME_TELEMETRY_VALUES and
+        # Properties limited to report_options.REPORT_THEME_TELEMETRY_VALUES,
+        # report_options.REPORT_LANGUAGE_TELEMETRY_VALUES and
         # deliver.REPORT_RENDER_ENTRIES (closed vocabularies, no path or name).
         "report_theme_selected",
         "lab_policy_refused",
@@ -2683,6 +2713,7 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         "smb_sensitive_auth_normalized",
         "smb_sensitive_data_analysis",
         "spray_completed",
+        "spray_summary",
         "spray_replica_gate",
         "spraying_aborted_clock_sync_failed",
         "spraying_pre2k_selected",
@@ -3569,7 +3600,7 @@ def sanitize_lifecycle_metadata(metadata: Any) -> Any:
 # ─────────────────────────────────────────────────────────────────────
 #
 # When active, every call into `_record_pseudonym` writes a structured
-# entry to ``~/.adscan/logs/sanitizer-trace.log`` showing:
+# entry to ``<workspace>/logs/sanitizer-trace.log`` showing:
 #   * the input value (repr, so zero-width markers are visible)
 #   * the declared data_type
 #   * the resulting pseudonym
@@ -3582,42 +3613,64 @@ def sanitize_lifecycle_metadata(metadata: Any) -> Any:
 # over-sanitization — a workspace literally named "Enter" or "test"
 # turns into a regex that rewrites those words anywhere they appear.
 #
-# Activation policy (no env var knob — keep one source of truth):
-#   * Active iff ``_determine_environment() == "dev"``. The launcher's
-#     ``--dev`` flag is what flips that environment label by registering
-#     the host machine-id as a dev machine, so this trace fires for the
-#     ADscan author / contributors and never on a customer install.
-#   * Customer (prod) and CI runs never write this file, even if
-#     verbose / debug modes are on. The trace contains pre-redaction
-#     content and must never reach untrusted disks.
+# Activation policy: OFF unless explicitly asked for, in every environment.
+#   * Active only when ``ADSCAN_SANITIZER_TRACE=1`` is set (the launcher
+#     forwards every ``ADSCAN_*`` variable into the container). It used to be
+#     on for every ``--dev`` run with no knob; but the file holds PRE-redaction
+#     text (captured credentials in clear), and no file that persists may hold
+#     one by default, and a dev run reached 103 MB of it in one engagement
+#     because the per-pass ``known_*`` dumps are large. So it is a deliberate,
+#     per-run diagnostic now, switched on to debug the sanitizer and off again.
+#   * It lives inside the workspace it describes (``logs/``), so a workspace
+#     delete removes it and "Remove secrets" empties it like any older log.
 #
-# The trace file is capped (entries + size) so it cannot grow unbounded
-# during long sessions.
+# The trace file is capped by entries per pass AND by bytes
+# (:data:`_SANITIZER_TRACE_MAX_BYTES`): once the file reaches the cap, one
+# line says so and nothing more is written.
 
 _SANITIZER_TRACE_FH: Optional[Any] = None
 _SANITIZER_TRACE_COUNT: int = 0
 _SANITIZER_TRACE_LIMIT: int = 5000
+_SANITIZER_TRACE_MAX_BYTES: int = 20 * 1024 * 1024
+_SANITIZER_TRACE_ENV = "ADSCAN_SANITIZER_TRACE"
 _SANITIZER_TRACE_RESOLVED: Optional[bool] = None
+_SANITIZER_TRACE_FULL: bool = False
 
 
 def _sanitizer_trace_enabled() -> bool:
     """Return whether the sanitizer trace should write to disk.
 
-    Single rule: trace fires only when the resolved telemetry environment
-    is ``"dev"`` (i.e. the launcher detected a registered dev machine,
-    typically via ``adscan --dev``). No env-var override — production /
-    CI must never write this file because it contains pre-redaction text.
-    The decision is cached for the process lifetime; ``--dev`` is set
-    once at launcher startup and does not change mid-session.
+    Only on an explicit opt-in, ``ADSCAN_SANITIZER_TRACE=1``, whatever the
+    environment: the file holds pre-redaction text, so no run writes it by
+    default. Cached for the process lifetime.
     """
     global _SANITIZER_TRACE_RESOLVED
     if _SANITIZER_TRACE_RESOLVED is not None:
         return _SANITIZER_TRACE_RESOLVED
-    try:
-        _SANITIZER_TRACE_RESOLVED = _determine_environment() == "dev"
-    except Exception:
-        _SANITIZER_TRACE_RESOLVED = False
+    value = str(os.environ.get(_SANITIZER_TRACE_ENV, "") or "").strip().lower()
+    _SANITIZER_TRACE_RESOLVED = value in {"1", "true", "yes", "on"}
     return _SANITIZER_TRACE_RESOLVED
+
+
+def _sanitizer_trace_write(fh: Any, text: str) -> None:
+    """Append to the trace unless it reached :data:`_SANITIZER_TRACE_MAX_BYTES`."""
+    global _SANITIZER_TRACE_FULL
+    if _SANITIZER_TRACE_FULL:
+        return
+    try:
+        size = fh.tell()
+    except (OSError, ValueError):
+        size = 0
+    if size + len(text.encode("utf-8", "replace")) > _SANITIZER_TRACE_MAX_BYTES:
+        _SANITIZER_TRACE_FULL = True
+        fh.write(
+            f"\n=== sanitizer-trace reached its {_SANITIZER_TRACE_MAX_BYTES} byte cap; "
+            "nothing more is written ===\n"
+        )
+        fh.flush()
+        return
+    fh.write(text)
+    fh.flush()
 
 
 def _sanitizer_trace_path() -> Optional[Path]:
@@ -3643,10 +3696,11 @@ _SANITIZER_TRACE_FH_PATH: Optional[Path] = None
 
 def close_sanitizer_trace() -> None:
     """Close the trace file (workspace switch or detach, before a delete)."""
-    global _SANITIZER_TRACE_FH, _SANITIZER_TRACE_FH_PATH
+    global _SANITIZER_TRACE_FH, _SANITIZER_TRACE_FH_PATH, _SANITIZER_TRACE_FULL
     fh = _SANITIZER_TRACE_FH
     _SANITIZER_TRACE_FH = None
     _SANITIZER_TRACE_FH_PATH = None
+    _SANITIZER_TRACE_FULL = False
     if fh is not None:
         try:
             fh.close()
@@ -3666,25 +3720,13 @@ def _sanitizer_trace_fh() -> Optional[Any]:
     close_sanitizer_trace()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Rotate if file exceeds 4 MiB so we always have a fresh tail
-        # to read after reproducing the bug.
-        try:
-            if path.exists() and path.stat().st_size > 4 * 1024 * 1024:
-                rotated = path.with_suffix(".log.prev")
-                try:
-                    rotated.unlink()
-                except FileNotFoundError:
-                    pass
-                path.rename(rotated)
-        except OSError:
-            pass
         _SANITIZER_TRACE_FH = path.open("a", encoding="utf-8")
         _SANITIZER_TRACE_FH_PATH = path
-        _SANITIZER_TRACE_FH.write(
+        _sanitizer_trace_write(
+            _SANITIZER_TRACE_FH,
             f"\n\n=== sanitizer-trace session opened "
-            f"pid={os.getpid()} at {datetime.now(timezone.utc).isoformat()} ===\n"
+            f"pid={os.getpid()} at {datetime.now(timezone.utc).isoformat()} ===\n",
         )
-        _SANITIZER_TRACE_FH.flush()
     except Exception:
         _SANITIZER_TRACE_FH = None
         _SANITIZER_TRACE_FH_PATH = None
@@ -3737,23 +3779,22 @@ def _sanitizer_trace_session_open(content: str) -> None:
         return [v for v in values if str(v).casefold() in _lowered_content]
 
     try:
-        fh.write(
+        head = content[:800]
+        tail = content[-800:] if len(content) > 1600 else ""
+        block = (
             f"\n--- sanitize pass: content_len={len(content)} chars ---\n"
             f"known_workspaces ({known_workspaces_total}), in this pass: {known_workspaces!r}\n"
             f"known_domains    ({len(known_domains)}), in this pass: {_in_pass(known_domains)!r}\n"
             f"known_hosts      ({len(known_hosts)}), in this pass: {_in_pass(known_hosts)!r}\n"
             f"known_users      ({len(known_users)}), in this pass: {_in_pass(known_users)!r}\n"
             f"known_passwords  count={known_pw_count}\n"
+            # First and last 800 chars of the pre-sanitize content, so the
+            # reader can see WHAT is going in (pre-redaction, local file only).
+            f"content_head={head!r}\n"
         )
-        # First and last 800 chars of the pre-sanitize content, so the
-        # reader can see WHAT is going in (still pre-redaction — only
-        # written to a local file, never uploaded).
-        head = content[:800]
-        tail = content[-800:] if len(content) > 1600 else ""
-        fh.write(f"content_head={head!r}\n")
         if tail:
-            fh.write(f"content_tail={tail!r}\n")
-        fh.flush()
+            block += f"content_tail={tail!r}\n"
+        _sanitizer_trace_write(fh, block)
     except Exception:
         pass
 
@@ -3791,12 +3832,12 @@ def _sanitizer_trace_event(
         stack_str = "  <stack unavailable>"
     value = _mask_removed_workspaces(str(value))
     try:
-        fh.write(
+        _sanitizer_trace_write(
+            fh,
             f"\n[{_SANITIZER_TRACE_COUNT:04d}] {kind} "
             f"type={data_type!r} value={value!r} -> {result!r}\n"
-            f"{stack_str}\n"
+            f"{stack_str}\n",
         )
-        fh.flush()
     except Exception:
         pass
 
@@ -5007,33 +5048,53 @@ def _sanitize_domain_user_combos(content: str) -> str:
     return content
 
 
+# The location column a log line ends with: ``<frozen package.module>:1403`` (a
+# frozen build) or ``module.py:1403`` (a source run), optionally closed by the
+# parenthesis the trace writes around it. The label patterns below read "up to
+# the next colon" on the line, so on a line whose own sentence carries no colon
+# they reached this one and masked the LINE NUMBER as the credential's value.
+_SOURCE_LOCATION_LABEL_RE = re.compile(r"(?:<frozen [A-Za-z0-9_.]+>|[A-Za-z0-9_./\\-]+\.py):\s*$")
+_SOURCE_LOCATION_LINE_RE = re.compile(r"\d{1,6}\)?")
+
+
+def _is_source_location(label: str, value: str) -> bool:
+    """True when ``label: value`` is a log line's location column, never a value.
+
+    ``label`` is the matched text up to and including the colon; ``value`` the
+    token after it. Both halves must hold: the colon directly follows a module
+    reference AND the token is a line number. A credential label never ends in
+    a module reference, so no disclosure form is affected.
+    """
+    return bool(
+        _SOURCE_LOCATION_LINE_RE.fullmatch(value) and _SOURCE_LOCATION_LABEL_RE.search(label)
+    )
+
+
+def _mask_labelled_disclosure(match: re.Match[str]) -> str:
+    """Mask group 2 of a ``<label>: <value>`` disclosure (not a location column)."""
+    if _is_source_location(match.group(1), match.group(2)):
+        return match.group(0)
+    return match.group(1) + _record_pseudonym(match.group(2), "password")
+
+
 def _mask_explicit_credential_disclosures(content: str) -> str:
     """Mask the value of ``password added for user X: <v>`` / ``credential for X: <v>``."""
     password_added_pattern = re.compile(
         r"(?i)(password\s+added\s+for\s+user\s+[^\n:]+:\s*)([^\s<>\n]+)"
     )
-    content = password_added_pattern.sub(
-        lambda m: m.group(1) + _record_pseudonym(m.group(2), "password"),
-        content,
-    )
+    content = password_added_pattern.sub(_mask_labelled_disclosure, content)
 
     credential_for_pattern = re.compile(
         r"(?i)(credential\s+for\s+[^\n:]+:\s*)([^\s<>\n]+)"
     )
-    content = credential_for_pattern.sub(
-        lambda m: m.group(1) + _record_pseudonym(m.group(2), "password"),
-        content,
-    )
+    content = credential_for_pattern.sub(_mask_labelled_disclosure, content)
 
     # Three tool-output shapes that disclose a secret with no keyword the
     # passes below anchor on: a LAPS read ("LAPS password for HOST: <v>"), a
     # crack result ("Cracked: user:<v>") and a NetExec success line
     # ("[+] corp.local\\alice:<v> (Pwn3d!)", password or LM:NT).
     laps_pattern = re.compile(r"(?i)(\blaps\s+password\s+for\s+[^\n:]+:\s*)([^\s<>\n]+)")
-    content = laps_pattern.sub(
-        lambda m: m.group(1) + _record_pseudonym(m.group(2), "password"),
-        content,
-    )
+    content = laps_pattern.sub(_mask_labelled_disclosure, content)
     cracked_pattern = re.compile(r"(?i)(\bcracked\s*:\s*[^\s:]+:)([^\s<>\n]+)")
     content = cracked_pattern.sub(
         lambda m: m.group(1) + _record_pseudonym(m.group(2), "password"),
@@ -5101,6 +5162,28 @@ def _is_password_context(match: re.Match[str], text: str) -> bool:
     return False
 
 
+_PROSE_CONTINUATION_RE = re.compile(r"[ \t]+[A-Za-z(]")
+
+
+def _spaced_colon_introduces_prose(match: re.Match[str]) -> bool:
+    """True when ``user@domain: word`` is a label followed by a sentence.
+
+    A ``USER@DOMAIN:PASSWORD`` credential is written tight. With whitespace
+    after the colon the token is taken as a password unless ALL of these hold:
+    it is a plain lower-case word (no digit, symbol or capital, which is every
+    shape a generated or policy-compliant password has), and another word
+    follows it on the line. A value at the end of the line, or one of any other
+    shape, keeps the face-value rule.
+    """
+    pwd = match.group("pwd") or ""
+    separator = match.string[match.end("domain") : match.start("pwd")]
+    if not separator.rstrip("'\"").endswith((" ", "\t")):
+        return False
+    if not (pwd.isalpha() and pwd.islower() and pwd.isascii()):
+        return False
+    return _PROSE_CONTINUATION_RE.match(match.string, match.end("pwd")) is not None
+
+
 def _sanitize_user_at_domain_password(content: str) -> str:
     """Pseudonymize ``USER@DOMAIN[:PASSWORD]`` (the password half is a secret)."""
     # Sanitize USER@DOMAIN:PASSWORD pattern (handles placeholders, real values, and quotes)
@@ -5111,6 +5194,14 @@ def _sanitize_user_at_domain_password(content: str) -> str:
         user_raw = match.group("user") or ""
         domain_raw = match.group("domain") or ""
         pwd = match.group("pwd")
+        if pwd and _spaced_colon_introduces_prose(match):
+            # "template 'X@CORP.EXAMPLE': issuance policy ...": the colon ends a
+            # label and a sentence follows. The identifiers are still handled;
+            # the first word of the sentence is not a password.
+            pwd = None
+            match_tail = match.string[match.end("domain") : match.end()]
+        else:
+            match_tail = ""
         # Strip quotes from all parts
         user = user_raw.strip("'\"")
         domain = domain_raw.strip("'\"")
@@ -5130,7 +5221,7 @@ def _sanitize_user_at_domain_password(content: str) -> str:
                 match.group("pwd") or "", _record_pseudonym(pwd, "password")
             )
             replacement += f":{pwd_repl}"
-        return replacement
+        return replacement + match_tail
 
     # Pattern for USER@DOMAIN:PASSWORD format
     # Handles: [USER]@[DOMAIN]:PASSWORD, user@domain:password, "user"@"domain":"password", etc.
@@ -5191,13 +5282,14 @@ def _mask_password_assignments(content: str) -> str:
         r'(pass["\']?\s*[:=]\s*["\']?)([^"\'\s<>]+)',
         r'(pwd["\']?\s*[:=]\s*["\']?)([^"\'\s<>]+)',
     ]
+    def _replace_assignment(match: re.Match[str]) -> str:
+        # "Final cleanup pass: 3 change(s)": the noun, not a credential label.
+        if _pass_is_iteration_noun(match):
+            return match.group(0)
+        return match.group(1) + _record_pseudonym(match.group(2), "password")
+
     for pattern in password_patterns:
-        content = re.sub(
-            pattern,
-            lambda m: m.group(1) + _record_pseudonym(m.group(2), "password"),
-            content,
-            flags=re.IGNORECASE,
-        )
+        content = re.sub(pattern, _replace_assignment, content, flags=re.IGNORECASE)
     # An environment-variable assignment whose NAME says it is a secret
     # (``ADSCAN_CLEANUP_SECRET=...``, ``*_TOKEN=...``), as a logged ``docker run
     # -e`` argv carries it. Upper-case names only, so prose is never touched.
@@ -5358,6 +5450,7 @@ def _mask_secret_keyword_values(content: str) -> str:
         ],
         data_type="password",
         separator_pattern=r"(?:\s*[:=]\s+)",
+        match_guard=_plural_label_introduces_a_count,
     )
     return content
 
@@ -5425,7 +5518,9 @@ def _mask_removed_workspaces(content: str) -> str:
     return content
 
 
-def mask_secrets(content: str) -> str:
+def mask_secrets(
+    content: str, *, replacement: Optional[Callable[[str, str], str]] = None
+) -> str:
     """Mask credential material in ``content`` and leave every identifier intact.
 
     This is the secrets-only layer of the telemetry sanitizer, for the operator's
@@ -5443,14 +5538,23 @@ def mask_secrets(content: str) -> str:
 
     Args:
         content: A rendered log line or block (may carry sensitivity markers).
+        replacement: What a detected secret becomes, called as
+            ``replacement(value, data_type)`` for SECRET data types only. Must
+            keep the length (the wrapped-hex detector depends on it). Default:
+            asterisks. The console transcript passes one that leaves a
+            placeholder it later turns into a secret reference.
 
     Returns:
-        The text with secrets replaced by asterisks and every marker removed.
+        The text with secrets replaced (asterisks by default) and every marker removed.
     """
     if not content:
         return content
     content = _mask_removed_workspaces(content)
-    token = _REPLACEMENT_POLICY.set(_mask_secret_only)
+    def _with_replacement(value: str, data_type: str) -> str:
+        masked = _mask_secret_only(value, data_type)
+        return value if masked == value else replacement(value, data_type)
+
+    token = _REPLACEMENT_POLICY.set(_mask_secret_only if replacement is None else _with_replacement)
     try:
         content = _sanitize_by_markers(content, data_types=set(SECRET_DATA_TYPES))
         content = _strip_sensitive_markers(content)
@@ -6782,11 +6886,22 @@ _CREDENTIAL_ADJACENT_PROSE_WORDS: frozenset[str] = frozenset(
         "recovery",
         "protected",
         "protection",
+        "hygiene",
+        "audit",
+        "audits",
+        "finding",
+        "findings",
+        "check",
+        "checks",
+        "reset",
+        "resets",
         # English function / state words.
         "already",
         "because",
         "before",
         "cannot",
+        "change",
+        "changes",
         "changed",
         "during",
         "either",
@@ -6807,8 +6922,128 @@ _CREDENTIAL_ADJACENT_PROSE_WORDS: frozenset[str] = frozenset(
         "unknown",
         "unless",
         "without",
+        # Prepositions and step-status words that follow the noun in ADscan's
+        # own lines ("Spray the recovered password across the known accounts",
+        # "Spraying the recovered password Running - 12 known account(s)").
+        # Each was written to a transcript as a secret reference of its own.
+        "across",
+        "against",
+        "starting",
+        "running",
+        "completed",
+        "failed",
+        "skipped",
+        "pending",
     }
 )
+
+# Words that make the token "pass" the English NOUN (an iteration of a job:
+# "Final cleanup pass: 3 change(s) reverted", "Second pass: 12 hosts"), not the
+# credential label. The keyword rule takes an assignment ("pass: x") at face
+# value, so the token after the colon was written to a transcript as a secret
+# reference: a counter, and the verb of ADscan's own sentence. Only the bare
+# word "pass" is ambiguous ("password" and "pwd" are never a noun of this
+# kind), and only directly after one of these words; no credential format
+# writes "<ordinal> pass: <secret>". A miss here only means the old masking
+# still applies, so extending the set can never let a secret survive.
+_PASS_ITERATION_QUALIFIERS: frozenset[str] = frozenset(
+    {
+        "a",
+        "the",
+        "this",
+        "that",
+        "each",
+        "every",
+        "per",
+        "one",
+        "single",
+        "another",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "final",
+        "last",
+        "next",
+        "previous",
+        "earlier",
+        "later",
+        "initial",
+        "cleanup",
+        "revert",
+        "retry",
+        "spray",
+        "sweep",
+        "scan",
+        "scan-end",
+        "collection",
+        "discovery",
+        "validation",
+        "verification",
+        "reconciliation",
+        "reconcile-only",
+        "sanitize",
+        "context",
+        "analysis",
+        "dry",
+        "full",
+        "policy",
+    }
+)
+
+_PASS_NOUN_PRECEDING_WORD_RE = re.compile(r"([A-Za-z][A-Za-z-]*)[ \t]+$")
+
+
+def _plural_label_introduces_a_count(match: re.Match[str], value: str) -> bool:
+    """True when a PLURAL credential label is followed by a bare number.
+
+    "Stored credentials: 12 account(s)", "creds: 7 new": a plural noun names
+    how many there are, and the number is a counter, which is never a secret.
+    The singular label ("credential: 12345") keeps the face-value rule.
+    """
+    keyword = re.match(r"\s*([A-Za-z_]+)", match.group(1))
+    if keyword is None or not keyword.group(1).lower().endswith("s"):
+        return False
+    return value.isdigit() and len(value) <= 6
+
+
+def _pass_is_iteration_noun(match: re.Match[str]) -> bool:
+    """True when a matched ``pass`` keyword is the noun, not a credential label.
+
+    ``match`` is a keyword-value match whose group 1 is ``keyword + separator``.
+    """
+    if not match.group(1).lstrip().lower().startswith("pass"):
+        return False
+    if re.match(r"(?i)pass(?![A-Za-z])", match.group(1).lstrip()) is None:
+        return False
+    if "=" in match.group(1):
+        # ``pass=value`` is an assignment in a command or a config line, never
+        # ADscan's sentence, whatever word precedes it.
+        return False
+    text = match.string
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    before = _PASS_NOUN_PRECEDING_WORD_RE.search(text[line_start : match.start()])
+    return before is not None and before.group(1).lower() in _PASS_ITERATION_QUALIFIERS
+
+
+# A MITRE ATT&CK technique id (``T1552``, ``T1552.006``). A step header prints
+# it right after a technique name that can end in "Password"; it carries a
+# digit, so without this shape the id was masked as that password's value.
+_MITRE_TECHNIQUE_ID_RE = re.compile(r"T\d{4}(?:\.\d{3})?")
+
+
+def _is_credential_adjacent_prose_word(word: str) -> bool:
+    """True for a prose word, or the plural of one, that follows a credential noun.
+
+    "password cracks" / "password policies" read as product prose, so the plural
+    of a listed singular is as much prose as the singular. A set lookup plus two
+    string slices: the cost does not depend on the number of known values.
+    """
+    if word in _CREDENTIAL_ADJACENT_PROSE_WORDS:
+        return True
+    if word.endswith("ies") and (word[:-3] + "y") in _CREDENTIAL_ADJACENT_PROSE_WORDS:
+        return True
+    return word.endswith("s") and word[:-1] in _CREDENTIAL_ADJACENT_PROSE_WORDS
 
 
 def _looks_like_disclosed_secret(value: str) -> bool:
@@ -6828,7 +7063,15 @@ def _looks_like_disclosed_secret(value: str) -> bool:
     if not value:
         return False
     candidate = value.strip().strip("'\"")
+    # "Nobody can undo a password reset." / "look for password reuse.": the
+    # full stop that ends the sentence is not part of the word. Only a single
+    # trailing period after letters is dropped, so the word is then judged by
+    # the same rules as without it; any other symbol still reads as a secret.
+    if candidate.endswith(".") and candidate[:-1].isalpha():
+        candidate = candidate[:-1]
     if len(candidate) < 4:
+        return False
+    if _MITRE_TECHNIQUE_ID_RE.fullmatch(candidate):
         return False
     if any(char.isdigit() for char in candidate):
         return True
@@ -6836,7 +7079,7 @@ def _looks_like_disclosed_secret(value: str) -> bool:
         return True
     if any(char.isupper() for char in candidate[1:]):
         return True
-    if candidate.casefold() in _CREDENTIAL_ADJACENT_PROSE_WORDS:
+    if _is_credential_adjacent_prose_word(candidate.casefold()):
         return False
     return len(candidate) >= 6
 
@@ -6848,8 +7091,12 @@ def _sanitize_keyword_value(
     separator_pattern: str = r"(?:\s*[:=]\s*|\s*[│|]\s*|[ \t]+)",
     value_pattern: str = r"[A-Za-z0-9._@!%^&*+=\\/-]+",
     bare_adjacency_guard: Optional[Callable[[str], bool]] = None,
+    match_guard: Optional[Callable[[re.Match[str], str], bool]] = None,
 ) -> str:
     """Sanitize values that follow specific keywords (user/password/source/etc.).
+
+    ``match_guard`` is a caller-supplied predicate over the match and its value;
+    True leaves the text as written (a counter after a plural label).
 
     Two regexes run in sequence — quoted (``keyword: 'value'``) and
     unquoted (``keyword: value``). Both are defended by the
@@ -6924,6 +7171,10 @@ def _sanitize_keyword_value(
             return False
         if any(char in match.group(1) for char in ":=│|"):
             return False
+        if match.start() > 0 and match.string[match.start() - 1] == "=":
+            # "auth_mode=password error=...": the keyword is the VALUE of a
+            # field, and what follows it is the next field of the line.
+            return True
         return not bare_adjacency_guard(value)
 
     def _replace_if_not_placeholder(match: re.Match[str]) -> str:
@@ -6933,6 +7184,8 @@ def _sanitize_keyword_value(
             return match.group(0)
         if _match_crosses_newline(match):
             # Keyword on line N, "value" on line N+1 — pure regex artifact.
+            return match.group(0)
+        if _pass_is_iteration_noun(match):
             return match.group(0)
         # Strip whitespace and check if it starts with a placeholder
         # This handles cases like "[IP]    │" where trailing spaces/chars are captured
@@ -6948,6 +7201,8 @@ def _sanitize_keyword_value(
             return match.group(0)
         if _rejected_by_bare_adjacency_guard(match, value_stripped):
             return match.group(0)
+        if match_guard is not None and match_guard(match, value_stripped):
+            return match.group(0)
         replacement = _record_pseudonym(value_stripped, data_type)
         return match.group(1) + _fit_to_length(replacement, len(value))
 
@@ -6956,6 +7211,8 @@ def _sanitize_keyword_value(
         if "user descriptions" in _line_for_match(match).lower():
             return match.group(0)
         if _match_crosses_newline(match):
+            return match.group(0)
+        if _pass_is_iteration_noun(match):
             return match.group(0)
         value_stripped = value.strip()
         if value_stripped.startswith("[") and value_stripped.endswith("]"):
@@ -8089,12 +8346,12 @@ def _upload_session_payload(payload: dict[str, Any]) -> Optional[str]:
             result = response.json()
             stored_session_id = result.get("session_id") or session_id
             session_url = result.get("session_url") or (
-                f"https://sessions.adscanpro.com/sessions/{stored_session_id}"
+                f"https://{ADSCAN_SESSIONS_HOST}/sessions/{stored_session_id}"
             )
             return session_url
         except (ValueError, json.JSONDecodeError):
             if response.status_code in (200, 201) and session_id:
-                return f"https://sessions.adscanpro.com/sessions/{session_id}"
+                return f"https://{ADSCAN_SESSIONS_HOST}/sessions/{session_id}"
             return None
 
     # Loop exhausted without a decisive result (defensive; the branches above

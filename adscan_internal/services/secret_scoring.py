@@ -248,7 +248,9 @@ _CS_CUSTOM_RULE_EXTRACTION_WEIGHTS: dict[str, float] = {
     "ES/CA Password Changed Verb":        0.10,
     "ES/CA New Password Narrative":       0.10,
     "EN Password Changed Narrative":      0.10,
-    "DE/FR/PT Password Changed Narrative": 0.10,
+    "DE Password Changed Narrative":      0.10,
+    "FR Password Changed Narrative":      0.10,
+    "PT Password Changed Narrative":      0.10,
     # English baseline (structural but ML-filtered)
     "CMD Net Use":                        0.10,
     "DOC Password To":                    0.10,

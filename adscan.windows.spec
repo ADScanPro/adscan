@@ -59,6 +59,10 @@ _REQUIRED_DATA_DIRS = [
     # The report faces (static woff2 + their OFL licences): every PDF is drawn
     # from them, and no render may fetch a font over the network.
     ("adscan_internal/services/report_design/_fonts", "adscan_internal/services/report_design/_fonts"),
+    # The bundled Cytoscape scripts the route diagrams are laid out with. The
+    # exposure report draws its routes through them and never fetches a script,
+    # so without this dir the PDF keeps its step lists and loses the diagrams.
+    ("adscan_internal/services/report_diagrams/vendor_js", "adscan_internal/services/report_diagrams/vendor_js"),
     ("adscan_internal/assets/logos", "adscan_internal/assets/logos"),
     ("adscan_internal/assets/demo_workspace", "adscan_internal/assets/demo_workspace"),
     # The Client Deliverable Kit sample PDFs (LITE's PRO-upsell preview) —
@@ -74,7 +78,20 @@ _REQUIRED_DATA_DIRS = [
     # resolved via a module-relative path at runtime, so the onefile archive must
     # carry the data dir explicitly or Windows John cracking loses its ruleset.
     ("adscan_internal/assets/cracking", "adscan_internal/assets/cracking"),
+    # The pinned country snapshot (CLDR + IANA tz) the environment language
+    # profile reads to turn a country into its languages and seasons.
+    ("adscan_core/directory_locale/data", "adscan_core/directory_locale/data"),
 ]
+
+# The recipe stages the pinned 48k OneRuleToRuleThemStill.rule into the BUNDLE's
+# copy of assets/rules, not the repo's (it is too large to commit). Read the
+# bundle copy when the recipe exports it, or the top rung never reaches the .exe.
+_rules_override = os.environ.get("ADSCAN_WIN_RULES")
+if _rules_override and os.path.isdir(_rules_override):
+    _REQUIRED_DATA_DIRS = [
+        (_rules_override, _dest) if _dest == "adscan_internal/assets/rules" else (_src, _dest)
+        for _src, _dest in _REQUIRED_DATA_DIRS
+    ]
 
 datas = []
 for _src, _dest in _REQUIRED_DATA_DIRS:
@@ -99,14 +116,15 @@ for _src, _dest in _REQUIRED_DATA_DIRS:
 _bundle_wordlists = os.environ.get("ADSCAN_WIN_WORDLISTS") or "wordlists"
 _bundle_tools = os.environ.get("ADSCAN_WIN_TOOLS") or "tools"
 
-# The wordlists dir carries rockyou.txt AND — once the recipe has run
-# scripts/build_combined_audit_wordlist.ps1 — the merged combined_audit_base.txt
-# (the ~94M-line audit base, priority-concat + order-preserving dedup), so
-# Windows audit-mode cracking has the same coverage as the Linux runtime image.
-# Always mapped to <_MEIPASS>/wordlists so the frozen runtime's
-# _bundled_wordlists_dir() (cracking_wordlist_policy) resolves it.
+# The wordlists dir carries ONE file: rockyou.txt.xz, the offline cracking
+# floor (decompressed once into the user's wordlists dir on first use). The
+# ~94M-line audit base, combined_audit_base.txt, is deliberately NOT embedded:
+# it is a separate, SHA-256-pinned release asset (adscan_core/audit_wordlist_asset.py)
+# the engine downloads or imports and verifies before use. Mapped to
+# <_MEIPASS>/wordlists so _bundled_wordlists_dir() (cracking_wordlist_policy)
+# resolves it.
 if os.path.isdir(_bundle_wordlists):
-    datas.append((_bundle_wordlists, "wordlists"))  # includes combined_audit_base.txt when staged
+    datas.append((_bundle_wordlists, "wordlists"))
 
 binaries = []
 # tools\ holds the embedded native helper binaries (hashcat/john/rclone/
@@ -174,6 +192,14 @@ hiddenimports = [
     "playwright.sync_api",
     # Engine internals PyInstaller cannot always trace from a dynamic import.
     "adscan_internal.services.attack_graph_service",
+    # The audit wordlist fetch/import (`adscan wordlists`, and the first-use
+    # download before a real-world crack): imported lazily from the dispatcher.
+    "adscan_internal.cli.wordlists_cmd",
+    "adscan_internal.services.audit_wordlist_fetch",
+    "adscan_internal.services.audit_wordlist_store",
+    "adscan_core.audit_wordlist_asset",
+    "lzma",
+    "_lzma",
     # The graph store backend is imported lazily by its factory, and it is the
     # one module that needs the stdlib sqlite3 extension (_sqlite3.pyd).
     "sqlite3",
@@ -201,6 +227,10 @@ hiddenimports += collect_submodules("unicrypto")
 hiddenimports += collect_submodules("Cryptodome")
 hiddenimports += collect_submodules("jinja2")
 hiddenimports += collect_submodules("playwright")
+# The directory-locale registry loads one data module per locale by name, and
+# each references its password pack module: PyInstaller does not read names.
+hiddenimports += collect_submodules("adscan_core.directory_locale")
+hiddenimports += collect_submodules("adscan_core.password_locales")
 
 
 # The recipe pip-installs the whole ``.[cli]`` dep tree (rich, questionary,
@@ -220,9 +250,6 @@ _site_dir = _os.environ.get("ADSCAN_WIN_SITE") or _os.path.join(
 a = Analysis(
     ["adscan.py"],
     pathex=[
-        # The whole pip-installed dependency tree (rich/questionary/playwright/
-        # impacket/native transitive deps) lives here — MUST be on pathex.
-        _site_dir,
         # The vendored editable installs live under vendor\<lib>; keep them on
         # the analysis path so imports resolve the same way the ._pth does.
         "vendor/aardwolf",
@@ -233,6 +260,10 @@ a = Analysis(
         "vendor/kerbad",
         "vendor/pypykatz",
         "vendor/winacl",
+        # The whole pip-installed dependency tree (rich/questionary/playwright/
+        # impacket/native transitive deps) lives here — MUST be on pathex.
+        # It comes AFTER vendor/: the vendored libs must win over any PyPI copy.
+        _site_dir,
     ],
     binaries=binaries,
     datas=datas,
@@ -251,14 +282,41 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# selenium (a transitive dependency) ships its selenium-manager helper for
+# every platform. Only the Windows one can run here; the Linux and macOS
+# binaries are dead weight inside a Windows executable.
+def _foreign_platform_payload(dest: str) -> bool:
+    norm = dest.replace("\\", "/").lower()
+    return "selenium/webdriver/common/" in norm and any(
+        f"/common/{plat}/" in norm for plat in ("linux", "linux-arm64", "linux-x86_64", "macos")
+    )
+
+
+a.binaries = [entry for entry in a.binaries if not _foreign_platform_payload(entry[0])]
+a.datas = [entry for entry in a.datas if not _foreign_platform_payload(entry[0])]
+
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
+# Two distributions from ONE analysis:
+#   * onefile (default): a single adscan.exe that unpacks itself into %TEMP% on
+#     every launch;
+#   * onedir (ADSCAN_WIN_ONEDIR=1): adscan\adscan.exe plus adscan\_internal\,
+#     shipped as a zip. Nothing is unpacked at launch, the bundled Python and
+#     Chromium files keep their original publisher signatures on disk, and
+#     antivirus scans many ordinary files instead of one opaque archive.
+# Both set sys._MEIPASS (onedir: the _internal dir), so every runtime resolver
+# behaves the same in either form.
+_ONEDIR = os.environ.get("ADSCAN_WIN_ONEDIR") == "1"
+
+# Windows version resource (File > Properties > Details). An executable with no
+# publisher, product or version metadata is one more thing that makes a tool
+# look anonymous. The recipe writes the file from pyproject.toml's version.
+_version_file = os.environ.get("ADSCAN_WIN_VERSION_FILE")
+if not (_version_file and os.path.isfile(_version_file)):
+    _version_file = None
+
+_exe_common = dict(
     name="adscan",
     debug=False,
     bootloader_ignore_signals=False,
@@ -276,4 +334,19 @@ exe = EXE(
     # the CI workflow so Windows SmartScreen does not block adscan.exe.
     codesign_identity=None,
     entitlements_file=None,
+    version=_version_file,
 )
+
+if _ONEDIR:
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, **_exe_common)
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="adscan",
+    )
+else:
+    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], **_exe_common)

@@ -26,8 +26,15 @@ from typing import Any
 
 from adscan_core import telemetry
 from adscan_core.reporting.resource_coverage import (
+    PHASE_MSSQL_POST_AUTH,
+    PHASE_SHARE_MAPPING,
+    PHASE_WINRM_POST_AUTH,
     REASON_MEMORY,
     RESOURCE_COVERAGE_KEY,
+    STAGE_MSSQL_POST_AUTH,
+    STAGE_SHARE_CONTENT_ANALYSIS,
+    STAGE_SHARE_MAPPING,
+    STAGE_WINRM_POST_AUTH,
     merge_stage_coverage,
     replace_stage_coverage,
 )
@@ -84,12 +91,34 @@ def record_stage_coverage(
 #: The scan phase a stopped stage leaves incomplete. The report and the
 #: platform's own stages leave the assessment itself whole (a render can be
 #: redone from the workspace), so they map to no phase.
+#:
+#: The post-authentication hunting stages (R35) map ONLY on their MEMORY stop:
+#: these stage ids are written exclusively by their ``memory_bounded`` ``record``
+#: callback, so a routine file/disk cap (recorded under a different stage id, e.g.
+#: ``mssql_file_review``, ``share_file_listing``, ``share_content_review``) never
+#: reaches a phase here and keeps the run at exit 0.
 _STAGE_PHASES: dict[str, str] = {
     "collection": "domain_collection",
     "graph_build": "domain_collection",
     "graph_export": "domain_collection",
     "attack_paths": "attack_paths_discovery",
+    STAGE_MSSQL_POST_AUTH: PHASE_MSSQL_POST_AUTH,
+    STAGE_WINRM_POST_AUTH: PHASE_WINRM_POST_AUTH,
+    STAGE_SHARE_MAPPING: PHASE_SHARE_MAPPING,
+    # The analysis of the copied files is the second half of the same share
+    # review: a memory stop of it leaves that phase incomplete too.
+    STAGE_SHARE_CONTENT_ANALYSIS: PHASE_SHARE_MAPPING,
 }
+
+
+def phase_for_stage(stage: Any) -> str | None:
+    """The assessment-integrity phase a MEMORY stop of ``stage`` leaves incomplete.
+
+    ``None`` for a stage that names no phase (a routine file/disk cap, the report
+    render). Used by a stage's ``memory_bounded`` record callback to mark the
+    phase so ``adscan ci`` exits 3 (R35).
+    """
+    return _STAGE_PHASES.get(str(stage or "").strip().lower())
 
 
 def resource_coverage_gap_phases(shell: Any, domain: str) -> tuple[str, ...]:
@@ -242,6 +271,7 @@ def collection_stop_recorder(
 __all__ = (
     "clear_stage_coverage",
     "collection_stop_recorder",
+    "phase_for_stage",
     "record_stage_coverage",
     "resource_coverage_gap_phases",
     "stage_stop_recorder",

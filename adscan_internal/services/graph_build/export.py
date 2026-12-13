@@ -356,6 +356,12 @@ def export_if_due(
     destination = os.path.abspath(os.fspath(path))
     if store.read_only or write_blocked(destination):
         return False
+    # A simulated "what if" build is never written out (spec § 5.3): its graph is
+    # a projection, not the real one. A SimulatedStore is already read-only above;
+    # this also refuses a real store handed a suppressed context.
+    suppressions = getattr(context, "suppressions", None)
+    if suppressions is not None and not suppressions.is_empty():
+        return False
     try:
         if not force:
             if is_export_current(store, context, destination):

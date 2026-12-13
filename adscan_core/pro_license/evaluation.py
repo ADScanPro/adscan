@@ -20,6 +20,13 @@ Two questions, answered locally without any network:
 * :func:`record_assessment` — the usage line of one assessment, and, when a
   full scan opens a NEW billable engagement of an already-known code (outside
   the licence's retest window), the engagement report that tells the server.
+  Under a licence that counts at collection (paid PRO and partner/OEM,
+  :data:`adscan_core.pro_license.model.COLLECTION_COUNT_EDITIONS`) the line
+  written at admission counts for nothing yet and nothing is reported then.
+* :func:`record_collection` — the run completed the directory collection of a
+  domain: under a licence that counts at collection, THIS is when the scan
+  counts. The instant goes on the run's line and an engagement report is
+  queued at once, so a run killed after its collection is still counted.
 
 The only network this module ever touches is the optional ``send`` callable
 :func:`admit_domain` receives, used once to try a direct registration.
@@ -49,6 +56,9 @@ from adscan_core.engagement.model import RUN_INTERRUPTED
 from adscan_core.environment_ledger import ForestIdentity
 from adscan_core.pro_license import documents as docs
 from adscan_core.pro_license.billable_engagements import (
+    COUNT_AT_ADMISSION,
+    COUNT_AT_COLLECTION,
+    COUNT_POINT_KEY,
     RUN_KIND_FULL_SCAN,
     RUN_KIND_RECHECK,
     AssessmentRecord,
@@ -133,6 +143,9 @@ def reset_session_clock() -> None:
     _SESSION_ANCHOR = None
 
 
+#: Registration field (trial only); see :data:`documents.TRUST_ORIGIN_KEY`.
+TRUST_ORIGIN_KEY = docs.TRUST_ORIGIN_KEY
+
 #: Floor of a new code's registration grace. A licence issued with no grace
 #: still lets the FIRST assessment of a new forest run (both its phases) when
 #: the server does not answer; the next day it needs the registration.
@@ -182,9 +195,9 @@ _HOW_TO_ACTIVATE = "Run `adscan license activate` once, with the activation key 
 
 def licence_contact_email() -> str:
     """Where a licence holder writes to ADscan (one place for every licence message)."""
-    from adscan_core.outbound_links import ADSCAN_SITE_HOST
+    from adscan_core.outbound_links import ADSCAN_CONTACT_EMAIL
 
-    return f"hello@{ADSCAN_SITE_HOST}"
+    return ADSCAN_CONTACT_EMAIL
 
 
 def _no_key_line() -> str:
@@ -563,8 +576,13 @@ def check_pro_license(
     trusted_keys: Mapping[str, str] | None = None,
     record: bool = False,
     session_clock: bool = False,
+    check_binding: bool = True,
 ) -> ProLicenseStatus:
     """Read, verify and evaluate the installed PRO licence.
+
+    ``check_binding=False`` (the web console only) evaluates the signed
+    document without opening the installation file; see
+    :meth:`ProLicenseStore.load_licence`.
 
     ``record`` advances the shared clock high-water mark when the launch is
     allowed (scan-launch seams only), exactly like the Enterprise check.
@@ -579,7 +597,7 @@ def check_pro_license(
     from adscan_core.pro_license.channel import licence_channel_offline
 
     current = now or (session_now() if session_clock else docs.utc_now())
-    licence, error = store.load_licence(trusted_keys=trusted_keys)
+    licence, error = store.load_licence(trusted_keys=trusted_keys, check_binding=check_binding)
     status = evaluate_pro_license(
         licence,
         now=current,
@@ -633,12 +651,22 @@ def _queue_registration(
     supersedes: str | None,
     run_id: str,
     now: datetime,
+    trust_origin_code: str | None = None,
 ) -> dict[str, Any]:
     existing = store.pending_of_kind(docs.KIND_REGISTRATION, domain_code=code)
     if existing is not None:
         return existing
-    # The registration is also the report of the code's FIRST engagement: it
-    # carries the opening run, so the server needs no second message for it.
+    # Under a licence that counts at admission the registration is also the
+    # report of the code's FIRST engagement: it carries the opening run, so the
+    # server needs no second message for it. Under one that counts at
+    # collection it only binds the code (``count_point``): the engagement is
+    # reported by :func:`record_collection` once the run collected the domain.
+    extra: dict[str, Any] = {COUNT_POINT_KEY: COUNT_AT_COLLECTION} if licence.counts_at_collection else {}
+    if trust_origin_code and licence.edition == EDITION_TRIAL and trust_origin_code != code:
+        # The trial covers the environment reached through trusts of its
+        # origin: this forest was reached through an observed trust from a
+        # forest the same licence registered (founder decision 2026-11-23).
+        extra[TRUST_ORIGIN_KEY] = trust_origin_code
     document = store.build_request(
         docs.KIND_REGISTRATION,
         engine_version=engine_version,
@@ -651,13 +679,111 @@ def _queue_registration(
         run_id=run_id or None,
         assessed_at=docs.format_instant(now),
         retest_window_days=licence.retest_window_days,
+        **extra,
     )
-    if run_id:
+    if run_id and not licence.counts_at_collection:
         # Remembered on the entry, not read off the pending request: a direct
         # registration is settled (and its request dropped) before the usage
         # line is recorded.
         store.upsert_entry(code, registration_run_id=run_id)
     return store.add_pending(document)
+
+
+TRUST_TAGS_FIELD = "trust_name_tags"
+
+
+def remember_trust_tags(store: ProLicenseStore, licence: ProLicense, code: str, identity: ForestIdentity) -> None:
+    """Keep one-way tags of this forest's DNS names on its register entry (trial only).
+
+    A later session reaching a forest through a trust can then find that the
+    trust leads to a forest this licence registered, without the licence
+    directory holding a client domain name.
+    """
+    from adscan_core.pro_license.domain_code import trust_name_tag
+
+    tags = {
+        tag
+        for name in (identity.forest_dns_name, identity.domain_dns_name)
+        if (tag := trust_name_tag(licence.domain_code_key, name))
+    }
+    if not tags:
+        return
+    entry = store.register_entries().get(code) or {}
+    known = set(entry.get(TRUST_TAGS_FIELD) or [])
+    if tags <= known:
+        return
+    store.upsert_entry(code, **{TRUST_TAGS_FIELD: sorted(known | tags)})
+
+
+def registered_code_for_trust_names(
+    store: ProLicenseStore, licence: ProLicense, names: set[str], *, exclude: str = ""
+) -> str | None:
+    """The code of a forest this licence admitted whose tagged names include one of ``names``."""
+    from adscan_core.pro_license.domain_code import trust_name_tag
+
+    wanted = {trust_name_tag(licence.domain_code_key, n) for n in names} - {""}
+    if not wanted:
+        return None
+    for code, entry in sorted(store.register_entries().items()):
+        if code != exclude and wanted & set(entry.get(TRUST_TAGS_FIELD) or []):
+            return code
+    return None
+
+
+CONFIRMED_NAME_TAGS_FIELD = "confirmed_name_tags"
+
+
+def remember_confirmed_identity(
+    store: ProLicenseStore, licence: ProLicense, code: str, identity: ForestIdentity
+) -> None:
+    """Record, on a root-identified code's entry, which domains were seen confirming it.
+
+    One-way tags of the domain DNS names (never a name, never a GUID), keyed by
+    the licence. A later run that cannot reach the forest root (an engagement
+    scope that keeps the root out, a root that stopped answering) reuses the
+    confirmed identity its workspace kept only when this entry vouches for the
+    domain (:func:`confirmed_identity_vouched`), so an edited workspace cannot
+    borrow another forest's code. A provisional identity records nothing.
+    """
+    from adscan_core.pro_license.domain_code import BASIS_ROOT_GUID, code_for_identity, trust_name_tag
+
+    if identity.provisional:
+        return
+    own_code, basis = code_for_identity(licence.domain_code_key, identity)
+    if basis != BASIS_ROOT_GUID or own_code != code:
+        return
+    entry = store.register_entries().get(code)
+    if entry is None:
+        return
+    tag = trust_name_tag(licence.domain_code_key, identity.domain_dns_name)
+    if not tag:
+        return
+    known = set(entry.get(CONFIRMED_NAME_TAGS_FIELD) or [])
+    if tag in known:
+        return
+    store.upsert_entry(code, **{CONFIRMED_NAME_TAGS_FIELD: sorted(known | {tag})})
+
+
+def confirmed_identity_vouched(store: ProLicenseStore, licence: ProLicense, identity: ForestIdentity) -> bool:
+    """True when this licence saw ``identity``'s domain confirm its root-identified code.
+
+    The check behind reusing a confirmed forest identity a workspace kept: the
+    code it yields must be an entry of this licence's register, and that entry
+    must carry the tag of this very domain, written when a run observed the
+    domain and its forest root together (:func:`remember_confirmed_identity`).
+    """
+    from adscan_core.pro_license.domain_code import BASIS_ROOT_GUID, code_for_identity, trust_name_tag
+
+    if identity.provisional:
+        return False
+    code, basis = code_for_identity(licence.domain_code_key, identity)
+    if basis != BASIS_ROOT_GUID:
+        return False
+    entry = store.register_entries().get(code)
+    if not entry:
+        return False
+    tag = trust_name_tag(licence.domain_code_key, identity.domain_dns_name)
+    return bool(tag) and tag in set(entry.get(CONFIRMED_NAME_TAGS_FIELD) or [])
 
 
 def admit_domain(
@@ -672,6 +798,7 @@ def admit_domain(
     supersedes: str | None = None,
     run_kind: str = RUN_KIND_FULL_SCAN,
     run_id: str = "",
+    trust_origin_code: str | None = None,
 ) -> DomainAdmission:
     """Decide whether assessment of ``identity``'s forest may start (spec § 6.2).
 
@@ -697,11 +824,19 @@ def admit_domain(
             return _recheck_unknown(code, basis)
         return DomainAdmission(True, OUTCOME_OFFLINE, code, basis)
 
+    if run_kind == RUN_KIND_RECHECK and licence.counts_at_collection and not any(
+        r.domain_code == code and not r.is_recheck and r.counted_at is not None for r in store.assessment_records()
+    ):
+        # Counting at collection: a recheck re-reads what a COUNTED full scan
+        # found. A scan that never collected the domain counted for nothing, so
+        # it cannot be the base of a free recheck.
+        return _recheck_unknown(code, basis, uncollected=True)
+
     entry = store.register_entries().get(code) or {}
     if entry.get("status") != STATUS_REGISTERED:
         return _admit_unregistered(
             store, licence, code, basis, entry, current, engine_version, send, trusted_keys, supersedes,
-            run_kind, run_id,
+            run_kind, run_id, trust_origin_code,
         )
     if store.is_registered(code, trusted_keys=trusted_keys):
         return DomainAdmission(True, OUTCOME_REGISTERED, code, basis)
@@ -712,7 +847,7 @@ def admit_domain(
     entry = store.upsert_entry(code, status="pending", receipt=None, receipt_id=None, registered_at=None)
     admission = _admit_unregistered(
         store, licence, code, basis, entry, current, engine_version, send, trusted_keys, supersedes,
-        run_kind, run_id,
+        run_kind, run_id, trust_origin_code,
     )
     return replace(admission, receipt_problem=_receipt_problem_line(code))
 
@@ -730,6 +865,7 @@ def _admit_unregistered(
     supersedes: str | None,
     run_kind: str,
     run_id: str,
+    trust_origin_code: str | None = None,
 ) -> DomainAdmission:
     """Admission of a code that holds no verified registration (see :func:`admit_domain`)."""
     if run_kind == RUN_KIND_RECHECK:
@@ -748,6 +884,7 @@ def _admit_unregistered(
         supersedes=supersedes,
         run_id=run_id,
         now=current,
+        trust_origin_code=trust_origin_code,
     )
 
     if send is not None:
@@ -819,16 +956,23 @@ def _grace_refusal(code: str, basis: str, first_seen: datetime, grace_until: dat
     )
 
 
-def _recheck_unknown(code: str, basis: str) -> DomainAdmission:
+def _recheck_unknown(code: str, basis: str, *, uncollected: bool = False) -> DomainAdmission:
+    if uncollected:
+        message = (
+            f"No full assessment of this forest (domain code {code}) has completed its directory "
+            "collection under this licence, so there is nothing to re-check yet. Run a full assessment of it first."
+        )
+    else:
+        message = (
+            f"This forest (domain code {code}) was never brought in by a full assessment under this "
+            "licence, and a re-check cannot register a domain. Run a full assessment of it first."
+        )
     return DomainAdmission(
         False,
         OUTCOME_REFUSED,
         code,
         basis,
-        message=(
-            f"This forest (domain code {code}) was never brought in by a full assessment under this "
-            "licence, and a re-check cannot register a domain. Run a full assessment of it first."
-        ),
+        message=message,
         reason_code=REASON_RECHECK_UNKNOWN_DOMAIN,
     )
 
@@ -905,6 +1049,7 @@ def record_assessment(
     entry = store.register_entries().get(domain_code) or {}
     band = entry.get("band") if isinstance(entry.get("band"), str) else ""
     is_recheck = run_kind == RUN_KIND_RECHECK
+    at_collection = licence.counts_at_collection and not is_recheck
     record = AssessmentRecord(
         domain_code=domain_code,
         run_kind=run_kind,
@@ -916,6 +1061,7 @@ def record_assessment(
         # A full scan reads "interrupted" until its scan end records how it
         # ended (the coverage.json convention: an unfinished run closes nothing).
         run_status="" if is_recheck else RUN_INTERRUPTED,
+        count_point=COUNT_AT_COLLECTION if at_collection else COUNT_AT_ADMISSION,
     )
     prior = [
         r
@@ -924,6 +1070,8 @@ def record_assessment(
     ]
     opens = opens_new_engagement(record, prior, window_days=licence.retest_window_days)
     store.record_assessment_line(record, supersedes=supersedes)
+    # Counting at collection: nothing counts yet (``opens`` is False), and the
+    # engagement report waits for :func:`record_collection`.
     if not opens or not licence.needs_server:
         return AssessmentOutcome(record, opens)
     if run_id and entry.get("registration_run_id") == run_id:
@@ -941,6 +1089,73 @@ def record_assessment(
                 assessed_at=docs.format_instant(current),
                 band=record.band,
                 retest_window_days=licence.retest_window_days,
+            )
+        )
+    return AssessmentOutcome(record, opens, reported=True)
+
+
+def record_collection(
+    store: ProLicenseStore,
+    licence: ProLicense,
+    *,
+    domain_code: str,
+    run_id: str,
+    now: datetime | None = None,
+    engine_version: str = "",
+    identities: int | None = None,
+) -> AssessmentOutcome | None:
+    """The run completed the directory collection of ``domain_code``: count it now.
+
+    Only under a licence that counts at collection
+    (:attr:`ProLicense.counts_at_collection`); every other licence already
+    counted at admission and this returns None. The run's full-scan line
+    (written at admission by :func:`record_assessment`) gets its collection
+    instant, the FIRST collection of that run only. An ``engagement_report``
+    carrying ``count_point = collection`` is queued for EVERY run's first
+    collection, not only for one this register thinks opens an engagement:
+    the server groups the reports of every seat by the retest window, which
+    one installation cannot see. The report is queued here, before anything
+    else of the run, so a run killed after its collection still delivers it
+    at the next contact (a usage request, never withdrawn).
+
+    ``identities``: the enabled accounts the directory read counted. Its band
+    goes on the line, the register entry and the report, so a paid licence is
+    charged at this point and not only at scan end.
+
+    Returns None when nothing was recorded (another licence, no line for this
+    run, or the run had already collected this code).
+    """
+    if not licence.counts_at_collection or not run_id:
+        return None
+    current = now or docs.utc_now()
+    if not store.set_assessment_collected(run_id, domain_code, current):
+        return None
+    if identities is not None and identities >= 0:
+        band = licence.band_for(int(identities))
+        store.set_assessment_band(run_id, domain_code, band)
+        if store.register_entries().get(domain_code) is not None:
+            store.upsert_entry(domain_code, band=band)
+    lines = store.assessment_records()
+    record = next(
+        (r for r in lines if r.run_id == run_id and r.domain_code == domain_code and not r.is_recheck), None
+    )
+    if record is None:
+        return None
+    prior = [r for r in lines if not (r.run_id == run_id and r.domain_code == domain_code)]
+    opens = opens_new_engagement(record, prior, window_days=licence.retest_window_days)
+    if store.pending_of_kind(docs.KIND_ENGAGEMENT_REPORT, domain_code=domain_code, run_id=run_id) is None:
+        store.add_pending(
+            store.build_request(
+                docs.KIND_ENGAGEMENT_REPORT,
+                engine_version=engine_version or "unknown",
+                license_id=licence.license_id,
+                domain_code=domain_code,
+                run_kind=RUN_KIND_FULL_SCAN,
+                run_id=run_id,
+                assessed_at=docs.format_instant(current),
+                band=record.band or "pending",
+                retest_window_days=licence.retest_window_days,
+                **{COUNT_POINT_KEY: COUNT_AT_COLLECTION},
             )
         )
     return AssessmentOutcome(record, opens, reported=True)
@@ -968,6 +1183,12 @@ __all__ = [
     "REASON_RECHECK_UNKNOWN_DOMAIN",
     "REASON_REGISTRATION_REFUSED",
     "REASON_REGISTRATION_REQUIRED",
+    "TRUST_ORIGIN_KEY",
+    "registered_code_for_trust_names",
+    "remember_trust_tags",
+    "remember_confirmed_identity",
+    "confirmed_identity_vouched",
+    "CONFIRMED_NAME_TAGS_FIELD",
     "STATE_CLOCK_ROLLBACK",
     "STATE_EXPIRED",
     "STATE_EXPIRING",
@@ -984,4 +1205,5 @@ __all__ = [
     "evaluate_pro_license",
     "not_required_status",
     "record_assessment",
+    "record_collection",
 ]

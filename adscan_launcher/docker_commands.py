@@ -10,6 +10,7 @@ The legacy host-based installer remains in `adscan.py`.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -25,6 +26,14 @@ from typing import Any
 from rich.prompt import Confirm
 
 from adscan_core.outbound_links import cta_markup, cta_url
+from adscan_core.workspace_locks import WORKSPACE_IN_USE_TITLE
+from adscan_core.secret_handoff import (
+    SecretHandoff,
+    SecretHandoffError,
+    SecretReferenceError,
+    read_stdin_secret_arguments,
+    sweep_stale_handoffs,
+)
 from adscan_launcher import telemetry
 from adscan_launcher import runtime_session as _runtime_session
 from adscan_launcher.docker_pull_diagnostics import (
@@ -38,6 +47,7 @@ from adscan_launcher.docker_pull_diagnostics import (
 from adscan_launcher.docker_runtime import (
     DockerRunConfig,
     build_adscan_run_command,
+    engine_image_supports_secret_handoff,
     probe_and_warn_reduced_runtime,
     warn_gpu_degraded_and_confirm,
     gpu_degradation_env,
@@ -259,7 +269,7 @@ def _print_workspace_lock_conflict(
     ]
     print_panel(
         "\n".join(lines),
-        title="Workspace Already In Use",
+        title=WORKSPACE_IN_USE_TITLE,
         border_style="yellow",
     )
     print_instruction(
@@ -300,6 +310,19 @@ _LOCK_CONTENDED: Any = object()
 Distinct from ``None`` so callers disambiguate "another launcher holds
 this lock — must abort" from "no lock was needed for this command".
 """
+
+
+def _passthrough_only_reads_workspace(command: str) -> bool:
+    """Whether ``command`` reads its workspace without needing the exclusive lock.
+
+    The per-workspace lock keeps two writers apart. A command in
+    ``WORKSPACE_READER_COMMANDS`` freezes the workspace it reads and runs
+    beside a writer (a password-recovery continuation, a report regeneration)
+    instead of failing with "Workspace already in use".
+    """
+    from adscan_core.cli_catalog import WORKSPACE_READER_COMMANDS  # noqa: PLC0415
+
+    return str(command or "").strip() in WORKSPACE_READER_COMMANDS
 
 
 def _acquire_workspace_lock_or_warn(
@@ -399,6 +422,7 @@ class _RuntimeAcquisition:
         "install_lock",
         "resolver_ip_lock",
         "helper_proc",
+        "secret_handoff",
     )
 
     def __init__(self) -> None:
@@ -407,10 +431,56 @@ class _RuntimeAcquisition:
         self.install_lock: _runtime_session.LockHandle | None = None
         self.resolver_ip_lock: _runtime_session.LockHandle | None = None
         self.helper_proc: subprocess.Popen[str] | None = None
+        # The run's secrets, handed to the container as read-only files
+        # (``adscan_core.secret_handoff``); removed when the container ends.
+        self.secret_handoff: SecretHandoff | None = None
+
+
+def _secret_handoff_for(acq: _RuntimeAcquisition, *, image: str) -> SecretHandoff:
+    """Return the acquisition's secret handoff, sweeping dead launchers' ones first.
+
+    Nothing is written until the command builder hands a secret over, so a run
+    without one never touches the file system. Before the first secret, the
+    image is asked whether its engine resolves the hand-over
+    (:func:`engine_image_supports_secret_handoff`); an older one makes the build
+    raise :class:`SecretHandoffUnsupportedError`, and the run is refused.
+    """
+    if acq.secret_handoff is None:
+        try:
+            sweep_stale_handoffs()
+        except OSError as exc:
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        acq.secret_handoff = SecretHandoff(
+            engine_supports=lambda: engine_image_supports_secret_handoff(image)
+        )
+    return acq.secret_handoff
+
+
+def _build_run_command_or_refuse(
+    cfg: DockerRunConfig, *, adscan_args: list[str]
+) -> list[str] | None:
+    """Build the docker command, or refuse when the run's secrets cannot be handed over.
+
+    Two refusals, each one operator line and exit 1, and neither sends anything:
+    an engine image older than the hand-over (it would read the reference itself
+    as the password and send it to the domain controller, a failed sign-in on
+    the client's account; the operator updates the image), and a hand-over
+    folder the host's Docker cannot see or that is not private memory (a
+    launcher in a container without ``ADSCAN_SECRET_HANDOFF_DIR``).
+    """
+    try:
+        return build_adscan_run_command(cfg, adscan_args=adscan_args)
+    except SecretHandoffError as exc:
+        print_error(str(exc))
+        return None
 
 
 def _release_runtime_acquisition(acq: _RuntimeAcquisition) -> None:
     """Release every resource owned by an acquisition (idempotent, safe in finally)."""
+    if acq.secret_handoff is not None:
+        acq.secret_handoff.close()
+        acq.secret_handoff = None
     if acq.helper_proc is not None:
         try:
             _stop_host_helper(acq.helper_proc)
@@ -2697,6 +2767,65 @@ def _host_stop_dns_services_best_effort(proc_names: set[str], pids: set[int]) ->
     return True
 
 
+def _resolver_ips_held_by_other_containers() -> dict[str, str]:
+    """Loopback resolver addresses held by running host-network containers, machine-wide.
+
+    Two ADscan installations on one machine (a PRO console under one home, the
+    Enterprise worker under another) each keep their own resolver lock
+    directory, and a launcher running inside the console's worker container
+    sees a private network namespace, so neither the per-home locks nor ``ss``
+    can see the other's resolver. The Docker daemon is the one view every home
+    shares: a host-network container started by a launcher carries the address
+    it claimed as ``ADSCAN_LOCAL_RESOLVER_IP``. Returns ``{ip: description}``;
+    empty when Docker cannot be asked (nothing is assumed held).
+    """
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return {}
+    try:
+        listed = subprocess.run(  # noqa: S603
+            [docker_bin, "ps", "-q", "--filter", "network=host"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        ids = [line.strip() for line in (listed.stdout or "").splitlines() if line.strip()]
+        if listed.returncode != 0 or not ids:
+            return {}
+        inspected = subprocess.run(  # noqa: S603
+            [docker_bin, "inspect", *ids],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        containers = json.loads(inspected.stdout or "[]")
+    except Exception:  # noqa: BLE001 - best effort: an unanswered daemon assumes nothing is held
+        return {}
+    held: dict[str, str] = {}
+    for container in containers if isinstance(containers, list) else []:
+        env = {}
+        for entry in (container.get("Config") or {}).get("Env") or []:
+            key, _, value = str(entry).partition("=")
+            env[key] = value
+        ip = env.get("ADSCAN_LOCAL_RESOLVER_IP", "").strip()
+        if not ip:
+            continue
+        name = str(container.get("Name", "")).lstrip("/")
+        # The engine's own ADSCAN_HOME is the in-container path; the host home is what is mounted there.
+        home = next(
+            (
+                str(m.get("Source", ""))
+                for m in container.get("Mounts") or []
+                if m.get("Destination") == "/opt/adscan"
+            ),
+            env.get("ADSCAN_HOME", ""),
+        )
+        held[ip] = f"container {name}" + (f" (ADscan home {home})" if home else "")
+    return held
+
+
 def _claim_container_local_resolver_ip(
     *,
     command_name: str,
@@ -2762,13 +2891,21 @@ def _claim_container_local_resolver_ip(
             )
             return None
 
+    # Another ADscan installation on this machine (another home, another
+    # network namespace) holds its address where neither the per-home locks nor
+    # `ss` can see it: ask the Docker daemon and move on to a free address.
+    other_holders = _resolver_ips_held_by_other_containers()
+    for held_ip, holder in other_holders.items():
+        print_info_debug(f"[docker] resolver address {held_ip} is held by {holder}; choosing another")
     claim = _runtime_session.claim_resolver_ip(
-        skip_ips=bound_ips, command_name=command_name
+        skip_ips=bound_ips | set(other_holders), command_name=command_name
     )
     if claim is None:
+        detail = "; ".join(f"{ip} is held by {who}" for ip, who in sorted(other_holders.items()))
         print_warning(
             "All loopback IPs for the local resolver appear in use — either bound on the host "
             "or reserved by other ADscan launchers."
+            + (f" Held by other ADscan installations on this machine: {detail}." if detail else "")
         )
         print_instruction(
             "Stop one of the running ADscan sessions, or set ADSCAN_LOCAL_RESOLVER_IP=127.0.0.X "
@@ -2946,6 +3083,10 @@ def _spawn_host_helper_process(
         preserve_env_vars = ["CONTAINER_SHARED_TOKEN"]
         if env.get("ADSCAN_DELIVERABLES_DIR", "").strip():
             preserve_env_vars.append("ADSCAN_DELIVERABLES_DIR")
+        # The platform scan this session serves: the helper names it in the
+        # appliance's clock-change trail when it steps or restores the clock.
+        if env.get("ADSCAN_SCAN_ID", "").strip():
+            preserve_env_vars.append("ADSCAN_SCAN_ID")
         launch_mode = "self-executable"
         # Avoid root-owned __pycache__ files in repo/workspace when helper is
         # started via sudo Python in CI/self-hosted runners.
@@ -3279,6 +3420,69 @@ def _stop_host_helper(proc: subprocess.Popen[str] | None) -> None:
             proc.kill()
         except Exception:
             pass
+
+
+def _bind_host_helper_for_run(
+    acq: "_RuntimeAcquisition",
+    *,
+    command_name: str,
+    session_command: str,
+) -> Path | None:
+    """Give a ``ci``/``execute`` run its host-helper; return the dir for ``/run/adscan``.
+
+    The ``adscan web up`` session helper is reused when one is running (see
+    ``adscan_launcher/host_helper_session.py``); otherwise this is exactly the
+    per-run spawn every terminal run always did. In the PRO worker
+    (``ADSCAN_HOST_HELPER_SESSION=require``) it never spawns and never prompts:
+    without a session helper the run proceeds and says so. ``None`` means the
+    run must stop (the per-run helper failed, as before).
+    """
+    from adscan_launcher.host_helper_session import (  # noqa: PLC0415
+        LeaseKind,
+        lease_for_run,
+    )
+
+    lease = lease_for_run(command_name=session_command)
+    if lease.kind is LeaseKind.REUSE and lease.socket_dir is not None:
+        # The scan container signs with the session's token (forwarded through
+        # the CONTAINER_SHARED_TOKEN passthrough) and finds the session socket
+        # at its usual /run/adscan/host-helper.sock.
+        os.environ["CONTAINER_SHARED_TOKEN"] = lease.scan_token
+        print_info_debug(
+            "[host-helper] reusing the web session helper: "
+            f"session={mark_sensitive(lease.status.session_id, 'detail')} "
+            f"socket_dir={mark_sensitive(str(lease.socket_dir), 'path')}"
+        )
+        return lease.socket_dir
+    if lease.kind is LeaseKind.WITHOUT:
+        telemetry.capture(
+            "docker_host_helper_session_unavailable",
+            {"command_name": command_name, "state": lease.status.state.value},
+        )
+        print_warning(
+            "The host helper of this console session is not available "
+            f"({lease.status.reason}). The assessment continues, but ADscan cannot "
+            "align this machine's clock with the domain controller, so "
+            "certificate-based sign-in steps may fail."
+        )
+        if os.getenv("ADSCAN_EDITION", "").strip().lower() == "enterprise":
+            # The Enterprise appliance starts its helper as a system service
+            # (adscan-host-helper.service), not through `adscan web up`.
+            print_instruction(
+                "Restart the platform from Platform status, or ask your administrator "
+                "to check the appliance's host helper service."
+            )
+        else:
+            print_instruction("Restart the console with `adscan web up` to start it again.")
+        return acq.session_dir
+    helper_proc, _helper_socket = _ensure_host_helper_runtime_ready(
+        command_name=command_name,
+        run_dir=acq.session_dir,
+    )
+    if helper_proc is None:
+        return None
+    acq.helper_proc = helper_proc
+    return acq.session_dir
 
 
 def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
@@ -4010,6 +4214,7 @@ def handle_start_docker(
                 + list(extra_env)
             ),
             run_host_dir=acq.session_dir,
+            secret_handoff=_secret_handoff_for(acq, image=image),
             deliverables_host_dir=_prepare_deliverables_mount(),
             extra_mounts=tuple(extra_mounts),
         )
@@ -4027,7 +4232,9 @@ def handle_start_docker(
         # Non-blocking: warn (premium panel) if the runtime is rootless/userns,
         # so the operator sees what's degraded instead of a cryptic kernel EPERM.
         probe_and_warn_reduced_runtime(cfg)
-        cmd = build_adscan_run_command(cfg, adscan_args=adscan_args)
+        cmd = _build_run_command_or_refuse(cfg, adscan_args=adscan_args)
+        if cmd is None:
+            return 1
         print_info_debug(f"[docker] start: {shell_quote_cmd(cmd)}")
         try:
             return _run_container_and_report_stop(cmd)
@@ -4224,13 +4431,11 @@ def handle_ci_docker(
             return 1
 
         acq.session_dir = _prepare_runtime_session_dir(command_name="ci")
-        helper_proc, _helper_socket = _ensure_host_helper_runtime_ready(
-            command_name="ci",
-            run_dir=acq.session_dir,
+        helper_run_dir = _bind_host_helper_for_run(
+            acq, command_name="ci", session_command="ci"
         )
-        if helper_proc is None:
+        if helper_run_dir is None:
             return 1
-        acq.helper_proc = helper_proc
 
         is_ci_session = os.getenv("ADSCAN_SESSION_ENV") == "ci"
         interactive = bool(
@@ -4258,7 +4463,8 @@ def handle_ci_docker(
                 ]
                 + list(gpu_env)
             ),
-            run_host_dir=acq.session_dir,
+            run_host_dir=helper_run_dir,
+            secret_handoff=_secret_handoff_for(acq, image=image),
         )
 
         adscan_args = _build_ci_container_argv(
@@ -4287,7 +4493,9 @@ def handle_ci_docker(
         )
 
         probe_and_warn_reduced_runtime(cfg)
-        cmd = build_adscan_run_command(cfg, adscan_args=adscan_args)
+        cmd = _build_run_command_or_refuse(cfg, adscan_args=adscan_args)
+        if cmd is None:
+            return 1
         print_info_debug(f"[docker] ci: {shell_quote_cmd(cmd)}")
         try:
             return _run_container_and_report_stop(cmd)
@@ -4348,6 +4556,7 @@ def run_adscan_passthrough_docker(
     extra_mounts: list[tuple[str, str]] | None = None,
     extra_rw_mounts: list[tuple[str, str]] | None = None,
     env_exclude_keys: tuple[str, ...] = (),
+    handoff_env: list[tuple[str, str]] | None = None,
 ) -> int:
     """Run an arbitrary `adscan ...` command inside the container (host-side).
 
@@ -4361,6 +4570,16 @@ def run_adscan_passthrough_docker(
     """
     _emit_docker_runtime_context(command_name="passthrough")
     _emit_docker_host_resources_context(command_name="passthrough")
+    # ``-p -``: the secret is read here, before anything slow, so it never sits
+    # on this process's command line; it reaches the container as a handed-over
+    # file and the engine sees only a reference (adscan_core.secret_handoff).
+    try:
+        adscan_args, stdin_secrets = read_stdin_secret_arguments(adscan_args)
+    except (SecretReferenceError, EOFError, KeyboardInterrupt) as exc:
+        print_error(str(exc) or "No secret was read from standard input.")
+        return 2
+    if stdin_secrets:
+        handoff_env = [*(handoff_env or []), *stdin_secrets.items()]
     # The passthrough carries `ci`, `tui`, `execute`, `doctor` and the
     # deliverables. Those whose args go through argparse.REMAINDER cannot take
     # a launcher flag, which is why the gate also honours
@@ -4374,8 +4593,10 @@ def run_adscan_passthrough_docker(
     acq = _RuntimeAcquisition()
     try:
         passthrough_workspace = _extract_workspace_from_passthrough_args(adscan_args)
-        if passthrough_workspace and _runtime_session.normalize_workspace_name(
+        if (
             passthrough_workspace
+            and _runtime_session.normalize_workspace_name(passthrough_workspace)
+            and not _passthrough_only_reads_workspace(passthrough_command)
         ):
             workspace_lock = _acquire_workspace_lock_or_warn(
                 command_name="passthrough",
@@ -4422,13 +4643,11 @@ def run_adscan_passthrough_docker(
             return 1
 
         acq.session_dir = _prepare_runtime_session_dir(command_name="passthrough")
-        helper_proc, _helper_socket = _ensure_host_helper_runtime_ready(
-            command_name="passthrough",
-            run_dir=acq.session_dir,
+        helper_run_dir = _bind_host_helper_for_run(
+            acq, command_name="passthrough", session_command=passthrough_command
         )
-        if helper_proc is None:
+        if helper_run_dir is None:
             return 1
-        acq.helper_proc = helper_proc
 
         # A run that promised a JSON document on stdout (``--json``) never gets
         # a TTY: with one, Docker merges the container's stderr into stdout and
@@ -4479,7 +4698,9 @@ def run_adscan_passthrough_docker(
             extra_mounts=tuple(extra_mounts or []),
             extra_rw_mounts=tuple(extra_rw_mounts or []),
             env_exclude_keys=tuple(env_exclude_keys or ()),
-            run_host_dir=acq.session_dir,
+            handoff_env=tuple(handoff_env or ()),
+            run_host_dir=helper_run_dir,
+            secret_handoff=_secret_handoff_for(acq, image=image),
             deliverables_host_dir=(
                 _prepare_deliverables_mount()
                 if passthrough_command in _DELIVERABLES_MOUNT_PASSTHROUGH_COMMANDS
@@ -4494,7 +4715,9 @@ def run_adscan_passthrough_docker(
             container_args.append("--debug")
 
         probe_and_warn_reduced_runtime(cfg)
-        cmd = build_adscan_run_command(cfg, adscan_args=container_args)
+        cmd = _build_run_command_or_refuse(cfg, adscan_args=container_args)
+        if cmd is None:
+            return 1
         print_info_debug(f"[docker] passthrough: {shell_quote_cmd(cmd)}")
         try:
             return _run_container_and_report_stop(cmd)

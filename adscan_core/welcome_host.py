@@ -10,7 +10,6 @@ import anything from ``adscan_internal`` here. The container-side
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 from typing import Iterable
@@ -20,6 +19,7 @@ from rich.console import Console, Group
 from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
+from rich.markup import escape
 from rich.text import Text
 
 from adscan_core import telemetry, tier
@@ -28,12 +28,9 @@ from adscan_core.branding import (
     ADSCAN_TAGLINE,
     build_gradient_ascii,
 )
-from adscan_core.posture_score import (
-    PostureInputs,
-    PostureScore,
-    compute_posture_score,
-)
+from adscan_core.posture_score import PostureScore
 from adscan_core.theme import ADSCAN_PRIMARY, ADSCAN_PRIMARY_DIM
+from adscan_core.reporting.workspace_posture import load_workspace_posture
 from adscan_core.rich_output import print_exception
 
 
@@ -137,8 +134,8 @@ def print_welcome_host(
     out.print(Padding(_render_grid(), (0, 2)))
     out.print(Padding(_render_pro_kit_strip(license_mode=license_mode), (0, 2)))
 
-    if latest_posture is not None:
-        out.print(_render_posture_line(
+    if latest_posture is not None or workspace_name:
+        out.print(render_posture_line(
             latest_posture,
             workspace_name=workspace_name,
             last_scan_age_days=last_scan_age_days,
@@ -189,32 +186,11 @@ def load_latest_posture_host() -> tuple[PostureScore | None, str | None, int | N
         return None, None, None
 
     mtime, ws_path = best
-    try:
-        report_data = json.loads((ws_path / "technical_report.json").read_text())
-    except Exception as exc:  # pragma: no cover - defensive
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        return None, ws_path.name, None
-
-    findings = _count_findings(report_data)
-    paths_to_da = _count_paths_to_da(report_data)
-    tier0 = _count_tier0(report_data)
-
-    try:
-        posture = compute_posture_score(
-            PostureInputs(
-                critical_findings=findings.get("critical", 0),
-                high_findings=findings.get("high", 0),
-                medium_findings=findings.get("medium", 0),
-                low_findings=findings.get("low", 0),
-                paths_to_da=paths_to_da,
-                tier0_exposed=tier0,
-            )
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        return None, ws_path.name, None
+    # The SAME derivation the reports use (adscan_core.reporting.workspace_posture).
+    # None means the workspace holds no assessment yet: the line then says so,
+    # rather than scoring an empty input as a clean 100/100.
+    assessed = load_workspace_posture(ws_path)
+    posture = assessed.score if assessed is not None else None
 
     age_days = int(max(0.0, time.time() - mtime) // 86400)
     return posture, ws_path.name, age_days
@@ -257,8 +233,12 @@ def _render_intro_lite() -> Group:
     )
 
 
-def _render_intro_pro() -> Group:
+def _render_intro_pro(deliverables_dir: str | None = None) -> Group:
     """Render the PRO intro body.
+
+    ``deliverables_dir`` is the deliverables folder of the active workspace when
+    the caller knows it. The splash usually runs before a workspace is chosen,
+    so the default wording names the folder without a placeholder token.
 
     It carries no licence line of its own. The licence is stated once, by the
     banner directly above it (``status_view.banner_text``, read from the signed
@@ -273,18 +253,20 @@ def _render_intro_pro() -> Group:
 
     cmd_demo = Text()
     cmd_demo.append("  adscan demo      ", style=f"{_BRAND_CYAN} on grey11")
-    cmd_demo.append("generate a sample client kit (4 PDFs)", style="dim")
+    cmd_demo.append("generate a sample client kit (up to 4 PDFs)", style="dim")
 
     cmd_ci = Text()
     cmd_ci.append("  adscan ci        ", style=f"{_BRAND_CYAN} on grey11")
     cmd_ci.append("run a real assessment", style="dim")
 
     footer = Text()
-    footer.append("Outputs land in ")
-    footer.append(
-        "~/.adscan/workspaces/<domain>/deliverables/",
-        style=f"{_BRAND_CYAN} on grey11",
-    )
+    if deliverables_dir:
+        footer.append("Outputs land in ")
+        footer.append(deliverables_dir, style=f"{_BRAND_CYAN} on grey11")
+    else:
+        footer.append("Outputs land in the ")
+        footer.append("deliverables", style=f"{_BRAND_CYAN} on grey11")
+        footer.append(" folder of each run's workspace, under ~/.adscan/workspaces/")
 
     return Group(
         headline,
@@ -296,7 +278,7 @@ def _render_intro_pro() -> Group:
     )
 
 
-def render_intro(*, force_pro: bool | None = None) -> Group:
+def render_intro(*, force_pro: bool | None = None, deliverables_dir: str | None = None) -> Group:
     """Branched dispatch for the tier-aware intro.
 
     Args:
@@ -309,7 +291,7 @@ def render_intro(*, force_pro: bool | None = None) -> Group:
         (ASCII art, badges, links strip).
     """
     is_pro = tier.is_pro() if force_pro is None else force_pro
-    return _render_intro_pro() if is_pro else _render_intro_lite()
+    return _render_intro_pro(deliverables_dir) if is_pro else _render_intro_lite()
 
 
 # ---------------------------------------------------------------------------
@@ -379,18 +361,27 @@ def _render_card(card: _Card) -> Panel:
     return Panel(body, border_style=f"dim {ADSCAN_PRIMARY}", padding=(0, 1))
 
 
-def _render_posture_line(
-    posture: PostureScore,
+def render_posture_line(
+    posture: PostureScore | None,
     *,
     workspace_name: str | None,
     last_scan_age_days: int | None,
 ) -> Text:
-    label_upper = str(posture.label or "Unknown").upper()
+    """The welcome screen's "Latest" line, shared by the host and container screens.
+
+    ``posture`` is ``None`` when the latest workspace holds no assessment yet: the
+    line says "not assessed", never a score, because an empty input scores
+    100/100 and would read as a clean directory.
+    """
     pieces: list[str] = []
     if workspace_name:
-        pieces.append(f"workspace [bold]{workspace_name}[/bold]")
-    pieces.append(f"posture [bold {ADSCAN_PRIMARY}]{posture.score}/100[/]")
-    pieces.append(f"[bold]{label_upper}[/bold]")
+        pieces.append(f"workspace [bold]{escape(workspace_name)}[/bold]")
+    if posture is None:
+        pieces.append("posture [bold]not assessed[/bold]")
+    else:
+        label_upper = str(posture.label or "Unknown").upper()
+        pieces.append(f"posture [bold {ADSCAN_PRIMARY}]{posture.score}/100[/]")
+        pieces.append(f"[bold]{label_upper}[/bold]")
     if last_scan_age_days is not None:
         if last_scan_age_days <= 0:
             pieces.append("scanned today")
@@ -412,53 +403,6 @@ def _render_links_strip(*, version_tag: str | None) -> Text:
     return Text.from_markup("  [dim]" + "  ·  ".join(parts) + "[/dim]")
 
 
-def _count_findings(report: dict) -> dict[str, int]:
-    out = {"critical": 0, "high": 0, "medium": 0, "low": 0}
-    if not isinstance(report, dict):
-        return out
-    findings = report.get("findings") or report.get("vulnerabilities") or []
-    if isinstance(findings, dict):
-        # Already pre-bucketed.
-        for k in out:
-            try:
-                out[k] = int(findings.get(k, 0) or 0)
-            except (TypeError, ValueError):
-                out[k] = 0
-        return out
-    if isinstance(findings, list):
-        for item in findings:
-            if not isinstance(item, dict):
-                continue
-            sev = str(item.get("severity") or item.get("risk") or "").strip().lower()
-            if sev in out:
-                out[sev] += 1
-    return out
-
-
-def _count_paths_to_da(report: dict) -> int:
-    if not isinstance(report, dict):
-        return 0
-    for key in ("paths_to_da", "paths_to_domain_admin", "attack_paths"):
-        v = report.get(key)
-        if isinstance(v, int):
-            return max(0, v)
-        if isinstance(v, list):
-            return len(v)
-    return 0
-
-
-def _count_tier0(report: dict) -> int:
-    if not isinstance(report, dict):
-        return 0
-    for key in ("tier0_exposed", "tier_0_exposed", "tier0_compromised"):
-        v = report.get(key)
-        if isinstance(v, int):
-            return max(0, v)
-        if isinstance(v, list):
-            return len(v)
-    return 0
-
-
 def discovery_cards() -> Iterable[_Card]:
     return _PATH_CARDS
 
@@ -468,6 +412,7 @@ __all__ = (
     "discovery_cards",
     "load_latest_posture_host",
     "print_welcome_host",
+    "render_posture_line",
     "render_intro",
     "_render_intro_lite",
     "_render_intro_pro",

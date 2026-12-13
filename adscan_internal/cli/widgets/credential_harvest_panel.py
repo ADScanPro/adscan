@@ -38,6 +38,7 @@ from adscan_internal.services.compromise_class import (
     privilege_tier_label,
 )
 from adscan_internal.services.credential_harvest_record import HarvestedPrincipal
+from adscan_internal.services.credential_harvest_view import activation_credential_origin
 
 _TIER_RANK: dict[str, int] = {
     PrivilegeTier.TIER0_DIRECT.value: 3,
@@ -79,6 +80,9 @@ _CRACK_STATUS_STYLE: dict[str, str] = {
     # A crack waiting its turn behind another crack — quieter than the active
     # "cracking" (amber): dim + muted so the eye reads it as "not working yet".
     "queued": f"dim {COLOR_MUTED}",
+    # A crack that gave the cracking device to the scan's own crack: waiting,
+    # like "queued", but for the scan rather than for another background crack.
+    "paused": f"dim {COLOR_MUTED}",
     "rainbow_pending": COLOR_AMBER,
     "uncrackable_machine": COLOR_MUTED,
     "uncracked": COLOR_MUTED,
@@ -93,8 +97,8 @@ _MODE_HASH_FAMILY: dict[str, str] = {
     "19600": "Kerberoast",
     "19700": "Kerberoast",
     "18200": "AS-REP",
-    "19800": "AS-REP",
-    "19900": "AS-REP",
+    "32100": "AS-REP",
+    "32200": "AS-REP",
 }
 
 # The effort ladder, so escalation offers only tiers strictly above the max
@@ -115,6 +119,10 @@ _SOURCE_LABEL: dict[str, str] = {
     "kerberoasting": "kerberoast",
     "asreproasting": "AS-REP roast",
     "offline_crack": "offline password crack",
+    "share_capture": "share bait capture",
+    "coercion_capture": "coerced authentication capture",
+    "network_capture": "captured network authentication",
+    "timeroasting": "timeroast",
 }
 
 
@@ -229,12 +237,19 @@ def _queued_status_text() -> str:
     return "queued · waiting for the running crack"
 
 
+def _paused_status_text() -> str:
+    """The status phrase of a crack that gave way to the scan's own crack."""
+    return "paused · the scan is using the cracking device"
+
+
 def _status_cell(record: HarvestedPrincipal) -> Text:
     style = _CRACK_STATUS_STYLE.get(record.crack_status, COLOR_MUTED)
     if record.crack_status == "cracking":
         return Text(_cracking_status_text(record), style=style)
     if record.crack_status == "queued":
         return Text(_queued_status_text(), style=style)
+    if record.crack_status == "paused":
+        return Text(_paused_status_text(), style=style)
     parts = [_status_label(record)]
     family = _MODE_HASH_FAMILY.get(str(record.mode).strip())
     if family:
@@ -296,6 +311,7 @@ def build_credential_harvest_panel(records: list[HarvestedPrincipal]):
 from typing import Any  # noqa: E402
 
 from adscan_core import telemetry  # noqa: E402
+from adscan_core.domain_auth_state import domain_is_pwned  # noqa: E402
 from adscan_core.rich_output import (  # noqa: E402
     confirm_ask,
     print_exception,
@@ -373,6 +389,55 @@ _TIER0_VALUES: frozenset[str] = frozenset(
 )
 
 
+def _pivot_from_harvested_principals(
+    shell: Any, domain: str, principals: list[str]
+) -> None:
+    """The ONE place the BACKGROUND-crack harvest flows trigger the pivot.
+
+    Both the interactive selector (:func:`_offer_add_credential_and_scan`,
+    reached by the on-demand ``harvest`` command and the foreground drains) and
+    the non-interactive value-prioritized auto-activation
+    (:func:`_ci_auto_activate_path_completing`, also reached by the between-phase
+    drain) route through here, so the pwned gate is a SINGLE decision, not a copy
+    per call site. This batch pivot's params (``scope="principals"`` dedup,
+    ``max_depth=10``, value-ordered) are WANTED for the not-pwned case, so the
+    pivot is KEPT — only gated.
+
+    Once ``domain`` is already ``pwned`` the pivot is SKIPPED: re-computing and
+    re-executing routes from every newly-harvested credential is redundant with
+    the post-compromise validation phase (the SSOT for route validation after
+    compromise) and is the work that freezes the live progress for most of the
+    scan. The credential itself is still stored — ``add_credential``
+    (``_activate_record``, run before this) keeps the cracked secret, so its
+    roasting step still renders as cracked (that derivation lives in
+    ``affected_assets.py``, separate from this route recompute). Before pwned the
+    pivot is how a mid-scan background crack advances the compromise, so it still
+    fires — the gate is pwned-specific, which also leaves the bootstrap case (the
+    first cracked credential on an un-authenticated domain) untouched.
+
+    (The SEQUENTIAL/blocking ``fast`` crack does NOT use this: there
+    ``add_credential`` is called with its DEFAULTS, so it already computes what
+    each principal reaches, and its redundant harvest offer was removed outright.)
+    """
+    if not principals:
+        return
+    if domain_is_pwned(getattr(shell, "domains_data", None), domain):
+        print_info_debug(
+            "harvest: skipping the attack-path pivot because the domain is "
+            "already pwned; post-compromise validation owns route re-execution "
+            "(the credential is still stored via add_credential)"
+        )
+        return
+    offer_attack_paths_for_execution_for_principals(
+        shell,
+        domain,
+        principals=list(principals),
+        max_depth=10,
+        target="all" if len(principals) <= 15 else "highvalue",
+        target_mode="object",
+    )
+
+
 def _resolve_stored_domain_secret(
     shell: Any, domain: str, username: str
 ) -> str | None:
@@ -439,6 +504,13 @@ def _activate_record(shell: Any, domain: str, record: HarvestedPrincipal) -> Non
         resolved = _resolve_stored_domain_secret(shell, domain, record.username)
         if resolved:
             secret = resolved
+    # An activation runs routes as this account: the domain's attack-path
+    # listing must be rebuilt after it when no scan will rebuild it (a drain at
+    # the prompt), or the web keeps the scope-limited snapshot the execution
+    # writes.
+    note_stale = getattr(shell, "_note_attack_listing_stale", None)
+    if callable(note_stale):
+        note_stale(domain)
     try:
         add_credential(
             domain,
@@ -448,7 +520,9 @@ def _activate_record(shell: Any, domain: str, record: HarvestedPrincipal) -> Non
             prompt_for_user_privs_after=False,
             skip_user_privs_enumeration=True,
             allow_empty_credential=(secret == ""),
-            credential_origin=record.source,
+            credential_origin=activation_credential_origin(
+                record.source, record.ntlm_version
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -522,14 +596,7 @@ def _offer_add_credential_and_scan(
     principals = [r.username for r in tier0] + selected
     if not principals:
         return
-    offer_attack_paths_for_execution_for_principals(
-        shell,
-        domain,
-        principals=principals,
-        max_depth=10,
-        target="all" if len(principals) <= 15 else "highvalue",
-        target_mode="object",
-    )
+    _pivot_from_harvested_principals(shell, domain, principals)
 
 
 def _escalation_target(max_effort: str) -> str:
@@ -594,6 +661,9 @@ def _offer_retry_uncracked(
                 ntlm_version=record.ntlm_version,
                 hash_file=record.hash_file,
                 effort=target,
+                # The retry's result must reach the same attack step the first
+                # crack's would: the record's source IS its capture origin.
+                capture_origin=record.source,
             )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
@@ -773,12 +843,66 @@ def activate_and_escalate_harvest_ci(
         print_exception(exception=exc)
 
 
+def activate_path_completing_harvest(
+    shell: Any, domain: str, records: list[HarvestedPrincipal]
+) -> None:
+    """Activate the recovered credentials that are Tier 0 or complete a validated path.
+
+    The activation half of :func:`activate_and_escalate_harvest_ci`, without
+    escalating any crack: what a person runs to re-run the routes a password
+    recovered after the scan moved (``recover_passwords``' re-run). The same
+    classification and the same activation (``add_credential`` and the chained
+    enumeration, through every scope gate and the lockout guard). Never raises.
+    """
+    if not records:
+        return
+    try:
+        classification = _ci_classify_against_graph(shell, domain, records)
+        _ci_auto_activate_path_completing(shell, domain, records, classification)
+    except Exception as exc:  # noqa: BLE001 — best-effort, like the scan-end path
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def _ci_default_class(
     classification: "dict[str, tuple[PrivilegeTier | None, CompromiseClass]]", username: str
 ) -> "tuple[PrivilegeTier | None, CompromiseClass]":
     return classification.get(
         username.strip().lower(), (PrivilegeTier.TIER2, CompromiseClass.NONE)
     )
+
+
+def _domain_authenticated(shell: Any, domain: str) -> bool:
+    """Whether ADscan holds a working credential for ``domain`` (auth or pwned)."""
+    try:
+        from adscan_core.domain_auth_state import is_authenticated_state  # noqa: PLC0415
+
+        domains_data = getattr(shell, "domains_data", None) or {}
+        return bool(is_authenticated_state((domains_data.get(domain) or {}).get("auth")))
+    except Exception:  # noqa: BLE001 - unknown reads as authenticated (no forced activation)
+        return True
+
+
+def _append_harvest_provenance(shell: Any, domain: str, record: HarvestedPrincipal) -> None:
+    """Record a harvested crack in the provenance of an account already stored."""
+    if not record.secret:
+        return
+    try:
+        from adscan_internal.services.credentials.privilege_role import (  # noqa: PLC0415
+            append_credential_origin,
+        )
+
+        append_credential_origin(
+            shell,
+            domain=domain,
+            username=record.username,
+            origin=activation_credential_origin(record.source, record.ntlm_version),
+            secret=record.secret,
+            secret_kind="password",
+        )
+    except Exception as exc:  # noqa: BLE001 - provenance is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _ci_auto_activate_path_completing(
@@ -793,6 +917,11 @@ def _ci_auto_activate_path_completing(
         key=lambda r: -_ci_value_priority(*_ci_default_class(classification, r.username)),
     )
     activated: list[str] = []
+    # On a domain ADscan holds no credential for, the first cracked account IS
+    # the progression (it runs the authenticated scan), whatever its tier: an
+    # unauthenticated graph cannot grade it yet. One is enough; the scan it
+    # starts grades the rest.
+    first_credential = not _domain_authenticated(shell, domain)
     for record in ranked:
         # Only a BACKGROUND crack carries the recovered plaintext to add; a
         # spraying "captured" record is already in the store (spraying activated
@@ -800,10 +929,15 @@ def _ci_auto_activate_path_completing(
         if record.crack_status != "cracked":
             continue
         tier, reach = _ci_default_class(classification, record.username)
-        if _ci_value_priority(tier, reach) <= 0:
+        if _ci_value_priority(tier, reach) <= 0 and not (first_credential and not activated):
             continue  # not Tier 0, no validated path to Tier 0 → harvested-only
         if _credential_already_stored(shell, domain, record.username):
-            continue  # dedupe: spraying (or an earlier step) already activated it
+            # Already held through another technique (spraying, a replication):
+            # not re-added, but this acquisition joins its provenance, so a
+            # password the capture gave away first is not credited to the later
+            # technique alone.
+            _append_harvest_provenance(shell, domain, record)
+            continue
         _activate_record(shell, domain, record)
         activated.append(record.username)
     if not activated:
@@ -812,14 +946,7 @@ def _ci_auto_activate_path_completing(
         f"Auto-activated {len(activated)} path-completing credential(s) "
         "(Tier 0 / validated path to Tier 0) and pivoting."
     )
-    offer_attack_paths_for_execution_for_principals(
-        shell,
-        domain,
-        principals=activated,
-        max_depth=10,
-        target="all" if len(activated) <= 15 else "highvalue",
-        target_mode="object",
-    )
+    _pivot_from_harvested_principals(shell, domain, activated)
 
 
 def _ci_escalate_thorough_by_value(
@@ -856,6 +983,9 @@ def _ci_escalate_thorough_by_value(
                 ntlm_version=record.ntlm_version,
                 hash_file=record.hash_file,
                 effort=target,
+                # The retry's result must reach the same attack step the first
+                # crack's would: the record's source IS its capture origin.
+                capture_origin=record.source,
             )
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
@@ -1078,14 +1208,22 @@ def _surface_between_phase_delta(
         for record in newly_cracked
         if _ci_value_priority(*_ci_default_class(classification, record.username)) > 0
     ]
+    if not _domain_authenticated(shell, domain):
+        # No credential for this domain yet: a cracked account is its first
+        # credential and the whole progression, so it is offered whatever its
+        # tier (an unauthenticated graph cannot grade it).
+        high_value = list(newly_cracked)
 
     console = getattr(shell, "console", None)
     if is_non_interactive(shell):
-        # CI: render the consolidated table for the log; do NOT prompt. The
-        # scan-end Phase-2b path (``activate_and_escalate_harvest_ci``) owns the
-        # value-prioritized auto-activation there — never double-handle it here.
+        # CI: render the table for the log, then auto-activate the NEW cracked
+        # credentials that are Tier 0 or complete a validated path to Tier 0, so
+        # the remaining phases and the post-compromise phase run as the newly
+        # owned account instead of waiting for scan end. Lower-value cracks stay
+        # harvested-only (the scan-end path still runs for anything missed).
         if console is not None:
             console.print(build_credential_harvest_panel(records))
+        _ci_auto_activate_path_completing(shell, domain, newly_cracked, classification)
         return
 
     if high_value:
@@ -1120,11 +1258,12 @@ def maybe_surface_high_value_cracks_between_phases(shell: Any, domain: str) -> N
 
     Gating:
 
-    * Only the long AUTHENTICATED scan (``shell.scan_mode == "auth"`` — set by
-      ``start_auth`` and the ``adscan ci`` auth path) gets between-phase breaks;
-      a short ``start_unauth`` scan keeps scan-end-only surfacing. This is the
-      small predicate, not a forked flow — ``run_enumeration`` is the auth flow,
-      and ``start_unauth`` never reaches it.
+    * It runs inside a scan (``scan_control().in_scan()``). An authenticated
+      scan reaches it at each phase boundary from Attack Paths Discovery on; an
+      unauthenticated scan reaches it after its capture surfaces, so the
+      poisoning crack that is an unauthenticated scan's first credential is
+      surfaced (interactive) or activated (unattended) while the scan runs,
+      instead of only at the prompt after it. A call outside a scan is a no-op.
     * Loop guard (belt-and-suspenders): the seam is loop-free by construction,
       but if a running event loop is ever present this DEFERS (the completed
       cracks stay queued on the registry bus for the next loop-free drain /
@@ -1133,7 +1272,9 @@ def maybe_surface_high_value_cracks_between_phases(shell: Any, domain: str) -> N
     Best-effort and idempotent: never raises, never breaks the scan.
     """
     try:
-        if str(getattr(shell, "scan_mode", "") or "") != "auth":
+        from adscan_core.scan_control import scan_control  # noqa: PLC0415
+
+        if not scan_control().in_scan():
             return
         from adscan_internal.cli.repl_background_surfacing import (  # noqa: PLC0415
             running_event_loop_present,

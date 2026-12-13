@@ -9,6 +9,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/ADScanPro/adscan?logo=github)](https://github.com/ADscanPro/adscan/stargazers)
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-blue.svg)](https://github.com/ADscanPro/adscan/blob/main/LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](https://github.com/ADscanPro/adscan)
+[![Selected for the Black Hat Asia 2027 Arsenal](https://img.shields.io/badge/Selected%20for-Black%20Hat%20Asia%202027%20Arsenal-000000.svg)](https://blackhat.com/asia/arsenal/schedule/)
 
 **Free Active Directory pentesting CLI for pentesters, red teamers and security consultants. Recon, Kerberoasting, ADCS and DCSync in one terminal, with the attack path to Domain Admin mapped as you go.**
 
@@ -16,7 +17,7 @@
 
 </div>
 
-ADscan covers <!-- adscan:figure technique_count -->108<!-- /adscan:figure --> Active Directory attack techniques in a single workflow, from unauthenticated recon to AS-REP roasting, ADCS/ESC exploitation, credential harvesting and native attack-path analysis. It is free and source-available under the Business Source License 1.1.
+ADscan covers <!-- adscan:figure technique_count -->109<!-- /adscan:figure --> Active Directory attack techniques in a single workflow, from unauthenticated recon to AS-REP roasting, ADCS/ESC exploitation, credential harvesting and native attack-path analysis. It is free and source-available under the Business Source License 1.1.
 
 ```bash
 pipx install adscan   # Linux or macOS, with Docker running
@@ -24,7 +25,7 @@ adscan install        # pulls the runtime image, needs 15 GB free
 adscan start          # then type start_unauth
 ```
 
-On Windows there is nothing to install. Download `adscan.exe` from the [latest release](https://github.com/ADScanPro/adscan/releases/latest) and run it, no Docker and no Python needed. The [Quick Start](#quick-start) below has the details.
+On Windows there is nothing to install. Download the Windows zip or `adscan.exe` from the [latest release](https://github.com/ADScanPro/adscan/releases/latest) and run it, no Docker and no Python needed. The [Quick Start](#quick-start) below has the details.
 
 [![asciicast](https://asciinema.org/a/734180.svg)](https://asciinema.org/a/734180?autoplay=1)
 
@@ -60,7 +61,7 @@ adscan install
 adscan start
 ```
 
-**On Windows** there is no Docker and no Python to install. Download `adscan.exe` from the [latest GitHub release](https://github.com/ADScanPro/adscan/releases/latest), unblock it once (`Unblock-File .\adscan.exe` in PowerShell) and run it. It is one self-contained file that carries its own runtime and tools, so it works on a hardened, locked-down host. That is the usual assumed-breach scope, where your only foothold is a domain-joined Windows box.
+**On Windows** there is no Docker and no Python to install. The [latest GitHub release](https://github.com/ADScanPro/adscan/releases/latest) has a zip of the build as a folder (recommended) and the same build as a single `adscan.exe`. Unblock the download once with `Unblock-File` in PowerShell, extract the zip and run `adscan\adscan.exe`. The build carries its own runtime, its tools and the rockyou password list, so it works on a hardened, locked-down host with no internet access. That is the usual assumed-breach scope, where your only foothold is a domain-joined Windows box. The larger audit password list is a separate download that ADscan fetches on first use, or that you prepare ahead with `adscan wordlists install`. Every Windows file carries a GitHub build provenance attestation, which `gh attestation verify adscan.exe --repo ADScanPro/adscan` checks.
 
 > The [installation guide](https://adscanpro.com/go/gh-install) has Docker install steps for each distribution and the full Windows walkthrough.
 
@@ -70,11 +71,11 @@ Once inside the shell, start an unauthenticated recon:
 (ADscan) > start_unauth
 ```
 
-This discovers domain controllers, SMB exposure, null sessions, and roastable accounts without credentials. From there, run `start_auth` with a domain user to enumerate LDAP, collect BloodHound data, and build the attack graph.
+This discovers domain controllers, SMB exposure, null sessions, and roastable accounts without credentials. From there, run `start_auth` with a domain user to enumerate LDAP, run graph collection, and build the attack graph.
 
 ### One command instead of the shell (PRO)
 
-`adscan ci` runs the whole pipeline non-interactively: preflight, recon, enumeration, exploitation, reporting, no prompts. Same engine, no shell. It is a **PRO** capability, because automation and unattended runs are what you pay for. The free LITE tier gives you the full interactive `adscan start` shell on every platform.
+`adscan ci` runs the whole pipeline non-interactively: preflight, recon, enumeration, exploitation, reporting, no prompts. Same engine, no shell. It is a **PRO** capability, because automation and unattended runs are what you pay for. The free ADscan Community edition gives you the full interactive `adscan start` shell on every platform.
 
 ```bash
 # Authenticated scan of a domain, under the Audit built-in policy
@@ -87,7 +88,7 @@ adscan ci unauth --policy lab_ctf --interface eth0 --dc-ip 10.0.0.1
 
 The `auth`/`unauth` positional and `--policy` are required. The scan policy decides what runs and the scan pace: `lab_ctf`, `audit`, `production_sensitive`, or one you saved (`adscan policy list`, `adscan policy create`). `--pacing` and `--pace-profile` are optional; without them the run uses the policy's own pace. `adscan ci --help` lists the rest.
 
-`adscan ci` makes every decision the interactive shell would ask you about, so it's built for pipelines, lab automation, and unattended engagement runs. For client work where you want to review each decision, the interactive `adscan start` shell (free on LITE) is the supported path.
+`adscan ci` makes every decision the interactive shell would ask you about, so it's built for pipelines, lab automation, and unattended engagement runs. For client work where you want to review each decision, the interactive `adscan start` shell (free on ADscan Community) is the supported path.
 
 ---
 
@@ -100,7 +101,7 @@ Most AD pentesters use 5-8 separate tools. ADscan replaces the chain:
 | **Platform** | Linux/Win | Linux/Win | Linux | Linux | Linux/Win |
 | **AD enumeration** | Full | Partial | No | Partial | No |
 | **Kerberoasting** | Yes | Yes | No | Yes | No |
-| **AD CS <!-- adscan:figure adcs_esc_span -->ESC1–ESC17<!-- /adscan:figure -->** | Yes (<!-- adscan:figure adcs_esc_executed_count -->13<!-- /adscan:figure --> auto, <!-- adscan:figure adcs_esc_detected_only_count -->4<!-- /adscan:figure --> detected) | No | Yes (manual) | No | No |
+| **AD CS <!-- adscan:figure adcs_esc_span -->ESC1–ESC17<!-- /adscan:figure -->** | Yes (<!-- adscan:figure adcs_esc_executed_count -->13<!-- /adscan:figure --> executable per policy, <!-- adscan:figure adcs_esc_detected_only_count -->4<!-- /adscan:figure --> detected) | No | Yes (manual) | No | No |
 | **Attack paths** | Native graph | No | No | No | Yes |
 | **DCSync** | Yes | Yes | No | Yes | No |
 | **Single workflow** | Yes | No | No | No | No |
@@ -112,16 +113,16 @@ ADscan is not a replacement for every tool in every scenario. It is the fastest 
 
 ## Kerberoasting, ADCS and AD Attack Coverage
 
-ADscan covers <!-- adscan:figure technique_count -->108<!-- /adscan:figure --> Active Directory attack techniques across the kill chain, <!-- adscan:figure supported_technique_count -->69<!-- /adscan:figure --> of them executed end to end. The [full technique coverage table](COVERAGE.md) lists every one, generated from the product catalog and mapped to MITRE ATT&CK.
+ADscan covers <!-- adscan:figure technique_count -->109<!-- /adscan:figure --> Active Directory attack techniques across the kill chain, <!-- adscan:figure supported_technique_count -->70<!-- /adscan:figure --> of them executed end to end. The [full technique coverage table](COVERAGE.md) lists every one, generated from the product catalog and mapped to MITRE ATT&CK.
 
 <table>
 <tr>
 <td width="50%">
 
-### LITE (Free, Source Available)
+### ADscan Community (Free, Source Available)
 
 **Everything a pentester could do manually, without the toolchain:**
-- Two operation modes: automatic (runs the flow end-to-end) and semi-automatic (pauses for operator approval at decision points)
+- Two interactive shell modes in ADscan Community. Automatic answers routine prompts like which accounts to crack with defaults, and semi-automatic pauses at decision points. Both confirm executing each attack-path step.
 - DNS, LDAP, SMB, Kerberos enumeration
 - AS-REP Roasting and Kerberoasting
 - Password spraying
@@ -139,8 +140,8 @@ ADscan covers <!-- adscan:figure technique_count -->108<!-- /adscan:figure --> A
 
 **What takes days manually, automated:**
 - Algorithmic attack graph generation
-- Auto-exploitation chains (unauthenticated to Domain Admin)
-- AD CS auto-exploitation of <!-- adscan:figure adcs_esc_executed -->ESC1–ESC9, ESC11, ESC13–ESC15<!-- /adscan:figure --> (<!-- adscan:figure adcs_esc_detected_only -->ESC10, ESC12, ESC16–ESC17<!-- /adscan:figure --> detected and mapped)
+- Unattended execution of attack chains from an unauthenticated foothold to Domain Admin with adscan ci. It runs the steps your scan policy enables.
+- AD CS execution of <!-- adscan:figure adcs_esc_executed -->ESC1–ESC9, ESC11, ESC13–ESC15<!-- /adscan:figure --> within the scan policy. (<!-- adscan:figure adcs_esc_detected_only -->ESC10, ESC12, ESC16–ESC17<!-- /adscan:figure --> detected and mapped.)
 - MITRE-mapped PDF reports
 - Multi-domain trust spidering
 - Advanced privilege escalation chains
@@ -176,7 +177,7 @@ start_unauth
 
 Discovers domain controllers, DNS, SMB null sessions, and roastable accounts without credentials.
 
-**Authenticated scan with BloodHound collection:**
+**Authenticated scan with graph collection:**
 
 ```bash
 # Inside the ADscan shell (after start_auth):
@@ -196,18 +197,18 @@ More walkthroughs:
 ## Want the Full Client Report?
 
 <a href="https://adscanpro.com/go/gh-report">
-  <img src="assets/report-hero.png" alt="ADscan PRO client report: cover, AD exposure score with severity breakdown, and per-framework compliance mapping, generated as an audit-ready PDF" width="880">
+  <img src="assets/report-hero.png" alt="ADscan PRO client report: cover, AD exposure score with severity breakdown, and per-framework compliance mapping generated as a PDF" width="880">
 </a>
 
-The PRO deliverable is an audit-ready PDF an executive and a sysadmin can both act on: a posture score, attack-path analysis, and per-framework compliance mapping. The pages above come from a sample engagement against a lab domain.
+The pages above come from the PRO client reports for a sample lab engagement. Across those reports, executives and sysadmins get a posture score, attack-path analysis and per-framework compliance mapping. Both can act on them.
 
-ADscan LITE gives you enumeration, attack paths, and findings in the terminal. **ADscan PRO** turns them into three client-ready PDFs in 90 seconds:
+ADscan Community gives you enumeration, attack paths, and findings in the terminal. **ADscan PRO** turns them into three client-ready PDFs in 90 seconds:
 
 - **Security Assessment Report:** the risk narrative, attack chains, and posture score a CISO and board can act on
 - **AD Hardening Playbook:** a 30-day remediation roadmap with effort and ownership per item
 - **AD Control Coverage Report:** your findings mapped to <!-- adscan:figure framework_list -->ENS, NIS2, ISO 27001, DORA, PCI DSS and CIS Benchmark<!-- /adscan:figure --> for the auditor
 
-Your first PRO assessment is free for a consultancy with a dated client engagement. [Request it at adscanpro.com/pro](https://adscanpro.com/go/gh-pro-report)
+Your first PRO assessment is free for a consultancy with a dated client engagement. [Request it here](https://adscanpro.com/go/gh-pro-report)
 
 ---
 
@@ -215,9 +216,9 @@ Your first PRO assessment is free for a consultancy with a dated client engageme
 
 | | |
 |---|---|
-| **OS** | Linux (Debian/Ubuntu/Kali/Parrot) or macOS with Docker Desktop; or Windows via the native self-contained bundle (no Docker, no Python) |
+| **OS** | Linux (Debian/Ubuntu/Kali/Parrot) or macOS with Docker Desktop; or Windows via the native build (no Docker, no Python) |
 | **Docker** | Required on Linux/macOS (Docker Engine; Compose is no longer needed). Not used by the Windows bundle |
-| **Disk** | Linux/macOS: 15 GB free before install, runtime image roughly 12 GB unpacked. Windows bundle: a few hundred MB |
+| **Disk** | Linux/macOS: 15 GB free before install, runtime image roughly 12 GB unpacked. On Windows, about 1 GB for the unpacked build, plus about 1 GB for the audit password list |
 | **Privileges** | Linux/macOS: `docker` group or `sudo`. Windows: runs as a normal domain user, no local admin required |
 | **Network** | Internet to pull the image or download the bundle, plus the target network |
 
@@ -231,15 +232,30 @@ Yes. On Linux (or macOS) ADscan runs entirely inside Docker. No Windows VM, no R
 
 ### Does ADscan run natively on Windows?
 
-Yes. `adscan.exe` from the latest GitHub release is a self-contained Windows build. It needs no Docker, no Python install and no local admin. It carries its own runtime and tools, so it works on a hardened, locked-down host, which is the usual assumed-breach scope where your only foothold is a domain-joined Windows box. The same engine runs on both platforms; only the packaging differs. On Windows without a GPU, password cracking falls back to CPU automatically, and the port scan runs in-process (no Npcap driver needed).
+Yes. The latest GitHub release has a self-contained Windows build, as a folder zip or as a single `adscan.exe`. It needs no Docker, no Python install and no local admin. It carries its own runtime, its tools and the rockyou password list, so it works on a hardened, locked-down host, which is the usual assumed-breach scope where your only foothold is a domain-joined Windows box. The audit password list of about 94 million entries is a separate download, checked against a checksum pinned in the build. ADscan fetches it on first use, and on a host with no internet access you import a copy with `adscan wordlists install --from`. The same engine runs on both platforms; only the packaging differs. On Windows without a GPU, password cracking falls back to CPU automatically, and the port scan runs in-process (no Npcap driver needed).
 
 ### Is ADscan safe to run in production Active Directory environments?
 
-ADscan LITE is read-only by default for enumeration. Exploitation steps (Kerberoasting, credential dumping, DCSync) require explicit operator confirmation. Run it in a test window with your client's written authorization. See the [security policy](SECURITY.md) for responsible use guidelines.
+What ADscan does in the domain depends on the scan policy you choose and edit.
+
+<!-- adscan:block policy_comparison -->
+
+| | Production-sensitive | Audit | Lab / CTF |
+|---|---|---|---|
+| Changes in your directory | None | 21 attack steps<br>21 roll back automatically when possible | 47 attack steps<br>21 roll back automatically when possible, 18 roll back with the cleanup account, 4 need a manual cleanup step and 4 cannot be undone |
+| Steps that need a cleanup account | None | 18 attack steps<br>Run only with a cleanup account able to undo their change | Run without one<br>What no account can undo is listed for your team |
+| Password attempts | None | 20 attack steps and 1 vulnerability check<br>Limited by a lockout guard | 20 attack steps and 1 vulnerability check<br>Limited by a lockout guard |
+| Makes other systems authenticate to the scanner | No | 4 attack steps and 6 vulnerability checks | 8 attack steps and 6 vulnerability checks |
+| Pace | Polite | Normal | Fast |
+| Who decides each attack step | An operator approves each step | Automatic<br>Attack steps are confirmed one by one in an interactive scan | Automatic<br>Attack steps are confirmed one by one in an interactive scan |
+
+<!-- /adscan:block -->
+
+The shell preselects Audit for real environments, and policy use switches policies. Audit reverts its changes, sprays passwords below lockout thresholds, and leaves off steps needing manual cleanup or lacking revert. Production-sensitive changes nothing in the directory, though it reads credentials via targeted DCSync, LAPS and gMSA passwords, plus Kerberoasting and AS-REP roasting tickets. Lab / CTF is for labs. Turn off any family or check with policy exclude, except directory collection and port scans. The ADscan Community shell asks before executing each attack-path step, while adscan ci in PRO executes only policy-enabled steps. ADscan checks Zerologon, noPac and PrintNightmare without exploiting them, and never resets passwords on krbtgt, computer, managed service or Entra ID sync accounts. For revertible changes, it undoes each and re-reads the object to verify; unconfirmed reverts are reported as pending manual cleanup with the object and command, never as done. Reports state which policy ran. Run only with written authorization, and check the [scan policy guide](https://adscanpro.com/go/gh-policies) for details.
 
 ### How is ADscan different from BloodHound?
 
-BloodHound is a graph analysis tool that requires separate data collection (SharpHound or AzureHound). ADscan collects data, builds the attack graph, and executes the attack chain from one terminal. LITE includes native graph collection compatible with BloodHound CE. PRO adds algorithmic attack path auto-exploitation.
+BloodHound is a graph analysis tool that requires separate data collection (SharpHound or AzureHound). ADscan collects data, builds the attack graph, and executes the attack chain from one terminal. ADscan Community includes its own graph collection. PRO adds unattended runs with adscan ci that execute only the attack steps the scan policy enables, plus the client deliverables.
 
 ### Is ADscan open source?
 
@@ -268,7 +284,7 @@ uv run pytest -m unit
 
 Bug reports, lab reproductions, command-output samples, and focused pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow and required checks.
 
-Enterprise support: [hello@adscanpro.com](mailto:hello@adscanpro.com)
+Enterprise support: [hello@adscan.eu](mailto:hello@adscan.eu)
 
 ---
 
@@ -291,6 +307,6 @@ Source available under the [Business Source License 1.1](LICENSE).
 
 <div align="center">
 
-(c) 2024-2026 Yeray Martin Dominguez | [adscanpro.com](https://adscanpro.com/go/gh-site)
+(c) 2024-2026 Yeray Martin Dominguez | [ADscan](https://adscanpro.com/go/gh-site)
 
 </div>

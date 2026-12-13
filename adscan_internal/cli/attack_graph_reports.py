@@ -70,9 +70,6 @@ from adscan_internal.services.identity_risk_service import (
     get_identity_risk_record,
     load_or_build_identity_risk_snapshot,
 )
-from adscan_internal.services.identity_choke_point_service import (
-    build_identity_choke_point_snapshot,
-)
 from adscan_internal.services.adcs_path_display import (
     resolve_adcs_display_target,
 )
@@ -3660,11 +3657,14 @@ def _process_aces_for_exploitation(
                             target_domain,
                         )
                 elif target_type == "ou":
-                    respuesta = confirm_directory_change(
+                    # The technique is OU inheritance abuse, and only GenericAll
+                    # can add the inheritable entry (GenericWrite has no
+                    # WRITE_DAC).
+                    respuesta = "genericall" in acl and confirm_directory_change(
                         shell,
-                        "Do you want to exploit the GenericAll/GenericWrite "
+                        "Do you want to exploit the GenericAll "
                         f"privilege on {display_name}?",
-                        check_id="step:genericall",
+                        check_id="step:ouinheritanceabuse",
                     )
                     if respuesta:
                         shell.exploit_generic_all_ou(
@@ -3679,7 +3679,7 @@ def _process_aces_for_exploitation(
                         shell,
                         "Do you want to exploit the GenericAll/GenericWrite "
                         f"privilege on {display_name}?",
-                        check_id="step:genericall",
+                        check_id="step:addmember",
                     )
                     if respuesta:
                         marked_username = mark_sensitive(username, "user")
@@ -4003,24 +4003,6 @@ def run_users(shell: BloodHoundShell, target_domain: str) -> None:
     run_direct_domain_control_identities(shell, target_domain)
     run_domain_compromise_enablers(shell, target_domain)
     run_high_impact_privileges(shell, target_domain)
-    if hasattr(shell, "update_report_field"):
-        try:
-            from adscan_internal.services.identity_choke_point_service import (
-                load_or_build_identity_choke_point_snapshot,
-            )
-
-            snapshot = load_or_build_identity_choke_point_snapshot(shell, target_domain)
-            choke_points = (
-                snapshot.get("choke_points") if isinstance(snapshot, dict) else None
-            )
-            shell.update_report_field(
-                target_domain,
-                "identity_choke_points",
-                choke_points,
-            )
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
 
 
 def run_all_users(shell: BloodHoundShell, target_domain: str) -> None:
@@ -4051,7 +4033,6 @@ def run_all_users(shell: BloodHoundShell, target_domain: str) -> None:
             source="bloodhound_enabled_users",
         )
         build_identity_risk_snapshot(shell, target_domain)
-        build_identity_choke_point_snapshot(shell, target_domain)
         emit_event(
             "coverage",
             phase="domain_analysis",
@@ -4067,7 +4048,7 @@ def run_all_users(shell: BloodHoundShell, target_domain: str) -> None:
         telemetry.capture_exception(e)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"BloodHound user query failed for {marked_target_domain}. Ensure data is ingested in BloodHound CE."
+            f"The user inventory query failed for {marked_target_domain}. Run the domain collection and retry."
         )
         print_exception(show_locals=False, exception=e)
         return
@@ -4108,7 +4089,7 @@ def run_control_exposure_identities(shell: BloodHoundShell, target_domain: str) 
         telemetry.capture_exception(e)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"BloodHound control exposure inventory query failed for {marked_target_domain}. Ensure data is ingested in BloodHound CE."
+            f"The control exposure inventory query failed for {marked_target_domain}. Run the domain collection and retry."
         )
         print_exception(show_locals=False, exception=e)
         return
@@ -4147,7 +4128,7 @@ def run_direct_domain_control_identities(
         telemetry.capture_exception(e)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"BloodHound direct domain control inventory query failed for {marked_target_domain}. Ensure data is ingested in BloodHound CE."
+            f"The direct domain control inventory query failed for {marked_target_domain}. Run the domain collection and retry."
         )
         print_exception(show_locals=False, exception=e)
         return
@@ -4184,7 +4165,7 @@ def run_domain_compromise_enablers(shell: BloodHoundShell, target_domain: str) -
         telemetry.capture_exception(e)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"BloodHound domain compromise enabler inventory query failed for {marked_target_domain}. Ensure data is ingested in BloodHound CE."
+            f"The domain compromise enabler inventory query failed for {marked_target_domain}. Run the domain collection and retry."
         )
         print_exception(show_locals=False, exception=e)
         return
@@ -4224,7 +4205,7 @@ def run_high_impact_privileges(shell: BloodHoundShell, target_domain: str) -> No
         telemetry.capture_exception(e)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"BloodHound high-impact privilege inventory query failed for {marked_target_domain}. Ensure data is ingested in BloodHound CE."
+            f"The high-impact privilege inventory query failed for {marked_target_domain}. Run the domain collection and retry."
         )
         print_exception(show_locals=False, exception=e)
         return
@@ -4248,7 +4229,7 @@ def ask_for_users(shell: BloodHoundShell, target_domain: str) -> None:
     else:
         marked_target_domain = mark_sensitive(target_domain, "domain")
         if Confirm.ask(
-            f"Do you want to enumerate BloodHound users for the domain {marked_target_domain}?",
+            f"Do you want to enumerate users for the domain {marked_target_domain} from the collected graph?",
             default=True,
         ):
             run_users(shell, target_domain)
@@ -4265,10 +4246,16 @@ def _segment_password_policy_users(
     domain: str,
     users: list[str],
 ) -> dict[str, object]:
-    """Split risky users into direct-control, control-exposed, and standard segments."""
+    """Split risky users into direct-control, control-exposed, and standard segments.
+
+    ADscan's own accounts (scan, cleanup, created) are not part of any segment:
+    this is the one seam every password-policy and stale-account list passes.
+    """
+    from adscan_internal.services.scan_own_accounts import without_scan_own_accounts  # noqa: PLC0415
+
     ordered_users: list[str] = []
     normalized_to_display: dict[str, str] = {}
-    for user in users:
+    for user in without_scan_own_accounts(shell, domain, users):
         display = str(user or "").strip()
         normalized = normalize_samaccountname(display)
         if not display or not normalized or normalized in normalized_to_display:
@@ -5114,13 +5101,13 @@ def execute_passnotreq(
     """
     try:
         if users is None:
-            print_info_verbose(f"Executing BloodHound command for {file}: {command}")
+            print_info_verbose(f"Executing graph query for {file}: {command}")
             completed_process = shell.run_command(command, timeout=300)
             errors = completed_process.stderr
             if completed_process.returncode != 0:
                 marked_domain = mark_sensitive(domain, "domain")
                 print_error(
-                    f"Error creating the user list via BloodHound for domain {marked_domain}:"
+                    f"Error creating the user list from the directory inventory for domain {marked_domain}:"
                 )
                 if errors:
                     print_error(errors.strip())
@@ -5171,7 +5158,7 @@ def execute_passnotreq(
         telemetry.capture_exception(e)
         marked_domain = mark_sensitive(domain, "domain")
         print_error(
-            f"Error creating the user list via BloodHound for domain {marked_domain}: {str(e)}"
+            f"Error creating the user list from the directory inventory for domain {marked_domain}: {str(e)}"
         )
         print_exception(show_locals=False, exception=e)
 
@@ -5189,12 +5176,12 @@ def execute_stale_enabled_users(
     """Execute stale-enabled-user rendering and persist structured evidence."""
     try:
         if users is None:
-            print_info_verbose(f"Executing BloodHound command for {file}: {command}")
+            print_info_verbose(f"Executing graph query for {file}: {command}")
             completed_process = shell.run_command(command, timeout=300)
             if completed_process.returncode != 0:
                 marked_domain = mark_sensitive(domain, "domain")
                 print_error(
-                    f"Error creating the stale-enabled-user list via BloodHound for domain {marked_domain}:"
+                    f"Error creating the stale-enabled-user list from the directory inventory for domain {marked_domain}:"
                 )
                 if completed_process.stderr:
                     print_error(completed_process.stderr.strip())
@@ -5268,7 +5255,7 @@ def execute_stale_enabled_users(
         telemetry.capture_exception(e)
         marked_domain = mark_sensitive(domain, "domain")
         print_error(
-            f"Error creating the stale-enabled-user list via BloodHound for domain {marked_domain}: {str(e)}"
+            f"Error creating the stale-enabled-user list from the directory inventory for domain {marked_domain}: {str(e)}"
         )
         print_exception(show_locals=False, exception=e)
 
@@ -5872,7 +5859,7 @@ def execute_dc_access(
         return
     try:
         if paths is None:
-            print_info_verbose(f"Executing BloodHound DC access check: {command}")
+            print_info_verbose(f"Executing DC access check: {command}")
             completed_process = shell.run_command(command, timeout=300)
             stdout = completed_process.stdout
             stderr = completed_process.stderr
@@ -5880,7 +5867,7 @@ def execute_dc_access(
             if completed_process.returncode != 0:
                 marked_domain = mark_sensitive(domain, "domain")
                 print_error(
-                    f"Error executing BloodHound DC access command for domain {marked_domain} (Return Code: {completed_process.returncode}):"
+                    f"Error executing the domain controller access check for domain {marked_domain} (Return Code: {completed_process.returncode}):"
                 )
                 if stderr:
                     print_error(f"Stderr: {stderr.strip()}")
@@ -5891,7 +5878,7 @@ def execute_dc_access(
             if stderr:
                 marked_domain = mark_sensitive(domain, "domain")
                 print_warning(
-                    f"Warnings/errors from BloodHound DC access command for domain {marked_domain}: {stderr.strip()}"
+                    f"Warnings/errors from the domain controller access check for domain {marked_domain}: {stderr.strip()}"
                 )
 
             paths = []
@@ -5900,7 +5887,7 @@ def execute_dc_access(
             else:
                 marked_domain = mark_sensitive(domain, "domain")
                 print_warning(
-                    f"No stdout received from BloodHound DC access check for domain {marked_domain}."
+                    f"No output received from the domain controller access check for domain {marked_domain}."
                 )
 
         aces = []
@@ -5961,7 +5948,7 @@ def execute_dc_access(
         print_exception(exception=e)
         marked_domain = mark_sensitive(domain, "domain")
         print_error(
-            f"Exception during execution of bloodhound command for domain {marked_domain}: {str(e)}"
+            f"The domain controller access check failed for domain {marked_domain}: {str(e)}"
         )
 
 
@@ -6021,7 +6008,7 @@ def run_krbtgt(shell: BloodHoundShell, domain: str) -> None:
     except Exception as e:
         telemetry.capture_exception(e)
         print_error(
-            f"Failed to query BloodHound for krbtgt password age in domain {marked_domain}"
+            f"Failed to read the krbtgt password age from the collected directory data in domain {marked_domain}"
         )
         print_exception(show_locals=False, exception=e)
 
@@ -6061,7 +6048,7 @@ def execute_krbtgt(
     if last_change is None:
         marked_domain = mark_sensitive(domain, "domain")
         print_error(
-            f"Unable to resolve krbtgt password last change from BloodHound data in domain {marked_domain}"
+            f"Unable to resolve krbtgt password last change from the collected directory data in domain {marked_domain}"
         )
         return
 
@@ -6102,7 +6089,7 @@ def ask_for_computers(shell: BloodHoundShell, target_domain: str) -> None:
     else:
         marked_target_domain = mark_sensitive(target_domain, "domain")
         answer = Confirm.ask(
-            f"Do you want to enumerate BloodHound computers for the domain {marked_target_domain}?"
+            f"Do you want to enumerate computers for the domain {marked_target_domain} from the collected graph?"
         )
         if answer:
             run_computers(shell, target_domain)
@@ -6174,7 +6161,7 @@ def run_computers_all(shell: BloodHoundShell, target_domain: str) -> None:
         telemetry.capture_exception(exc)
         marked_target_domain = mark_sensitive(target_domain, "domain")
         print_error(
-            f"Error enumerating computers via BloodHound for domain {marked_target_domain}."
+            f"Error enumerating computers from the directory inventory for domain {marked_target_domain}."
         )
         print_exception(show_locals=False, exception=exc)
 
@@ -6303,7 +6290,7 @@ def execute_laps(
     """
     try:
         if computers is None:
-            print_info_verbose("Executing BloodHound LAPS computer enumeration")
+            print_info_verbose("Executing LAPS computer enumeration")
             completed_process = shell.run_command(command, timeout=300)
             errors = completed_process.stderr
             if completed_process.returncode != 0:

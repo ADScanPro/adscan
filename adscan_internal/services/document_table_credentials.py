@@ -30,6 +30,8 @@ import io
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterable, List, Optional, Sequence, Union
 
+from adscan_core.directory_locale import vocabulary
+
 # A cell whose header names one of these is a credential column: pair values in
 # that column with their own header. Deliberately excludes generic table labels
 # such as ``Field``/``Value``/``Name``/``Description`` so a ``Field | Value``
@@ -83,7 +85,15 @@ def _header_names_credential(header_cell: str) -> bool:
         return True
     # Tolerate multi-word headers such as "Service Password" or "API Key".
     tokens = set(normalized.replace("-", " ").replace("_", " ").split())
-    return bool(tokens & CREDENTIAL_HEADER_KEYWORDS)
+    if tokens & CREDENTIAL_HEADER_KEYWORDS:
+        return True
+    # A header in the estate's own language (Kennwort, Contraseña, 預設密碼,
+    # パスワード, Пароль). The words come from the directory-locale registry,
+    # each with the boundaries its script calls for: a Chinese compound header
+    # matches inside a longer word, a Latin one only as a word. Account-only
+    # headers (帳號, Benutzername) are not credential columns, exactly as
+    # ``username`` is not an English keyword above.
+    return bool(vocabulary().password_re.search(normalized))
 
 
 def reconstruct_table_lines(rows: Sequence[Sequence[object]]) -> List[str]:

@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.adscan_severity import reported_vuln_map_severity
+
 # ---------------------------------------------------------------------------
 # Navigator layer schema — pinned to the format ADscan emits.
 # Bumping these triples requires re-validating against the upstream schema.
@@ -152,7 +154,9 @@ def _iter_findings(report_data: Mapping[str, Any]) -> Iterable[dict[str, Any]]:
             yield {
                 "key": key_text,
                 "title": entry.get("title") or entry.get("_title") or key_text,
-                "severity": entry.get("severity") or entry.get("_severity"),
+                # The band the report rates the finding under (authored
+                # contextual first, baseline only for an unrated artifact).
+                "severity": reported_vuln_map_severity(entry),
                 "mitre": list(mitre),
             }
 

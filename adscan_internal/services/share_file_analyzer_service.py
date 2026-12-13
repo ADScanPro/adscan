@@ -24,6 +24,31 @@ from adscan_internal.services.base_service import BaseService
 
 CommandExecutor = Callable[..., subprocess.CompletedProcess[str] | None]
 _NTLM_HASH_DUMP_TEXT_EXTENSIONS = (".txt", ".log", ".csv")
+
+#: Text read per block by the line-format parsers.
+_TEXT_BLOCK_BYTES = 4 * 1024 * 1024
+
+#: A line longer than this is read in parts (no dump line comes near it).
+_TEXT_LINE_LIMIT_BYTES = 1024 * 1024
+
+
+def _iter_text_line_blocks(path: Path):
+    """Yield the text of ``path`` in blocks of whole lines, about 4 MB each."""
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+        block: list[str] = []
+        size = 0
+        while True:
+            line = handle.readline(_TEXT_LINE_LIMIT_BYTES)
+            if not line:
+                break
+            block.append(line)
+            size += len(line)
+            if size >= _TEXT_BLOCK_BYTES:
+                yield "".join(block)
+                block = []
+                size = 0
+        if block:
+            yield "".join(block)
 _OFFICE_ENCRYPTED_EXTENSIONS = (
     ".xlsx", ".xlsm", ".xls", ".docx", ".doc", ".pptx", ".ppt"
 )
@@ -317,8 +342,18 @@ class ShareFileAnalyzerService(BaseService):
                 notes=notes,
             )
         if lowered_path.endswith(_NTLM_HASH_DUMP_TEXT_EXTENSIONS):
+            # Line format, so the file is read in blocks of whole lines: a log
+            # of any size costs one block of memory, never the whole file.
+            findings = []
+            notes = []
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                for block in _iter_text_line_blocks(path):
+                    block_findings, block_notes = self._analyze_ntlm_hash_dump_text(
+                        source_path=str(path),
+                        text=block,
+                    )
+                    findings.extend(block_findings)
+                    notes.extend(block_notes)
             except Exception as exc:  # noqa: BLE001
                 return ShareFileAnalyzerResult(
                     handled=True,
@@ -327,10 +362,6 @@ class ShareFileAnalyzerService(BaseService):
                     findings=[],
                     notes=[f"Text read failure: {type(exc).__name__}."],
                 )
-            findings, notes = self._analyze_ntlm_hash_dump_text(
-                source_path=str(path),
-                text=text,
-            )
             if not findings:
                 return ShareFileAnalyzerResult(
                     handled=False,
@@ -480,31 +511,15 @@ class ShareFileAnalyzerService(BaseService):
                     )
                     continue
 
-                try:
-                    with archive.open(entry, "r") as handle:
-                        if isinstance(max_entry_bytes, int):
-                            entry_bytes = handle.read(max_entry_bytes + 1)
-                        else:
-                            entry_bytes = handle.read()
-                except Exception as exc:  # noqa: BLE001
-                    notes.append(
-                        f"Could not read DMP entry {entry_name}: {type(exc).__name__}."
-                    )
-                    continue
-
-                if isinstance(max_entry_bytes, int) and len(entry_bytes) > max_entry_bytes:
-                    notes.append(
-                        "Skipped DMP entry due read cap overflow: "
-                        f"{entry_name} (> {max_entry_bytes} bytes)."
-                    )
-                    continue
-
-                processed_entries += 1
-                entry_findings, entry_notes = self._analyze_dmp_bytes(
-                    source_path=f"{source_path}::{entry_name}",
-                    dmp_bytes=entry_bytes,
-                    truncated=False,
+                # Streamed to a file and parsed from there, never read whole:
+                # an embedded memory dump is as large as the host's memory was.
+                analysed, entry_findings, entry_notes = self._analyze_zip_dmp_entry(
+                    archive,
+                    entry,
+                    source_label=f"{source_path}::{entry_name}",
+                    max_entry_bytes=max_entry_bytes,
                 )
+                processed_entries += int(analysed)
                 findings.extend(entry_findings)
                 notes.extend(entry_notes)
 
@@ -570,30 +585,15 @@ class ShareFileAnalyzerService(BaseService):
                         f"{entry_name} ({entry_size} bytes > {max_entry_bytes} bytes)."
                     )
                     continue
-                try:
-                    with archive.open(entry, "r") as handle:
-                        if isinstance(max_entry_bytes, int):
-                            entry_bytes = handle.read(max_entry_bytes + 1)
-                        else:
-                            entry_bytes = handle.read()
-                except Exception as exc:  # noqa: BLE001
-                    notes.append(
-                        f"Could not read DMP entry {entry_name}: {type(exc).__name__}."
-                    )
-                    continue
-                if isinstance(max_entry_bytes, int) and len(entry_bytes) > max_entry_bytes:
-                    notes.append(
-                        "Skipped DMP entry due read cap overflow: "
-                        f"{entry_name} (> {max_entry_bytes} bytes)."
-                    )
-                    continue
-
-                processed_entries += 1
-                entry_findings, entry_notes = self._analyze_dmp_bytes(
-                    source_path=f"{source_path}::{entry_name}",
-                    dmp_bytes=entry_bytes,
-                    truncated=False,
+                # Streamed to a file and parsed from there, never read whole:
+                # an embedded memory dump is as large as the host's memory was.
+                analysed, entry_findings, entry_notes = self._analyze_zip_dmp_entry(
+                    archive,
+                    entry,
+                    source_label=f"{source_path}::{entry_name}",
+                    max_entry_bytes=max_entry_bytes,
                 )
+                processed_entries += int(analysed)
                 findings.extend(entry_findings)
                 notes.extend(entry_notes)
             summary = (
@@ -610,6 +610,60 @@ class ShareFileAnalyzerService(BaseService):
             )
         finally:
             archive.close()
+
+    def _analyze_zip_dmp_entry(
+        self,
+        archive: zipfile.ZipFile,
+        entry: zipfile.ZipInfo,
+        *,
+        source_label: str,
+        max_entry_bytes: int | None,
+    ) -> tuple[bool, list[ShareFileAnalyzerFinding], list[str]]:
+        """Copy one ZIP-embedded dump to a temporary file in chunks and parse it.
+
+        Memory is one copy buffer whatever the dump's size; the parser itself runs
+        in its own process and reads the file lazily.
+
+        Returns:
+            ``(analysed, findings, notes)``.
+        """
+        entry_name = entry.filename
+        temp_path: str | None = None
+        try:
+            with NamedTemporaryFile(delete=False, suffix=".dmp") as out:
+                temp_path = out.name
+                with archive.open(entry, "r") as handle:
+                    copied = 0
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        copied += len(chunk)
+                        if isinstance(max_entry_bytes, int) and copied > max_entry_bytes:
+                            return (
+                                False,
+                                [],
+                                [
+                                    "Skipped DMP entry due read cap overflow: "
+                                    f"{entry_name} (> {max_entry_bytes} bytes)."
+                                ],
+                            )
+                        out.write(chunk)
+            findings, notes = self._analyze_dmp_path(source_path=temp_path)
+            return True, findings, [
+                note.replace(temp_path, source_label).replace(
+                    Path(temp_path).name, Path(entry_name).name
+                )
+                for note in notes
+            ]
+        except Exception as exc:  # noqa: BLE001
+            return False, [], [f"Could not read DMP entry {entry_name}: {type(exc).__name__}."]
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
     def _analyze_dmp_bytes(
         self,
@@ -813,12 +867,23 @@ class ShareFileAnalyzerService(BaseService):
                 details = stderr_text or f"return_code={proc.returncode}"
                 return [], [f"olevba failed for {source_path}: {details}."]
             output = str(proc.stdout or "")
+            from adscan_core.directory_locale import vocabulary  # noqa: PLC0415
+
+            # Labels in the estate's own language (Contraseña = "…", 密碼 = "…",
+            # パスワード = "…") come from the directory-locale registry, with the
+            # full-width equals sign an East Asian input method types.
+            vocab = vocabulary()
+            equals = "=" + "".join(re.escape(char) for char in vocab.equals_marks)
             password_pattern = re.compile(
-                r"(password|pass|passwd|pwd|contraseña|pasahitza)\s*=\s*['\"]?([^\s'\"]+)",
+                r"(password|pass|passwd|pwd|"
+                + vocab.password_pattern
+                + rf")\s*[{equals}]\s*['\"]?([^\s'\"]+)",
                 re.IGNORECASE,
             )
             user_pattern = re.compile(
-                r"(Uid|user|username|usuario)\s*=\s*['\"]?([^;'\"\\s]+)",
+                r"(Uid|user|username|"
+                + vocab.account_pattern
+                + rf")\s*[{equals}]\s*['\"]?([^;'\"\\s]+)",
                 re.IGNORECASE,
             )
             passwords = [str(match[1]).strip() for match in password_pattern.findall(output)]

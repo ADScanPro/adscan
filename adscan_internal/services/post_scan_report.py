@@ -72,7 +72,8 @@ from adscan_core import tier
 from adscan_core.lab_context import normalize_workspace_type
 from adscan_core.scan_policy import settings as policy_settings
 from adscan_core.scan_policy.policy import ENVIRONMENT_LAB, ENVIRONMENT_REAL
-from adscan_core.rich_output import get_console, print_exception
+from adscan_core.reporting.i18n import report_language_scope
+from adscan_core.rich_output import get_console, print_error, print_exception
 from adscan_core.theme import ADSCAN_PRIMARY_BRIGHT
 from adscan_internal import telemetry
 from adscan_internal.interaction import is_non_interactive
@@ -333,6 +334,7 @@ def generate_report_with_telemetry(
     trigger: str,
     report_file: str | None = None,
     asked_for_the_kit: bool = False,
+    language: str | None = None,
 ) -> str | None:
     """Render the LITE exposure report and record the outcome.
 
@@ -354,12 +356,28 @@ def generate_report_with_telemetry(
             renderer. ``None`` lets the renderer resolve it from the shell.
         asked_for_the_kit: The operator typed ``deliver``, so the renderer's
             panel spells out what the paid kit adds.
+        language: The requested report language (``--lang``); ``None`` follows
+            the workspace's ``report_language`` variable, then English. The
+            report renders in it only when the document registry lists it for
+            the LITE report, otherwise whole in English with one notice line.
 
     Returns:
         The written ``.html`` path, or ``None`` when the render failed.
     """
     started = time.monotonic()
     artifacts: Any = None
+    from adscan_internal.services.report_language import (  # noqa: PLC0415
+        document_language,
+        resolve_run_language,
+    )
+
+    try:
+        render_language = document_language(
+            "lite", resolve_run_language(language, shell=shell)
+        )
+    except ValueError as exc:
+        print_error(str(exc))
+        return None
     try:
         from adscan_internal.services.lite_html_report import (
             generate_lite_report_artifacts,
@@ -374,8 +392,14 @@ def generate_report_with_telemetry(
             render_bounded,
         )
 
+        def _render_in_language() -> Any:
+            # The scope is opened here, inside the callable, so it holds on
+            # whichever thread the bounded render runs it.
+            with report_language_scope(render_language):
+                return generate_lite_report_artifacts(shell, **kwargs)
+
         _stopped, artifacts = render_bounded(
-            lambda: generate_lite_report_artifacts(shell, **kwargs),
+            _render_in_language,
             workspace_dir=getattr(shell, "current_workspace_dir", None),
             shell=shell,
             total=1,
@@ -402,6 +426,8 @@ def generate_report_with_telemetry(
         "asked_for_the_kit": bool(asked_for_the_kit),
         "non_interactive": bool(is_non_interactive(shell)),
         "tier": tier.tier_name(),
+        # A closed vocabulary (REPORT_LANGUAGE_TELEMETRY_VALUES).
+        "report_language": render_language,
     }
     properties.update(_content_properties(artifacts))
     properties.update(_lab_fields(shell))

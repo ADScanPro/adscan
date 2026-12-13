@@ -40,6 +40,23 @@ from dataclasses import dataclass
 from typing import Any, Final, Iterable, Mapping, Sequence
 
 from adscan_core.adcs_relations import is_adcs_pki_object_kind, is_adcs_relation
+from adscan_core.reporting.adcs_finding_state import (
+    adcs_finding_state_view,
+    build_adcs_finding_state,
+    derive_adcs_edge_state_block,
+    merge_publishing_cas,
+    publication_gap_reason,
+    PUBLISHING_CAS_KEY,
+)
+from adscan_core.reporting.adcs_step_instances import (
+    INSTANCE_DATA_GAP,
+    INSTANCE_EXECUTED,
+    INSTANCE_HYGIENE,
+    derive_step_instances,
+    object_instance_state,
+    step_instance_views,
+)
+from adscan_core.reporting.i18n import gettext, gettext_noop
 from adscan_core.reporting.principal_display import format_graph_node_label
 
 #: Step / edge statuses that mean the escalation actually ran. Spans the three
@@ -76,6 +93,18 @@ class AdcsExposure:
     escalation_steps: int = 0
     #: ``True`` when at least one contributing edge ran to completion.
     executed: bool = False
+    #: The finding state the contributing edges agree on, from the SAME
+    #: derivation the report and the edge panel use
+    #: (``adcs_finding_state.derive_adcs_edge_state_block``): ``""`` when the
+    #: exposure stands in full (any contributing edge without a gap), else
+    #: ``validated`` / ``data_gap`` / ``hygiene``.
+    finding_state: str = ""
+    #: The certificate authorities behind the exposure, each with how it
+    #: answered (the state view's ``authorities`` entries).
+    authorities: tuple[dict[str, str], ...] = ()
+    #: The step instances on this object (template on authority), each with its
+    #: own state (``adcs_step_instances.step_instance_views``).
+    instances: tuple[dict[str, str], ...] = ()
 
     @property
     def is_pki_object(self) -> bool:
@@ -296,13 +325,54 @@ def build_adcs_exposure_view(edges: Iterable[Mapping[str, Any]]) -> AdcsExposure
         )
         severity = _clean(notes.get("severity"))
 
+        state_block = derive_adcs_edge_state_block(
+            relation=relation, status=status, notes=notes
+        )
+        edge_state = str((state_block or {}).get("state") or "")
+
         objects = _affected_objects(notes)
         if not objects:
             # No named object: keep the escalation under what it reaches, so a
             # mapped step is never silently dropped from the client's view.
             objects = [(reached or relation, _clean(notes.get("target_kind")), None)]
 
+        per_object = _per_object_authorities(notes)
+        # The step is one edge whatever number of templates and authorities give
+        # it; each is an instance with its own state (``adcs_step_instances``),
+        # and only the instance the run went through reads as executed.
+        instances = derive_step_instances(status=status, notes=notes)
         for name, kind, dn in objects:
+            object_state, object_cas = per_object.get(
+                (name.lower(), kind.lower()), (None, None)
+            )
+            is_template = kind.lower() == "certtemplate"
+            instance_state = object_instance_state(
+                instances,
+                template=name if is_template else "",
+                ca="" if is_template else name,
+            )
+            mine = [
+                view
+                for view in step_instance_views(instances)
+                if (is_template and view["template"].casefold() == name.split("@", 1)[0].strip().casefold())
+                or (not is_template and view["ca"].casefold() == name.split("@", 1)[0].strip().casefold())
+            ]
+            if instance_state:
+                object_executed = instance_state == INSTANCE_EXECUTED
+                object_edge_state = (
+                    "validated"
+                    if object_executed
+                    else instance_state
+                    if instance_state in (INSTANCE_DATA_GAP, INSTANCE_HYGIENE)
+                    else ""
+                    if edge_state == "validated"
+                    else edge_state
+                )
+            else:
+                # An object that is no instance (the account an ESC14 mapping
+                # points at): it reads the step as a whole.
+                object_executed = executed
+                object_edge_state = edge_state
             key = (domain, relation, name.lower(), kind.lower())
             slot = accumulator.get(key)
             if slot is None:
@@ -318,10 +388,27 @@ def build_adcs_exposure_view(edges: Iterable[Mapping[str, Any]]) -> AdcsExposure
                     "severity": severity,
                     "escalation_steps": 0,
                     "executed": False,
+                    "states": [],
+                    "publishing_cas": [],
+                    "instances": [],
                 }
                 accumulator[key] = slot
+            # A template's own authorities decide ITS state; the edge-level
+            # record is the union over the step's templates.
+            if object_cas is not None and object_edge_state != "validated":
+                slot["states"].append(object_state)
+                slot["publishing_cas"] = merge_publishing_cas(slot["publishing_cas"], object_cas)
+            else:
+                slot["states"].append(object_edge_state)
+                slot["publishing_cas"] = merge_publishing_cas(
+                    slot["publishing_cas"],
+                    object_cas if object_cas is not None else notes.get(PUBLISHING_CAS_KEY),
+                )
             slot["escalation_steps"] += 1
-            slot["executed"] = bool(slot["executed"]) or executed
+            slot["executed"] = bool(slot["executed"]) or object_executed
+            for view in mine:
+                if view not in slot["instances"]:
+                    slot["instances"].append(view)
             slot["severity"] = _worst_severity(str(slot["severity"]), severity)
             if dn and not slot["object_dn"]:
                 slot["object_dn"] = dn
@@ -343,6 +430,13 @@ def build_adcs_exposure_view(edges: Iterable[Mapping[str, Any]]) -> AdcsExposure
             severity=str(slot["severity"]),
             escalation_steps=int(slot["escalation_steps"]),
             executed=bool(slot["executed"]),
+            finding_state=_exposure_state(slot["states"]),
+            instances=tuple(slot["instances"]),
+            authorities=tuple(
+                adcs_finding_state_view(
+                    {"state": "data_gap", PUBLISHING_CAS_KEY: slot["publishing_cas"]}
+                )["authorities"]
+            ),
         )
         for slot in sorted(
             accumulator.values(),
@@ -380,6 +474,57 @@ def build_adcs_exposure_view(edges: Iterable[Mapping[str, Any]]) -> AdcsExposure
         executed_escalation_count=executed_escalation_count,
         withheld_escalation_count=withheld_escalation_count,
     )
+
+
+def _per_object_authorities(
+    notes: Mapping[str, Any],
+) -> dict[tuple[str, str], tuple[str, list[dict[str, str]]]]:
+    """``{(name, kind): (state, authorities)}`` for each template carrying its own record.
+
+    The derivation pass stamps each vulnerable template with the authorities
+    that publish IT; the state comes from the same one rule.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        normalize_publishing_cas,
+        template_publication_state,
+    )
+
+    out: dict[tuple[str, str], tuple[str, list[dict[str, str]]]] = {}
+    raw = notes.get("vulnerable_resources")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return out
+    for entry in raw:
+        entry_map = _as_mapping(entry)
+        authorities = normalize_publishing_cas(entry_map.get(PUBLISHING_CAS_KEY))
+        name = _clean(entry_map.get("name"))
+        if not authorities or not name:
+            continue
+        out[(name.lower(), _clean(entry_map.get("kind")).lower())] = (
+            template_publication_state(authorities),
+            authorities,
+        )
+    return out
+
+
+def _exposure_state(states: Sequence[str]) -> str:
+    """One state for an exposure from its contributing edges' states.
+
+    Validated if any edge ran; in full (``""``) if any edge carries no gap;
+    hygiene only when every edge is hygiene; a data gap when any edge's
+    authority did not answer; not exercised when the rest were detected and not
+    exercised.
+    """
+    if not states:
+        return ""
+    if "validated" in states:
+        return "validated"
+    if any(not state for state in states):
+        return ""
+    if all(state == "hygiene" for state in states):
+        return "hygiene"
+    if "data_gap" not in states and "not_exercised" in states:
+        return "not_exercised"
+    return "data_gap"
 
 
 def adcs_edge_from_web_row(
@@ -480,6 +625,33 @@ def exposure_payload(exposure: AdcsExposure) -> dict[str, Any]:
     payload["actors"] = list(exposure.actors)
     payload["reaches"] = list(exposure.reaches)
     payload["is_pki_object"] = exposure.is_pki_object
+    payload["finding_state"] = exposure.finding_state
+    payload["authorities"] = [dict(entry) for entry in exposure.authorities]
+    payload["instances"] = [dict(entry) for entry in exposure.instances]
+    # The state label and the authorities sentence come from the shared view,
+    # the same words the edge panel and the PDF print for one of these steps.
+    cas = [
+        {
+            "name": entry.get("name"),
+            "dns_hostname": entry.get("host"),
+            "reach": entry.get("reach"),
+        }
+        for entry in exposure.authorities
+    ]
+    view = adcs_finding_state_view(
+        build_adcs_finding_state(
+            state=exposure.finding_state,
+            reason=publication_gap_reason(cas),
+            publishing_cas=cas,
+        )
+    )
+    payload["finding_state_label"] = view["state_label"]
+    payload["authorities_line"] = view["authorities_line"]
+    # The sentences the PDF prints under the same state ("Not verified. The
+    # certificate authority did not answer ..." and the RPC enrollment note),
+    # so the page never words the gap on its own.
+    payload["finding_statement"] = view["statement"]
+    payload["enrollment_note"] = view["enrollment_note"]
     return payload
 
 
@@ -558,30 +730,38 @@ class AdcsSurfaceState:
 
 _STATE_COPY: Final[dict[str, tuple[str, str, str]]] = {
     SURFACE_NOT_ASSESSED: (
-        "Certificate services were not assessed",
-        "This scan did not reach a conclusive reading of Active Directory "
-        "Certificate Services, so nothing here should be taken as evidence "
-        "that the environment has none or that what it has is sound.",
-        "Run an authenticated scan with read access to the Configuration "
-        "partition, which is where certificate templates and authorities are "
-        "published.",
+        gettext_noop("Certificate services were not assessed"),
+        gettext_noop(
+            "This scan did not reach a conclusive reading of Active Directory "
+            "Certificate Services, so nothing here should be taken as evidence "
+            "that the environment has none or that what it has is sound."
+        ),
+        gettext_noop(
+            "Run an authenticated scan with read access to the Configuration "
+            "partition, which is where certificate templates and authorities are "
+            "published."
+        ),
     ),
     SURFACE_ABSENT: (
-        "No certificate services in this environment",
-        "Active Directory Certificate Services were enumerated and the "
-        "directory holds no certificate authority and no certificate "
-        "template. The certificate-based escalation routes do not apply here.",
+        gettext_noop("No certificate services in this environment"),
+        gettext_noop(
+            "Active Directory Certificate Services were enumerated and the "
+            "directory holds no certificate authority and no certificate "
+            "template. The certificate-based escalation routes do not apply here."
+        ),
         "",
     ),
     SURFACE_NO_EXPOSURE: (
-        "Certificate services are deployed and no exposure was found",
-        "Every certificate template and authority was read and none of them "
-        "carries a configuration that lets an account obtain a certificate it "
-        "should not have. The inventory below is what was examined.",
+        gettext_noop("Certificate services are deployed and no exposure was found"),
+        gettext_noop(
+            "Every certificate template and authority was read and none of them "
+            "carries a configuration that lets an account obtain a certificate it "
+            "should not have. The inventory below is what was examined."
+        ),
         "",
     ),
     SURFACE_EXPOSED: (
-        "Exposures found in certificate services",
+        gettext_noop("Exposures found in certificate services"),
         "",
         "",
     ),
@@ -624,7 +804,7 @@ def resolve_adcs_surface_state(
         state = SURFACE_ABSENT
     else:
         state = SURFACE_NOT_ASSESSED
-    headline, statement, next_step = _STATE_COPY[state]
+    headline, statement, next_step = (gettext(text) if text else "" for text in _STATE_COPY[state])
     return AdcsSurfaceState(
         state=state, headline=headline, statement=statement, next_step=next_step
     )
@@ -646,15 +826,30 @@ def surface_state_payload(state: AdcsSurfaceState) -> dict[str, Any]:
 ISSUING_CA_KIND = "enterprise"
 
 
-def issuing_ca_count(kinds: Iterable[Any]) -> int:
+def issuing_ca_count(kinds: Iterable[Any], orphaned: Iterable[Any] | None = None) -> int:
     """Count the issuing enterprise certificate authorities among ``kinds``.
 
     The figure a client reads as "certificate authorities": each enterprise CA
     publishes several store objects, and counting those put 8 where the
-    environment runs 2.
+    environment runs 2. ``orphaned`` is an optional parallel sequence of flags
+    (the collector's ``is_orphaned_ca``): a decommissioned authority whose host
+    is gone issues nothing, so it is reported as hygiene and never counted as
+    issuing, the same decision the report and the ``adcs_orphaned_ca`` finding
+    make.
     """
+    kind_list = list(kinds)
+    flags = list(orphaned) if orphaned is not None else [False] * len(kind_list)
+    flags += [False] * (len(kind_list) - len(flags))
     return sum(
         1
-        for kind in kinds
+        for kind, is_orphan in zip(kind_list, flags)
         if str(getattr(kind, "value", kind) or "").strip().lower() == ISSUING_CA_KIND
+        and not bool(is_orphan)
     )
+
+
+def ca_is_orphaned(raw_attributes: Any) -> bool:
+    """Whether a stored authority record carries the collector's orphan stamp."""
+    if not isinstance(raw_attributes, dict):
+        return False
+    return bool(raw_attributes.get("is_orphaned_ca"))

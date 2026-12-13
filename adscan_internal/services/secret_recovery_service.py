@@ -444,7 +444,6 @@ _PRINCIPAL_PLACEHOLDER_TOKENS = frozenset(
         "yourusername",
         "your_username",
         "your-username",
-        "usuario",
         "changeme",
         "none",
         "null",
@@ -488,15 +487,62 @@ def normalize_principal_candidate(
     lowered = text.lower()
     if lowered in _PRINCIPAL_PLACEHOLDER_TOKENS:
         return None
+    if lowered in _label_words():
+        # A credential label in any registered language ("benutzername") is
+        # the column title, not the account.
+        return None
     if secret and lowered == str(secret).strip().lower():
         return None
     return text
 
 
+def _label_words() -> frozenset[str]:
+    """Every credential label word of the directory-locale registry (casefolded)."""
+    from adscan_core.directory_locale.vocabulary import vocabulary  # noqa: PLC0415
+
+    return vocabulary().bare_words
+
+
+_LOCALE_ACCOUNT_PATTERN_CACHE: list[tuple[object, "re.Pattern[str] | None"]] = []
+
+
+def _locale_account_assignment_pattern() -> "re.Pattern[str] | None":
+    """``<account label> : <name>`` for every account label in the registry.
+
+    The English forms are the keyword patterns above; this adds the account
+    labels an administrator writes in any registered language (a zh-TW sheet
+    titles the column with its own word for "account"), with the colon and
+    equals marks of those languages. Built from the directory-locale
+    vocabulary, so a new locale is read here with no code change.
+    """
+    from adscan_core.directory_locale.vocabulary import (  # noqa: PLC0415
+        HSPACE_CLASS,
+        vocabulary,
+    )
+
+    vocab = vocabulary()
+    if _LOCALE_ACCOUNT_PATTERN_CACHE and _LOCALE_ACCOUNT_PATTERN_CACHE[0][0] is vocab:
+        return _LOCALE_ACCOUNT_PATTERN_CACHE[0][1]
+    compiled: "re.Pattern[str] | None" = None
+    alternation = vocab.account_pattern
+    if alternation:
+        compiled = re.compile(
+            rf"(?:{alternation})[{HSPACE_CLASS}]*[{vocab.assignment_mark_class}][{HSPACE_CLASS}]*"
+            rf"[\"']?([^\s\"',;{vocab.value_stop_class}]+)",
+            re.IGNORECASE,
+        )
+    _LOCALE_ACCOUNT_PATTERN_CACHE[:] = [(vocab, compiled)]
+    return compiled
+
+
 def _iter_principal_candidates(text: str, secret: str | None) -> list[tuple[int, str]]:
     """Return ``(line_number, principal)`` for every named principal in *text*."""
     candidates: list[tuple[int, str]] = []
-    for pattern in _ADJACENT_PRINCIPAL_PATTERNS:
+    patterns: list["str | re.Pattern[str]"] = list(_ADJACENT_PRINCIPAL_PATTERNS)
+    locale_pattern = _locale_account_assignment_pattern()
+    if locale_pattern is not None:
+        patterns.append(locale_pattern)
+    for pattern in patterns:
         for match in re.finditer(pattern, text):
             principal = normalize_principal_candidate(match.group(1), secret=secret)
             if not principal:
@@ -504,6 +550,20 @@ def _iter_principal_candidates(text: str, secret: str | None) -> list[tuple[int,
             line = text.count("\n", 0, match.start(1)) + 1
             candidates.append((line, principal))
     return candidates
+
+
+def named_principals(text: str | None) -> list[str]:
+    """Every account *text* names with a user/login/account label, in order.
+
+    The same keyword-anchored patterns as :func:`extract_adjacent_principal`
+    (English forms plus the account labels of every registered language),
+    without choosing an owner: the content-candidate guard uses it to tell an
+    account NAME from a password on the same line.
+    """
+    source = str(text or "")
+    if not source:
+        return []
+    return list(dict.fromkeys(principal for _line, principal in _iter_principal_candidates(source, None)))
 
 
 def extract_adjacent_principal(

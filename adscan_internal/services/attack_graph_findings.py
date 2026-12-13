@@ -53,7 +53,19 @@ from adscan_core.reporting.technical_report import (
     finding_catalog,
     finding_excluded_by_scan_policy,
 )
-from adscan_core import telemetry
+from adscan_core import graph_file_reader, telemetry
+from adscan_core.cvss.roasting import grades_per_account
+from adscan_core.reporting.constrained_delegation import (
+    KERBEROS_ONLY_EFFECT_DETAIL_KEY as CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY,
+    VARIANT_DETAIL_KEY as CD_VARIANT_DETAIL_KEY,
+    VARIANT_KERBEROS_ONLY as CD_VARIANT_KERBEROS_ONLY,
+    kerberos_only_effect_from_environment,
+    variant_from_edge_notes,
+)
+from adscan_core.reporting.gpo_reach_presentation import (
+    GPO_REACH_SUMMARY_KEY,
+    gpo_reach_view,
+)
 from adscan_core.reporting.unauthenticated_reach import reached_via_from_notes
 from adscan_core.reporting.value_identity import UniqueAppender
 from adscan_core.rich_output import (
@@ -70,10 +82,9 @@ from adscan_internal.services.attack_step_catalog import (
 )
 from adscan_internal.services.compromise_class import (
     CompromiseClass,
-    esae_tier_number,
-    is_direct_domain_breaker_target,
+    edge_tier_crossing,
     node_is_tier0_by_stamped_label,
-    node_stamped_privilege_tier,
+    tier_crossing,
 )
 from adscan_internal.services.destructive_action_policy import non_execution_statement
 from adscan_internal.services.domain_controller_classifier import (
@@ -159,12 +170,46 @@ def _summarize_attack_graph_edge_notes(notes: Any) -> dict[str, Any]:
         "vulnerable_resources",
         "template_used_for_run",
         "template_dn",
+        # The step's instances (template on authority) and the authority the
+        # run went through: the finding states each instance's own state from
+        # them through the one reader (``adscan_core.reporting.adcs_step_instances``).
+        "adcs_instances",
+        "ca_used_for_run",
+        "ca_host_used_for_run",
+        # The certificate authority an escalation depends on, by name. Kept so the
+        # finding's affected assets surface the CA as a "where the weakness lives"
+        # asset, resolved from these notes by ``affected_assets_struct`` through
+        # ``adscan_core.reporting.adcs_finding_locations.certificate_authorities``.
+        "ca_name",
+        # What the scan read of the certification authority's own setting behind
+        # an ESC6 / ESC8 / ESC11 step, per CA (name, host, setting, the stored
+        # reading or "not recorded"), and the CA host: the finding states the
+        # actual misconfiguration and fills its commands from these
+        # (``adscan_core.reporting.adcs_ca_settings``).
+        "ca_setting_observations",
+        "ca_host",
+        # The certification authorities that publish the abused template (name,
+        # host, whether the scan reached it). A template-based escalation names
+        # its CA nowhere else, and the CA is where the template is unpublished.
+        "publishing_cas",
+        # The service a constrained delegation is allowed for on the target
+        # host: the entry of msDS-AllowedToDelegateTo a fix removes.
+        "delegated_spn",
+        # The computers a captured account's name lookups came from, and whether
+        # that list is complete: where the fix lands for THIS account.
+        "dependent_host_ids",
+        "dependent_hosts_complete",
+        "esc8_transport",
         # ESC14 variant A carries no vulnerable SAN-UPN template — instead an
         # honest marker of the client-auth enrollment path the attacker uses to
         # obtain its own certificate (e.g. a Machine template via
         # MachineAccountQuota). Preserve it so the finding names the real
         # enrollment vehicle rather than leaving the template blank.
         "esc14a_enroll_path",
+        # The AD CS authority state (validated / data gap / hygiene) of the
+        # authority an escalation depends on, so the finding can say when that
+        # authority was not contacted and the escalation was left unvalidated.
+        "adcs_finding_state",
         # Roasting / share-secret specifics: the cracking attempts (wordlist),
         # the share path and host where a secret was recovered, the SYSVOL
         # artifact. Preserved so the same weaver names them per instance.
@@ -232,6 +277,8 @@ def _stamp_attack_graph_context_into_details(
     details: dict[str, Any],
     nodes_map: dict[str, Any],
     edges: list[dict[str, Any]],
+    *,
+    vuln_key: str = "",
 ) -> None:
     """Stamp Tier-0 / DC / exploitation context keys derived from edges.
 
@@ -255,6 +302,10 @@ def _stamp_attack_graph_context_into_details(
         elevation under-fired across the catalog.
       * ``dc_hosts`` (list[str]) — target labels that are Domain Controllers.
       * ``exploitation_confirmed`` (bool) — any edge with a success status.
+        For a finding graded per roastable account
+        (``adscan_core.cvss.roasting``) the flag is derived from the CURRENT
+        edges on every sync and removed when none succeeded, so it can clear;
+        for every other finding it is only ever set (unchanged behaviour).
 
     Per the proven ``smb_relay_targets`` pattern, list-shaped context keys make
     the calculator set ``has_tier_zero_targets`` / ``has_dc_targets`` so the
@@ -305,6 +356,8 @@ def _stamp_attack_graph_context_into_details(
         details["dc_hosts"] = dc_targets
     if exploitation_confirmed:
         details["exploitation_confirmed"] = True
+    elif grades_per_account(vuln_key):
+        details.pop("exploitation_confirmed", None)
 
 
 def _node_report_domain(node: Any) -> str:
@@ -427,6 +480,15 @@ def _edge_endpoints_same_forest(
     nodes_map: dict[str, Any],
     domains_data: Any,
 ) -> bool:
+    """:func:`endpoints_same_forest` for a graph edge."""
+    return endpoints_same_forest(
+        nodes_map.get(str(edge.get("from") or "")),
+        nodes_map.get(str(edge.get("to") or "")),
+        domains_data,
+    )
+
+
+def endpoints_same_forest(source_node: Any, target_node: Any, domains_data: Any) -> bool:
     """Return ``True`` ONLY on a POSITIVE same-forest proof for an edge.
 
     Same domain is the always-provable same-forest floor (needs no trust data);
@@ -442,8 +504,6 @@ def _edge_endpoints_same_forest(
     finding is KEPT. Suppression requires positive proof; cross-forest (either
     direction) and any doubt fail OPEN.
     """
-    source_node = nodes_map.get(str(edge.get("from") or ""))
-    target_node = nodes_map.get(str(edge.get("to") or ""))
     source_domain = _source_effective_domain_for_edge(source_node, target_node)
     target_domain = _node_report_domain(target_node)
     if not source_domain or not target_domain:
@@ -479,7 +539,9 @@ def _source_is_broad_or_dynamic_identity(source_node: dict[str, Any]) -> bool:
         sid = str(props.get("objectid") or "").strip()
     if not sid:
         sid = str(source_node.get("objectId") or "").strip()
-    if is_broad_domain_source(label) or is_wellknown_all_principals_source(label):
+    if is_broad_domain_source(label, sid=sid) or is_wellknown_all_principals_source(
+        label, sid=sid
+    ):
         return True
     return principal_is_dynamic_identity(sid=sid, label=label)
 
@@ -511,28 +573,6 @@ def _source_is_non_compromisable_identity(source_node: dict[str, Any]) -> bool:
     return is_non_compromisable_source(sid)
 
 
-def _node_tier_number(node: Any) -> int | None:
-    """Return a graph node's coarse ESAE tier number (0/1/2), or ``None``.
-
-    Reads the membership-aware STAMPED ``privilege_tier`` SSOT
-    (:func:`node_stamped_privilege_tier`), collapsing both Tier-0 subtiers to 0
-    via :func:`esae_tier_number` (lower = more privileged). When the node carries
-    no stamp (an older graph / a synthetic node), falls back to the identity
-    direct-breaker SSOT (:func:`is_direct_domain_breaker_target`, True for the
-    domain object, the RID-500/512/… principals and DC accounts) as Tier-0.
-    Returns ``None`` only when the tier is genuinely unresolvable, so the caller
-    fails OPEN rather than inventing a tier. NEVER reads the raw ``isTierZero``.
-    """
-    if not isinstance(node, dict):
-        return None
-    stamped = node_stamped_privilege_tier(node)
-    if stamped is not None:
-        return esae_tier_number(stamped)
-    if is_direct_domain_breaker_target(node):
-        return 0
-    return None
-
-
 def _edge_vuln_key(edge: dict[str, Any]) -> str:
     """Return the ``vuln_key`` an edge carries, falling back to its relation.
 
@@ -541,46 +581,6 @@ def _edge_vuln_key(edge: dict[str, Any]) -> str:
     """
     _, derived_vuln_key = classify_edge_relation(str(edge.get("relation") or ""))
     return str(edge.get("vuln_key") or "").strip() or str(derived_vuln_key or "")
-
-
-def _effective_target_tier_number(
-    edge: dict[str, Any], nodes_map: dict[str, Any]
-) -> int | None:
-    """Return the EFFECTIVE target tier number of a tier-gated exploitation edge.
-
-    The gate evaluates where the edge ACTUALLY leads, not its literal graph
-    endpoint. Every other tier-gated finding (the generic control group,
-    constrained delegation, LAPS/gMSA read, RBCD write, and DCSync — whose target
-    node IS the domain, stamped ``tier0_direct``) reads the STAMPED tier of its
-    literal target node via :func:`_node_tier_number`.
-
-    **The ``adcs_esc*`` branch holds for TWO different reasons, and the second one
-    is why it must not be "corrected" away.**
-
-    1. For a TEMPLATE-terminal ESC edge the target is a ``CertTemplate`` /
-       ``EnterpriseCA`` object, but the capability it grants is a certificate that
-       impersonates a Tier-0 identity, so the effective target tier is Tier-0 (0)
-       whatever tier the template node carries.
-    2. **ESC14-A is no longer template-terminal: it terminates on the VICTIM
-       account** (the collector emits ``writer -> ADCSESC14 -> victim``), which is
-       routinely an ordinary Tier-2 user. So reason 1 does NOT describe it, and
-       reading the victim's stamped tier instead would make a Tier-2 writer over a
-       Tier-2 victim a same-tier edge, drop it out of the gate, and silently
-       delete the finding. That is forbidden: an ESC14 condition is reported
-       whether or not it reaches Tier 0, because a weak explicit
-       ``altSecurityIdentities`` mapping (or write access to one) is never a
-       legitimate configuration, unlike a ``GenericAll`` that may be a real
-       delegation model (founder decision, 2026-10-10; see BACKLOG.md § "Every
-       ESC14 finding claims a Tier-0 reach"). The proposal to suppress
-       non-escalating ESC14 findings was evaluated and REJECTED.
-
-    So do not narrow this branch to template-terminal ESC edges on the grounds
-    that reason 1 misdescribes ESC14-A. Reason 2 keeps it, and
-    ``tests/unit/services/test_tier_jump_finding_gate.py`` locks it.
-    """
-    if _edge_vuln_key(edge).lower().startswith("adcs_esc"):
-        return 0
-    return _node_tier_number(nodes_map.get(str(edge.get("to") or "")))
 
 
 def _edge_is_tier_jump_finding(
@@ -603,8 +603,17 @@ def _edge_is_tier_jump_finding(
       (Everyone / Authenticated Users / Domain Users / Domain Computers): the
       whole authenticated population holding the right IS the finding; OR
     * same-forest AND the source tier is strictly LOWER-privilege (a larger ESAE
-      number) than the EFFECTIVE target tier (:func:`_effective_target_tier_number`)
-      — the upward escalation.
+      number) than the EFFECTIVE target tier
+      (:attr:`compromise_class.TierCrossing.finding_target_tier`: every AD CS ESC
+      edge counts as Tier 0, ESC14 onto an ordinary victim included, because an
+      ESC14 condition is reported whether or not it reaches Tier 0; founder
+      decision 2026-10-10, locked by ``test_tier_jump_finding_gate.py``) — the
+      upward escalation.
+
+    The tiers are read by the shared primitive
+    :func:`compromise_class.edge_tier_crossing` (the same reading the
+    choke-point rule uses); the forest and identity facts come from this
+    module's own SSOTs.
 
     A Tier-0 source administering its own same-forest estate (``Domain Admins ->
     DCSync``, a CA's machine account over its PKI, ``Domain Admins -> ESC1``) is
@@ -626,12 +635,36 @@ def _edge_is_tier_jump_finding(
         source_node
     ):
         return True
-    source_tier = _node_tier_number(source_node)
-    target_tier = _effective_target_tier_number(edge, nodes_map)
-    if source_tier is None or target_tier is None:
+    crossing = edge_tier_crossing(
+        edge,
+        nodes_map,
+        is_adcs_esc=_edge_vuln_key(edge).lower().startswith("adcs_esc"),
+    )
+    if not crossing.resolvable:
         # Fail OPEN: an unresolvable tier must not silently suppress a finding.
         return True
-    return source_tier > target_tier
+    return crossing.rises
+
+
+def holder_qualifies_for_latent_finding(source_node: Any) -> bool:
+    """Whether a right holder makes a LATENT condition a client finding.
+
+    A latent condition (control over a GPO that applies to nobody, write access
+    to a template no live authority publishes) has no target tier yet: it gains
+    one only once something else changes. What can still be judged is the
+    holder, by the same rules as every tier-gated right: a machine identity is
+    never a finding source, a broad identity always is, a Tier 0 holder (Tier 0
+    by delegation included) administering its own estate is not, and an
+    unresolvable tier fails open.
+    """
+    if not isinstance(source_node, dict):
+        return True
+    if _source_is_non_compromisable_identity(source_node):
+        return False
+    if _source_is_broad_or_dynamic_identity(source_node):
+        return True
+    tier = tier_crossing(source_node, None).source_tier
+    return tier is None or tier != 0
 
 
 def edge_qualifies_as_finding(
@@ -1233,6 +1266,55 @@ def _grade_constrained_delegation_severity(
     return False
 
 
+def _stamp_constrained_delegation_variant_into_details(
+    details: dict[str, Any],
+    raw_edges: list[dict[str, Any]],
+    *,
+    shell: Any,
+    domain: str,
+) -> None:
+    """Record WHICH shape of classic constrained delegation this finding carries.
+
+    The variant lives on the edge notes, which the finding's persisted entries do
+    not keep (:func:`_summarize_attack_graph_edge_notes`), and the deliverable is
+    rendered by a LATER process. So the fact is stamped here, once, as the
+    finding's own field, and every renderer reads it instead of re-deriving it.
+
+    Without it the remediation ladder asked every client to clear
+    ``TrustedToAuthForDelegation``. For a Kerberos-only delegation that command
+    does not fail, it does nothing, and an instruction that cannot apply costs
+    the rest of the document its credibility.
+
+    The second stamp is what a move to Kerberos only buys in THIS domain, from
+    the same two facts the relay path reads for its MachineAccountQuota
+    configuration close. Best-effort: an unmeasured environment stamps nothing,
+    and the ladder then carries the unconditioned wording rather than a claim
+    about a domain nobody measured.
+    """
+    variant = variant_from_edge_notes(raw_edges)
+    details[CD_VARIANT_DETAIL_KEY] = variant
+    if variant == CD_VARIANT_KERBEROS_ONLY:
+        details.pop(CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY, None)
+        return
+    quota: int | None = None
+    controlled: bool | None = None
+    try:
+        from adscan_internal.services.machine_account_provisioning_service import (  # noqa: PLC0415
+            non_adscan_controlled_computer_accounts,
+            observed_domain_machine_account_quota,
+        )
+
+        quota = observed_domain_machine_account_quota(shell, domain=domain)
+        controlled = bool(non_adscan_controlled_computer_accounts(shell, domain=domain))
+    except Exception as exc:  # noqa: BLE001 — best-effort, never blocks the sync
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    details[CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY] = kerberos_only_effect_from_environment(
+        machine_account_quota=quota,
+        controlled_computer_available=controlled,
+    )
+
+
 def _session_edge_is_tier_violation(
     edge: dict[str, Any],
     nodes_map: dict[str, Any],
@@ -1262,11 +1344,12 @@ def _session_edge_is_tier_violation(
     user_node = nodes_map.get(str(edge.get("to") or ""))
     if not isinstance(host_node, dict) or not isinstance(user_node, dict):
         return False
-    host_tier = node_stamped_privilege_tier(host_node)
-    user_tier = node_stamped_privilege_tier(user_node)
+    crossing = edge_tier_crossing(edge, nodes_map)
+    host_tier = crossing.source_stamped_tier
+    user_tier = crossing.target_stamped_tier
     if host_tier is None or user_tier is None:
         return False
-    return esae_tier_number(user_tier) < esae_tier_number(host_tier)
+    return user_tier < host_tier
 
 
 def _group_reportable_edges_by_key(
@@ -1489,7 +1572,43 @@ def _edge_report_entry(
     note_summary = _summarize_attack_graph_edge_notes(edge.get("notes"))
     if note_summary:
         entry["notes"] = note_summary
+    # A control right over a Group Policy object reaches every computer the
+    # policy applies to. Carry the GPO's full reach (counts and link sites from
+    # the reach summary the graph stamps on the node, never a computer list) so
+    # the finding states it, not only the one route the attack-path listing
+    # shows. Absent for any other target, so those entries keep their shape.
+    if _is_gpo_node(nodes_map, to_id):
+        # The kind of the controlled object, so a Group Policy runbook option
+        # is shown only on a finding that names a GPO
+        # (adscan_core.reporting.remediation_option_scope).
+        entry["target_kind"] = "GPO"
+        reach_view = _gpo_target_reach_view(nodes_map, to_id)
+        if reach_view is not None:
+            entry["gpo_reach"] = reach_view
     return entry
+
+
+def _is_gpo_node(nodes_map: Any, node_id: str) -> bool:
+    """Whether ``node_id`` is a Group Policy object in the built graph."""
+    if not node_id or not isinstance(nodes_map, dict):
+        return False
+    node = nodes_map.get(node_id)
+    return isinstance(node, dict) and str(node.get("kind") or "") == "GPO"
+
+
+def _gpo_target_reach_view(nodes_map: Any, node_id: str) -> dict[str, Any] | None:
+    """The reach view of a GPO node that reaches at least one computer, or ``None``."""
+    if not node_id or not isinstance(nodes_map, dict):
+        return None
+    node = nodes_map.get(node_id)
+    if not isinstance(node, dict) or str(node.get("kind") or "") != "GPO":
+        return None
+    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    summary = props.get(GPO_REACH_SUMMARY_KEY)
+    if not isinstance(summary, dict):
+        return None
+    view = gpo_reach_view(summary)
+    return view if view["total_computers"] > 0 else None
 
 
 def _suppressed_tier0_edge_entries_by_key(
@@ -1565,6 +1684,15 @@ _DERIVED_EDGE_DISPLAY_KEYS: frozenset[str] = frozenset(
     {"source_display", "target_display"}
 )
 
+#: ``attack_graph_edges`` entry keys that carry the edge's CURRENT state in the
+#: graph. The graph is the source of truth, so the entry built from it on this
+#: sync replaces the persisted value. Keeping the first value written froze a
+#: roasting edge at ``discovered`` after its ticket was cracked, so the
+#: per-account crack status (and the grade read from it) never caught up.
+_CURRENT_STATE_EDGE_KEYS: frozenset[str] = frozenset(
+    {"status", "notes", "gpo_reach", "target_kind"}
+)
+
 
 def _merge_edge_entries_by_identity(
     existing: list[Any], new_entries: Any
@@ -1572,7 +1700,9 @@ def _merge_edge_entries_by_identity(
     """Merge edge entries deduped by ``(relation, source, target)`` identity.
 
     The additive merge into ``details.attack_graph_edges`` must collapse entries
-    that describe the SAME edge, not keep one copy per dict shape. Two copies of
+    that describe the SAME edge, not keep one copy per dict shape. The fresh
+    entries come last, so for :data:`_CURRENT_STATE_EDGE_KEYS` the graph's
+    current value wins over the persisted one. Two copies of
     one edge appear whenever a persisted entry (stamped before a per-edge key like
     ``status``/``notes`` existed) meets a freshly built one that now carries it:
     full-dict ``_append_unique`` sees them as different and keeps both, which then
@@ -1598,7 +1728,11 @@ def _merge_edge_entries_by_identity(
                 # The display labels are DERIVED from the identity on every
                 # sync, so the latest derivation wins: a humanizer fix must reach
                 # an artifact written before it, not stay frozen at first write.
-                if key in _DERIVED_EDGE_DISPLAY_KEYS or not by_identity[ident].get(key):
+                if (
+                    key in _DERIVED_EDGE_DISPLAY_KEYS
+                    or key in _CURRENT_STATE_EDGE_KEYS
+                    or not by_identity[ident].get(key)
+                ):
                     by_identity[ident][key] = value
         else:
             by_identity[ident] = dict(entry)
@@ -2573,11 +2707,16 @@ def sync_attack_graph_findings(
             "attack_graph_non_execution": details.get("attack_graph_non_execution"),
             "confirmation_pending": details.get("confirmation_pending"),
             "confirmation_resolved": details.get("confirmation_resolved"),
+            CD_VARIANT_DETAIL_KEY: details.get(CD_VARIANT_DETAIL_KEY),
+            CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY: details.get(
+                CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY
+            ),
         }
         _stamp_attack_graph_context_into_details(
             details,
             nodes_map,
             raw_edges_by_key.get(vuln_key, []),
+            vuln_key=vuln_key,
         )
         if vuln_key == _CONSTRAINED_DELEGATION_VULN_KEY:
             # Grade protocol-transition delegations above Kerberos-only ones
@@ -2587,6 +2726,15 @@ def sync_attack_graph_findings(
                 finding, raw_edges_by_key.get(vuln_key, [])
             ):
                 updated = True
+            # The same observation the grading reads, recorded as the finding's
+            # own field, because the remediation ladder is rendered by a later
+            # process and the edge notes do not survive into the report.
+            _stamp_constrained_delegation_variant_into_details(
+                details,
+                raw_edges_by_key.get(vuln_key, []),
+                shell=shell,
+                domain=domain,
+            )
         _stamp_exposure_provenance_into_details(
             details,
             raw_edges_by_key.get(vuln_key, []),
@@ -2949,6 +3097,31 @@ def reconcile_workspace_attack_graph_findings(
     technical_report_path: str | None = None,
     domains: Iterable[str] | None = None,
 ) -> list[str]:
+    """Re-derive graph findings for a workspace, in the source language.
+
+    The reconciliation rewrites ``technical_report.json`` (finding details such
+    as ``attack_graph_non_execution`` carry prose), and the file is a versioned
+    contract read in English. A render calls this from inside its language
+    scope, so the derivation runs in the source language here; the documents
+    translate the stored prose on read. See :func:`_reconcile_workspace_findings`.
+    """
+    from adscan_core.reporting.i18n import (  # noqa: PLC0415
+        SOURCE_LANGUAGE,
+        report_language_scope,
+    )
+
+    with report_language_scope(SOURCE_LANGUAGE):
+        return _reconcile_workspace_findings(
+            workspace_dir, technical_report_path=technical_report_path, domains=domains
+        )
+
+
+def _reconcile_workspace_findings(
+    workspace_dir: str,
+    *,
+    technical_report_path: str | None = None,
+    domains: Iterable[str] | None = None,
+) -> list[str]:
     """Re-derive graph findings for a workspace and report residual gaps.
 
     The render-time backstop for the invariant "the findings and the attack
@@ -3026,6 +3199,15 @@ def reconcile_workspace_attack_graph_findings(
             return residual
         for domain in names:
             graph_path = _workspace_graph_path(workspace_dir, domain)
+            # The export is the file this reconcile reads, and inside a scan it
+            # can be behind the store: a runtime status recorded after the last
+            # export (an AS-REP cracked during the post-compromise phase) only
+            # marks it dirty. Reconciling the stale file stamped the finding's
+            # rating without the crack, the scan handed that file to the
+            # platform, and a later ``deliver`` (which exports first) rated it
+            # higher: two surfaces, two severities. Bring it current first; a
+            # no-op outside a live session and when it is already current.
+            graph_file_reader.ensure_export_fresh_in_dir(os.path.dirname(graph_path))
             if not os.path.isfile(graph_path):
                 continue
             # Once per export and findings state: when neither the export nor

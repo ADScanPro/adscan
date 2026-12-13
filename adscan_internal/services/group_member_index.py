@@ -16,7 +16,7 @@ from typing import Any, TypeVar
 # ``id()``) keeps a freed snapshot's address from being mistaken for a live
 # snapshot's content. See ``attack_paths_core`` for the full rationale.
 _GROUP_MEMBER_INDEX_CACHE: dict[
-    tuple[str, bool, bool],
+    tuple[str, bool],
     tuple[
         dict[str, Any],
         tuple[dict[str, set[str]], dict[str, set[str]], bool],
@@ -172,15 +172,17 @@ def build_group_member_index(
     snapshot: dict[str, Any] | None,
     domain: str,
     *,
-    exclude_tier0: bool = False,
     include_computers: bool = True,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], bool]:
     """Build inverted group-membership indices from the snapshot.
 
+    Every member is indexed, Tier 0 included: a group's members are a directory
+    fact, and which of them count as exposed is decided by the reader (the
+    exposure KPIs split the affected set by tier).
+
     Args:
         snapshot: Prepared membership snapshot (from ``prepare_membership_snapshot``).
         domain: Canonical domain name used for label normalisation.
-        exclude_tier0: When True, tier-0 users are excluded from the user index.
         include_computers: When True (default), also build a computer membership
             index from ``computer_to_groups``.  Computers are kept separate from
             users so that execution helpers (which resolve user credentials) are
@@ -212,7 +214,6 @@ def build_group_member_index(
 
     cache_key = (
         str(domain or "").strip().upper(),
-        bool(exclude_tier0),
         bool(include_computers),
     )
     cached = _snapshot_memo_get(_GROUP_MEMBER_INDEX_CACHE, cache_key, snapshot)
@@ -223,16 +224,6 @@ def build_group_member_index(
     computer_group_members: dict[str, set[str]] = {}
     ancestor_cache: dict[str, set[str]] = {}
     parents_map = group_to_parents if isinstance(group_to_parents, dict) else {}
-
-    tier0_users: set[str] = set()
-    if exclude_tier0:
-        tier0_from_snapshot = snapshot.get("tier0_users")
-        if isinstance(tier0_from_snapshot, list):
-            tier0_users.update(
-                _canonical_membership_label(domain, user)
-                for user in tier0_from_snapshot
-                if str(user or "").strip()
-            )
 
     def _add_to_index(
         index: dict[str, set[str]],
@@ -260,8 +251,6 @@ def build_group_member_index(
             canonical_user = _canonical_membership_label(domain, user_label)
             if not canonical_user:
                 continue
-            if exclude_tier0 and canonical_user in tier0_users:
-                continue
             _add_to_index(user_group_members, canonical_user, direct_groups)
 
     if has_computers:
@@ -276,3 +265,46 @@ def build_group_member_index(
     result = (user_group_members, computer_group_members, has_users or has_computers)
     _snapshot_memo_set(_GROUP_MEMBER_INDEX_CACHE, cache_key, snapshot, result)
     return result
+
+
+def principal_group_closure(
+    snapshot: dict[str, Any] | None, domain: str, principal_label: str
+) -> set[str]:
+    """The transitive group closure of ONE principal (canonical group labels).
+
+    A principal's direct groups (from ``user_to_groups`` / ``computer_to_groups``
+    of the prepared snapshot) plus every recursive parent group, normalised to
+    the ``NAME@DOMAIN`` canonical label. This is the inverse direction of
+    :func:`build_group_member_index` (principal -> groups rather than group ->
+    members); both live here, dependency-light, so the appliance backend — which
+    bundles no scan engine — resolves membership the SAME way the engine does.
+
+    Moved from ``attack_paths_core`` (where the identical logic is a nested
+    closure); ``attack_paths_core`` re-exports this name. Dependency-light.
+    """
+    if not snapshot:
+        return set()
+    user_to_groups = snapshot.get("user_to_groups")
+    computer_to_groups = snapshot.get("computer_to_groups")
+    group_to_parents = snapshot.get("group_to_parents")
+    parents_map = group_to_parents if isinstance(group_to_parents, dict) else {}
+
+    canonical_principal = _canonical_membership_label(domain, principal_label)
+    direct: Any = []
+    if isinstance(user_to_groups, dict) and canonical_principal in user_to_groups:
+        direct = user_to_groups.get(canonical_principal, []) or []
+    elif isinstance(computer_to_groups, dict) and canonical_principal in computer_to_groups:
+        direct = computer_to_groups.get(canonical_principal, []) or []
+
+    groups: set[str] = set()
+    ancestor_cache: dict[str, set[str]] = {}
+    if isinstance(direct, list):
+        for group in direct:
+            group_label = _canonical_membership_label(domain, str(group))
+            if not group_label:
+                continue
+            groups.add(group_label)
+            groups.update(
+                _expand_group_ancestors(domain, group_label, parents_map, ancestor_cache)
+            )
+    return groups

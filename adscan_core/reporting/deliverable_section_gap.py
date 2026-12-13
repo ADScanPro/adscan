@@ -55,6 +55,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from adscan_core.reporting.i18n import gettext, gettext_noop, pgettext, pgettext_noop, tr
+from adscan_core.reporting.i18n.stored import localized_stored_text
+
 #: Key this block is recorded under in a render context (and, should a surface
 #: ever persist it, in the report payload). One name, so the writer and every
 #: reader cannot drift apart on where the record lives.
@@ -83,7 +86,7 @@ _CAUSES: frozenset[str] = frozenset(
 #: Heading above the client-facing declaration. States the consequence the
 #: reader needs (this document is not whole) without an internal reason, a
 #: traceback, or an apology.
-GAP_HEADING = "This document is incomplete"
+GAP_HEADING = gettext_noop("This document is incomplete")
 
 
 def build_section_gap(*, document: str, section: str, cause: str) -> dict[str, Any]:
@@ -108,21 +111,24 @@ def build_section_gap(*, document: str, section: str, cause: str) -> dict[str, A
     resolved = str(cause or "").strip().lower()
     if resolved not in _CAUSES:
         resolved = CAUSE_BOUND
-    statement = ""
-    if resolved == CAUSE_BUILD_FAILED:
-        statement = (
-            f"The {section} could not be generated for this assessment, so this "
-            "document carries only its general reference content. Treat it as "
-            "incomplete and ask for a regenerated copy. The assessment data "
-            "itself is unaffected."
-        )
+    statement = _build_failed_statement(section) if resolved == CAUSE_BUILD_FAILED else ""
     return {
         "cause": resolved,
         "document": str(document or ""),
         "section": str(section or ""),
-        "heading": GAP_HEADING if statement else "",
+        "heading": gettext(GAP_HEADING) if statement else "",
         "statement": statement,
     }
+
+
+def _build_failed_statement(section: Any) -> str:
+    return tr(
+        "The {section} could not be generated for this assessment, so this "
+        "document carries only its general reference content. Treat it as "
+        "incomplete and ask for a regenerated copy. The assessment data "
+        "itself is unaffected.",
+        section=section,
+    )
 
 
 def section_gap_view(gap: Any) -> dict[str, Any]:
@@ -162,9 +168,13 @@ def section_gap_view(gap: Any) -> dict[str, Any]:
         cause = CAUSE_BOUND
     statement = str(gap.get("statement") or "").strip()
     build_failed = cause == CAUSE_BUILD_FAILED
+    if build_failed and statement:
+        # A block written outside this render keeps its English; the sentence
+        # this module builds is rebuilt in the report's language.
+        statement = localized_stored_text(statement, lambda: _build_failed_statement(gap.get("section") or ""))
     return {
         "has_gap": bool(build_failed and statement),
-        "heading": str(gap.get("heading") or "").strip() if build_failed else "",
+        "heading": localized_stored_text(gap.get("heading"), lambda: gettext(GAP_HEADING)) if build_failed else "",
         "statement": statement if build_failed else "",
         "may_invite_scan": cause == CAUSE_NO_CLIENT_DATA,
         "build_failed": build_failed,
@@ -199,12 +209,12 @@ COMPLETENESS_UNDECLARED = "undeclared"
 
 #: Short label for a degraded document in a list of files, where the full
 #: in-document declaration does not fit.
-COMPLETENESS_LABEL = "Incomplete"
+COMPLETENESS_LABEL = pgettext_noop("document completeness", "Incomplete")
 
 #: The one-line form of the in-document declaration, for the same list. Shorter
 #: wording, same fact and same consequence, composed here so the document and
 #: the platform cannot describe one degraded document two ways.
-COMPLETENESS_NOTICE = (
+COMPLETENESS_NOTICE = gettext_noop(
     "One section of this document could not be generated, so it carries only "
     "its general reference content. Ask for a regenerated copy before relying "
     "on it."
@@ -278,12 +288,29 @@ def completeness_view(entry: Any) -> dict[str, Any]:
     return {
         "completeness": completeness,
         "is_incomplete": is_incomplete,
-        "label": COMPLETENESS_LABEL if is_incomplete else "",
+        "label": pgettext("document completeness", COMPLETENESS_LABEL) if is_incomplete else "",
         # Fall back to the canonical sentence rather than rendering an indicator
         # with no explanation, for a row whose notice was lost in transit.
-        "notice": (notice or COMPLETENESS_NOTICE) if is_incomplete else "",
+        "notice": (
+            localized_stored_text(notice or COMPLETENESS_NOTICE, lambda: gettext(COMPLETENESS_NOTICE))
+            if is_incomplete
+            else ""
+        ),
         "missing_section": missing_section if is_incomplete else "",
     }
+
+
+#: Terminal lines for the operator running the kit. Never part of a client
+#: document, so never translated.
+_OPERATOR_COPY: dict[str, str] = {
+    "document": "This deliverable",
+    "build_failed": (
+        "{document}: the client-specific sections failed to build. The document "
+        "will ship with its general reference content only and declares itself "
+        "incomplete to the reader. Fix the cause (traceback above, and in the "
+        "workspace debug log) and re-run before sending this kit."
+    ),
+}
 
 
 def operator_warning(gap: Any) -> str:
@@ -298,13 +325,7 @@ def operator_warning(gap: Any) -> str:
     view = section_gap_view(gap)
     if not view["build_failed"]:
         return ""
-    document = view["document"] or "This deliverable"
-    return (
-        f"{document}: the client-specific sections failed to build. The document "
-        "will ship with its general reference content only and declares itself "
-        "incomplete to the reader. Fix the cause (traceback above, and in the "
-        "workspace debug log) and re-run before sending this kit."
-    )
+    return _OPERATOR_COPY["build_failed"].format(document=view["document"] or _OPERATOR_COPY["document"])
 
 
 __all__ = [

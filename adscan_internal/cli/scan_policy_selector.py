@@ -170,6 +170,32 @@ def _apply(shell: Any, policy: SavedPolicy, *, already_applied: bool) -> bool:
     return True
 
 
+def _print_off_summary(shell: Any) -> None:
+    """What the chosen policy will not execute, and that defaults are offered once."""
+    from adscan_core.scan_policy.live_enable import (
+        policy_off_summary,
+        policy_off_summary_lines,
+    )
+    from adscan_internal.services.scan_controls import ATTR_POLICY
+
+    try:
+        lines = policy_off_summary_lines(policy_off_summary(getattr(shell, ATTR_POLICY, None)))
+    except Exception as exc:  # noqa: BLE001 - a summary never blocks the scan
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return
+    for line in lines:
+        print_info(escape(line))
+    # The ones off for want of a cleanup account are a different matter: their
+    # fix is the account (or listing the change for manual cleanup). Named in
+    # full at the cleanup-account question.
+    from adscan_internal.cli.cleanup_dependent_notice import view_for_shell  # noqa: PLC0415
+
+    view = view_for_shell(shell)
+    if not view.empty:
+        print_info(escape(view.headline))
+
+
 def choose_scan_policy_for_start(shell: Any) -> SelectorOutcome:
     """Run the selector. ``proceed`` is False only when the operator cancels.
 
@@ -216,6 +242,7 @@ def _run(shell: Any, workspace_dir: str) -> SelectorOutcome:
         if idx == ACTION_USE:
             if not _apply(shell, candidate, already_applied=applied):
                 continue
+            _print_off_summary(shell)
             return SelectorOutcome(
                 proceed=True, policy_name=candidate.name, changed=not applied, prompted=True
             )

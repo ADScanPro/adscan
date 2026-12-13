@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from adscan_core.cvss.roasting import roasting_step_band, step_status_is_cracked
 from adscan_core.rich_output import print_warning
 
 from adscan_internal.services.compromise_class import (
@@ -136,6 +137,16 @@ class EdgeSeverityInput:
             edge's real target is a regular account, not the domain. ``False``
             keeps the conservative cap; every caller that does not supply it is
             byte-identical.
+        relation: The raw relation label of the edge (``"Kerberoasting"``).
+            Only consulted to recognise a roasting step, which is graded by
+            the per-account roasting table instead of the matrix below.
+            Empty (the default) leaves every other rule unchanged.
+        credential_recovered: True when this step's ticket was cracked, read
+            from the edge status through :func:`edge_credential_recovered`.
+            Only consulted for a roasting step: a Tier 0 account is High until
+            its own ticket is cracked and Critical once it is, any other
+            account Medium then High, exactly as the roasting finding grades
+            the same account (``adscan_core.cvss.roasting``).
     """
 
     source_compromise_class: CompromiseClass | None
@@ -147,6 +158,8 @@ class EdgeSeverityInput:
     target_is_domain: bool = False
     proven_unauthenticated_reachable: bool = False
     proven_unauth_reaches_tier0: bool = False
+    relation: str = ""
+    credential_recovered: bool = False
 
     @property
     def is_target_tier0_asset(self) -> bool:
@@ -202,6 +215,26 @@ def edge_proven_unauthenticated_reachable(edge: object) -> bool:
     if not isinstance(notes, dict):
         return False
     return bool(notes.get("unauthenticated_reachable"))
+
+
+def edge_credential_recovered(edge: object) -> bool:
+    """Return whether an edge's status proves its credential was recovered.
+
+    For a roasting edge a ``success`` status means the ticket was cracked; the
+    same reading the roasting finding's per-account crack status is derived
+    from, so the step badge and the finding read one fact. Best-effort: a
+    missing or odd-shaped edge yields ``False``.
+    """
+    try:
+        status = edge.get("status") if hasattr(edge, "get") else None
+    except Exception:
+        return False
+    return step_status_is_cracked(status)
+
+
+def _severity_for_band(band: str) -> Severity:
+    """Map a lower-case finding band to the edge :class:`Severity`."""
+    return Severity(str(band).upper())
 
 
 def _is_low_priv_source(cls: CompromiseClass | None) -> bool:
@@ -359,6 +392,21 @@ def compute_edge_severity(inp: EdgeSeverityInput) -> Severity:
         return Severity.INFO
 
     target_is_terminal = _target_is_domain_or_breaker(inp)
+
+    # Rule 1b — a roasting step roasts ONE account and carries that account's
+    # grade from the shared table: a Tier 0 account (direct or escalation-
+    # capable, or a Domain Breaker principal) is High until its own ticket is
+    # cracked and Critical once it is; any other account is Medium, then High.
+    # The roasting finding grades the same account the same way, so the step
+    # badge and the finding never disagree.
+    roasting_band = roasting_step_band(
+        inp.relation,
+        target_tier0=inp.is_target_tier0_asset or target_is_terminal,
+        cracked=inp.credential_recovered,
+    )
+    if roasting_band is not None:
+        return _severity_for_band(roasting_band)
+
     # Graded Tier 0 signal: honors target_privilege_tier when supplied, else the
     # legacy flat boolean (back-compatible). target_is_direct splits the Tier 0
     # boundary so a DC outranks an escalation-capable asset (ADCS CA / Exchange).

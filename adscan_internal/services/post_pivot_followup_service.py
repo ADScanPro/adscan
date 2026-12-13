@@ -1011,7 +1011,7 @@ def _maybe_offer_post_pivot_trust_followup(
             "High-value pivot discovery: the tunnel made previously unreachable trusted-domain infrastructure reachable.",
             f"Pivot host: {mark_sensitive(context.pivot_host, 'hostname')}",
             "",
-            "Why this matters: ADscan may now be able to authenticate, enumerate BloodHound data, inspect trusts from the newly reachable domain, and discover cross-domain attack paths that were invisible before the pivot.",
+            "Why this matters: ADscan may now be able to authenticate, run graph collection, inspect trusts from the newly reachable domain, and discover cross-domain attack paths that were invisible before the pivot.",
             "",
             "Unlocked trusted-domain evidence:",
             *domain_details,

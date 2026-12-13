@@ -234,25 +234,19 @@ def _get_logger() -> logging.Logger:
 
 
 def _log_to_file(level: int, message: str) -> None:
-    """Log a message only to file handlers, without touching console handlers.
+    """Retired: the visible render that calls this is already persisted.
 
-    Kept for backwards compatibility and potential future use. The current
-    architecture prefers routing verbose/debug helpers through the main logger
-    so that all handlers (file, console, telemetry) can make consistent
-    decisions based on their own levels.
+    Every visible render reaches the console transcript and the agent trace
+    (:mod:`adscan_core.output._transcript`), so a second, plain copy would only
+    duplicate it. Kept as a no-op so its callers need no change.
     """
-    try:
-        # Preferred path: delegate to logging_config, which knows about the
-        # file and workspace handlers but not the Rich console handlers.
-        from adscan_core.logging_config import log_to_file_only
+    del level, message
 
-        log_to_file_only(level, message)
-        return
-    except Exception:
-        # Fallback: use the main logger directly (this may hit console handlers
-        # in edge cases, but we prefer persistence over silence).
-        logger = _get_logger()
-        logger.log(level, message)
+
+def _transcript_record(logger: logging.Logger, level: int, message: object) -> logging.LogRecord:
+    """A record carrying the message as the visible handler would render it (markup kept)."""
+    text = message.plain if isinstance(message, Text) else str(message)
+    return logger.makeRecord(logger.name, level, "", 0, text, args=(), exc_info=None)
 
 
 def _build_persisted_message(
@@ -485,25 +479,9 @@ def print_info_verbose(message: Union[str, Text], panel: bool = False, icon: str
         try:
             from adscan_core import logging_config as _logging_config
 
-            record = logger.makeRecord(
-                logger.name,
-                logging.INFO,
-                "",
-                0,
-                plain_text,
-                args=(),
-                exc_info=None,
-            )
-            for handler in (
-                getattr(_logging_config, "_file_handler", None),
-                getattr(_logging_config, "_workspace_file_handler", None),
-            ):
-                if handler is None:
-                    continue
-                try:
-                    handler.emit(record)
-                except Exception:
-                    continue
+            # Not on screen at this level; the verbose and debug transcripts
+            # (and the agent trace) show it as a --verbose terminal would.
+            _logging_config.emit_to_transcript(_transcript_record(logger, logging.INFO, message))
         except Exception:
             pass
         return
@@ -771,7 +749,7 @@ def print_cypher_query(query: str) -> None:
 
     plain_log = f"[bh-cypher] {query}"
 
-    # Always persist to file handlers regardless of debug mode
+    # Persisted through the debug transcript and the trace (print_for_level below).
     try:
         from adscan_core import logging_config as _logging_config
 
@@ -785,17 +763,6 @@ def print_cypher_query(query: str) -> None:
             args=(),
             exc_info=None,
         )
-        for _handler in (
-            getattr(_logging_config, "_file_handler", None),
-            getattr(_logging_config, "_workspace_file_handler", None),
-        ):
-            if _handler is None:
-                continue
-            try:
-                _handler.emit(record)
-            except Exception:
-                continue
-
         # In debug mode also capture to telemetry handler — mirrors print_info_debug
         # behaviour where logger.debug() triggers _telemetry_console_handler.
         if _state._debug_mode:
@@ -811,15 +778,12 @@ def print_cypher_query(query: str) -> None:
         pass
 
     # Show in console only in debug mode — bypass RichHandler for clean display
-    if not _state._debug_mode:
-        return
-
     from rich.text import Text as _Text
 
-    console = _get_console()
     line = _Text("[bh-cypher] ", style="dim cyan")
     line.append(query, style="dim")
-    console.print(line, highlight=False, soft_wrap=True)
+    # On screen under --debug only; always in the debug transcript.
+    _state.print_for_level("debug", line, highlight=False, soft_wrap=True)
 
 
 def print_success(
@@ -932,25 +896,9 @@ def print_success_verbose(
         try:
             from adscan_core import logging_config as _logging_config
 
-            record = logger.makeRecord(
-                logger.name,
-                logging.INFO,
-                "",
-                0,
-                plain_text,
-                args=(),
-                exc_info=None,
-            )
-            for handler in (
-                getattr(_logging_config, "_file_handler", None),
-                getattr(_logging_config, "_workspace_file_handler", None),
-            ):
-                if handler is None:
-                    continue
-                try:
-                    handler.emit(record)
-                except Exception:
-                    continue
+            # Not on screen at this level; the verbose and debug transcripts
+            # (and the agent trace) show it as a --verbose terminal would.
+            _logging_config.emit_to_transcript(_transcript_record(logger, logging.INFO, message))
         except Exception:
             pass
         return
@@ -1141,25 +1089,9 @@ def print_warning_verbose(
         try:
             from adscan_core import logging_config as _logging_config
 
-            record = logger.makeRecord(
-                logger.name,
-                logging.WARNING,
-                "",
-                0,
-                plain_text,
-                args=(),
-                exc_info=None,
-            )
-            for handler in (
-                getattr(_logging_config, "_file_handler", None),
-                getattr(_logging_config, "_workspace_file_handler", None),
-            ):
-                if handler is None:
-                    continue
-                try:
-                    handler.emit(record)
-                except Exception:
-                    continue
+            # Not on screen at this level; the verbose and debug transcripts
+            # (and the agent trace) show it as a --verbose terminal would.
+            _logging_config.emit_to_transcript(_transcript_record(logger, logging.WARNING, message))
         except Exception:
             pass
         return
@@ -1336,25 +1268,9 @@ def print_error_verbose(
         try:
             from adscan_core import logging_config as _logging_config
 
-            record = logger.makeRecord(
-                logger.name,
-                logging.ERROR,
-                "",
-                0,
-                plain_text,
-                args=(),
-                exc_info=None,
-            )
-            for handler in (
-                getattr(_logging_config, "_file_handler", None),
-                getattr(_logging_config, "_workspace_file_handler", None),
-            ):
-                if handler is None:
-                    continue
-                try:
-                    handler.emit(record)
-                except Exception:
-                    continue
+            # Not on screen at this level; the verbose and debug transcripts
+            # (and the agent trace) show it as a --verbose terminal would.
+            _logging_config.emit_to_transcript(_transcript_record(logger, logging.ERROR, message))
         except Exception:
             pass
         return
@@ -1691,112 +1607,163 @@ def print_exception(
             # A telemetry-buffer failure must never interrupt the visible flow.
             pass
 
+    from adscan_core.output import _transcript  # noqa: PLC0415
+
+    def _traceback_renderable() -> Any:
+        from rich.traceback import Traceback
+
+        if exception is not None:
+            return Traceback.from_exception(
+                type(exception),
+                exception,
+                exception.__traceback__,
+                show_locals=show_locals,
+            )
+        return Traceback(show_locals=show_locals)
+
     # Evidence-only mode: both sinks above already have the full traceback; the
     # caller renders its own clean line for an EXPECTED condition, so render NOTHING
     # to the operator's visible terminal (no --debug traceback, no generic banner).
+    # The debug console transcript still gets the traceback: it is the file an
+    # operator reads to find out why something failed.
+    # Written straight into the transcript, never through ``console``: routing it
+    # through the visible console and relying on that console to honour the shadow
+    # means any console that does not (a plain Rich console, a test double) paints a
+    # lockout refusal's traceback on the operator's screen.
     if not visible:
+        try:
+            _transcript.capture_print(
+                (_traceback_renderable(),),
+                {},
+                tiers=_transcript.DEBUG_TIERS | _transcript.NO_TRACE_TIERS,
+                width=getattr(console, "width", None),
+            )
+        except Exception:
+            pass
         return
 
     # Only show full tracebacks ON SCREEN under --debug (keeps a normal run clean).
     # The telemetry mirror already happened explicitly above, so wrap the visible
     # print in _explicit_telemetry_mirror to keep the _TeeConsole auto-mirror from
-    # recording the same traceback a SECOND time.
+    # recording the same traceback a SECOND time. ``print_for_level`` writes the
+    # traceback to the debug transcript on every run.
+    with _state._explicit_telemetry_mirror():
+        try:
+            # The trace gets the plain traceback with the "Exception rendered"
+            # marker (_log_exception_to_file above); not this boxed copy too.
+            _state.print_for_level("debug", _traceback_renderable(), include_trace=False)
+        except Exception:
+            if _state.is_debug_mode():
+                raise
     if _state.is_debug_mode():
-        # Rich's Console.print_exception() requires an active exception context.
-        # When an exception object is provided (e.g. raised elsewhere and stored),
-        # render it explicitly to avoid ValueError: "Value for 'trace' required...".
-        with _state._explicit_telemetry_mirror():
-            if exception is not None:
-                from rich.traceback import Traceback
+        # A default run shows the generic line instead of the traceback: write it
+        # to the normal and verbose transcripts without showing it here.
+        try:
+            with _transcript.shadow(_transcript.NON_DEBUG_TIERS):
+                _render_generic_exception_notice(exception)
+        except Exception:
+            pass
+        return
+    with _transcript.render_tiers(_transcript.NON_DEBUG_TIERS):
+        _render_generic_exception_notice(exception)
 
-                traceback_renderable = Traceback.from_exception(
-                    type(exception),
-                    exception,
-                    exception.__traceback__,
-                    show_locals=show_locals,
-                )
-                console.print(traceback_renderable)
-            else:
-                console.print_exception(show_locals=show_locals)
-    else:
-        # Last-resort presentation backstop for the deliberate memory-coverage stop.
-        # ``_AttackPathMemoryBudgetExceeded`` is a CLEAN, coverage-bounded stop — not
-        # an error — carrying an operator-safe ``operator_message`` (no module/path/
-        # verdict). Any site that fails to catch it (a future unguarded seam) must
-        # still degrade to the honest coverage line, NEVER the scary
-        # "An error occurred (...). Please try again or contact support." banner that
-        # hit a paying customer. This is presentation-only: it does NOT record
-        # coverage or run the bounded fallback (that is the service layer's job) — it
-        # only prevents the crash banner. The import is guarded so a partial
-        # ``adscan_core`` never breaks ``print_exception`` (same layer — never import
-        # ``adscan_internal`` here).
-        if exception is not None:
-            try:
-                from adscan_core.reporting.attack_path_memory_gate import (
-                    _AttackPathMemoryBudgetExceeded,
-                )
 
-                if isinstance(exception, _AttackPathMemoryBudgetExceeded):
-                    print_warning(
-                        getattr(exception, "operator_message", None) or str(exception)
-                    )
-                    return
-            except Exception:
-                # A backstop failure must never interrupt the visible flow; fall
-                # through to the generic handling below.
-                pass
-        # Generic error message for end users (no internal details)
-        # Never show tracebacks, file paths, or internal structure
-        if exception:
-            error_type = type(exception).__name__
-            error_msg = str(exception)
-
-            # Sanitize: remove all internal details
-            import re
-
-            # Remove file paths and line numbers (multiple patterns)
-            clean_msg = re.sub(r'File "[^"]+", line \d+', "", error_msg)
-            clean_msg = re.sub(r'File "[^"]+"', "", clean_msg)
-            clean_msg = re.sub(r", line \d+", "", clean_msg)
-            # Remove absolute paths
-            clean_msg = re.sub(r"/[^\s:]+", "[path hidden]", clean_msg)
-            # Remove relative paths
-            clean_msg = re.sub(r"[./][^\s:]+\.py", "[file hidden]", clean_msg)
-            # Remove stack trace indicators
-            clean_msg = re.sub(r"Traceback \(most recent call last\):", "", clean_msg)
-            clean_msg = re.sub(r"^\s+File.*$", "", clean_msg, flags=re.MULTILINE)
-            # Remove any remaining path-like patterns
-            clean_msg = re.sub(r"/[a-zA-Z0-9_/.-]+", "[path hidden]", clean_msg)
-
-            # Extract just the first line (usually the actual error message)
-            clean_msg = clean_msg.split("\n")[0].strip()
-
-            # Remove any remaining technical details
-            if (
-                "File" in clean_msg
-                or "line" in clean_msg
-                or "/home" in clean_msg
-                or "/usr" in clean_msg
-            ):
-                # Still contains technical details, use generic message
-                print_error(
-                    f"An error occurred ({error_type}). Please try again or contact support."
-                )
-            elif not clean_msg or len(clean_msg) > 200:
-                # Message is empty or too long, use generic message
-                print_error(
-                    f"An error occurred ({error_type}). Please try again or contact support."
-                )
-            else:
-                # Show sanitized error message
-                # Use a Text object to avoid Rich markup parsing of bracketed placeholders
-                # like "[path hidden]" or "[PATH]" in sanitized messages.
-                print_error(Text(f"Error: {clean_msg}", style="bold red"))
-        else:
-            # No exception object provided, show generic message
-            print_error(
-                "An unexpected error occurred. Please try again or contact support."
+def _render_generic_exception_notice(exception: Optional[BaseException]) -> None:
+    """The one line a default run shows for an exception (no internals)."""
+    # Last-resort presentation backstop for the deliberate memory-coverage stop.
+    # ``_AttackPathMemoryBudgetExceeded`` is a CLEAN, coverage-bounded stop — not
+    # an error — carrying an operator-safe ``operator_message`` (no module/path/
+    # verdict). Any site that fails to catch it (a future unguarded seam) must
+    # still degrade to the honest coverage line, NEVER the scary
+    # "An error occurred (...). Please try again or contact support." banner that
+    # hit a paying customer. This is presentation-only: it does NOT record
+    # coverage or run the bounded fallback (that is the service layer's job) — it
+    # only prevents the crash banner. The import is guarded so a partial
+    # ``adscan_core`` never breaks ``print_exception`` (same layer — never import
+    # ``adscan_internal`` here).
+    if exception is not None:
+        try:
+            from adscan_core.reporting.attack_path_memory_gate import (
+                _AttackPathMemoryBudgetExceeded,
             )
+
+            if isinstance(exception, _AttackPathMemoryBudgetExceeded):
+                print_warning(
+                    getattr(exception, "operator_message", None) or str(exception)
+                )
+                return
+        except Exception:
+            # A backstop failure must never interrupt the visible flow; fall
+            # through to the generic handling below.
+            pass
+    # A protocol answer the failure vocabulary knows (an NTSTATUS, an RPC fault,
+    # a Kerberos or LDAP result) is stated in its plain words: the raw code is in
+    # the trace and the debug transcript, never the line a default run shows.
+    if exception is not None:
+        try:
+            from adscan_core.reporting.execution_failure_explanations import (
+                explain_failure,
+            )
+
+            explanation = explain_failure(exception)
+            if explanation is not None and explanation.headline:
+                print_error(Text(explanation.headline, style="bold red"))
+                return
+        except Exception:
+            # The vocabulary is a presentation aid; fall through to the generic line.
+            pass
+    # Generic error message for end users (no internal details)
+    # Never show tracebacks, file paths, or internal structure
+    if exception:
+        error_type = type(exception).__name__
+        error_msg = str(exception)
+
+        # Sanitize: remove all internal details
+        import re
+
+        # Remove file paths and line numbers (multiple patterns)
+        clean_msg = re.sub(r'File "[^"]+", line \d+', "", error_msg)
+        clean_msg = re.sub(r'File "[^"]+"', "", clean_msg)
+        clean_msg = re.sub(r", line \d+", "", clean_msg)
+        # Remove absolute paths
+        clean_msg = re.sub(r"/[^\s:]+", "[path hidden]", clean_msg)
+        # Remove relative paths
+        clean_msg = re.sub(r"[./][^\s:]+\.py", "[file hidden]", clean_msg)
+        # Remove stack trace indicators
+        clean_msg = re.sub(r"Traceback \(most recent call last\):", "", clean_msg)
+        clean_msg = re.sub(r"^\s+File.*$", "", clean_msg, flags=re.MULTILINE)
+        # Remove any remaining path-like patterns
+        clean_msg = re.sub(r"/[a-zA-Z0-9_/.-]+", "[path hidden]", clean_msg)
+
+        # Extract just the first line (usually the actual error message)
+        clean_msg = clean_msg.split("\n")[0].strip()
+
+        # Remove any remaining technical details
+        if (
+            "File" in clean_msg
+            or "line" in clean_msg
+            or "/home" in clean_msg
+            or "/usr" in clean_msg
+        ):
+            # Still contains technical details, use generic message
+            print_error(
+                f"An error occurred ({error_type}). Please try again or contact support."
+            )
+        elif not clean_msg or len(clean_msg) > 200:
+            # Message is empty or too long, use generic message
+            print_error(
+                f"An error occurred ({error_type}). Please try again or contact support."
+            )
+        else:
+            # Show sanitized error message
+            # Use a Text object to avoid Rich markup parsing of bracketed placeholders
+            # like "[path hidden]" or "[PATH]" in sanitized messages.
+            print_error(Text(f"Error: {clean_msg}", style="bold red"))
+    else:
+        # No exception object provided, show generic message
+        print_error(
+            "An unexpected error occurred. Please try again or contact support."
+        )
 
 
 def print_untrusted_command_output(

@@ -70,9 +70,14 @@ module is a second, instance-level predicate beside it, not a replacement for it
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Final
+
+from adscan_core.reporting.i18n import gettext, gettext_noop
+from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
+from adscan_core.reporting.i18n.runtime import active_report_language, report_language_scope
+from adscan_core.reporting.i18n.stored import localized_stored_text
 
 
 __all__ = [
@@ -116,6 +121,12 @@ class RemediationKind(str, Enum):
     NOT_REMEDIABLE = "not_remediable"
 
 
+#: The grant axis of a verdict (:attr:`Remediability.grant`).
+GRANT_REVOCABLE: Final[str] = "revocable"
+GRANT_INHERENT: Final[str] = "inherent"
+GRANT_NONE: Final[str] = "none"
+
+
 @dataclass(frozen=True)
 class Remediability:
     """Whether one edge instance can be changed, and the change if it can.
@@ -140,6 +151,15 @@ class Remediability:
     verb: str = ""
     why_not: str = ""
     inherent: bool = False
+    #: Whether the step rests on a GRANT of its source that can be withdrawn
+    #: (:data:`GRANT_REVOCABLE`), is inherent to its holder (:data:`GRANT_INHERENT`)
+    #: or holds nothing of the source's to withdraw, the change being on the
+    #: object itself (:data:`GRANT_NONE`). A different axis from ``kind``, which
+    #: says HOW the step closes: an enrollment right and a SQL Server login are
+    #: grants although their kind is a configuration change, and a roastable
+    #: account is closed on the account while the requester holds nothing. In
+    #: process only (never stamped): ``""`` on a verdict rebuilt from a stamp.
+    grant: str = field(default="", compare=False)
 
     @property
     def is_remediable(self) -> bool:
@@ -150,7 +170,10 @@ class Remediability:
         """Return the JSON-safe form stamped onto an attack-path step.
 
         ``inherent`` is written only when set, so every stamp that is not a
-        by-design verdict keeps the shape it always had.
+        by-design verdict keeps the shape it always had. ``lang`` the same way,
+        and only when the sentences were composed in another language: a stamp
+        with no ``lang`` is in the source language, which is what every scan
+        writes, so an English snapshot keeps the shape it always had too.
         """
         stamped: dict[str, Any] = {
             "kind": self.kind.value,
@@ -159,6 +182,9 @@ class Remediability:
         }
         if self.inherent:
             stamped["inherent"] = True
+        language = active_report_language()
+        if language != SOURCE_LANGUAGE:
+            stamped["lang"] = language
         return stamped
 
     @classmethod
@@ -585,13 +611,13 @@ def _f(kind: RemediationKind, template: str, generic: str) -> _Family:
 
 _REMOVE_MEMBERSHIP = _f(
     RemediationKind.MEMBERSHIP_REMOVAL,
-    "Remove {source} from {target}.",
-    "Remove the group membership that grants this access.",
+    gettext_noop("Remove {source} from {target}."),
+    gettext_noop("Remove the group membership that grants this access."),
 )
 _REVOKE_ACE = _f(
     RemediationKind.ACL_REVOCATION,
-    "Revoke the permissions {source} holds on {target}.",
-    "Revoke the delegated permissions on the target object.",
+    gettext_noop("Revoke the permissions {source} holds on {target}."),
+    gettext_noop("Revoke the delegated permissions on the target object."),
 )
 
 # One entry per relation the attack graph emits (see ``edge_kind``). The kind
@@ -603,23 +629,23 @@ _FAMILY_BY_RELATION: Final[dict[str, _Family]] = {
     "memberof": _REMOVE_MEMBERSHIP,
     "adminto": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Remove {source} from the local Administrators group on {target}.",
-        "Remove the account from the host's local Administrators group.",
+        gettext_noop("Remove {source} from the local Administrators group on {target}."),
+        gettext_noop("Remove the account from the host's local Administrators group."),
     ),
     "canrdp": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Remove {source} from the Remote Desktop Users group on {target}.",
-        "Remove the account from the host's Remote Desktop Users group.",
+        gettext_noop("Remove {source} from the Remote Desktop Users group on {target}."),
+        gettext_noop("Remove the account from the host's Remote Desktop Users group."),
     ),
     "canpsremote": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Remove {source} from the Remote Management Users group on {target}.",
-        "Remove the account from the host's Remote Management Users group.",
+        gettext_noop("Remove {source} from the Remote Management Users group on {target}."),
+        gettext_noop("Remove the account from the host's Remote Management Users group."),
     ),
     "executedcom": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Remove {source} from the Distributed COM Users group on {target}.",
-        "Remove the account from the host's Distributed COM Users group.",
+        gettext_noop("Remove {source} from the Distributed COM Users group on {target}."),
+        gettext_noop("Remove the account from the host's Distributed COM Users group."),
     ),
     # ── Object permissions ───────────────────────────────────────────────────
     "genericall": _REVOKE_ACE,
@@ -628,396 +654,433 @@ _FAMILY_BY_RELATION: Final[dict[str, _Family]] = {
     "writeowner": _REVOKE_ACE,
     "owns": _f(
         RemediationKind.ACL_REVOCATION,
-        "Reassign ownership of {target} away from {source} to a Tier 0 "
-        "administrative group.",
-        "Reassign ownership of the object to an administrative group.",
+        gettext_noop("Reassign ownership of {target} away from {source} to a Tier 0 "
+        "administrative group."),
+        gettext_noop("Reassign ownership of the object to an administrative group."),
     ),
     "allextendedrights": _REVOKE_ACE,
     "addmember": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the write-membership permission {source} holds on {target}.",
-        "Revoke the write-membership permission on the group.",
+        gettext_noop("Revoke the write-membership permission {source} holds on {target}."),
+        gettext_noop("Revoke the write-membership permission on the group."),
     ),
     "addself": _REVOKE_ACE,
     "forcechangepassword": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the Reset Password permission {source} holds on {target}.",
-        "Revoke the Reset Password permission on the account.",
+        gettext_noop("Revoke the Reset Password permission {source} holds on {target}."),
+        gettext_noop("Revoke the Reset Password permission on the account."),
     ),
     "addkeycredentiallink": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the write permission {source} holds on the "
-        "msDS-KeyCredentialLink attribute of {target}.",
-        "Revoke write access to the msDS-KeyCredentialLink attribute.",
+        gettext_noop("Revoke the write permission {source} holds on the "
+        "msDS-KeyCredentialLink attribute of {target}."),
+        gettext_noop("Revoke write access to the msDS-KeyCredentialLink attribute."),
+    ),
+    # ESC14 is not a template or authority misconfiguration: the route is a weak
+    # explicit certificate mapping on the TARGET account (altSecurityIdentities)
+    # and, for variant A, the write access that lets the source plant one. The
+    # generic AD CS sentence sent the client to the template and the authority,
+    # which closes nothing here.
+    # ESC5 and ESC7 rest on no certificate template: the source holds rights over
+    # a public key infrastructure object or over the certification authority
+    # itself. The generic AD CS sentence told the client to correct a template.
+    "adcsesc5": _f(
+        RemediationKind.CONFIG_CHANGE,
+        gettext_noop("Remove the write access {source} holds over the public key "
+        "infrastructure objects in the directory, which lets it obtain a certificate for {target}."),
+        gettext_noop("Remove the write access to the public key infrastructure objects in the directory."),
+    ),
+    "adcsesc7": _f(
+        RemediationKind.CONFIG_CHANGE,
+        gettext_noop("Remove the management rights {source} holds over the certification "
+        "authority, which let it obtain a certificate for {target}."),
+        gettext_noop("Remove the management rights over the certification authority from "
+        "every account that does not administer it."),
+    ),
+    "adcsesc14": _f(
+        RemediationKind.CONFIG_CHANGE,
+        gettext_noop("Revoke the write access {source} holds on the altSecurityIdentities "
+        "attribute of {target}, replace any weak certificate mapping on {target} with a "
+        "strong one, and enforce full strong certificate binding on every domain controller."),
+        gettext_noop("Revoke write access to altSecurityIdentities, replace weak certificate "
+        "mappings with strong ones and enforce full strong certificate binding."),
     ),
     "hasshadowcredentials": _f(
         RemediationKind.ACL_REVOCATION,
-        "Clear the attacker-controlled key credential from {target} and revoke "
-        "the write permission that allowed it.",
-        "Clear the key credential and revoke the permission that allowed it.",
+        gettext_noop("Clear the attacker-controlled key credential from {target} and revoke "
+        "the write permission that allowed it."),
+        gettext_noop("Clear the key credential and revoke the permission that allowed it."),
     ),
     "readgmsapassword": _f(
         RemediationKind.ACL_REVOCATION,
-        "Remove {source} from the principals allowed to retrieve the managed "
-        "password of {target}.",
-        "Restrict which principals may retrieve the managed password.",
+        gettext_noop("Remove {source} from the principals allowed to retrieve the managed "
+        "password of {target}."),
+        gettext_noop("Restrict which principals may retrieve the managed password."),
     ),
     "readlapspassword": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the permission {source} holds to read the local administrator "
-        "password of {target}.",
-        "Revoke read access to the managed local administrator password.",
+        gettext_noop("Revoke the permission {source} holds to read the local administrator "
+        "password of {target}."),
+        gettext_noop("Revoke read access to the managed local administrator password."),
     ),
     "synclapspassword": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the replication permission {source} holds over the local "
-        "administrator password of {target}.",
-        "Revoke the local-administrator-password replication permission.",
+        gettext_noop("Revoke the replication permission {source} holds over the local "
+        "administrator password of {target}."),
+        gettext_noop("Revoke the local-administrator-password replication permission."),
     ),
     "managerodcprp": _REVOKE_ACE,
     "writelogonscript": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the write permission {source} holds on the logon-script "
-        "attribute of {target}.",
-        "Revoke write access to the logon-script attribute.",
+        gettext_noop("Revoke the write permission {source} holds on the logon-script "
+        "attribute of {target}."),
+        gettext_noop("Revoke write access to the logon-script attribute."),
     ),
     "writeaccountrestrictions": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the write permission {source} holds on the account-restrictions "
-        "attributes of {target}.",
-        "Revoke write access to the account-restrictions attributes.",
+        gettext_noop("Revoke the write permission {source} holds on the account-restrictions "
+        "attributes of {target}."),
+        gettext_noop("Revoke write access to the account-restrictions attributes."),
     ),
     "writespn": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the write permission {source} holds on the "
-        "servicePrincipalName attribute of {target}.",
-        "Revoke write access to the servicePrincipalName attribute.",
+        gettext_noop("Revoke the write permission {source} holds on the "
+        "servicePrincipalName attribute of {target}."),
+        gettext_noop("Revoke write access to the servicePrincipalName attribute."),
     ),
     "writesmbpath": _REVOKE_ACE,
     "readshare": _f(
         RemediationKind.ACL_REVOCATION,
-        "Remove {source} from the share and NTFS permissions on {target}.",
-        "Tighten the share and NTFS permissions.",
+        gettext_noop("Remove {source} from the share and NTFS permissions on {target}."),
+        gettext_noop("Tighten the share and NTFS permissions."),
     ),
     "writeshare": _f(
         RemediationKind.ACL_REVOCATION,
-        "Remove {source}'s write permission from the share and NTFS "
-        "permissions on {target}.",
-        "Remove write access from the share and NTFS permissions.",
+        gettext_noop("Remove {source}'s write permission from the share and NTFS "
+        "permissions on {target}."),
+        gettext_noop("Remove write access from the share and NTFS permissions."),
     ),
     "fullcontrolshare": _f(
         RemediationKind.ACL_REVOCATION,
-        "Remove {source}'s full-control permission from the share and NTFS "
-        "permissions on {target}.",
-        "Remove full control from the share and NTFS permissions.",
+        gettext_noop("Remove {source}'s full-control permission from the share and NTFS "
+        "permissions on {target}."),
+        gettext_noop("Remove full control from the share and NTFS permissions."),
     ),
     # ── Directory replication (instance rule below decides remediability) ────
     "dcsync": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the directory replication rights (Replicating Directory Changes "
-        "and Replicating Directory Changes All) granted to {source} on {target}.",
-        "Revoke the directory replication rights granted on the domain object.",
+        gettext_noop("Revoke the directory replication rights (Replicating Directory Changes "
+        "and Replicating Directory Changes All) granted to {source} on {target}."),
+        gettext_noop("Revoke the directory replication rights granted on the domain object."),
     ),
     "getchanges": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the Replicating Directory Changes right granted to {source} on "
-        "{target}.",
-        "Revoke the Replicating Directory Changes right on the domain object.",
+        gettext_noop("Revoke the Replicating Directory Changes right granted to {source} on "
+        "{target}."),
+        gettext_noop("Revoke the Replicating Directory Changes right on the domain object."),
     ),
     "getchangesall": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the Replicating Directory Changes All right granted to {source} "
-        "on {target}.",
-        "Revoke the Replicating Directory Changes All right on the domain object.",
+        gettext_noop("Revoke the Replicating Directory Changes All right granted to {source} "
+        "on {target}."),
+        gettext_noop("Revoke the Replicating Directory Changes All right on the domain object."),
     ),
     "getchangesinfilteredset": _f(
         RemediationKind.ACL_REVOCATION,
-        "Revoke the filtered-set replication right granted to {source} on "
-        "{target}.",
-        "Revoke the filtered-set replication right on the domain object.",
+        gettext_noop("Revoke the filtered-set replication right granted to {source} on "
+        "{target}."),
+        gettext_noop("Revoke the filtered-set replication right on the domain object."),
     ),
     # ── Delegation and account configuration ─────────────────────────────────
     "allowedtodelegate": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Clear msDS-AllowedToDelegateTo on {source} so it can no longer "
-        "impersonate users to {target}.",
-        "Clear the constrained-delegation configuration on the account.",
+        gettext_noop("Clear msDS-AllowedToDelegateTo on {source} so it can no longer "
+        "impersonate users to {target}."),
+        gettext_noop("Clear the constrained-delegation configuration on the account."),
     ),
     "allowedtoact": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Clear msDS-AllowedToActOnBehalfOfOtherIdentity on {target} so {source} "
-        "can no longer impersonate users to it.",
-        "Clear the resource-based delegation configuration on the target.",
+        gettext_noop("Clear msDS-AllowedToActOnBehalfOfOtherIdentity on {target} so {source} "
+        "can no longer impersonate users to it."),
+        gettext_noop("Clear the resource-based delegation configuration on the target."),
     ),
     "unconstraineddelegation": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Turn off unconstrained delegation on {target} and move the service to "
-        "constrained delegation.",
-        "Turn off unconstrained delegation and move to constrained delegation.",
+        gettext_noop("Turn off unconstrained delegation on {target} and move the service to "
+        "constrained delegation."),
+        gettext_noop("Turn off unconstrained delegation and move to constrained delegation."),
     ),
     "kerberoasting": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Move {target} to a group managed service account, or remove its service "
-        "principal name if the service no longer needs one.",
-        "Move the service account to a group managed service account.",
+        gettext_noop("Move {target} to a group managed service account, or remove its service "
+        "principal name if the service no longer needs one."),
+        gettext_noop("Move the service account to a group managed service account."),
     ),
     "asreproasting": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Re-enable Kerberos pre-authentication on {target}.",
-        "Re-enable Kerberos pre-authentication on the account.",
+        gettext_noop("Re-enable Kerberos pre-authentication on {target}."),
+        gettext_noop("Re-enable Kerberos pre-authentication on the account."),
     ),
     "guestsession": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Disable guest and anonymous access on {target}.",
-        "Disable guest and anonymous access.",
+        gettext_noop("Disable guest and anonymous access on {target}."),
+        gettext_noop("Disable guest and anonymous access."),
     ),
     "ldapanonymousbind": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Require authenticated LDAP binds on {target}.",
-        "Require authenticated LDAP binds.",
+        gettext_noop("Require authenticated LDAP binds on {target}."),
+        gettext_noop("Require authenticated LDAP binds."),
     ),
     # ── Database ─────────────────────────────────────────────────────────────
     "sqladmin": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Remove {source} from the sysadmin server role on {target}.",
-        "Remove the login from the sysadmin server role.",
+        gettext_noop("Remove {source} from the sysadmin server role on {target}. If that "
+        "login must stay sysadmin, close the route further along, on what the "
+        "database host itself can reach."),
+        gettext_noop("Remove the login from the sysadmin server role. If it must stay "
+        "sysadmin, close the route further along, on what the database host itself "
+        "can reach."),
     ),
     "sqlaccess": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Remove the login mapping that lets {source} connect to {target}.",
-        "Remove the database login mapping.",
+        gettext_noop("Remove the login mapping that lets {source} connect to {target}."),
+        gettext_noop("Remove the database login mapping."),
     ),
     "mssqllinkedserverlateral": _f(
         RemediationKind.SERVICE_REMOVAL,
-        "Drop the linked server that connects {source} to {target}, or restrict "
-        "the login it maps to so it is not privileged on the remote instance.",
-        "Drop the linked server, or restrict the login it maps to.",
+        gettext_noop("Drop the linked server that connects {source} to {target}, or restrict "
+        "the login it maps to so it is not privileged on the remote instance."),
+        gettext_noop("Drop the linked server, or restrict the login it maps to."),
     ),
     "trustedlink": _f(
         RemediationKind.SERVICE_REMOVAL,
-        "Drop the linked server that connects {source} to {target}, or restrict "
-        "the login it maps to so it is not privileged on the remote instance.",
-        "Drop the linked server, or restrict the login it maps to.",
+        gettext_noop("Drop the linked server that connects {source} to {target}, or restrict "
+        "the login it maps to so it is not privileged on the remote instance."),
+        gettext_noop("Drop the linked server, or restrict the login it maps to."),
     ),
     "mssqlimpersonatelogin": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Revoke the IMPERSONATE permission {source} holds on {target}.",
-        "Revoke the IMPERSONATE permission on the database login.",
+        gettext_noop("Revoke the IMPERSONATE permission {source} holds on {target}."),
+        gettext_noop("Revoke the IMPERSONATE permission on the database login."),
     ),
     "mssqltrustworthydbescalation": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Turn off the TRUSTWORTHY database property on {target}.",
-        "Turn off the TRUSTWORTHY database property.",
+        gettext_noop("Turn off the TRUSTWORTHY database property on {target}."),
+        gettext_noop("Turn off the TRUSTWORTHY database property."),
     ),
     "mssqlntlmv2theft": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Restrict outbound SMB from {target} and remove the permissions that "
-        "allow arbitrary directory listing.",
-        "Restrict outbound SMB from the database host.",
+        gettext_noop("Restrict outbound SMB from {target} and remove the permissions that "
+        "allow arbitrary directory listing."),
+        gettext_noop("Restrict outbound SMB from the database host."),
     ),
-    "xpcmdshell": _f(
-        RemediationKind.CONFIG_CHANGE,
-        "Disable xp_cmdshell on {target} and run the database service under a "
-        "least-privilege account.",
-        "Disable xp_cmdshell and run the service least-privileged.",
-    ),
+    # Operating-system commands and the escalation to SYSTEM on a database host
+    # are HARDENING, never a Start Here row: a row promises the change closes the
+    # route, and these do not. A sysadmin turns xp_cmdshell back on at will, and
+    # removing the service account's impersonation privilege leaves the stored
+    # logon token to recover. The closing change is on the arrival (``sqladmin``,
+    # ``sqlaccess``, the linked server). The step detail keeps the catalog's
+    # hardening text. Per-instance wording by lane: :func:`_xpcmdshell_verdict`.
+    "xpcmdshell": _f(RemediationKind.NOT_REMEDIABLE, "", ""),
+    "mssqlseimpersonateescalation": _f(RemediationKind.NOT_REMEDIABLE, "", ""),
+    "mssqltokentheftescalation": _f(RemediationKind.NOT_REMEDIABLE, "", ""),
     "mssqlopenrowsetbulkread": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Revoke ADMINISTER BULK OPERATIONS and bulkadmin membership from "
-        "{source} on {target}.",
-        "Revoke the bulk-operations permission from the login.",
+        gettext_noop("Revoke ADMINISTER BULK OPERATIONS and bulkadmin membership from "
+        "{source} on {target}."),
+        gettext_noop("Revoke the bulk-operations permission from the login."),
     ),
     # ── NTLM, coercion and relay ─────────────────────────────────────────────
     "ntlmv1enabled": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Raise LmCompatibilityLevel on {target} so it refuses NTLMv1.",
-        "Raise LmCompatibilityLevel so NTLMv1 is refused.",
+        gettext_noop("Raise LmCompatibilityLevel on {target} so it refuses NTLMv1."),
+        gettext_noop("Raise LmCompatibilityLevel so NTLMv1 is refused."),
     ),
     "crackntlmv1": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Raise LmCompatibilityLevel on {target} so it refuses NTLMv1, and rotate "
-        "its account password.",
-        "Raise LmCompatibilityLevel so NTLMv1 is refused.",
+        gettext_noop("Raise LmCompatibilityLevel on {target} so it refuses NTLMv1, and rotate "
+        "its account password."),
+        gettext_noop("Raise LmCompatibilityLevel so NTLMv1 is refused."),
     ),
     "ntlmv1relayrbcd": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Raise LmCompatibilityLevel on {target}, and require SMB signing and "
-        "LDAP channel binding so the captured response cannot be relayed.",
-        "Refuse NTLMv1 and require signing and channel binding.",
+        gettext_noop("Raise LmCompatibilityLevel on {target}, and require SMB signing and "
+        "LDAP channel binding so the captured response cannot be relayed."),
+        gettext_noop("Refuse NTLMv1 and require signing and channel binding."),
     ),
     "ntlmv1relayshadowcreds": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Raise LmCompatibilityLevel on {target}, and require LDAP signing and "
-        "channel binding so the captured response cannot be relayed.",
-        "Refuse NTLMv1 and require LDAP signing and channel binding.",
+        gettext_noop("Raise LmCompatibilityLevel on {target}, and require LDAP signing and "
+        "channel binding so the captured response cannot be relayed."),
+        gettext_noop("Refuse NTLMv1 and require LDAP signing and channel binding."),
     ),
     "coerceandrelayntlmtoadcs": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Require channel binding and HTTPS on the certificate enrolment endpoint, "
-        "and disable the coercion surface on {target}.",
-        "Require channel binding on certificate enrolment and close the coercion "
-        "surface.",
+        gettext_noop("Require channel binding and HTTPS on the certificate enrolment endpoint, "
+        "and disable the coercion surface on {target}."),
+        gettext_noop("Require channel binding on certificate enrolment and close the coercion "
+        "surface."),
     ),
     "webdavenabled": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Disable the WebClient service on {target}.",
-        "Disable the WebClient service.",
+        gettext_noop("Disable the WebClient service on {target}."),
+        gettext_noop("Disable the WebClient service."),
     ),
     "printerbugsurface": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Disable the Print Spooler service on {target} unless the host prints.",
-        "Disable the Print Spooler service where it is not needed.",
+        gettext_noop("Disable the Print Spooler service on {target} unless the host prints."),
+        gettext_noop("Disable the Print Spooler service where it is not needed."),
     ),
     # ── Patch ────────────────────────────────────────────────────────────────
     "zerologon": _f(
         RemediationKind.PATCH,
-        "Apply the Netlogon secure-channel security update on {target} and "
-        "enforce secure RPC.",
-        "Apply the Netlogon secure-channel security update.",
+        gettext_noop("Apply the Netlogon secure-channel security update on {target} and "
+        "enforce secure RPC."),
+        gettext_noop("Apply the Netlogon secure-channel security update."),
     ),
     "nopac": _f(
         RemediationKind.PATCH,
-        "Apply the Kerberos privilege-attribute security update on {target}.",
-        "Apply the Kerberos privilege-attribute security update.",
+        gettext_noop("Apply the Kerberos privilege-attribute security update on {target}."),
+        gettext_noop("Apply the Kerberos privilege-attribute security update."),
     ),
     "printnightmare": _f(
         RemediationKind.PATCH,
-        "Apply the Print Spooler security update on {target} and restrict driver "
-        "installation to administrators.",
-        "Apply the Print Spooler security update.",
+        gettext_noop("Apply the Print Spooler security update on {target} and restrict driver "
+        "installation to administrators."),
+        gettext_noop("Apply the Print Spooler security update."),
     ),
     "badsuccessor": _f(
         RemediationKind.PATCH,
-        "Apply the delegated managed service account security update on {target} "
-        "and restrict who may create those objects.",
-        "Apply the delegated managed service account security update.",
+        gettext_noop("Apply the delegated managed service account security update on {target} "
+        "and restrict who may create those objects."),
+        gettext_noop("Apply the delegated managed service account security update."),
     ),
     "ms17-010": _f(
         RemediationKind.PATCH,
-        "Apply MS17-010 on {target} and disable SMBv1.",
-        "Apply MS17-010 and disable SMBv1.",
+        gettext_noop("Apply MS17-010 on {target} and disable SMBv1."),
+        gettext_noop("Apply MS17-010 and disable SMBv1."),
     ),
     "ms17010": _f(
         RemediationKind.PATCH,
-        "Apply MS17-010 on {target} and disable SMBv1.",
-        "Apply MS17-010 and disable SMBv1.",
+        gettext_noop("Apply MS17-010 on {target} and disable SMBv1."),
+        gettext_noop("Apply MS17-010 and disable SMBv1."),
     ),
     "smbghost": _f(
         RemediationKind.PATCH,
-        "Apply the SMBv3 compression security update on {target}.",
-        "Apply the SMBv3 compression security update.",
+        gettext_noop("Apply the SMBv3 compression security update on {target}."),
+        gettext_noop("Apply the SMBv3 compression security update."),
     ),
     "dropthemic": _f(
         RemediationKind.PATCH,
-        "Apply the NTLM message-integrity security update on {target}.",
-        "Apply the NTLM message-integrity security update.",
+        gettext_noop("Apply the NTLM message-integrity security update on {target}."),
+        gettext_noop("Apply the NTLM message-integrity security update."),
     ),
     "dropthemic2": _f(
         RemediationKind.PATCH,
-        "Apply the NTLM message-integrity security update on {target}.",
-        "Apply the NTLM message-integrity security update.",
+        gettext_noop("Apply the NTLM message-integrity security update on {target}."),
+        gettext_noop("Apply the NTLM message-integrity security update."),
     ),
     # Legacy relation name of the CVE-2019-1040 (Drop the MIC) edge in graphs
     # written before the rename; same flaw, same fix.
     "ntlmreflection": _f(
         RemediationKind.PATCH,
-        "Apply the NTLM message-integrity security update on {target}.",
-        "Apply the NTLM message-integrity security update.",
+        gettext_noop("Apply the NTLM message-integrity security update on {target}."),
+        gettext_noop("Apply the NTLM message-integrity security update."),
     ),
     # ── Credential exposure and reuse ────────────────────────────────────────
     "gpppassword": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Delete the Group Policy preference holding the password, then rotate "
-        "the password of {target}.",
-        "Delete the Group Policy preference holding the password and rotate it.",
+        gettext_noop("Delete the Group Policy preference holding the password, then rotate "
+        "the password of {target}."),
+        gettext_noop("Delete the Group Policy preference holding the password and rotate it."),
     ),
     "passwordinshare": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Remove the stored credential from the share and rotate the password of "
-        "{target}.",
-        "Remove the stored credential and rotate the password.",
+        gettext_noop("Remove the stored credential from the share and rotate the password of "
+        "{target}."),
+        gettext_noop("Remove the stored credential and rotate the password."),
     ),
     "passwordinfile": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Remove the stored credential from the file and rotate the password of "
-        "{target}.",
-        "Remove the stored credential and rotate the password.",
+        gettext_noop("Remove the stored credential from the file and rotate the password of "
+        "{target}."),
+        gettext_noop("Remove the stored credential and rotate the password."),
     ),
     "userdescription": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Clear the credential from the description of {target} and rotate its "
-        "password.",
-        "Clear the credential from the object description and rotate it.",
+        gettext_noop("Clear the credential from the description of {target} and rotate its "
+        "password."),
+        gettext_noop("Clear the credential from the object description and rotate it."),
     ),
     "timeroasting": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Reset the computer account password of {target} so it is machine-"
-        "generated, and restrict anonymous time synchronisation.",
-        "Reset the computer account password and restrict anonymous time "
-        "synchronisation.",
+        gettext_noop("Reset the computer account password of {target} so it is machine-"
+        "generated, and restrict anonymous time synchronisation."),
+        gettext_noop("Reset the computer account password and restrict anonymous time "
+        "synchronisation."),
     ),
     "computerpre2k": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Reset the computer account password of {target} and clear its "
-        "pre-Windows 2000 compatibility flag.",
-        "Reset the computer account password and clear the legacy flag.",
+        gettext_noop("Reset the computer account password of {target} and clear its "
+        "pre-Windows 2000 compatibility flag."),
+        gettext_noop("Reset the computer account password and clear the legacy flag."),
     ),
     "passwordspray": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the password of {target} and enforce a password policy that "
-        "rejects the guessed value.",
-        "Rotate the password and enforce a stronger password policy.",
+        gettext_noop("Rotate the password of {target} and enforce a password policy that "
+        "rejects the guessed value."),
+        gettext_noop("Rotate the password and enforce a stronger password policy."),
     ),
     "useraspass": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the password of {target}; it matches the account name.",
-        "Rotate the password; it matches the account name.",
+        gettext_noop("Rotate the password of {target}; it matches the account name."),
+        gettext_noop("Rotate the password; it matches the account name."),
     ),
     "blankpassword": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Set a password on {target} and require one through policy.",
-        "Set a password and require one through policy.",
+        gettext_noop("Set a password on {target} and require one through policy."),
+        gettext_noop("Set a password and require one through policy."),
     ),
     "localadminpassreuse": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Deploy managed local administrator passwords so {target} no longer "
-        "shares its local administrator password with other hosts.",
-        "Deploy managed, per-host local administrator passwords.",
+        gettext_noop("Deploy managed local administrator passwords so {target} no longer "
+        "shares its local administrator password with other hosts."),
+        gettext_noop("Deploy managed, per-host local administrator passwords."),
     ),
     "domainpassreuse": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the shared password so {target} no longer reuses the password of "
-        "another domain account.",
-        "Rotate the reused password.",
+        gettext_noop("Rotate the shared password so {target} no longer reuses the password of "
+        "another domain account."),
+        gettext_noop("Rotate the reused password."),
     ),
     "domainpassreusesource": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the shared password held by {source}.",
-        "Rotate the reused password.",
+        gettext_noop("Rotate the shared password held by {source}."),
+        gettext_noop("Rotate the reused password."),
     ),
     "localcredreusesource": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the local credential held by {source} so it is not reused in the "
-        "domain.",
-        "Rotate the reused local credential.",
+        gettext_noop("Rotate the local credential held by {source} so it is not reused in the "
+        "domain."),
+        gettext_noop("Rotate the reused local credential."),
     ),
     "localcredtodomainreuse": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the password of {target} so it no longer matches a local account "
-        "credential.",
-        "Rotate the password so it no longer matches a local credential.",
+        gettext_noop("Rotate the password of {target} so it no longer matches a local account "
+        "credential."),
+        gettext_noop("Rotate the password so it no longer matches a local credential."),
     ),
     "poisoncapturentlmv2crack": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Disable LLMNR, NBT-NS and mDNS by policy, and enforce a password policy "
-        "that survives offline cracking for {target}.",
-        "Disable LLMNR, NBT-NS and mDNS by policy.",
+        gettext_noop("Disable LLMNR, NBT-NS and mDNS by policy, and enforce a password policy "
+        "that survives offline cracking for {target}."),
+        gettext_noop("Disable LLMNR, NBT-NS and mDNS by policy."),
     ),
     "forgedticketfor": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Reset the krbtgt account password twice, allowing for replication "
-        "between the two resets.",
-        "Reset the krbtgt account password twice.",
+        gettext_noop("Reset the krbtgt account password twice, allowing for replication "
+        "between the two resets."),
+        gettext_noop("Reset the krbtgt account password twice."),
     ),
     # ── Credential material read from a compromised host ─────────────────────
     # These name the HOST the step runs on ({host}), never the step's target:
@@ -1029,121 +1092,121 @@ _FAMILY_BY_RELATION: Final[dict[str, _Family]] = {
     # surface prints a change aimed at an object that is not a host.
     "dumplsa": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Enable Credential Guard on {host} and stop privileged accounts from "
-        "logging on to it interactively.",
-        "Enable Credential Guard and stop privileged interactive logons.",
+        gettext_noop("Enable Credential Guard on {host} and stop privileged accounts from "
+        "logging on to it interactively."),
+        gettext_noop("Enable Credential Guard and stop privileged interactive logons."),
     ),
     "dumplsass": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Enable Credential Guard on {host} and stop privileged accounts from "
-        "logging on to it interactively.",
-        "Enable Credential Guard and stop privileged interactive logons.",
+        gettext_noop("Enable Credential Guard on {host} and stop privileged accounts from "
+        "logging on to it interactively."),
+        gettext_noop("Enable Credential Guard and stop privileged interactive logons."),
     ),
     "dumpsam": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Deploy managed local administrator passwords on {host} so the local "
-        "account database yields nothing reusable.",
-        "Deploy managed, per-host local administrator passwords.",
+        gettext_noop("Deploy managed local administrator passwords on {host} so the local "
+        "account database yields nothing reusable."),
+        gettext_noop("Deploy managed, per-host local administrator passwords."),
     ),
     "dumpdpapi": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Stop storing reusable secrets in user credential vaults on {host}.",
-        "Stop storing reusable secrets in user credential vaults.",
+        gettext_noop("Stop storing reusable secrets in user credential vaults on {host}."),
+        gettext_noop("Stop storing reusable secrets in user credential vaults."),
     ),
     # Borrowing a signed-in account's session through the Task Scheduler. The
     # change that closes it is keeping that account off the host, so the sentence
     # names both: the account ({source}) and the host it signs in to ({host}).
     "scheduledtask": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Stop {source} from signing in interactively to {host}, so an "
-        "administrator of that host cannot run a task in its session.",
-        "Keep privileged accounts from signing in to hosts of a lower tier.",
+        gettext_noop("Stop {source} from signing in interactively to {host}, so an "
+        "administrator of that host cannot run a task in its session."),
+        gettext_noop("Keep privileged accounts from signing in to hosts of a lower tier."),
     ),
     "dumpedhashof": _f(
         RemediationKind.CREDENTIAL_ROTATION,
-        "Rotate the password of {target}; its hash was recovered from a "
-        "compromised host.",
-        "Rotate the recovered account's password.",
+        gettext_noop("Rotate the password of {target}; its hash was recovered from a "
+        "compromised host."),
+        gettext_noop("Rotate the recovered account's password."),
     ),
     # ── Trusts ───────────────────────────────────────────────────────────────
     "trustedby": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Enable SID filtering, and selective authentication where the business "
-        "allows it, on the trust between {source} and {target}.",
-        "Enable SID filtering and selective authentication on the trust.",
+        gettext_noop("Enable SID filtering, and selective authentication where the business "
+        "allows it, on the trust between {source} and {target}."),
+        gettext_noop("Enable SID filtering and selective authentication on the trust."),
     ),
     "hassidhistory": _f(
         RemediationKind.CONFIG_CHANGE,
-        "Clear the stale sIDHistory value from {source} and enable SID filtering "
-        "on the trust that honours it.",
-        "Clear stale sIDHistory values and enable SID filtering.",
+        gettext_noop("Clear the stale sIDHistory value from {source} and enable SID filtering "
+        "on the trust that honours it."),
+        gettext_noop("Clear stale sIDHistory values and enable SID filtering."),
     ),
     # ── Privileged-group escalations ─────────────────────────────────────────
     "backupoperatorsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; its privilege reaches the domain "
-        "database in one step.",
-        "Empty the privileged operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; its privilege reaches the domain "
+        "database in one step."),
+        gettext_noop("Empty the privileged operators group of standing members."),
     ),
     "backupoperatorescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; its privilege reaches the domain "
-        "database in one step.",
-        "Empty the privileged operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; its privilege reaches the domain "
+        "database in one step."),
+        gettext_noop("Empty the privileged operators group of standing members."),
     ),
     "dnsadminsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; its privilege loads attacker code "
-        "into the DNS service on a domain controller.",
-        "Empty the DNS administrators group of standing members.",
+        gettext_noop("Empty {source} of standing members; its privilege loads attacker code "
+        "into the DNS service on a domain controller."),
+        gettext_noop("Empty the DNS administrators group of standing members."),
     ),
     "dnsadminabuse": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; its privilege loads attacker code "
-        "into the DNS service on a domain controller.",
-        "Empty the DNS administrators group of standing members.",
+        gettext_noop("Empty {source} of standing members; its privilege loads attacker code "
+        "into the DNS service on a domain controller."),
+        gettext_noop("Empty the DNS administrators group of standing members."),
     ),
     "accountoperatorsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; it can modify most accounts in the "
-        "directory.",
-        "Empty the account operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; it can modify most accounts in the "
+        "directory."),
+        gettext_noop("Empty the account operators group of standing members."),
     ),
     "printoperatorsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; it can load drivers on a domain "
-        "controller.",
-        "Empty the print operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; it can load drivers on a domain "
+        "controller."),
+        gettext_noop("Empty the print operators group of standing members."),
     ),
     "printoperatorabuse": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; it can load drivers on a domain "
-        "controller.",
-        "Empty the print operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; it can load drivers on a domain "
+        "controller."),
+        gettext_noop("Empty the print operators group of standing members."),
     ),
     "serveroperatorsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; it can reconfigure services on a "
-        "domain controller.",
-        "Empty the server operators group of standing members.",
+        gettext_noop("Empty {source} of standing members; it can reconfigure services on a "
+        "domain controller."),
+        gettext_noop("Empty the server operators group of standing members."),
     ),
     "schemaadminsescalation": _f(
         RemediationKind.MEMBERSHIP_REMOVAL,
-        "Empty {source} of standing members; schema changes are forest-wide and "
-        "irreversible.",
-        "Empty the schema administrators group of standing members.",
+        gettext_noop("Empty {source} of standing members; schema changes are forest-wide and "
+        "irreversible."),
+        gettext_noop("Empty the schema administrators group of standing members."),
     ),
     # The fix is one change for every Exchange group that holds it, so the
     # sentence names the domain and not the group: identical sentences merge into
     # one action on the ranked row.
     "exchangeaclescalation": _f(
         RemediationKind.ACL_REVOCATION,
-        "Remove the Exchange permission inherited from the root of {target}. "
+        gettext_noop("Remove the Exchange permission inherited from the root of {target}. "
         "Install the current Exchange cumulative update and run Setup "
-        "/PrepareAD, or move Exchange to the split permissions model.",
-        "Remove the Exchange permission inherited from the domain root. Install "
+        "/PrepareAD, or move Exchange to the split permissions model."),
+        gettext_noop("Remove the Exchange permission inherited from the domain root. Install "
         "the current Exchange cumulative update and run Setup /PrepareAD, or "
-        "move Exchange to the split permissions model.",
+        "move Exchange to the split permissions model."),
     ),
     "privilegedgroupcontrol": _REVOKE_ACE,
     # ── Not remediable ───────────────────────────────────────────────────────
@@ -1178,19 +1241,37 @@ _FAMILY_BY_RELATION: Final[dict[str, _Family]] = {
 #: Why each ``NOT_REMEDIABLE`` relation family cannot be fixed. The report prints
 #: this sentence in place of a fix, so it reads for the client.
 _WHY_NOT_BY_RELATION: Final[dict[str, str]] = {
-    "contains": (
+    "contains": gettext_noop(
         "Directory topology. Moving the object to another organisational unit "
         "changes where it lives, not who can reach it."
     ),
-    "hassession": (
+    "hassession": gettext_noop(
         "A logon observed at a point in time, not a permission. The change that "
         "closes it is on whatever grants that account the right to log on there."
     ),
-    "gplink": (
+    "gplink": gettext_noop(
         "The policy link itself grants nothing. The change that closes it is on "
         "the permissions of the linked Group Policy object."
     ),
-    "raisechild": (
+    "xpcmdshell": gettext_noop(
+        "Hardening, not a fix on its own. Whoever administers the database server "
+        "can turn xp_cmdshell back on, so disabling it does not close this route. "
+        "The change that closes it is on how the account reaches the server: its "
+        "membership of the sysadmin server role."
+    ),
+    "mssqlseimpersonateescalation": gettext_noop(
+        "Hardening, not a fix on its own. Removing the impersonation privilege from "
+        "the SQL Server service account does not close this step, because the "
+        "service's stored logon token can still be recovered. The change that "
+        "closes the route is earlier, on how the account reaches the database server."
+    ),
+    "mssqltokentheftescalation": gettext_noop(
+        "Hardening, not a fix on its own. The stored logon token of the SQL Server "
+        "service account can be recovered whatever privileges its process holds. "
+        "The change that closes the route is earlier, on how the account reaches "
+        "the database server."
+    ),
+    "raisechild": gettext_noop(
         "Inside one forest, whoever controls a child domain can take over the "
         "forest root. The domains share a trust key, and SID filtering cannot "
         "apply within a forest, so no setting closes this step. Protect each "
@@ -1233,18 +1314,18 @@ def _family_for(relation: str) -> _Family:
     if relation.startswith("adcsesc"):
         return _f(
             RemediationKind.CONFIG_CHANGE,
-            "Correct the certificate template and certification authority "
-            "configuration that lets {source} obtain a certificate for {target}.",
-            "Correct the vulnerable certificate template or certification "
-            "authority configuration.",
+            gettext_noop("Correct the certificate template and certification authority "
+            "configuration that lets {source} obtain a certificate for {target}."),
+            gettext_noop("Correct the vulnerable certificate template or certification "
+            "authority configuration."),
         )
     if relation.startswith(("coerce", "petitpotam", "printerbug", "dfscoerce", "mseven")):
         return _f(
             RemediationKind.CONFIG_CHANGE,
-            "Close the authentication-coercion surface on {target} and require "
+            gettext_noop("Close the authentication-coercion surface on {target} and require "
             "SMB signing and LDAP channel binding so a coerced logon cannot be "
-            "relayed.",
-            "Close the coercion surface and require signing and channel binding.",
+            "relayed."),
+            gettext_noop("Close the coercion surface and require signing and channel binding."),
         )
 
     # An unmapped relation stays REMEDIABLE. Dropping a technique row because the
@@ -1305,19 +1386,22 @@ def _sentence(
         if not host_name:
             return ""
         try:
-            return family.template.format(
-                source=src or "the signed-in account",
-                target=dst or "the target object",
+            return gettext(family.template).format(
+                source=src or gettext("the signed-in account"),
+                target=dst or gettext("the target object"),
                 host=host_name,
             )
         except (KeyError, IndexError):  # pragma: no cover - defensive
             return ""
     if not src and not dst:
-        return family.generic
+        return gettext(family.generic)
     try:
-        return family.template.format(source=src or "the source principal", target=dst or "the target object")
+        return gettext(family.template).format(
+            source=src or gettext("the source principal"),
+            target=dst or gettext("the target object"),
+        )
     except (KeyError, IndexError):  # pragma: no cover - defensive
-        return family.generic
+        return gettext(family.generic)
 
 
 #: A membership INTO a group that already controls the domain is the
@@ -1325,10 +1409,19 @@ def _sentence(
 #: before removing it. "Remove robb.stark from Administrators" reads as advice to
 #: dismantle an intended administrator; whether that account should hold the role
 #: is the client's call, and the attack path is the reason to ask.
-_TIER0_MEMBERSHIP_TEMPLATE: Final[str] = (
+_TIER0_MEMBERSHIP_TEMPLATE: Final[str] = gettext_noop(
     "Confirm that {source} needs to be in {target}, and remove it if not. Every "
     "member of {target} controls the domain."
 )
+
+
+def _is_builtin_or_well_known(principal: PrincipalFacts) -> bool:
+    """A well-known identity or a built-in / default domain group, by its SID."""
+    sid = principal.object_id.upper()
+    if sid in _SYNTHETIC_WELL_KNOWN_SIDS or sid.startswith("S-1-5-32-"):
+        return True
+    rid = _rid_of(sid)
+    return rid is not None and rid < _BUILTIN_RID_CEILING
 
 
 def _memberof_verdict(
@@ -1352,7 +1445,7 @@ def _memberof_verdict(
     if target is None or not target.has_sid:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "The group could not be identified in the collected directory "
                 "data, so no membership change can be recommended for it."
             ),
@@ -1360,7 +1453,7 @@ def _memberof_verdict(
     if target.is_synthetic_well_known:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "Windows evaluates membership of this built-in identity at logon. "
                 "It has no member list to edit."
             ),
@@ -1373,7 +1466,7 @@ def _memberof_verdict(
     ):
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "This is the account's primary group. Active Directory will not "
                 "remove an account from its own primary group."
             ),
@@ -1382,7 +1475,7 @@ def _memberof_verdict(
     if source is not None and source.has_sid and source.is_builtin and target.is_builtin:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "Windows creates and maintains this nesting between two built-in "
                 "groups. It cannot be removed."
             ),
@@ -1458,41 +1551,93 @@ def _crosses_domain(source: PrincipalFacts | None, target: PrincipalFacts | None
 #: Operators) never explains them.
 _SHARE_RELATIONS: Final[frozenset[str]] = frozenset({"readshare", "writeshare", "fullcontrolshare"})
 
+#: The shares every domain controller publishes for Group Policy and logon
+#: scripts. Reading them is how a domain works, for every account.
+_STRUCTURAL_DC_SHARES: Final[frozenset[str]] = frozenset({"sysvol", "netlogon"})
+
+_STRUCTURAL_SHARE_READ_WHY_NOT: Final[str] = gettext_noop(
+    "Every account reads this share on a domain controller: it is how Group Policy "
+    "and logon scripts reach the domain. The read access is not a permission to "
+    "remove. What is worth reviewing is what the share holds."
+)
+
+#: Relations whose step rests on a GRANT held by the source although the change
+#: that closes them is filed as a configuration change: the right to enroll in a
+#: certificate template (ESC1, 2, 3, 13, 15), an access-control entry on the
+#: template, the public key infrastructure object, the certification authority or
+#: the account's certificate mapping (ESC4, 5, 7, 14), and a SQL Server login or
+#: server role. The membership and access-control kinds are grants by their kind.
+#: Deliberately NOT here, so they answer "nothing of the source's to withdraw":
+#: a roastable account (any authenticated account may ask for the ticket), a
+#: certification-authority setting (ESC6, 8, 11 and the other CA-level ESCs), a
+#: template setting with no enrollment grant modelled (ESC9, 10), an NTLMv1 or
+#: name-resolution default, a stored credential. A relation is added here only
+#: with the test that shows its grant (``test_remediability_grant_axis.py``).
+_SOURCE_GRANT_RELATIONS: Final[frozenset[str]] = frozenset(
+    {
+        "adcsesc1",
+        "adcsesc2",
+        "adcsesc3",
+        "adcsesc4",
+        "adcsesc5",
+        "adcsesc7",
+        "adcsesc13",
+        "adcsesc14",
+        "adcsesc15",
+        "sqlaccess",
+        "sqladmin",
+    }
+)
+_GRANT_KINDS: Final[frozenset[RemediationKind]] = frozenset(
+    {RemediationKind.MEMBERSHIP_REMOVAL, RemediationKind.ACL_REVOCATION}
+)
+
+
+def _grant_of(relation: str, verdict: Remediability) -> str:
+    """The grant axis of a verdict for ``relation`` (see :attr:`Remediability.grant`)."""
+    if verdict.inherent:
+        return GRANT_INHERENT
+    if not verdict.is_remediable:
+        return GRANT_NONE
+    if verdict.kind in _GRANT_KINDS or relation in _SOURCE_GRANT_RELATIONS:
+        return GRANT_REVOCABLE
+    return GRANT_NONE
+
 #: Directory object kinds Account Operators administers by default.
 _ACCOUNT_OBJECT_KINDS: Final[frozenset[str]] = frozenset({"user", "group", "computer"})
 
-_ACCOUNT_OPERATORS_TEMPLATE: Final[str] = (
+_ACCOUNT_OPERATORS_TEMPLATE: Final[str] = gettext_noop(
     "Keep {source} empty; by default it has full control over every account and "
     "group that AdminSDHolder does not protect."
 )
 
 #: Shown in place of a fix on every Exchange-internal edge, so one sentence
 #: covers the whole family wherever it appears.
-_EXCHANGE_BY_DESIGN_WHY_NOT: Final[str] = (
+_EXCHANGE_BY_DESIGN_WHY_NOT: Final[str] = gettext_noop(
     "Exchange grants this to its own security groups, and removing it breaks "
     "Exchange. Treat the Exchange servers and the Exchange security groups as "
     "Tier 0."
 )
 
-_SOURCE_CONTROLS_DOMAIN_WHY_NOT: Final[str] = (
+_SOURCE_CONTROLS_DOMAIN_WHY_NOT: Final[str] = gettext_noop(
     "The source already controls the domain, so this step adds no exposure of "
     "its own. Reduce who holds that control instead."
 )
 
-_DC_HOST_WHY_NOT: Final[str] = (
+_DC_HOST_WHY_NOT: Final[str] = gettext_noop(
     "This step runs with administrative access to a domain controller, which "
     "already means control of the domain. Nothing on the domain controller "
     "itself closes it. The change is upstream, on whatever granted that access."
 )
 
-_DC_HOST_CREDENTIAL_GUARD_NOTE: Final[str] = (
+_DC_HOST_CREDENTIAL_GUARD_NOTE: Final[str] = gettext_noop(
     " Microsoft does not recommend Credential Guard on domain controllers."
 )
 
 #: Host-scoped relations whose usual fix is Credential Guard on the host.
 _CREDENTIAL_GUARD_RELATIONS: Final[frozenset[str]] = frozenset({"dumplsa", "dumplsass"})
 
-_CA_HOST_WHY_NOT: Final[str] = (
+_CA_HOST_WHY_NOT: Final[str] = gettext_noop(
     "This domain controller also hosts the certification authority, so it "
     "controls the authority by design. It already controls the domain, and the "
     "change is upstream, on whatever gives control of it."
@@ -1501,9 +1646,9 @@ _CA_HOST_WHY_NOT: Final[str] = (
 
 def _dc_host_verdict(relation: str) -> Remediability:
     """The verdict for a host-scoped step whose host is a domain controller."""
-    why_not = _DC_HOST_WHY_NOT
+    why_not = gettext(_DC_HOST_WHY_NOT)
     if relation in _CREDENTIAL_GUARD_RELATIONS:
-        why_not += _DC_HOST_CREDENTIAL_GUARD_NOTE
+        why_not += gettext(_DC_HOST_CREDENTIAL_GUARD_NOTE)
     return Remediability(kind=RemediationKind.NOT_REMEDIABLE, why_not=why_not)
 
 
@@ -1581,7 +1726,7 @@ def _exchange_internal_verdict(
         return None
     by_design = Remediability(
         kind=RemediationKind.NOT_REMEDIABLE,
-        why_not=_EXCHANGE_BY_DESIGN_WHY_NOT,
+        why_not=gettext(_EXCHANGE_BY_DESIGN_WHY_NOT),
         inherent=True,
     )
     if relation == "memberof":
@@ -1609,8 +1754,28 @@ def classify_edge_remediability(
     source: PrincipalFacts | Mapping[str, Any] | None = None,
     target: PrincipalFacts | Mapping[str, Any] | None = None,
     host: PrincipalFacts | Mapping[str, Any] | str | None = None,
+    *,
+    share_name: str = "",
 ) -> Remediability:
     """Return whether ONE edge instance can be changed, and the change if so.
+
+    The verdict also says whether the step rests on a grant of its source that
+    can be withdrawn (:attr:`Remediability.grant`), which is what decides
+    whether "remove this principal's permission" is a change to offer.
+    """
+    verdict = _classify_edge(relation, source, target, host, share_name=share_name)
+    return replace(verdict, grant=_grant_of(str(relation or "").strip().lower(), verdict))
+
+
+def _classify_edge(
+    relation: str | None,
+    source: PrincipalFacts | Mapping[str, Any] | None = None,
+    target: PrincipalFacts | Mapping[str, Any] | None = None,
+    host: PrincipalFacts | Mapping[str, Any] | str | None = None,
+    *,
+    share_name: str = "",
+) -> Remediability:
+    """The verdict of :func:`classify_edge_remediability`, before its grant axis.
 
     Args:
         relation: The edge label (``"MemberOf"``, ``"DCSync"``, ``"ADCSESC1"``).
@@ -1636,7 +1801,7 @@ def classify_edge_remediability(
     if not rel:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not="The step carries no recognisable relation.",
+            why_not=gettext("The step carries no recognisable relation."),
         )
 
     src = _coerce(source)
@@ -1647,7 +1812,11 @@ def classify_edge_remediability(
     if family.kind is RemediationKind.NOT_REMEDIABLE:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=_WHY_NOT_BY_RELATION.get(rel, "There is no client-side change that closes this."),
+            why_not=gettext(
+                _WHY_NOT_BY_RELATION.get(
+                    rel, gettext_noop("There is no client-side change that closes this.")
+                )
+            ),
             inherent=rel in _INHERENT_RELATIONS,
         )
 
@@ -1655,7 +1824,7 @@ def classify_edge_remediability(
     if src is not None and src.object_id.upper() in _INHERITANCE_PLACEHOLDER_SIDS:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "This entry is an inheritance placeholder, not a principal. Windows "
                 "applies it to the object's owner or to the object itself. Review "
                 "who owns the object instead."
@@ -1668,13 +1837,31 @@ def classify_edge_remediability(
         if verdict is not None:
             return verdict
 
+    # Reading SYSVOL or NETLOGON on a domain controller is not a grant anyone
+    # made: every account does, and the directory stops working without it. Only
+    # the READ of a built-in or well-known population is structural; write or
+    # full control on those shares, and any named principal, stays a finding.
+    if (
+        rel == "readshare"
+        and str(share_name or "").strip().lower() in _STRUCTURAL_DC_SHARES
+        and dst is not None
+        and dst.is_domain_controller
+        and src is not None
+        and _is_builtin_or_well_known(src)
+    ):
+        return Remediability(
+            kind=RemediationKind.NOT_REMEDIABLE,
+            why_not=gettext(_STRUCTURAL_SHARE_READ_WHY_NOT),
+            inherent=True,
+        )
+
     if rel in _REPLICATION_RELATIONS and _holds_by_design(src):
         # Domain controllers and the domain's built-in administrative groups hold
         # directory replication rights because replication is how the directory
         # works. The finding is a NON-default holder, never the right itself.
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "Directory replication is how a domain controller works, and the "
                 "domain's built-in administrative groups hold the same rights by "
                 "design. They cannot be revoked from these holders. What is worth "
@@ -1695,7 +1882,7 @@ def classify_edge_remediability(
     if family.kind in _BY_DESIGN_KINDS and source_holds_domain:
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=(
+            why_not=gettext(
                 "The source already holds domain-wide administrative control, so "
                 "this access follows from that role rather than from a separate "
                 "misconfiguration. Reduce who holds the role instead."
@@ -1710,8 +1897,9 @@ def classify_edge_remediability(
     #
     # A domain controller is deliberately not a source here. The graph draws a
     # host-local step on a DC as the DC's own node (``dc02 -XpCmdshell-> dc02``
-    # runs as the SQL service account, not as the domain controller), and
-    # disabling xp_cmdshell on that host is a real fix on a cross-forest chain.
+    # runs as the SQL service account, not as the domain controller), so such a
+    # step is judged as itself (xp_cmdshell is hardening; the linked server that
+    # reaches the DC across a forest is the change that closes the chain).
     if (
         rel != "memberof"
         and _principal_holds_domain_control(src)
@@ -1719,7 +1907,7 @@ def classify_edge_remediability(
     ):
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=_SOURCE_CONTROLS_DOMAIN_WHY_NOT,
+            why_not=gettext(_SOURCE_CONTROLS_DOMAIN_WHY_NOT),
             inherent=True,
         )
 
@@ -1734,7 +1922,7 @@ def classify_edge_remediability(
     ):
         return Remediability(
             kind=RemediationKind.NOT_REMEDIABLE,
-            why_not=_CA_HOST_WHY_NOT,
+            why_not=gettext(_CA_HOST_WHY_NOT),
             inherent=True,
         )
 
@@ -1896,6 +2084,39 @@ def chain_execution_host(steps: Sequence[Any], index: int) -> dict[str, str]:
     return {}
 
 
+#: The proxy lane's wording: an account below sysadmin runs xp_cmdshell through
+#: the server's proxy account, so revoking its EXECUTE permission or removing
+#: the proxy WOULD close the route. It stays hardening (no Start Here row) until
+#: the proxy lane is told apart end to end; backlog item
+#: ``2026-11-26-the-xp-cmdshell-proxy-lane-is-not-distinguished-from-the``.
+_XPCMDSHELL_PROXY_WHY_NOT: Final[str] = gettext_noop(
+    "Hardening, not a fix on its own. This account runs commands through the "
+    "database server's proxy account. Revoking its EXECUTE permission on "
+    "xp_cmdshell, or removing the proxy account, is what closes this route."
+)
+
+
+def _xpcmdshell_verdict(details: Mapping[str, Any]) -> Remediability:
+    """The xp_cmdshell verdict for ONE route, from the lane its arrival recorded.
+
+    ``xp_cmdshell_os_identity`` is stamped on the step by the path engine from
+    the arrival edge the collector wrote (``service_account`` for a sysadmin,
+    ``proxy`` below it). Both lanes are hardening today; only the wording
+    differs. A step with no lane reads as the sysadmin lane, the only one that
+    existed before the collector recorded it.
+    """
+    from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
+        OS_IDENTITY_NOTE_KEY,
+        OS_IDENTITY_PROXY,
+    )
+
+    lane = str(details.get(OS_IDENTITY_NOTE_KEY) or "").strip()
+    why_not = (
+        _XPCMDSHELL_PROXY_WHY_NOT if lane == OS_IDENTITY_PROXY else _WHY_NOT_BY_RELATION["xpcmdshell"]
+    )
+    return Remediability(kind=RemediationKind.NOT_REMEDIABLE, why_not=gettext(why_not))
+
+
 def remediability_in_chain(steps: Sequence[Any], index: int) -> Remediability | None:
     """Return the verdict of the step at ``index``, completed with chain context.
 
@@ -1907,8 +2128,10 @@ def remediability_in_chain(steps: Sequence[Any], index: int) -> Remediability | 
     if not (0 <= index < len(steps)) or not isinstance(steps[index], Mapping):
         return None
     step = steps[index]
-    verdict = remediability_for_step(step)
     rel = _step_relation(step)
+    if rel == "xpcmdshell":
+        return _xpcmdshell_verdict(_details(step))
+    verdict = remediability_for_step(step)
     if verdict is None or not verdict.is_remediable or rel not in _HOST_SCOPED_RELATIONS:
         return verdict
     details = _details(step)
@@ -1935,6 +2158,9 @@ def refine_chain_remediability(steps: Sequence[Any]) -> None:
     for index, step in enumerate(steps or ()):
         if not isinstance(step, dict) or not isinstance(step.get("remediability"), Mapping):
             continue
+        if _step_relation(step) == "xpcmdshell":
+            step["remediability"] = _xpcmdshell_verdict(_details(step)).as_dict()
+            continue
         if _step_relation(step) not in _HOST_SCOPED_RELATIONS:
             continue
         refined = remediability_in_chain(steps, index)
@@ -1949,6 +2175,61 @@ def refine_chain_remediability(steps: Sequence[Any]) -> None:
             details.update(host)
 
 
+#: The templates a verdict's verb can have been rendered from, beyond the
+#: relation's own family: the three cases :func:`classify_edge_remediability`
+#: substitutes. Tried in turn when a STORED verb has to be recognised.
+def _verb_candidates(rel: str, family: _Family) -> tuple[_Family, ...]:
+    return (
+        family,
+        _Family(family.kind, _TIER0_MEMBERSHIP_TEMPLATE, family.generic),
+        _Family(RemediationKind.MEMBERSHIP_REMOVAL, _ACCOUNT_OPERATORS_TEMPLATE, family.generic),
+        _FAMILY_BY_RELATION["exchangeaclescalation"],
+    )
+
+
+def _localized_verdict(
+    verdict: Remediability, step: Mapping[str, Any], stamped_language: str
+) -> Remediability:
+    """Return ``verdict`` with its sentences in the active report language.
+
+    A verdict is STAMPED onto the step when the display path is derived, so the
+    stamp carries the language of whatever render wrote it. A scan writes the
+    source language; a document in another language must not print that, so the
+    sentence is rebuilt from the step's own structured details and the stored
+    text is kept when it cannot be reproduced, exactly as
+    ``adscan_core.reporting.i18n.stored`` prescribes.
+
+    A stamp already in the active language is returned untouched: looking it up
+    as an English key would record a translation gap for a string that has none.
+
+    ``why_not`` is a fixed sentence with nothing interpolated, so it is its own
+    message key. ``verb`` names real objects, so it is recognised by rebuilding
+    it in the source language and comparing.
+    """
+    language = active_report_language()
+    if language == SOURCE_LANGUAGE or stamped_language == language:
+        return verdict
+    why_not = gettext(verdict.why_not) if verdict.why_not else ""
+    verb = verdict.verb
+    if verb:
+        details = _details(step)
+        source = _facts_from_details(details, "source")
+        target = _facts_from_details(details, "target")
+        host = str(details.get("execution_host") or details.get("target_host") or "")
+        relation = _step_relation(step)
+        for candidate in _verb_candidates(relation, _family_for(relation)):
+            with report_language_scope(SOURCE_LANGUAGE):
+                english = _sentence(candidate, source, target, host)
+            if english and english == verb:
+                verb = _sentence(candidate, source, target, host)
+                break
+        else:
+            # Filled from values the step's details do not carry (a host from
+            # the chain): read as the template it was filled from.
+            verb = localized_stored_text(verb)
+    return Remediability(kind=verdict.kind, verb=verb, why_not=why_not, inherent=verdict.inherent)
+
+
 def remediability_for_step(step: Mapping[str, Any] | None) -> Remediability | None:
     """Return the verdict stamped on one attack-path step, if it carries one.
 
@@ -1956,7 +2237,16 @@ def remediability_for_step(step: Mapping[str, Any] | None) -> Remediability | No
     nodes are in hand) so no consumer has to re-resolve the endpoints. Returns
     ``None`` for a step with no stamp, which the caller reads as "fall back to
     what the relation alone supports".
+
+    In a report language other than the source one, the stamped sentences are
+    rebuilt in that language (:func:`_localized_verdict`): a stamp written by a
+    scan is English, and the deliverable must not print it as it stands.
     """
     if not isinstance(step, Mapping):
         return None
-    return Remediability.from_mapping(step.get("remediability"))
+    raw = step.get("remediability")
+    verdict = Remediability.from_mapping(raw)
+    if verdict is None:
+        return None
+    stamped = str(raw.get("lang") or SOURCE_LANGUAGE) if isinstance(raw, Mapping) else SOURCE_LANGUAGE
+    return _localized_verdict(verdict, step, stamped)

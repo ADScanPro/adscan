@@ -1,6 +1,7 @@
 import asyncio
 import traceback
 import logging
+from asysocks import logger
 import ssl
 
 
@@ -99,7 +100,7 @@ class SSLWrapper:
 		except asyncio.CancelledError:
 			return
 		except Exception as e:
-			logging.debug('__encrypt_ssl_rec %s' % e)
+			logger.debug('__encrypt_ssl_rec %s' % e)
 	
 	async def __decrypt_ssl_rec(self):
 		"""
@@ -129,7 +130,7 @@ class SSLWrapper:
 		except asyncio.CancelledError:
 			return
 		except Exception as e:
-			logging.debug('__decrypt_ssl_rec %s' % e)
+			logger.debug('__decrypt_ssl_rec %s' % e)
 
 	async def __read_ssl_record(self):
 		try:
@@ -162,7 +163,7 @@ class SSLWrapper:
 			return
 
 		except Exception as e:
-			logging.debug('__read_ssl_record %s' % e)
+			logger.debug('__read_ssl_record %s' % e)
 			await self.__ssl_in_q.put(b'')
 
 		#finally:
@@ -209,7 +210,7 @@ class SSLWrapper:
 			return True, None
 
 		except Exception as e:
-			logging.debug('__do_handshake %s' % e)
+			logger.debug('__do_handshake %s' % e)
 			return None, e
 
 	@staticmethod

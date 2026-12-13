@@ -36,6 +36,12 @@ file a partner reads), ``license_status`` the output of ``adscan license
 status --json`` (what a partner platform reads to know when a machine's
 licence ends) and ``license_check`` the output of ``adscan license check
 --json`` (the route to the licence server, step by step), versioned the same way.
+``control_evidence`` is the export by control ID for a client's GRC tool,
+written into the deliverable kit by ``adscan deliver`` and served by the web
+console's compliance page (``adscan_internal/pro/reporting/control_evidence_export.py``).
+``policy_matrix`` is the release-time export behind the public "What each scan
+policy runs" table (``scripts/export_policy_matrix.py``, written to
+``adscan-site/data/policy_matrix.json``).
 
 Every change to a format bumps its version here, updates its schema in the same
 change, and adds a line to the ``### Output format`` subsection of the release
@@ -115,13 +121,13 @@ class OutputFormat:
 OUTPUT_FORMATS: dict[str, OutputFormat] = {
     fmt.name: fmt
     for fmt in (
-        OutputFormat("technical_report", 2, 13, ("technical_report.json",)),
-        OutputFormat("attack_graph", 2, 1, ("domains/*/attack_graph.json",)),
-        OutputFormat("attack_paths_snapshot", 1, 2, ("domains/*/attack_paths_snapshot.json",)),
-        OutputFormat("environment_changes", 1, 2, ("environment_changes.json",)),
-        OutputFormat("scan_summary", 1, 0, ("scan_summary.json",)),
+        OutputFormat("technical_report", 2, 47, ("technical_report.json",)),
+        OutputFormat("attack_graph", 2, 2, ("domains/*/attack_graph.json",)),
+        OutputFormat("attack_paths_snapshot", 1, 3, ("domains/*/attack_paths_snapshot.json",)),
+        OutputFormat("environment_changes", 1, 7, ("environment_changes.json",)),
+        OutputFormat("scan_summary", 1, 4, ("scan_summary.json",)),
         OutputFormat(
-            "inventory", 1, 2, ("domains/*/inventory/*.json",), marker_prefix="inventory-"
+            "inventory", 1, 4, ("domains/*/inventory/*.json",), marker_prefix="inventory-"
         ),
         OutputFormat(
             "memberships", 1, 0, ("domains/*/memberships.json",), marker_prefix="membership-"
@@ -129,7 +135,7 @@ OUTPUT_FORMATS: dict[str, OutputFormat] = {
         OutputFormat(
             "license_register",
             1,
-            2,
+            3,
             ("license register export",),
             display="adscan license register export",
         ),
@@ -148,7 +154,21 @@ OUTPUT_FORMATS: dict[str, OutputFormat] = {
             display="adscan license check --json",
         ),
         OutputFormat(
-            "engagement_scope", 1, 2, ("scope.json",), marker_prefix="scope-"
+            "engagement_scope", 1, 3, ("scope.json",), marker_prefix="scope-"
+        ),
+        OutputFormat(
+            "policy_matrix",
+            1,
+            1,
+            ("adscan-site/data/policy_matrix.json",),
+            display="policy_matrix.json",
+        ),
+        OutputFormat(
+            "control_evidence",
+            1,
+            3,
+            ("deliverables/*/control_evidence.json", "compliance/evidence-export (console)"),
+            display="control_evidence.json",
         ),
         OutputFormat(
             "unauth_users",

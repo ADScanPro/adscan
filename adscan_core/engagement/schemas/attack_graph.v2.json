@@ -97,7 +97,7 @@
         "edge_type": {"type": "string"},
         "category": {"$ref": "#/$defs/nullable_string"},
         "vuln_key": {"$ref": "#/$defs/nullable_string"},
-        "notes": {"type": "object"},
+        "notes": {"type": "object", "$comment": "Opaque. Since 2.2 an AD CS escalation edge (relation ADCSESC*) carries adcs_instances: one entry per certificate template on each live authority that publishes it ({template, template_object_id, template_dn, ca, ca_host, reach}) or, for an authority escalation, per authority ({template: \"\", ca, ca_object_id, ca_host, reach}); reach is reachable, unreachable, orphaned or not_contacted. An executed edge also records the authority the run went through (ca_used_for_run, ca_host_used_for_run) beside template_used_for_run. The state of each instance (executed, attempted, confirmed_by_configuration, data_gap, not_run, hygiene) is derived from the edge status and these fields when the file is read (adscan_core.reporting.adcs_step_instances), never stored."},
         "evidence": {"type": "object"},
         "first_seen": {"$ref": "#/$defs/timestamp"},
         "last_seen": {"$ref": "#/$defs/timestamp"},

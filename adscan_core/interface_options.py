@@ -23,7 +23,7 @@ all; it stays selectable (an L3 vantage) and is simply not the unattended guess.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 from adscan_core.pal.net import InterfaceKind
 
@@ -52,11 +52,18 @@ def build_interface_options(
     annotated: Iterable[tuple[str, Iterable[str]]],
     *,
     kind_lookup: KindLookup | None = None,
+    on_link_counts: Mapping[str, int] | None = None,
 ) -> list[InterfaceOption]:
     """Annotate and sort ``(name, ipv4s)`` pairs for the picker. Never removes one.
 
     Order: callback-capable with an IPv4, callback-capable without one, then the
     interfaces a target cannot call back to; enumeration order within each group.
+
+    ``on_link_counts`` (``name -> in-scope AD assets on-link``, from
+    :func:`adscan_core.callback_interfaces.on_link_asset_counts`) lets a caller
+    that knows the assets mark a hypervisor ``vmnet``/``virbr`` the domain
+    controllers live on as callback-capable. Omitted, the kind alone decides
+    (the web backend, which knows no assets).
     """
     from adscan_core.callback_interfaces import (  # noqa: PLC0415
         describe_interface_kind,
@@ -71,13 +78,16 @@ def build_interface_options(
             kind = lookup(str(name))
         except Exception:  # noqa: BLE001 - the OS declined to type it
             kind = InterfaceKind.UNKNOWN
+        on_link = int((on_link_counts or {}).get(str(name), 0) or 0)
         options.append(
             InterfaceOption(
                 name=str(name),
                 ipv4s=tuple(str(ip) for ip in ipv4s or ()),
                 kind=kind,
-                can_receive_callback=kind_can_receive_callback(kind),
-                note=describe_interface_kind(kind),
+                can_receive_callback=kind_can_receive_callback(
+                    kind, on_link_assets=on_link
+                ),
+                note=describe_interface_kind(kind, on_link_assets=on_link),
             )
         )
 

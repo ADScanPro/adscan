@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+from adscan_core.reporting.i18n.runtime import trn
+
 #: Per-domain key the block lives under in ``technical_report.json`` and in
 #: ``domains_data``.
 GUEST_ACCESS_COVERAGE_KEY = "guest_access_coverage"
@@ -35,11 +37,14 @@ REASON_ABSENCE_UNCONFIRMED = "absence_unconfirmed"
 
 
 def _statement(hosts: int) -> str:
-    noun = "host" if hosts == 1 else "hosts"
-    return (
-        f"Guest access not checked on {hosts} {noun}: the guest name's absence from "
+    return trn(
+        "Guest access not checked on {n} host: the guest name's absence from "
         "the directory could not be confirmed, so guest probing stopped after a few "
-        "refusals to keep any account that might carry the name from being locked."
+        "refusals to keep any account that might carry the name from being locked.",
+        "Guest access not checked on {n} hosts: the guest name's absence from "
+        "the directory could not be confirmed, so guest probing stopped after a few "
+        "refusals to keep any account that might carry the name from being locked.",
+        hosts,
     )
 
 

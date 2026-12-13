@@ -1,29 +1,54 @@
 """Password year-rollover suggestion helpers.
 
 These helpers keep failed credential repair logic separate from the interactive
-credential verification flow.  The first supported signal is BloodHound
+credential verification flow. The first supported signal is BloodHound
 ``pwdlastset`` data: when a password contains a clear year and the target user
-changed their password in a later year, ADscan can offer one same-user retry
-with the year replaced.
+changed their password in a later year, ADscan can offer one same-user retry with
+the year replaced.
+
+The year-token primitives (extraction, replacement, epoch-to-date) are the SSOT
+in ``adscan_core.password_patterns.years`` and are re-exported here so this
+module's API and its tests keep working. There must be exactly one year detector
+in the tree (guard:
+``tests/unit/core/test_password_year_detector_single_ssot.py``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-import re
 from typing import Any, Literal
 
 from adscan_internal import telemetry
 from adscan_internal.rich_output import mark_sensitive, print_info_debug
 from adscan_core.rich_output import print_exception
-
+from adscan_core.password_patterns.years import (
+    PasswordYearCandidate,
+    PasswordYearTokenKind,
+    epoch_seconds_to_year,
+    epoch_seconds_to_year_month,
+    extract_password_year_candidates,
+    extract_password_years,
+    replace_password_year,
+    replace_password_year_candidate,
+)
 
 PwdLastSetSource = Literal["bloodhound"]
-PasswordYearTokenKind = Literal["four_digit", "two_digit"]
 
-_FOUR_DIGIT_YEAR_RE = re.compile(r"(?<!\d)(20[0-3]\d|19[9]\d)(?!\d)")
-_TWO_DIGIT_YEAR_RE = re.compile(r"(?<!\d)([2-3]\d)(?!\d)")
+__all__ = [
+    "PasswordYearCandidate",
+    "PasswordYearTokenKind",
+    "PasswordYearVariantSuggestion",
+    "PwdLastSetSource",
+    "build_pwdlastset_year_variant",
+    "epoch_seconds_to_year",
+    "epoch_seconds_to_year_month",
+    "extract_password_year_candidates",
+    "extract_password_years",
+    "replace_password_year",
+    "replace_password_year_candidate",
+    "resolve_bloodhound_pwdlastset_year",
+    "resolve_password_year_variant_suggestion",
+]
 
 
 @dataclass(frozen=True)
@@ -37,109 +62,6 @@ class PasswordYearVariantSuggestion:
     username: str
     source: PwdLastSetSource
     token_kind: PasswordYearTokenKind = "four_digit"
-
-
-@dataclass(frozen=True)
-class PasswordYearCandidate:
-    """One unambiguous year-like token found in a password."""
-
-    token: str
-    year: int
-    kind: PasswordYearTokenKind
-
-
-def extract_password_years(password: str) -> list[int]:
-    """Extract distinct plausible four-digit years from a password.
-
-    Args:
-        password: Password candidate that failed validation.
-
-    Returns:
-        Distinct years in appearance order.
-    """
-    seen: set[int] = set()
-    years: list[int] = []
-    for match in _FOUR_DIGIT_YEAR_RE.finditer(str(password or "")):
-        year = int(match.group(1))
-        if year not in seen:
-            years.append(year)
-            seen.add(year)
-    return years
-
-
-def extract_password_year_candidates(password: str) -> list[PasswordYearCandidate]:
-    """Extract plausible year tokens from a password.
-
-    Four-digit years are high-confidence and take priority.  Two-digit years are
-    only considered when no full year is present and the token is a standalone
-    digit run such as ``25`` in ``Password25@``.
-
-    Args:
-        password: Password candidate that failed validation.
-
-    Returns:
-        Distinct year candidates in appearance order.
-    """
-    value = str(password or "")
-    four_digit_candidates: list[PasswordYearCandidate] = []
-    seen_four_digit_years: set[int] = set()
-    for match in _FOUR_DIGIT_YEAR_RE.finditer(value):
-        token = match.group(1)
-        year = int(token)
-        if year in seen_four_digit_years:
-            continue
-        four_digit_candidates.append(
-            PasswordYearCandidate(token=token, year=year, kind="four_digit")
-        )
-        seen_four_digit_years.add(year)
-    if four_digit_candidates:
-        return four_digit_candidates
-
-    two_digit_candidates: list[PasswordYearCandidate] = []
-    seen_two_digit_years: set[int] = set()
-    for match in _TWO_DIGIT_YEAR_RE.finditer(value):
-        token = match.group(1)
-        year = 2000 + int(token)
-        if year in seen_two_digit_years:
-            continue
-        two_digit_candidates.append(
-            PasswordYearCandidate(token=token, year=year, kind="two_digit")
-        )
-        seen_two_digit_years.add(year)
-    return two_digit_candidates
-
-
-def replace_password_year(password: str, old_year: int, new_year: int) -> str:
-    """Replace one unambiguous four-digit year token in ``password``.
-
-    Args:
-        password: Original password.
-        old_year: Year token to replace.
-        new_year: Replacement year.
-
-    Returns:
-        Password with the first matching standalone year token replaced.
-    """
-    pattern = re.compile(rf"(?<!\d){re.escape(str(old_year))}(?!\d)")
-    return pattern.sub(str(new_year), password, count=1)
-
-
-def replace_password_year_candidate(
-    password: str, candidate: PasswordYearCandidate, new_year: int
-) -> str:
-    """Replace one year candidate while preserving its original token width.
-
-    Args:
-        password: Original password.
-        candidate: Year token selected for replacement.
-        new_year: Replacement year.
-
-    Returns:
-        Password with the first matching candidate token replaced.
-    """
-    replacement = str(new_year)[-2:] if candidate.kind == "two_digit" else str(new_year)
-    pattern = re.compile(rf"(?<!\d){re.escape(candidate.token)}(?!\d)")
-    return pattern.sub(replacement, password, count=1)
 
 
 def build_pwdlastset_year_variant(
@@ -172,9 +94,7 @@ def build_pwdlastset_year_variant(
     if pwdlastset_year <= original_year:
         return None
 
-    suggested_password = replace_password_year_candidate(
-        password, candidate, pwdlastset_year
-    )
+    suggested_password = replace_password_year_candidate(password, candidate, pwdlastset_year)
     if not suggested_password or suggested_password == password:
         return None
 
@@ -187,50 +107,6 @@ def build_pwdlastset_year_variant(
         source=source,
         token_kind=candidate.kind,
     )
-
-
-def epoch_seconds_to_year(value: object) -> int | None:
-    """Convert BloodHound epoch-second ``pwdlastset`` values to a UTC year.
-
-    Args:
-        value: Raw value from BloodHound.
-
-    Returns:
-        Four-digit year, or ``None`` when the value is not usable.
-    """
-    try:
-        epoch_seconds = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    if epoch_seconds <= 0:
-        return None
-    try:
-        return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).year
-    except (OSError, OverflowError, ValueError):
-        return None
-
-
-def epoch_seconds_to_year_month(value: object) -> tuple[int, int] | None:
-    """Convert a ``pwdlastset`` epoch-second value to a UTC ``(year, month)``.
-
-    Args:
-        value: Raw value from BloodHound / the user inventory.
-
-    Returns:
-        ``(year, month)`` with ``month`` in 1..12, or ``None`` when the value is
-        not usable.
-    """
-    try:
-        epoch_seconds = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    if epoch_seconds <= 0:
-        return None
-    try:
-        moment = datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
-    except (OSError, OverflowError, ValueError):
-        return None
-    return moment.year, moment.month
 
 
 def resolve_bloodhound_pwdlastset_year(
@@ -250,11 +126,7 @@ def resolve_bloodhound_pwdlastset_year(
         Password-last-set year, or ``None`` when unavailable.
     """
     try:
-        service_getter = getattr(shell, "_get_graph_service", None) or getattr(
-            shell,
-            "_get_graph_service",
-            None,
-        )
+        service_getter = getattr(shell, "_get_graph_service", None)
         if not callable(service_getter):
             return None
         service = service_getter()

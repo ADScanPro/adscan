@@ -74,6 +74,37 @@ class WinRMPSRPOutputLimitError(WinRMPSRPError):
     """A bounded PowerShell execution returned more output than its bound."""
 
 
+#: The words a :class:`WinRMPSRPAccessDenied` message starts with. A caller that
+#: only holds the text of a wrapped error matches on it.
+WINRM_ACCESS_DENIED_MARKER = "access denied (HTTP 401)"
+
+
+class WinRMPSRPAccessDenied(WinRMPSRPError):
+    """The WinRM service answered HTTP 401: it refused this principal's sign-in.
+
+    pypsrp reports it as ``Failed to authenticate the user <username> with
+    <auth>``, and a Kerberos sign-in from a ticket cache has no username there,
+    so the text read "the user None". This names the principal the sign-in was
+    made as, and the access sweep reads the type as ``denied``: the server
+    answered, it did not let this account in (wrong secret, or an account
+    outside Remote Management Users, which WinRM does not tell apart).
+    """
+
+    def __init__(self, message: str, *, principal: str, auth: str) -> None:
+        super().__init__(message)
+        self.principal = principal
+        self.auth = auth
+
+
+def _is_pypsrp_authentication_error(exc: BaseException) -> bool:
+    """``True`` for pypsrp's HTTP 401 ``AuthenticationError``."""
+    try:
+        from pypsrp.exceptions import AuthenticationError  # noqa: PLC0415
+    except Exception:  # pragma: no cover - pypsrp absent from this runtime
+        return type(exc).__name__ == "AuthenticationError"
+    return isinstance(exc, AuthenticationError)
+
+
 def is_clock_skew_error(exc: BaseException) -> bool:
     """Return True when *exc* indicates a Kerberos clock-skew / ticket-not-yet-valid failure.
 
@@ -1258,10 +1289,44 @@ class WinRMPSRPService:
                     kerberos_password=auth_settings.auth in {"kerberos", "negotiate"},
                 )
                 auth_attempt_guard.record_verdict(*target, verdict)
+            if _is_pypsrp_authentication_error(exc):
+                principal = self._sign_in_principal_label(auth_settings)
+                raise WinRMPSRPAccessDenied(
+                    f"{WINRM_ACCESS_DENIED_MARKER}: {self.host} refused the "
+                    f"{auth_settings.auth} sign-in of {principal}",
+                    principal=principal,
+                    auth=str(auth_settings.auth or ""),
+                ) from exc
             raise
         if target is not None:
             auth_attempt_guard.record_verdict(*target, SUCCESS)
         return result
+
+    def _sign_in_principal_label(self, auth_settings: WinRMPSRPAuthSettings) -> str:
+        """The principal a PSRP sign-in was made as, for an error message.
+
+        A ticket-cache sign-in carries no username (the principal is in the
+        cache), so the cache's own client principal is read first; the
+        configured account is the fallback.
+        """
+        if auth_settings.kerberos_ticket_path:
+            try:
+                ticket_path = self._normalize_ccache_fs_path(auth_settings.kerberos_ticket_path)
+                if ticket_path:
+                    diagnostics = self._read_ccache_diagnostics_with_impacket(ticket_path)
+                    principal = self._principal_to_text(
+                        str((diagnostics or {}).get("primary_principal") or "")
+                    )
+                    if principal:
+                        return principal
+            except Exception as exc:  # noqa: BLE001 - a label, never a failure
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        if auth_settings.username:
+            return str(auth_settings.username)
+        if auth_settings.auth in {"kerberos", "negotiate"}:
+            return self._build_kerberos_username() or "the ticket-cache principal"
+        return self._build_full_username() or "the configured account"
 
     def _log_execution_debug(
         self,
@@ -1546,6 +1611,12 @@ class WinRMPSRPService:
                 operation_name=operation_name or "winrm_powershell",
             )
         except WinRMPSRPOutputLimitError:
+            raise
+        except WinRMPSRPAccessDenied as exc:
+            # Already names the host and the principal; keep its type so the
+            # access sweep reads it as denied. Posture reads the server's own
+            # wording, as before.
+            self._emit_winrm_failure_posture(exc=exc.__cause__ or exc)
             raise
         except Exception as exc:  # pragma: no cover - network/runtime specific
             self._emit_winrm_failure_posture(exc=exc)

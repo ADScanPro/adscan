@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from adscan_core.async_bridge import (
     CROSS_LOOP_SIGNAL,
+    drive_private_loop,
     is_cross_loop_error,
     report_cross_loop_error,
     run_async_sync,
@@ -21,6 +22,7 @@ from adscan_core.async_bridge import (
 
 __all__ = [
     "CROSS_LOOP_SIGNAL",
+    "drive_private_loop",
     "is_cross_loop_error",
     "report_cross_loop_error",
     "run_async_sync",

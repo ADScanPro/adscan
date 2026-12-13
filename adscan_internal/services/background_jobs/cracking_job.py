@@ -1,7 +1,7 @@
 """Cracking as a background job (auto-crack captured hashes off the scan flow).
 
 Runs against ANY supported hashcat mode — NetNTLMv1/v2 (5500/5600), Kerberoast
-(13100 + AES 19600/19700) and AS-REP roast (18200 + AES 19800/19900) — walking
+(13100 + AES 19600/19700) and AS-REP roast (18200 + AES 32100/32200) — walking
 the wordlist tiers in order and running hashcat non-interactively per tier. On a
 match: ``shell.add_credential`` for every cracked principal + a 'cracked'
 JobResult; on exhaustion: an 'uncracked' JobResult. NEVER prints/prompts.
@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any, Callable, Optional
 
 from adscan_core import telemetry
@@ -30,7 +31,7 @@ from adscan_internal.services.background_jobs.results_bus import (
     JobResultSink,
 )
 from adscan_internal.services.cracking.hash_kind import HashKind, hashcat_mode_for
-from adscan_internal.services.cracking_wordlist_policy import EffortTier
+from adscan_internal.services.cracking_wordlist_policy import RECOVERED_TIER_NAME, EffortTier
 from adscan_internal.services.credentials.credential_origin import (
     ORIGIN_ASREPROAST,
     ORIGIN_KERBEROAST,
@@ -55,7 +56,7 @@ _NT_MODE = hashcat_mode_for(HashKind.NT)
 # hashcat modes grouped by human-readable hash family, for the JobResult labels.
 # Roast modes span RC4 + the two AES etypes (same $krb5*$ shape).
 _KERBEROAST_MODES = {"13100", "19600", "19700"}
-_ASREP_MODES = {"18200", "19800", "19900"}
+_ASREP_MODES = {"18200", "32100", "32200"}
 
 
 def _hashcat_mode_for_version(version: str) -> str:
@@ -228,6 +229,94 @@ _SHOW_PASS_TIMEOUT_SECONDS = 300
 # a hashcat that ignores or outlives its own limit is still bounded, so it must
 # sit ABOVE the cap rather than racing it. Mirrors cli/cracking.py's convention.
 _RUNTIME_CAP_TIMEOUT_HEADROOM_SECONDS = 60
+# How long a SCAN-FLOW crack waits for the cracking device before it declares a
+# coverage gap and lets the scan move on. The scan writes nothing while it
+# waits, so this is the whole point of the bound (an unbounded wait behind a
+# background crack froze a scan for 38 minutes). Generous enough to absorb the
+# yield handshake — a background pass that has to stop gracefully flushes its
+# potfile first, and the pre-pass gate keeps the next one from taking the slot
+# back — without ever putting the scan's clock in another crack's hands.
+_SCAN_FLOW_SLOT_WAIT_SECONDS = 120.0
+# How many times a background tier is re-run after its own wait for the
+# cracking device expired (``DEVICE_UNAVAILABLE``). Past the bound the tier is
+# declared cut short, which is honest, instead of silently credited.
+#
+# A YIELD (``DEVICE_YIELDED``: the pass gave the device back to a crack a scan
+# flow was waiting on) is NOT counted here. The re-run resumes from the
+# position the pass had reached, so a yield costs no candidate, and the re-run
+# waits inside the pass seam (``wait_for_scan_flow_clear``) until the flow is
+# done with the device, so the loop never spins. A scan in another workspace
+# cracks in bursts (one short crack per hash type and domain); a fixed yield
+# count ended a 30-minute ladder after 35 seconds of such bursts and reported
+# every tier as untried (release gate 15.1.0, 2026-12-10). Only a stop ends a
+# tier that keeps yielding.
+_TIER_DEVICE_ATTEMPTS = 3
+
+
+def _utc_now_iso() -> str:
+    """Now, as a UTC ISO timestamp (an absolute instant an operator reads)."""
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+#: Whether a ladder walked every candidate it was meant to (``complete``) or
+#: ended before that (``incomplete``: an operator or session stop, a tier the
+#: scan flow kept taking the device from, or a tier that ended in an error).
+#: Carried on the terminal result as ``candidates``; a recovery that resolved
+#: every hash is complete, since nothing was left to try.
+CANDIDATES_COMPLETE = "complete"
+CANDIDATES_INCOMPLETE = "incomplete"
+
+
+def ladder_terminal_state(*, candidates: str, engine_failed: bool) -> str:
+    """The registry state a finished ladder ends in.
+
+    ``done`` when it walked its candidates (whether or not it recovered
+    anything), ``failed`` when no tier could run at all because the cracker
+    errored, ``stopped`` when it ended before finishing its candidates. This
+    is what lets ``jobs`` tell "finished, nothing recovered" from "stopped
+    before it finished".
+    """
+    if candidates == CANDIDATES_COMPLETE:
+        return "done"
+    if engine_failed:
+        return "failed"
+    return "stopped"
+
+
+def _discard_crack_line(_line: str) -> None:
+    """Drop one streamed cracker output line.
+
+    Streaming is what carries the cooperative stop, so a pass that must stay
+    stoppable (a background pass yielding to the scan flow) streams even when
+    nobody asked for live status. Mirrors ``cli/cracking._crack_stream_noop``.
+    """
+
+
+def _compose_abort_checks(
+    *checks: Optional[Callable[[], bool]],
+) -> Optional[Callable[[], bool]]:
+    """One predicate that is True when ANY of ``checks`` is.
+
+    Returns ``None`` when every check is ``None``, so a caller that composed
+    nothing is byte-identical to one that passed nothing. A check that raises
+    is treated as "do not stop": a broken predicate must never end a crack.
+    """
+    present = [check for check in checks if check is not None]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0]
+
+    def _any_stop() -> bool:
+        for check in present:
+            try:
+                if bool(check()):
+                    return True
+            except Exception:  # noqa: BLE001 -- a broken predicate never stops a crack
+                continue
+        return False
+
+    return _any_stop
 
 
 def _nice_prefix() -> list[str]:
@@ -371,7 +460,16 @@ def parse_hashcat_status_json(line: str) -> "Optional[dict[str, Any]]":
         eta_seconds = max(0, int(stop) - int(time.time()))
     if progress_pct is None and eta_seconds is None:
         return None
-    return {"progress_pct": progress_pct, "eta_seconds": eta_seconds}
+    parsed: dict[str, Any] = {"progress_pct": progress_pct, "eta_seconds": eta_seconds}
+    # hashcat's own resume position: how many words of the base list it has
+    # finished with (every rule applied), counted from the START of the list
+    # even when the run began with ``--skip`` (measured 2026-11-30 on 7.x: a
+    # run started at ``--skip 1000000`` reported 1102912). It trails the live
+    # progress, so resuming from it re-tries a little and skips nothing.
+    restore = data.get("restore_point")
+    if isinstance(restore, int) and not isinstance(restore, bool) and restore > 0:
+        parsed["restore_point"] = restore
+    return parsed
 
 
 def format_progress_pct(progress_pct: "Optional[float]") -> str:
@@ -469,7 +567,14 @@ def _hashcat_backend_no_device(shell: Any) -> bool:
         return False
 
 
-def _run_john_cpu_tier(shell: Any, hash_file: str, wordlist: str, mode: str) -> dict:
+def _run_john_cpu_tier(
+    shell: Any,
+    hash_file: str,
+    wordlist: str,
+    mode: str,
+    *,
+    source_sink: Optional[Callable[[dict], None]] = None,
+) -> dict:
     """Run one John (CPU) crack pass for the background path via the shared engine.
 
     The background analog of the interactive Windows-only John fallback: crack a
@@ -508,7 +613,11 @@ def _run_john_cpu_tier(shell: Any, hash_file: str, wordlist: str, mode: str) -> 
         device_class="cpu",
     )
     try:
-        return dict(engine.run(tier, hash_file, hash_kind=kind.value).recovered)
+        result = engine.run(tier, hash_file, hash_kind=kind.value)
+        sources = dict(getattr(result, "recovered_sources", None) or {})
+        if source_sink is not None and sources:
+            source_sink(sources)
+        return dict(result.recovered)
     except Exception as exc:  # noqa: BLE001 -- John fallback is best-effort
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -526,6 +635,12 @@ def _run_hashcat_tier(
     slot_state_sink: Optional[SlotStateSink] = None,
     background: bool = False,
     runtime_seconds: Optional[int] = None,
+    failure_sink: Optional[Callable[[str], None]] = None,
+    source_sink: Optional[Callable[[dict], None]] = None,
+    found_sink: Optional[Callable[[frozenset], None]] = None,
+    abort_check: Optional[Callable[[], bool]] = None,
+    device_sink: Optional[Callable[[str], None]] = None,
+    skip_words: Optional[int] = None,
 ) -> dict:
     """Run one crack pass, dispatching hashcat vs the Windows-only John fallback.
 
@@ -559,7 +674,7 @@ def _run_hashcat_tier(
             )
 
             if resolve_kind_for_mode(mode) is not None:
-                return _run_john_cpu_tier(shell, hash_file, wordlist, mode)
+                return _run_john_cpu_tier(shell, hash_file, wordlist, mode, source_sink=source_sink)
         if gpu_unavailable:
             # Non-Windows (or an unsupported mode on Windows) with no GPU
             # capability: honest degrade — never probe/shell hashcat.
@@ -574,6 +689,12 @@ def _run_hashcat_tier(
         slot_state_sink=slot_state_sink,
         background=background,
         runtime_seconds=runtime_seconds,
+        failure_sink=failure_sink,
+        source_sink=source_sink,
+        found_sink=found_sink,
+        abort_check=abort_check,
+        device_sink=device_sink,
+        skip_words=skip_words,
     )
 
 
@@ -589,6 +710,208 @@ def _run_hashcat_tier_impl(
     background: bool = False,
     runtime_seconds: Optional[int] = None,
     abort_check: Optional[Callable[[], bool]] = None,
+    rule_rung: Optional[int] = None,
+    failure_sink: Optional[Callable[[str], None]] = None,
+    wide_untried_sink: Optional[Callable[[str], None]] = None,
+    source_sink: Optional[Callable[[dict], None]] = None,
+    tier_name: str = "",
+    found_sink: Optional[Callable[[frozenset], None]] = None,
+    device_sink: Optional[Callable[[str], None]] = None,
+    skip_words: Optional[int] = None,
+) -> dict:
+    """Run one hashcat tier: the hashcat pass, then the wide-character cover.
+
+    The pass itself is :func:`_run_hashcat_pass`. On a hashcat release that drops
+    3- and 4-byte UTF-8 candidates (7.1.x) for an affected mode, the wordlist's
+    wide-character candidates are then run through John for the same hash file
+    (``hashcat_wide_char.run_wide_character_followup``) and what it recovers is
+    merged in. With hashcat 8.0.0 or later the cover does nothing.
+
+    ``failure_sink`` hears a short cause when the hashcat pass ended in an error
+    rather than an orderly exit, so a caller can tell "tested, nothing found"
+    from "never properly tested". ``wide_untried_sink`` hears a
+    ``WIDE_UNTRIED_*`` token when wide candidates had to be left untried, which
+    the caller declares as a coverage gap. Both are optional; omitted, the
+    return value is the whole contract, exactly as before.
+
+    ``source_sink`` hears ``{account: source record}`` for the recoveries this
+    tier can trace to the list that held them (``cracking.word_sources``):
+    hashcat's debug output for the hashcat pass, an as-written match for what
+    the wide-character cover recovered. Tokens only; never a password.
+
+    ``found_sink`` hears the casefolded accounts this TIER recovered (the
+    hashcat pass's own pot lines plus the wide-character cover). The returned
+    mapping also carries what was already in the pot; only ``found_sink``'s
+    accounts may be credited to this tier, and only they are traced.
+    """
+    from adscan_internal.services.cracking.hashcat_wide_char import (  # noqa: PLC0415
+        run_wide_character_followup,
+    )
+    from adscan_internal.services.cracking.potfile import hashcat_debug_path  # noqa: PLC0415
+    from adscan_internal.services.cracking.word_sources import debug_file_size  # noqa: PLC0415
+
+    debug_path = hashcat_debug_path(hash_file)
+    debug_start = debug_file_size(debug_path) if (source_sink is not None and rules_path) else 0
+    found_reports: list[frozenset] = []
+    creds = _run_hashcat_pass(
+        shell,
+        hash_file,
+        wordlist,
+        mode,
+        rules_path=rules_path,
+        status_sink=status_sink,
+        slot_state_sink=slot_state_sink,
+        background=background,
+        runtime_seconds=runtime_seconds,
+        abort_check=abort_check,
+        failure_sink=failure_sink,
+        found_sink=found_reports.append,
+        device_sink=device_sink,
+        skip_words=skip_words,
+    )
+    # What THIS pass recovered; ``None`` when the pass could not tell (no pot
+    # was read), in which case everything it read is its own, as before.
+    found_here: Optional[set[str]] = set(found_reports[-1]) if found_reports else None
+    own_creds = (
+        dict(creds)
+        if found_here is None
+        else {u: s for u, s in creds.items() if str(u).strip().casefold() in found_here}
+    )
+    if source_sink is not None and own_creds:
+        _emit_tier_sources(
+            source_sink,
+            own_creds,
+            wordlist=wordlist,
+            rules_path=rules_path,
+            debug_path=debug_path,
+            debug_start=debug_start,
+            tier_name=tier_name,
+        )
+    run_command = getattr(shell, "run_command", None)
+    if run_command is None:
+        if found_sink is not None and found_here is not None:
+            found_sink(frozenset(found_here))
+        return creds
+    stopped = False
+    if abort_check is not None:
+        try:
+            stopped = bool(abort_check())
+        except Exception:  # noqa: BLE001 - a broken predicate never stops the cover
+            stopped = False
+    if stopped:
+        if found_sink is not None and found_here is not None:
+            found_sink(frozenset(found_here))
+        return creds
+    followup = run_wide_character_followup(
+        run_command,
+        mode=str(mode or "").strip(),
+        hash_file=hash_file,
+        wordlist=wordlist,
+        rules_path=rules_path,
+        rule_rung=rule_rung,
+        runtime_seconds=runtime_seconds,
+        abort_check=abort_check,
+    )
+    wide_new: dict[str, str] = {}
+    for user, secret in followup.recovered.items():
+        if secret and user not in creds:
+            creds[user] = secret
+            wide_new[user] = secret
+    if source_sink is not None and wide_new:
+        # John traced nothing: only a password the list holds as written is credited.
+        _emit_tier_sources(
+            source_sink, wide_new, wordlist=wordlist, rules_path=rules_path, exact_only=True, tier_name=tier_name
+        )
+    if followup.untried_cause and wide_untried_sink is not None:
+        wide_untried_sink(followup.untried_cause)
+    if found_sink is not None and found_here is not None:
+        found_sink(frozenset(found_here | {str(u).strip().casefold() for u in wide_new}))
+    return creds
+
+
+def _emit_tier_sources(
+    source_sink: Callable[[dict], None],
+    creds: dict,
+    *,
+    wordlist: str,
+    rules_path: Optional[str],
+    debug_path: str = "",
+    debug_start: int = 0,
+    exact_only: bool = False,
+    tier_name: str = "",
+) -> None:
+    """Trace a tier's recoveries to their list and hand the records to ``source_sink``.
+
+    Best-effort: a trace that cannot be read leaves the recovery unattributed
+    and never fails the crack.
+    """
+    try:
+        from adscan_internal.services.cracking.word_sources import (  # noqa: PLC0415
+            attribute_recoveries,
+            read_debug_entries,
+        )
+
+        entries = read_debug_entries(debug_path, debug_start) if (rules_path and debug_path) else []
+        records = attribute_recoveries(
+            creds,
+            wordlist=wordlist,
+            rules_used=bool(rules_path),
+            entries=entries,
+            exact_only=exact_only,
+            tier_name=tier_name,
+        )
+        print_info_debug(
+            f"crack-sources: wordlist={os.path.basename(str(wordlist))} traced={len(records)} "
+            f"of {len(creds)} debug_entries={len(entries)}"
+        )
+        if records:
+            source_sink(records)
+    except Exception as exc:  # noqa: BLE001 — the trace never fails a crack
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _hashcat_pass_failure(crack_result: Any) -> str:
+    """Why a hashcat crack ended in an error, or ``""`` for an orderly exit.
+
+    Orderly: cracked (0), exhausted (1), the three abort reasons (2, 3, 4) and a
+    cooperative stop. Anything else, hashcat 8.0.0's named codes included (-2 a
+    wrong attack command, -12 a file it cannot use, seen as 254 and 244), means
+    the candidate set was not walked, so it must not be read as "nothing found".
+    """
+    if crack_result is None:
+        return "not_run"
+    if getattr(crack_result, "_adscan_aborted", False) is True:
+        return ""
+    from adscan_internal.cli.cracking import (  # noqa: PLC0415
+        _is_nonfatal_hashcat_exit_code,
+    )
+
+    returncode = getattr(crack_result, "returncode", 0)
+    try:
+        if _is_nonfatal_hashcat_exit_code(returncode):
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return f"exit_{returncode}"
+
+
+def _run_hashcat_pass(
+    shell: Any,
+    hash_file: str,
+    wordlist: str,
+    mode: str,
+    *,
+    rules_path: Optional[str] = None,
+    status_sink: Optional[StatusSink] = None,
+    slot_state_sink: Optional[SlotStateSink] = None,
+    background: bool = False,
+    runtime_seconds: Optional[int] = None,
+    abort_check: Optional[Callable[[], bool]] = None,
+    failure_sink: Optional[Callable[[str], None]] = None,
+    found_sink: Optional[Callable[[frozenset], None]] = None,
+    device_sink: Optional[Callable[[str], None]] = None,
+    skip_words: Optional[int] = None,
 ) -> dict:
     """Run one hashcat pass against ``hash_file`` with ``wordlist`` under ``mode``.
 
@@ -640,10 +963,37 @@ def _run_hashcat_tier_impl(
     acts on the crack's own live ETA rather than watching a pass it already knows
     will not finish run on to a truncation. Forwarded only when a ``status_sink``
     is present, because the abort rides the same streaming path the ticks do.
+
+    ``found_sink``, when set, hears the casefolded accounts THIS pass recovered.
+    The returned mapping is the whole ``--show`` read, which also carries what an
+    earlier tier, an earlier run or the achieved-rate probe put in the pot; only
+    the accounts whose hash the pot gained during this pass were found by it
+    (``potfile.accounts_potted_since``). A caller that credits recoveries to a
+    pass credits these and nothing else.
+
+    ``device_sink``, when set, hears why the one cracking device kept this pass
+    from walking its candidate set (``hashcat_coordination.DEVICE_YIELDED`` when
+    a background pass gave the device back to a crack the scan flow was waiting
+    on, ``DEVICE_UNAVAILABLE`` when this pass's own bounded wait for it
+    expired). Neither is an engine failure and neither is "tested, nothing
+    found": a caller retries the tier or declares the gap. Omitted, the return
+    value is the whole contract, exactly as before.
+
+    ``skip_words``, when set, becomes hashcat ``--skip=<n>``: the pass starts
+    after the first ``n`` words of the wordlist (with every rule), which is how
+    a pass that was cut short resumes instead of starting over. The caller owns
+    the claim that those words were already tried against EVERY hash in
+    ``hash_file`` (``credential_ledger_state.resume_points_for_hash_file``).
+    ``None`` / ``0`` (the default) starts from the first word.
     """
     from adscan_internal.services.hashcat_coordination import (  # noqa: PLC0415
+        DEVICE_UNAVAILABLE,
+        DEVICE_YIELDED,
+        CrackPriority,
         hashcat_slot,
+        should_yield_to_scan_flow,
         unique_crack_session_name,
+        wait_for_scan_flow_clear,
     )
     from adscan_internal.services.hashcat_service import (  # noqa: PLC0415
         HashcatCrackingService,
@@ -706,6 +1056,21 @@ def _run_hashcat_tier_impl(
             else 0
         )
         runtime_args = [f"--runtime={capped_runtime}"] if capped_runtime else []
+        skip_from = int(skip_words) if skip_words is not None and int(skip_words) > 0 else 0
+        skip_args = [f"--skip={skip_from}"] if skip_from else []
+        # The pot beside the hash file, inside the workspace; the --show read
+        # below names the same one.
+        # With a rule file, hashcat also traces each recovery (list word, rule,
+        # plaintext) to the debug file beside the pot, which is how the report
+        # names the published list a password came from (cracking.word_sources).
+        from adscan_internal.services.cracking.potfile import (  # noqa: PLC0415
+            accounts_potted_since,
+            hashcat_debug_args,
+            hashcat_pot_mark,
+            hashcat_potfile_args,
+        )
+
+        pot_mark = 0
         crack_argv = [
             *launch_prefix,
             "hashcat",
@@ -713,9 +1078,12 @@ def _run_hashcat_tier_impl(
             mode,
             "--username",
             *session_args,
+            *hashcat_potfile_args(hash_file),
+            *hashcat_debug_args(hash_file, rules_path),
             *status_args,
             *device_args,
             *runtime_args,
+            *skip_args,
             *rules_args,
             hash_file,
             wordlist,
@@ -729,6 +1097,7 @@ def _run_hashcat_tier_impl(
             "hashcat",
             "-m",
             mode,
+            *hashcat_potfile_args(hash_file),
             "--username",
             "--outfile-format",
             "2",
@@ -771,17 +1140,80 @@ def _run_hashcat_tier_impl(
             crack_kwargs["timeout"] = (
                 capped_runtime + _RUNTIME_CAP_TIMEOUT_HEADROOM_SECONDS
             )
+        # Which real-crack class this pass belongs to, resolved ONCE at the one
+        # seam every hashcat crack passes through. ``background`` is exactly the
+        # fact the priority turns on: it is True for a crack running on a worker
+        # thread with nothing waiting on it, and False for a crack the
+        # synchronous scan flow is standing still for (the offline
+        # password-recovery step reaches here through ``HashcatEngine``, the
+        # interactive and ``adscan ci`` cracks through ``cli/cracking``). So the
+        # two callers inherit the priority instead of each declaring it.
+        priority = (
+            CrackPriority.BACKGROUND if background else CrackPriority.SCAN_FLOW
+        )
+        # A background pass gives the device back to a scan-flow crack: it stops
+        # GRACEFULLY (the cracker flushes its potfile, so everything recovered
+        # before the yield is still read back by the --show pass below) and the
+        # pass is reported as cut short, never as a pass that found nothing.
+        yielded_to_scan_flow = False
+
+        def _stop_for_scan_flow() -> bool:
+            nonlocal yielded_to_scan_flow
+            if should_yield_to_scan_flow(priority):
+                yielded_to_scan_flow = True
+                return True
+            return False
+
+        pass_abort: Optional[Callable[[], bool]] = abort_check
+        if priority is CrackPriority.BACKGROUND:
+            pass_abort = _compose_abort_checks(abort_check, _stop_for_scan_flow)
         if status_sink is not None:
             crack_kwargs["on_line"] = _make_status_line_handler(status_sink)
             crack_kwargs["silence_timeout"] = _CRACK_SILENCE_TIMEOUT_SECONDS
-            if abort_check is not None:
-                crack_kwargs["abort_check"] = abort_check
+            if pass_abort is not None:
+                crack_kwargs["abort_check"] = pass_abort
+        elif priority is CrackPriority.BACKGROUND:
+            # The yield has to work whether or not this caller wanted live
+            # ticks: the abort rides the streaming path, so a background pass
+            # with no status sink streams into a discarding line handler rather
+            # than becoming unyieldable (and so holding the scan flow off for
+            # the whole of its candidate set, which is the defect this fixes).
+            crack_kwargs["on_line"] = _discard_crack_line
+            crack_kwargs["silence_timeout"] = _CRACK_SILENCE_TIMEOUT_SECONDS
+            crack_kwargs["abort_check"] = pass_abort
+        # Hold a background pass back BEFORE asking for the slot while a
+        # scan-flow crack wants the device: stopping the pass in flight is
+        # useless if the next one takes the slot straight back (the in-process
+        # mutex is not fair). A scan-flow caller returns from this at once.
+        if not wait_for_scan_flow_clear(priority, abort_check=abort_check):
+            return {}
         # Serialize the real crack + its --show read against every other
         # hashcat launch (a concurrent crack, or the best-effort benchmark
         # warm-up) via the shared single-instance slot. block=True: a real
-        # crack always eventually runs and never collides with hashcat's
-        # single-instance lock.
-        with hashcat_slot(block=True):
+        # crack never collides with hashcat's single-instance lock. The
+        # scan-flow wait is BOUNDED — the scan writes nothing while it waits,
+        # so a refusal is declared as a coverage gap rather than hung on;
+        # a background crack, with nothing waiting on it, waits as long as
+        # it takes.
+        slot_timeout = (
+            None
+            if priority is CrackPriority.BACKGROUND
+            else _SCAN_FLOW_SLOT_WAIT_SECONDS
+        )
+        with hashcat_slot(
+            block=True, timeout=slot_timeout, priority=priority
+        ) as slot:
+            if not slot:
+                # Another crack still holds the device and the bounded wait
+                # expired. Launching anyway would abort on hashcat's own
+                # single-instance lock, so this pass did not run and says so.
+                print_info_debug(
+                    f"crack-pass: mode={mode} the cracking device was still in "
+                    "use when this pass's wait for it expired; nothing was run"
+                )
+                if device_sink is not None:
+                    device_sink(DEVICE_UNAVAILABLE)
+                return {}
             # We now HOLD the single-instance slot: hashcat is about to run. Mark
             # this runtime as holding it so snapshot() reports "cracking" (not
             # "queued") for the duration, and clear the mark on release. This only
@@ -789,6 +1221,9 @@ def _run_hashcat_tier_impl(
             if slot_state_sink is not None:
                 slot_state_sink(True)
             try:
+                # Recorded while holding the slot, so no other hashcat appends
+                # between the mark and this crack.
+                pot_mark = hashcat_pot_mark(hash_file)
                 crack_result = run_command(crack_cmd, **crack_kwargs)
                 # stdin=DEVNULL for the same TTY-hijack reason as the crack
                 # invocation above; untrusted_output=True because ``--show``
@@ -809,6 +1244,26 @@ def _run_hashcat_tier_impl(
         # the accumulated stdout for the last status so the row still updates.
         if status_sink is not None and crack_result is not None:
             _emit_last_status(crack_result, status_sink)
+        # The yield is reported BEFORE the failure classification and separately
+        # from it: a cooperative stop is an orderly exit as far as hashcat is
+        # concerned, so ``_hashcat_pass_failure`` returns "" for it and the pass
+        # would otherwise read as "ran, found nothing" — a false coverage claim
+        # about a candidate set that was never walked.
+        if yielded_to_scan_flow:
+            print_info_debug(
+                f"crack-pass: mode={mode} gave the cracking device back to a "
+                "crack the scan flow was waiting on; this pass was cut short"
+            )
+            if device_sink is not None:
+                device_sink(DEVICE_YIELDED)
+        failure = _hashcat_pass_failure(crack_result)
+        if failure:
+            print_info_debug(
+                f"crack-pass: mode={mode} hashcat ended in an error ({failure}); "
+                "the candidate set was not walked"
+            )
+            if failure_sink is not None:
+                failure_sink(failure)
         if show_result is None:
             # crack-show: the --show completion pass returned no result object —
             # a match written to the potfile would then be invisible to the parse.
@@ -836,9 +1291,18 @@ def _run_hashcat_tier_impl(
         # mismatch (the naive user:pass split vs the real --username --show shape).
         nonempty_lines = sum(1 for ln in show_output.splitlines() if ln.strip())
         marked_users = ", ".join(mark_sensitive(u, "user") for u in creds)
+        carried = 0
+        # ``None``: no pot was read, so there is nothing to tell apart and
+        # nothing is reported (the caller then credits what it read).
+        found_here = (
+            accounts_potted_since(hash_file, pot_mark, creds) if found_sink is not None else None
+        )
+        if found_sink is not None and found_here is not None:
+            found_sink(found_here)
+            carried = sum(1 for u in creds if str(u).strip().casefold() not in found_here)
         print_info_debug(
             f"crack-show: mode={mode} show_lines={nonempty_lines} "
-            f"parsed_creds={len(creds)} users={marked_users}"
+            f"parsed_creds={len(creds)} carried_from_pot={carried} users={marked_users}"
         )
         return creds
     except Exception as exc:  # noqa: BLE001
@@ -852,6 +1316,133 @@ def _run_hashcat_tier_impl(
         except OSError as exc:  # noqa: BLE001 — cleanup is best-effort
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
+
+
+#: The method label a C1 (per-account context) recovery is credited under. It
+#: names the context tier (``is_context_tier``), so the foreground drain's
+#: attribution credits the recovery to the client's own context.
+_CONTEXT_ACCOUNT_METHOD = "context_account"
+
+
+def _spray_queue_candidates(runtime: "CrackingJobRuntime") -> dict[str, list[tuple[str, str]]]:
+    """Each hash account's own spray-queue candidates (``{}`` when none or on failure)."""
+    try:
+        from adscan_internal.cli.cracking import _extract_hash_users  # noqa: PLC0415
+        from adscan_internal.cli.spray_queue import queue_candidates_for_accounts  # noqa: PLC0415
+
+        return queue_candidates_for_accounts(
+            runtime.shell, runtime.domain, list(dict.fromkeys(_extract_hash_users(runtime.hash_file)))
+        )
+    except Exception as exc:  # noqa: BLE001 - the reuse pass runs without the dedup
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
+
+
+def _run_recovered_pass(runtime: "CrackingJobRuntime") -> Any:
+    """Run the recovered-password tier through the shared engine (``None`` on failure).
+
+    On the job thread: it reads the session's credential store in memory and
+    writes nothing to the workspace state; its secret wordlist lives inside the
+    workspace and is removed before this returns.
+
+    The pass also carries each account's own spray-queue candidates (a few per
+    account). When the round ends having run in full, those are fingerprinted
+    here (keyed, never plaintext) onto ``runtime.covered_candidates`` so the
+    foreground drain records them and the spray does not send them again.
+    """
+    try:
+        from adscan_internal.services.cracking.context_account_crack import (  # noqa: PLC0415
+            _default_engine,
+        )
+        from adscan_internal.services.cracking.hash_kind import (  # noqa: PLC0415
+            resolve_kind_for_mode,
+        )
+        from adscan_internal.services.cracking.recovered_tier import (  # noqa: PLC0415
+            RoundStatus,
+            engine_round,
+            run_recovered_rounds,
+        )
+
+        kind = resolve_kind_for_mode(runtime.mode)
+        engine = _default_engine(runtime.shell)
+        if kind is None or engine is None:
+            return None
+        effort = str(runtime.max_effort or "").strip().lower() or "balanced"
+        queue_candidates = _spray_queue_candidates(runtime)
+        status = RoundStatus()
+        result = run_recovered_rounds(
+            runtime.shell,
+            domain=runtime.domain,
+            hash_file=runtime.hash_file,
+            effort=effort,
+            crack_round=engine_round(
+                engine,
+                hash_file=runtime.hash_file,
+                hash_kind=kind.value,
+                effort=effort,
+                stop_check=runtime._stop.is_set,
+                status=status,
+            ),
+            stop_check=runtime._stop.is_set,
+            queue_candidates=queue_candidates,
+            round_status=status,
+        )
+        if result.covered:
+            from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
+                fingerprint_crack_candidates,
+            )
+
+            runtime.covered_candidates = fingerprint_crack_candidates(
+                runtime.shell, runtime.domain, result.covered
+            )
+            result.covered = {}
+        return result
+    except Exception as exc:  # noqa: BLE001 - the reuse pass never blocks the ladder
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
+def _run_context_account_pass(runtime: "CrackingJobRuntime") -> Any:
+    """Run the per-account context crack (C1) and record its coverage gap.
+
+    Returns the :class:`ContextAccountCrackResult` (``None`` on any failure, so
+    the generic ladder always runs). Best-effort: C1 never fails a crack.
+    """
+    try:
+        from adscan_internal.services.cracking.context_account_crack import (  # noqa: PLC0415
+            run_context_account_crack,
+        )
+
+        effort = str(runtime.max_effort or "").strip().lower() or "balanced"
+        result = run_context_account_crack(
+            runtime.shell,
+            domain=runtime.domain,
+            hash_file=runtime.hash_file,
+            mode=runtime.mode,
+            effort=effort,
+            stop_check=runtime._stop.is_set,
+        )
+        if result.accounts_not_reached > 0:
+            try:
+                from adscan_internal.services.wordlist_service import (  # noqa: PLC0415
+                    record_cracking_coverage_for_domain,
+                )
+
+                record_cracking_coverage_for_domain(
+                    runtime.shell,
+                    runtime.domain,
+                    context_accounts_not_reached=result.accounts_not_reached,
+                )
+            except Exception as exc:  # noqa: BLE001 — coverage write is best-effort
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+        return result
+    except Exception as exc:  # noqa: BLE001 — C1 never blocks the generic ladder
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
 
 
 def _normalize_tiers(
@@ -886,16 +1477,31 @@ class CrackingJobRuntime:
         max_effort: str = "",
         sink: JobResultSink,
         job_id: str,
+        capture_origin: str = "",
+        tier_hash_files: Optional[list[Optional[str]]] = None,
     ) -> None:
         self.shell = shell
         self.domain = domain
         self.user = user
+        #: ``{account: [[fingerprint, category]]}`` the reuse pass covered in full.
+        self.covered_candidates: dict[str, list[list[str]]] = {}
         # The concrete hashcat mode this job cracks under (any supported mode).
         # ``ntlm_version`` is retained for backward compatibility / labels and
         # is used to derive the mode when ``mode`` is not given explicitly.
         self.ntlm_version = str(ntlm_version or "")
         self.mode = _resolve_runtime_mode(mode, self.ntlm_version)
         self.hash_file = hash_file
+        # Where the hash came from (``credential_harvest_record.CAPTURE_*``),
+        # declared by the launcher, else implied by the mode. It rides every
+        # result so the drain hands the outcome to the right attack step: a
+        # NetNTLM response from a share bait is not a poisoning capture.
+        from adscan_internal.services.cracking.crack_outcome import (  # noqa: PLC0415
+            default_capture_origin,
+        )
+
+        self.capture_origin = str(capture_origin or "").strip().lower() or default_capture_origin(
+            self.mode
+        )
         self.tiers: list[tuple[str, Optional[str]]] = _normalize_tiers(
             wordlist_tiers, effort_tiers
         )
@@ -909,6 +1515,24 @@ class CrackingJobRuntime:
             ]
         else:
             self._tier_estimates = [None] * len(self.tiers)
+        # Where each tier RESUMES (words of its base list an earlier, cut-short
+        # run of the same pass already walked against every hash of this file),
+        # aligned with self.tiers. Resolved on the foreground thread when the
+        # job is queued; ``None`` starts the tier from the first word.
+        # The file each tier runs against, aligned with self.tiers: only the
+        # accounts that still owe that pass (``cracking_enqueue``), so a pass
+        # another scan finished is never run, or recorded, again for them.
+        # ``None`` runs ``hash_file``.
+        self._tier_hash_files: list[Optional[str]] = list(tier_hash_files or [])
+        self._tier_skips: list[Optional[int]] = (
+            [getattr(t, "skip_words", None) for t in effort_tiers]
+            if effort_tiers
+            else [None] * len(self.tiers)
+        )
+        # The cracker's last reported resume position inside the tier running
+        # now (``0`` until it reports one). Read when a stop cuts the tier, so
+        # the next run of this pass continues from there. Guarded by _live_lock.
+        self._tier_restore_point = 0
         # Live in-flight tier state (method + wall-clock start + estimate) and the
         # last parsed hashcat status, both read by snapshot() for the harvest row.
         self._live_lock = threading.Lock()
@@ -940,6 +1564,18 @@ class CrackingJobRuntime:
         # cracked / uncracked result is emitted so the crash failsafe never
         # double-emits after a normal completion.
         self._terminal_emitted = False
+        # Whether a pass of this job has handed the one cracking device back to
+        # a crack the scan flow is waiting on and the job has not yet started
+        # its next pass (it waits for the flow to finish). Guarded by
+        # _live_lock. Each hand-back is kept in ``yield_events`` as
+        # ``{"at", "method", "resumed_at"}`` (UTC ISO), so the job's record,
+        # its live snapshot and its final result all say how often and for how
+        # long the job gave way.
+        self._yielded = False
+        self.yield_events: list[dict[str, Any]] = []
+        # Index (into ``self.tiers``) of the ladder tier running now, ``None``
+        # before the ladder's first tier (the reuse and context passes).
+        self._current_tier_index: Optional[int] = None
 
     def start(self) -> bool:
         self._thread = threading.Thread(
@@ -965,12 +1601,23 @@ class CrackingJobRuntime:
         #              the single-instance slot, or not yet started a tier. The
         #              view renders "queued" so a waiting crack no longer reads as
         #              a false "cracking".
-        phase = "cracking" if holds_slot else "queued"
+        # "yielded"  = it handed the device back to a crack the scan flow is
+        #              waiting on, and resumes once the flow is done with it.
+        with self._live_lock:
+            yielded = self._yielded
+            yield_events = [dict(event) for event in self.yield_events]
+        if yielded:
+            phase = "yielded"
+        else:
+            phase = "cracking" if holds_slot else "queued"
         snap: dict[str, Any] = {
             "cracked": self.cracked,
             "user": self.user,
             "phase": phase,
         }
+        if yield_events:
+            snap["yields"] = len(yield_events)
+            snap["yield_events"] = yield_events
         if method:
             snap["method"] = method
         if progress_pct is not None:
@@ -978,6 +1625,26 @@ class CrackingJobRuntime:
         if eta_seconds is not None:
             snap["eta_seconds"] = eta_seconds
         return snap
+
+    def remaining_seconds_estimate(self) -> Optional[int]:
+        """Seconds this crack still needs, from measured figures only, else ``None``.
+
+        The running tier's remaining time (hashcat's own status tick, else its
+        calibrated estimate) plus the calibrated estimate of every tier after it.
+        ``None`` when any of those is unknown, or before the ladder's first tier
+        started: a remaining time is stated only when it was measured, never
+        guessed.
+        """
+        index = self._current_tier_index
+        if index is None:
+            return None
+        _method, _progress, eta_seconds = self._live_progress_eta()
+        if eta_seconds is None:
+            return None
+        later = list(self._tier_estimates[index + 1 :])
+        if any(value is None for value in later):
+            return None
+        return int(eta_seconds + sum(float(value) for value in later))
 
     def is_alive(self) -> bool:
         return bool(self._thread is not None and self._thread.is_alive())
@@ -1022,12 +1689,21 @@ class CrackingJobRuntime:
                 "estimate": float(estimate) if estimate else None,
             }
             self._last_status = {}
+            self._tier_restore_point = 0
 
     def _on_tier_status(self, status: dict) -> None:
         if not isinstance(status, dict):
             return
         with self._live_lock:
             self._last_status = dict(status)
+            reached = status.get("restore_point")
+            if isinstance(reached, int) and not isinstance(reached, bool):
+                self._tier_restore_point = max(self._tier_restore_point, reached)
+
+    def tier_restore_point(self) -> int:
+        """The resume position the tier running now last reported (``0`` if none)."""
+        with self._live_lock:
+            return int(self._tier_restore_point or 0)
 
     def _on_slot_state(self, held: bool) -> None:
         """Record whether this crack now HOLDS the single-instance hashcat slot.
@@ -1040,11 +1716,85 @@ class CrackingJobRuntime:
         clock is (re)started so a long queue wait never inflates the pre-first-
         tick progress estimate. Thread-safe.
         """
+        resumed = False
         with self._live_lock:
             self._holds_slot = bool(held)
             if held and self._live:
                 # monotonic (see _begin_tier): step-immune in-memory benchmark clock.
                 self._live["started"] = time.monotonic()
+            if held and self._yielded:
+                # Taking the device again after handing it back IS the resume:
+                # the flow's crack is done and this job's next pass starts now.
+                self._yielded = False
+                if self.yield_events:
+                    self.yield_events[-1]["resumed_at"] = _utc_now_iso()
+                resumed = True
+        if resumed:
+            self._emit_progress("resumed")
+
+    def _on_device_yield(self, method: str) -> None:
+        """Record that a pass handed the cracking device back to the scan flow.
+
+        Called on the worker thread by the ladder each time a pass of this job
+        gives way. The job turns ``yielded`` in the registry (and in its live
+        snapshot) until its next pass takes the device again, and the operator
+        is told through the results bus: this thread never prints.
+        """
+        with self._live_lock:
+            self._yielded = True
+            self.yield_events.append(
+                {"at": _utc_now_iso(), "method": str(method or ""), "resumed_at": None}
+            )
+        self._emit_progress("yielded")
+
+    def _yield_detail(self) -> dict[str, Any]:
+        """The yield history every result of this job carries (empty when none)."""
+        with self._live_lock:
+            events = [dict(event) for event in self.yield_events]
+        if not events:
+            return {}
+        return {"yields": len(events), "yield_events": events}
+
+    def _emit_progress(self, status: str) -> None:
+        """Report a live change (``yielded`` or ``resumed``) through the sink.
+
+        A live result, never terminal: the sink moves the job to ``yielded`` or
+        back to ``running`` and queues a notification the foreground renders.
+        Best-effort: a sink failure never breaks the crack.
+        """
+        if self._terminal_emitted:
+            return
+        detail: dict[str, Any] = {
+            "status": status,
+            "user": self.user,
+            "domain": self.domain,
+            "mode": self.mode,
+        }
+        detail.update(self._yield_detail())
+        if status == "yielded":
+            summary = (
+                f"Password recovery for {mark_sensitive(self.user, 'user')} paused: "
+                "the scan is using the cracking device"
+            )
+            state = "yielded"
+        else:
+            summary = f"Password recovery for {mark_sensitive(self.user, 'user')} resumed"
+            state = "running"
+        try:
+            self.sink(
+                JobResult(
+                    job_id=self.job_id,
+                    kind="cracking",
+                    scope=self.user,
+                    summary=summary,
+                    detail=detail,
+                    terminal=False,
+                    state=state,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — progress reporting never breaks a crack
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
 
     def _end_tier(self) -> None:
         with self._live_lock:
@@ -1149,11 +1899,14 @@ def _run_crack_tiers(runtime: "CrackingJobRuntime") -> None:
                             "status": "failed",
                             "user": runtime.user,
                             "mode": runtime.mode,
+                            "capture_origin": runtime.capture_origin,
                             "version": runtime.ntlm_version,
                             "max_effort": runtime.max_effort,
                             "hash_file": runtime.hash_file,
+                            "candidates": CANDIDATES_INCOMPLETE,
                         },
                         terminal=True,
+                        state="failed",
                     )
                 )
 
@@ -1203,10 +1956,88 @@ def _persist_matches(runtime: "CrackingJobRuntime", matches: dict) -> list[str]:
     return cracked_users
 
 
+def _distinct_hash_lines(hash_file: str) -> int:
+    """How many distinct hashes the job's file holds (the SSOT's count)."""
+    from adscan_internal.services.cracking.engine_selection import (  # noqa: PLC0415
+        _distinct_hash_lines as count,
+    )
+
+    return count(hash_file)
+
+
 def _run_crack_tiers_impl(runtime: "CrackingJobRuntime") -> None:
+    from adscan_internal.services.hashcat_coordination import (  # noqa: PLC0415
+        DEVICE_YIELDED,
+    )
+
     label = _mode_label(runtime.mode)
     last_method = ""
+    # Tiers hashcat ended in an error instead of an orderly exit. When every tier
+    # that ran failed, the hash was never tested, and the terminal result says so
+    # rather than reading as a clean "not cracked".
+    tiers_ran = 0
+    ran_methods: list[str] = []
+    # Every ladder tier that ran, as (wordlist, rules), for the credential
+    # testing ledger: the drain records each one per account and password
+    # epoch, so a later scan can leave out what already ran in full.
+    ran_tiers: list[tuple[str, Optional[str], str]] = []
+    failed_tiers: list[str] = []
+    # Tiers the one cracking device cut short because the scan flow needed it.
+    # Kept apart from ``failed_tiers``: nothing failed, and apart from
+    # ``ran_tiers``: the candidate set was not walked, so neither "ended in an
+    # error" nor "tested and held" is true of them.
+    device_cut_tiers: list[str] = []
+    all_matches: dict[str, str] = {}
+    cracked_methods: dict[str, str] = {}
+    # The published list each recovery came from, for the users a tier
+    # recovered first (``cracking.word_sources``). Tokens only.
+    cracked_sources: dict[str, dict] = {}
+    first_wordlist = ""
+    first_method = ""
+    # Where the last tier that ran had got to when a stop cut it (words of its
+    # base list, the cracker's own resume position). The drain records it per
+    # account, and the next run of that pass continues from it.
+    last_restore_point = 0
+    total_hashes = _distinct_hash_lines(runtime.hash_file)
+    # C1 — per-account context tier (spec 2026-11-18 §11.5/§11.7). Runs FIRST,
+    # for salted modes only: each account is cracked against its own context
+    # list (the services it runs, its own name, its site, the organisation's
+    # words, its dates) before the generic ladder. Recovered accounts are kept
+    # out of the generic tiers by the same all_matches dedup.
+    # The reuse pass leads the job: the passwords the engagement already holds
+    # (and their patterns rolled to each account's date) before any list.
+    reuse = _run_recovered_pass(runtime)
+    if reuse is not None and reuse.ran:
+        ran_methods.append(RECOVERED_TIER_NAME)
+        reuse_new = {u: s for u, s in reuse.recovered.items() if s and u not in all_matches}
+        for user in _persist_matches(runtime, reuse_new) if reuse_new else []:
+            all_matches[user] = reuse_new[user]
+            if user not in reuse.tier_by_account:
+                # Read back from the pot, not recovered by the reuse pass.
+                continue
+            cracked_methods[user] = RECOVERED_TIER_NAME
+            if not first_wordlist:
+                first_wordlist = RECOVERED_TIER_NAME
+                first_method = RECOVERED_TIER_NAME
+    context = (
+        _run_context_account_pass(runtime)
+        if not (total_hashes and len(all_matches) >= total_hashes)
+        else None
+    )
+    if context is not None:
+        c1_new = {u: s for u, s in context.recovered.items() if s and u not in all_matches}
+        for user in _persist_matches(runtime, c1_new) if c1_new else []:
+            all_matches[user] = c1_new[user]
+            # A template hit inside C1 is reuse, credited as such by C1 itself.
+            cracked_methods[user] = (
+                context.tier_by_account.get(user) or _CONTEXT_ACCOUNT_METHOD
+            )
+            if not first_wordlist:
+                first_wordlist = _CONTEXT_ACCOUNT_METHOD
+                first_method = _CONTEXT_ACCOUNT_METHOD
     for idx, (wordlist, rules_path) in enumerate(runtime.tiers):
+        if total_hashes and len(all_matches) >= total_hashes:
+            break
         if runtime._stop.is_set():
             break
         if not os.path.exists(wordlist):
@@ -1215,89 +2046,249 @@ def _run_crack_tiers_impl(runtime: "CrackingJobRuntime") -> None:
         estimate = (
             runtime._tier_estimates[idx] if idx < len(runtime._tier_estimates) else None
         )
-        runtime._begin_tier(last_method, estimate)
-        try:
-            matches = _run_hashcat_tier(
-                runtime.shell,
-                runtime.hash_file,
-                wordlist,
-                runtime.mode,
-                rules_path=rules_path,
-                status_sink=runtime._on_tier_status,
-                slot_state_sink=runtime._on_slot_state,
-                background=runtime.background,
-            )
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            matches = {}
-        cracked_users = _persist_matches(runtime, matches) if matches else []
-        if cracked_users:
-            runtime.cracked = len(cracked_users)
-            primary = (
-                runtime.user if runtime.user in cracked_users else cracked_users[0]
-            )
-            extra = len(cracked_users) - 1
-            summary = f"Cracked {label} for {mark_sensitive(primary, 'user')}"
-            if extra > 0:
-                summary += f" (+{extra} more)"
-            # A BACKGROUND crack did NOT add_credential — carry the recovered
-            # secret(s) to the foreground so the harvest record (and the
-            # operator's scan-end activation) can use them. Cleartext at rest
-            # in the workspace registry, exactly like domains_data; never
-            # printed (the cracking notification line omits it).
-            detail = {
-                "status": "cracked",
-                "user": primary,
-                "users": cracked_users,
-                "domain": runtime.domain,
-                "wordlist": os.path.basename(wordlist),
-                "method": last_method,
-                "mode": runtime.mode,
-                "version": runtime.ntlm_version,
-                "max_effort": runtime.max_effort,
-                "hash_file": runtime.hash_file,
-            }
-            if runtime.background:
-                detail["secret"] = str(matches.get(primary) or "")
-                detail["secrets"] = {
-                    u: str(matches.get(u) or "") for u in cracked_users
-                }
-            runtime._end_tier()
-            # Terminal emit: the crack ladder produced a match and stops here.
-            # ``terminal=True`` transitions the job to a terminal registry state at
-            # the sink, so a finished crack LEAVES ``registry.active()`` instead of
-            # lingering as "running" forever (until session finalize).
-            runtime._emit_terminal_result(
-                JobResult(
-                    job_id=runtime.job_id,
-                    kind="cracking",
-                    scope=runtime.user,
-                    summary=summary,
-                    detail=detail,
-                    terminal=True,
+        tiers_ran += 1
+        tier_sources: dict[str, dict] = {}
+        tier_found: list[frozenset] = []
+        # A pass that handed the one cracking device back to a crack the scan
+        # flow was waiting on walked no candidate set, so the tier is RE-RUN
+        # once the flow is done with the device rather than credited as a pass
+        # the hashes held against. The re-run waits inside the pass seam
+        # (``wait_for_scan_flow_clear``), so this loop never spins.
+        matches: dict = {}
+        cut_short_by_device = False
+        # Where this tier starts: its queued resume position, then, after it
+        # gave the device back to the scan flow, the position it had reached
+        # (same pass, same hash file, so nothing is skipped for any hash).
+        tier_skip = int(runtime._tier_skips[idx] or 0) if idx < len(runtime._tier_skips) else 0
+        tier_file = (
+            runtime._tier_hash_files[idx] if idx < len(runtime._tier_hash_files) else None
+        ) or runtime.hash_file
+        unavailable_attempts = 0
+        yields_this_tier = 0
+        while True:
+            device_events: list[str] = []
+            tier_sources = {}
+            tier_found = []
+            runtime._current_tier_index = idx
+            runtime._begin_tier(last_method, estimate)
+            try:
+                matches = _run_hashcat_tier(
+                    runtime.shell,
+                    tier_file,
+                    wordlist,
+                    runtime.mode,
+                    rules_path=rules_path,
+                    status_sink=runtime._on_tier_status,
+                    slot_state_sink=runtime._on_slot_state,
+                    background=runtime.background,
+                    failure_sink=failed_tiers.append,
+                    source_sink=tier_sources.update,
+                    found_sink=tier_found.append,
+                    # Stopping the job stops the pass it is in, not only the
+                    # ladder between tiers: the stop is what ends this retry
+                    # loop, and the cracker flushes its potfile on the way out.
+                    abort_check=runtime._stop.is_set,
+                    device_sink=device_events.append,
+                    # Resume an earlier cut-short run of this exact pass. Only
+                    # passed when there is a position to resume from.
+                    **({"skip_words": tier_skip} if tier_skip else {}),
                 )
+            except Exception as exc:  # noqa: BLE001
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+                matches = {}
+            if not device_events:
+                break
+            tier_skip = max(tier_skip, runtime.tier_restore_point())
+            if DEVICE_YIELDED in device_events:
+                yields_this_tier += 1
+                runtime._on_device_yield(last_method)
+            else:
+                unavailable_attempts += 1
+            if runtime._stop.is_set() or unavailable_attempts >= _TIER_DEVICE_ATTEMPTS:
+                cut_short_by_device = True
+                print_info_debug(
+                    f"crack-tier: {last_method} cut short after giving the cracking "
+                    f"device to the scan flow {yields_this_tier} time(s) and finding it "
+                    f"unavailable {unavailable_attempts} time(s) "
+                    f"({'stopped' if runtime._stop.is_set() else 'device unavailable'})"
+                )
+                break
+            print_info_debug(
+                f"crack-tier: {last_method} resumes from position {tier_skip} once "
+                "the cracking device is free"
             )
-            return
+        if cut_short_by_device:
+            device_cut_tiers.append(last_method)
+        else:
+            # Only a tier that walked its candidate set is recorded as having
+            # run: the credential-testing coverage reads this list to say which
+            # passes a hash was tested against, and a pass cut short never
+            # earned that claim.
+            ran_methods.append(last_method)
+            ran_tiers.append((wordlist, rules_path, tier_file))
+            last_restore_point = max(runtime.tier_restore_point(), tier_skip)
+        # A tier that recovers some hashes settles only those: the stronger
+        # tiers still run for the rest (the potfile keeps a recovered hash out of
+        # them), and the job ends once every hash is recovered or the ladder is
+        # walked. Only the users this tier recovered for the first time are
+        # persisted, so a later tier's potfile read never re-adds one.
+        new_matches = {
+            user: secret
+            for user, secret in (matches or {}).items()
+            if secret and user not in all_matches
+        }
+        newly_cracked = _persist_matches(runtime, new_matches) if new_matches else []
+        # The John fallback reports no found set: everything it read is its own.
+        found_by_tier: frozenset = tier_found[-1] if tier_found else frozenset()
+        for user in newly_cracked:
+            all_matches[user] = new_matches[user]
+            if tier_found and str(user).strip().casefold() not in found_by_tier:
+                # Already in the pot when this tier began: harvested, not credited.
+                continue
+            cracked_methods[user] = last_method
+            if tier_sources.get(user):
+                cracked_sources[user] = tier_sources[user]
+            if not first_wordlist:
+                first_wordlist = os.path.basename(wordlist)
+                first_method = last_method
+        if total_hashes and len(all_matches) >= total_hashes:
+            break
+    if all_matches:
+        cracked_users = list(all_matches)
+        runtime.cracked = len(cracked_users)
+        primary = runtime.user if runtime.user in cracked_users else cracked_users[0]
+        extra = len(cracked_users) - 1
+        summary = f"Cracked {label} for {mark_sensitive(primary, 'user')}"
+        if extra > 0:
+            summary += f" (+{extra} more)"
+        # A BACKGROUND crack did NOT add_credential — carry the recovered
+        # secret(s) to the foreground so the harvest record (and the
+        # operator's scan-end activation) can use them. Cleartext at rest
+        # in the workspace registry, exactly like domains_data; never
+        # printed (the cracking notification line omits it).
+        detail = {
+            "status": "cracked",
+            "user": primary,
+            "users": cracked_users,
+            "domain": runtime.domain,
+            "wordlist": first_wordlist,
+            "method": first_method,
+            # The tier that recovered each user, for the context attribution.
+            "methods": dict(cracked_methods),
+            # The published list each recovery came from (tokens only).
+            "sources": dict(cracked_sources),
+            # Every tier that ran, so a tier that ran and found nothing is not
+            # mistaken for one that never ran (the Kaonashi tier's coverage).
+            "ran_methods": list(ran_methods),
+            "ran_tiers": [[w, r, f] for w, r, f in ran_tiers],
+            # A stop ended the ladder early: the last tier that ran did not
+            # finish, so the credential testing coverage records it as cut
+            # short rather than as a pass the hash held against. A tier the
+            # scan flow took the cracking device from counts the same way: it
+            # walked no candidate set either.
+            "stopped": bool(runtime._stop.is_set() or device_cut_tiers),
+            # How far the last tier had walked when a stop cut it, so the next
+            # run of that pass resumes there instead of starting over.
+            "restore_point": last_restore_point if runtime._stop.is_set() else 0,
+            # Keyed fingerprints of the spray-queue candidates the reuse pass
+            # ran in full (never a password); the drain records them.
+            "covered_candidates": dict(runtime.covered_candidates),
+            "mode": runtime.mode,
+            "capture_origin": runtime.capture_origin,
+            "version": runtime.ntlm_version,
+            "max_effort": runtime.max_effort,
+            "hash_file": runtime.hash_file,
+        }
+        if runtime.background:
+            detail["secret"] = str(all_matches.get(primary) or "")
+            detail["secrets"] = {u: str(all_matches.get(u) or "") for u in cracked_users}
+        candidates = (
+            CANDIDATES_COMPLETE
+            if (total_hashes and len(all_matches) >= total_hashes)
+            or not (runtime._stop.is_set() or device_cut_tiers or failed_tiers)
+            else CANDIDATES_INCOMPLETE
+        )
+        detail["candidates"] = candidates
+        detail.update(runtime._yield_detail())
+        runtime._end_tier()
+        # Terminal emit: ``terminal=True`` transitions the job to a terminal
+        # registry state at the sink, so a finished crack LEAVES
+        # ``registry.active()`` instead of lingering as "running".
+        runtime._emit_terminal_result(
+            JobResult(
+                job_id=runtime.job_id,
+                kind="cracking",
+                scope=runtime.user,
+                summary=summary,
+                detail=detail,
+                terminal=True,
+                state=ladder_terminal_state(candidates=candidates, engine_failed=False),
+            )
+        )
+        return
     runtime._end_tier()
     # Terminal emit: every tier is exhausted with no match — the ladder is done.
     # ``terminal=True`` marks the job terminal at the sink (same rationale as the
     # cracked emit above), so an uncracked crack does not linger in active().
+    # Not one tier walked its candidate set: every tier that got a turn either
+    # ended in an error or had the cracking device taken by the scan flow. The
+    # hashes were never tested, and reporting that as a test that found nothing
+    # is the false negative this whole verdict exists to prevent.
+    never_tested = tiers_ran > 0 and (len(failed_tiers) + len(device_cut_tiers)) >= tiers_ran
+    summary = f"{label} for {mark_sensitive(runtime.user, 'user')} not cracked"
+    if never_tested:
+        cause = (
+            "the scan needed the cracking device"
+            if device_cut_tiers and not failed_tiers
+            else "the password-recovery run ended in an error"
+        )
+        summary = (
+            f"{label} for {mark_sensitive(runtime.user, 'user')} not tested: {cause}"
+        )
+    detail = {
+        "status": "uncracked",
+        "user": runtime.user,
+        "domain": runtime.domain,
+        "ran_methods": list(ran_methods),
+        "ran_tiers": [[w, r, f] for w, r, f in ran_tiers],
+        "stopped": bool(runtime._stop.is_set() or device_cut_tiers),
+        "restore_point": last_restore_point if runtime._stop.is_set() else 0,
+        "covered_candidates": dict(runtime.covered_candidates),
+        "method": last_method,
+        "mode": runtime.mode,
+        "capture_origin": runtime.capture_origin,
+        "version": runtime.ntlm_version,
+        "max_effort": runtime.max_effort,
+        "hash_file": runtime.hash_file,
+    }
+    if never_tested:
+        detail["engine_failed"] = True
+    candidates = (
+        CANDIDATES_INCOMPLETE
+        if (runtime._stop.is_set() or device_cut_tiers or failed_tiers)
+        else CANDIDATES_COMPLETE
+    )
+    if candidates == CANDIDATES_INCOMPLETE and not never_tested:
+        # Some tiers ran, but the ladder ended before trying every candidate:
+        # "not cracked" alone would read as a password that held.
+        summary = (
+            f"{label} for {mark_sensitive(runtime.user, 'user')} not cracked; "
+            "stopped before trying every candidate"
+        )
+    detail["candidates"] = candidates
+    detail.update(runtime._yield_detail())
     runtime._emit_terminal_result(
         JobResult(
             job_id=runtime.job_id,
             kind="cracking",
             scope=runtime.user,
-            summary=(f"{label} for {mark_sensitive(runtime.user, 'user')} not cracked"),
-            detail={
-                "status": "uncracked",
-                "user": runtime.user,
-                "method": last_method,
-                "mode": runtime.mode,
-                "version": runtime.ntlm_version,
-                "max_effort": runtime.max_effort,
-                "hash_file": runtime.hash_file,
-            },
+            summary=summary,
+            detail=detail,
             terminal=True,
+            state=ladder_terminal_state(
+                candidates=candidates,
+                engine_failed=bool(never_tested and failed_tiers and not device_cut_tiers),
+            ),
         )
     )

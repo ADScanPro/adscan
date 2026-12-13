@@ -15,7 +15,10 @@ from adscan_internal.rich_output import (
     print_warning,
     print_warning_debug,
 )
-from adscan_internal.services.collector.acl_parser import ACLParser
+from adscan_internal.services.collector.acl_parser import (
+    ACLParser,
+    collector_node_is_domain_controller,
+)
 from adscan_internal.services.collector.collection_integrity import (
     REASON_ABORTED,
     REASON_NO_OBJECTS,
@@ -139,6 +142,11 @@ _COLLECT_ATTRS = [
     "lastLogon",
     "lastLogonTimestamp",
     "pwdLastSet",
+    # The key version: increments only when the account's keys (its password)
+    # change, so it is the primary signal of the credential testing ledger's
+    # password epoch (adscan_core.credential_ledger). A constructed attribute;
+    # a directory that does not return it leaves pwdLastSet as the fallback.
+    "msDS-KeyVersionNumber",
     "whenCreated",
     "nTSecurityDescriptor",
     # Credential field enumeration (replaces nxc -M user-desc/get-unixUserPassword/get-userPassword/get-info-users)
@@ -159,9 +167,114 @@ _COLLECT_ATTRS = [
     # A Group Policy object's ``name`` is its ``{GUID}`` CN; ``displayName`` is
     # the name a sysadmin gave it and recognises in GPMC, so it is the label.
     "displayName",
+    # Block-inheritance on an OU / the domain (bit 0 of gPOptions, MS-GPOL
+    # 2.2.4): read so the GPO reach derivation (GPOImmediateTask) can decide whether
+    # a GPO linked above a container still applies below it. An object that does
+    # not return it leaves the reach inheritance_confirmed=False (never assumed
+    # inherited). Additive node property; inventory ``properties`` are opaque.
+    "gPOptions",
+    # What a user's own record says about where they work and which language
+    # they use: read by the environment language profile (which languages the
+    # password candidates cover) and, for the site attributes, by the
+    # context-aware candidate engine (spec 2026-11-18 §11). Same query, no
+    # extra round-trip; an attribute the schema lacks (msExchUserCulture
+    # without Exchange) is simply absent from the reply. Telephone numbers and
+    # the mail address are read only to derive a country and a mail domain;
+    # neither is kept.
+    "givenName",
+    "sn",
+    "c",
+    "co",
+    "countryCode",
+    "l",
+    "st",
+    "streetAddress",
+    "physicalDeliveryOfficeName",
+    "postalCode",
+    "department",
+    "title",
+    "company",
+    "preferredLanguage",
+    "msExchUserCulture",
+    "telephoneNumber",
+    "mobile",
+    "mail",
 ]
 
+#: User attributes stamped on the inventory record as read, keyed by the
+#: lower-case property name (since inventory 1.3).
+_USER_CONTEXT_ATTRS: tuple[tuple[str, str], ...] = (
+    ("displayName", "displayname"),
+    ("givenName", "givenname"),
+    ("sn", "sn"),
+    ("c", "country"),
+    ("co", "co"),
+    ("countryCode", "countrycode"),
+    ("l", "l"),
+    ("st", "st"),
+    ("streetAddress", "streetaddress"),
+    ("physicalDeliveryOfficeName", "physicaldeliveryofficename"),
+    ("postalCode", "postalcode"),
+    ("department", "department"),
+    ("title", "title"),
+    ("company", "company"),
+    ("preferredLanguage", "preferredlanguage"),
+    ("msExchUserCulture", "msexchuserculture"),
+)
+
+
+def _user_context_properties(attrs: dict[str, list[Any]]) -> dict[str, Any]:
+    """The site, organisation and language attributes of a user, plus two derived ones.
+
+    ``phone_country`` is the ISO country the calling code of the user's
+    ``telephoneNumber`` or ``mobile`` names, and ``mail_domain`` the domain of
+    their ``mail``; the number and the address themselves are not kept.
+    """
+    from adscan_core.directory_locale.territories import territory_for_phone  # noqa: PLC0415
+
+    props: dict[str, Any] = {}
+    for attribute, key in _USER_CONTEXT_ATTRS:
+        value = _first_str(attrs, attribute)
+        if attribute == "countryCode":
+            number = _int_attr(attrs, attribute)
+            if number:
+                props[key] = number
+            continue
+        _set_if_nonempty(props, key, value.strip() if value else "")
+    for attribute in ("telephoneNumber", "mobile"):
+        try:
+            found = territory_for_phone(_first_str(attrs, attribute))
+        except Exception:  # noqa: BLE001 - a malformed snapshot never breaks collection
+            found = None
+        if found is not None:
+            props["phone_country"] = found.code
+            break
+    mail = _first_str(attrs, "mail")
+    if mail and "@" in mail:
+        domain = mail.rsplit("@", 1)[1].strip().lower().rstrip(".")
+        _set_if_nonempty(props, "mail_domain", domain)
+    return props
+
+
 _GPO_LINK_RE = re.compile(r"\[LDAP://[^,]*CN=\{([A-Fa-f0-9\-]+)\}", re.IGNORECASE)
+#: One gPLink entry with its options: ``[LDAP://cn={GUID},cn=policies,...;N]``.
+#: Bit 1 of N is "link disabled" (MS-GPOL 2.2.2), bit 2 is "enforced".
+_GPO_LINK_ENTRY_RE = re.compile(
+    r"\[LDAP://[^,\]]*CN=\{([A-Fa-f0-9\-]+)\}[^;\]]*(?:;(\d+))?\]", re.IGNORECASE
+)
+_GPO_LINK_DISABLED = 0x1
+
+
+def gpo_link_entries(gp_link: str) -> list[tuple[str, int]]:
+    """``(policy GUID upper, options)`` for every entry of a gPLink value."""
+    entries: list[tuple[str, int]] = []
+    for guid, options in _GPO_LINK_ENTRY_RE.findall(str(gp_link or "")):
+        try:
+            value = int(options) if options else 0
+        except ValueError:
+            value = 0
+        entries.append((guid.upper(), value))
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +516,43 @@ def roasting_exposure_from_attrs(attrs: dict[str, list[Any]]) -> dict[str, Any]:
         and is_kerberoastable(signals, has_spn=_has_spn(_str_values(attrs, "servicePrincipalName"))),
         "asrep_roastable": active
         and is_asrep_roastable(signals, preauth_required=not _uac_dontreqpreauth(uac or 0)),
+    }
+
+
+#: What a per-account read of the password epoch needs from the directory.
+PASSWORD_EPOCH_ATTRIBUTES: tuple[str, ...] = (
+    "objectSid",
+    "sAMAccountName",
+    "userAccountControl",
+    "msDS-KeyVersionNumber",
+    "pwdLastSet",
+)
+
+
+def password_epoch_from_attrs(attrs: dict[str, list[Any]]) -> dict[str, Any]:
+    """One account's password epoch, read the way the collection stamps it.
+
+    Same attributes and the same reader (``credential_ledger.password_epoch``)
+    as the User nodes of a scan, so a re-read and the scan agree on whether the
+    password changed. Returns ``sid`` (upper-case, ``""`` when absent),
+    ``samaccountname``, ``enabled`` (``None`` when ``userAccountControl`` is
+    unreadable) and ``epoch`` (a ``PasswordEpoch``; unknown when neither the key
+    version nor the password date was returned).
+    """
+    from adscan_core.credential_ledger import password_epoch  # noqa: PLC0415
+
+    raw_sid = _first(attrs, "objectSid")
+    kvno = _int_attr(attrs, "msDS-KeyVersionNumber")
+    return {
+        "sid": _decode_sid(raw_sid).upper() if raw_sid else "",
+        "samaccountname": _first_str(attrs, "sAMAccountName"),
+        "enabled": _uac_enabled(_int_attr(attrs, "userAccountControl")),
+        "epoch": password_epoch(
+            {
+                "kvno": kvno if kvno is not None and kvno >= 0 else None,
+                "pwdlastset": _int_attr(attrs, "pwdLastSet"),
+            }
+        ),
     }
 
 
@@ -760,6 +910,9 @@ def _account_common_properties(
         resultant_pso = _first_str(attrs, "msDS-ResultantPSO")
         if resultant_pso:
             props["resultantpso"] = resultant_pso
+    kvno = _int_attr(attrs, "msDS-KeyVersionNumber")
+    if kvno is not None and kvno >= 0:
+        props["kvno"] = kvno
     if enc_types is not None:
         props["enc_types"] = enc_types
     if rc4_only:
@@ -964,6 +1117,7 @@ def _entry_to_node(entry: Any, domain: str) -> CollectorNode | None:
         )
         _set_if_nonempty(props, "user_password", _first_str(attrs, "userPassword"))
         _set_if_nonempty(props, "info_field", _first_str(attrs, "info"))
+        props.update(_user_context_properties(attrs))
         return CollectorNode(
             object_id=sid,
             kind="User",
@@ -992,24 +1146,143 @@ def _entry_to_node(entry: Any, domain: str) -> CollectorNode | None:
         )
 
     if "organizationalunit" in classes:
+        ou_props: dict[str, Any] = {}
+        _set_gpoptions(ou_props, attrs)
         return CollectorNode(
             object_id=guid,
             kind="OU",
             name=raw_name.upper(),
             domain=domain,
             distinguished_name=dn,
+            properties=ou_props,
         )
 
     if "container" in classes and guid:
+        cont_props: dict[str, Any] = {}
+        _set_gpoptions(cont_props, attrs)
         return CollectorNode(
             object_id=guid,
             kind="Container",
             name=raw_name.upper(),
             domain=domain,
             distinguished_name=dn,
+            properties=cont_props,
         )
 
     return None
+
+
+def _gpo_link_notes(options: int) -> dict[str, Any]:
+    notes: dict[str, Any] = {"link_options": int(options)}
+    if int(options) & _GPO_LINK_DISABLED:
+        notes["link_disabled"] = True
+    return notes
+
+
+#: Bit 0 of ``gPOptions`` (MS-GPOL 2.2.4): block policy inheritance at this SOM.
+_GPO_BLOCK_INHERITANCE = 0x1
+
+
+def _set_gpoptions(props: dict[str, Any], attrs: Any) -> None:
+    """Store a container's ``gPOptions`` integer on its node properties, if present.
+
+    The reach derivation reads ``gpoptions`` to decide block inheritance; an
+    absent value stays absent (never assumed to be 0), so an uncollected SOM
+    leaves the reach ``inheritance_confirmed=False`` rather than "inherits".
+    """
+    value = _int_attr(attrs, "gPOptions")
+    if value is not None:
+        props["gpoptions"] = value
+
+
+def _domain_node_properties(sid: str, attrs: Any) -> dict[str, Any]:
+    props: dict[str, Any] = {"domainsid": sid}
+    _set_gpoptions(props, attrs)
+    return props
+
+
+def gpo_policy_guid_to_node_id(result: CollectionResult) -> dict[str, str]:
+    """Map each GPO's policy GUID (upper, no braces) to its collected node id.
+
+    A ``GPLink`` edge names its GPO by the policy GUID it reads from ``gPLink``
+    (the ``{GUID}`` CN, the SYSVOL folder name), and ``stamp_gpo_effect`` and
+    ``inventory/gpo_links.json`` keep that key. A GPO node is keyed by its
+    ``objectGUID``, which differs. This is the ONE translation between the two:
+    the graph build indexes each policy GUID as an alias of its GPO node with
+    it, so a GPLink edge resolves to its GPO instead of dropping as an
+    unresolved source.
+    """
+    index: dict[str, str] = {}
+    for node in result.nodes.values():
+        if str(node.kind) != "GPO":
+            continue
+        policy_guid = str(node.properties.get("gpo_guid") or "").strip("{}").upper()
+        if policy_guid:
+            index[policy_guid] = str(node.object_id).upper()
+    return index
+
+
+#: Where a GPO node records whether it applies to anyone (``applies``) and the
+#: link counts behind the verdict. Read by the attack-path skip rule: control
+#: over a GPO that applies to nobody is no attack step, it is a latent finding.
+GPO_EFFECT_KEY = "gpo_effect"
+
+
+def stamp_gpo_effect(result: CollectionResult, *, links_complete: bool) -> int:
+    """Decide, per GPO, whether editing it would affect any object. Pure.
+
+    A GPO applies when it has an ENABLED link to the domain, to a site, or to an
+    OU whose subtree holds at least one user or computer. Anything the
+    collection cannot place counts as applying: an unknown link target, a
+    domain whose users and computers were not read, a site read that did not
+    complete (``links_complete=False``), or no link read at all. Only a GPO
+    observed to apply to nobody is stamped ``applies: False``. Returns the
+    number of GPOs stamped that way.
+    """
+    gpos = [n for n in result.nodes.values() if str(n.kind) == "GPO"]
+    if not gpos:
+        return 0
+    links = [e for e in result.edges if e.relation == "GPLink"]
+    principal_dns = [
+        str(n.distinguished_name or "").casefold()
+        for n in result.nodes.values()
+        if str(n.kind) in {"User", "Computer"} and n.distinguished_name
+    ]
+    decidable = bool(links_complete and links and principal_dns)
+
+    def _link_applies(edge: CollectorEdge) -> bool:
+        target_id = str(edge.target_object_id or "").upper()
+        if (edge.notes or {}).get("som_kind") == "site":
+            return True
+        if target_id.startswith("S-1-5-21-"):
+            return True  # the domain itself
+        target = result.nodes.get(target_id)
+        if target is None or str(target.kind) not in {"OU", "Container"}:
+            return True
+        suffix = "," + str(target.distinguished_name or "").casefold()
+        if suffix == ",":
+            return True
+        return any(dn.endswith(suffix) for dn in principal_dns)
+
+    by_policy: dict[str, list[CollectorEdge]] = {}
+    for edge in links:
+        by_policy.setdefault(str(edge.source_object_id or "").upper(), []).append(edge)
+    latent = 0
+    for gpo in gpos:
+        policy = str(gpo.properties.get("gpo_guid") or "").strip("{}").upper()
+        gpo_links = by_policy.get(policy, [])
+        enabled = [e for e in gpo_links if not (e.notes or {}).get("link_disabled")]
+        effective = [e for e in enabled if _link_applies(e)]
+        applies = bool(effective) or not decidable
+        gpo.properties[GPO_EFFECT_KEY] = {
+            "links": len(gpo_links),
+            "enabled_links": len(enabled),
+            "effective_links": len(effective),
+            "applies": applies,
+        }
+        if not applies:
+            latent += 1
+    return latent
 
 
 def _deleted_entry_to_node(entry: Any, domain: str) -> CollectorNode | None:
@@ -1411,7 +1684,7 @@ class ADscanLDAPCollector:
     ) -> None:
         scope = self._active_scope
         want_acls = bool(scope and scope.acls)
-        attributes = ["objectSid", "distinguishedName", "name"]
+        attributes = ["objectSid", "distinguishedName", "name", "gPOptions"]
         if want_acls:
             attributes.append("nTSecurityDescriptor")
         try:
@@ -1435,7 +1708,7 @@ class ADscanLDAPCollector:
                 domain=config.domain,
                 distinguished_name=_first_str(attrs, "distinguishedName"),
                 highvalue=True,
-                properties={"domainsid": sid},
+                properties=_domain_node_properties(sid, attrs),
             )
             result.add_node(node)
 
@@ -1725,7 +1998,12 @@ class ADscanLDAPCollector:
                     )
                     if sd_bytes:
                         acl_edges = acl_parser.parse_sd(
-                            sd_bytes, node.object_id, node.kind
+                            sd_bytes,
+                            node.object_id,
+                            node.kind,
+                            target_is_domain_controller=collector_node_is_domain_controller(
+                                node.kind, node.properties
+                            ),
                         )
                         for edge in acl_edges:
                             result.add_edge(edge)
@@ -1843,7 +2121,14 @@ class ADscanLDAPCollector:
                 sd_bytes = _raw_bytes(entry, "nTSecurityDescriptor")
                 if not sd_bytes:
                     continue
-                for edge in acl_parser.parse_sd(sd_bytes, node.object_id, node.kind):
+                for edge in acl_parser.parse_sd(
+                    sd_bytes,
+                    node.object_id,
+                    node.kind,
+                    target_is_domain_controller=collector_node_is_domain_controller(
+                        node.kind, node.properties
+                    ),
+                ):
                     result.add_edge(edge)
                     trustee_sid = edge.source_object_id.upper()
                     if not self._sid_in_domain(trustee_sid, domain_sid_prefix):
@@ -1949,8 +2234,7 @@ class ADscanLDAPCollector:
                 if not container_id:
                     continue
 
-                for gpo_guid in _GPO_LINK_RE.findall(gp_link):
-                    gpo_node_id = gpo_guid.upper()
+                for gpo_node_id, options in gpo_link_entries(gp_link):
                     result.add_edge(
                         CollectorEdge(
                             source_object_id=gpo_node_id,
@@ -1958,12 +2242,61 @@ class ADscanLDAPCollector:
                             relation="GPLink",
                             source="ldap",
                             method="gPLink",
+                            notes=_gpo_link_notes(options),
                         )
                     )
             except Exception as exc:
                 telemetry.capture_exception(exc)
                 print_exception(exception=exc)
                 print_info_debug(f"[ldap-collector] gpo link entry failed: {exc}")
+
+        # Site links live in the Configuration partition. Without them a GPO
+        # linked only to a site would read as applying to nobody, so the GPO
+        # effect is decided only when this read completed.
+        sites_read = self._collect_site_gpo_links(conn, result)
+        stamp_gpo_effect(result, links_complete=sites_read)
+
+    def _collect_site_gpo_links(
+        self, conn: ADscanLDAPConnection, result: CollectionResult
+    ) -> bool:
+        """Record the GPO links of every AD site; True only when the read completed."""
+        config_dn = str(getattr(conn, "config_dn", "") or "")
+        if not config_dn:
+            return False
+        try:
+            conn.search(
+                search_base=f"CN=Sites,{config_dn}",
+                search_filter="(objectClass=site)",
+                attributes=["objectGUID", "distinguishedName", "gPLink"],
+                search_scope="LEVEL",
+            )
+            entries = list(conn.entries)
+        except Exception as exc:  # noqa: BLE001 - an unread site leaves the effect undecided
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_info_debug(f"[ldap-collector] site gPLink read failed: {exc}")
+            return False
+        for entry in entries:
+            attrs = _attrs(entry)
+            gp_link = _first_str(attrs, "gPLink")
+            raw_guid = _first(attrs, "objectGUID")
+            if not gp_link or not raw_guid:
+                continue
+            site_id = _decode_guid(raw_guid).upper()
+            for gpo_node_id, options in gpo_link_entries(gp_link):
+                notes = _gpo_link_notes(options)
+                notes["som_kind"] = "site"
+                result.add_edge(
+                    CollectorEdge(
+                        source_object_id=gpo_node_id,
+                        target_object_id=site_id,
+                        relation="GPLink",
+                        source="ldap",
+                        method="gPLink",
+                        notes=notes,
+                    )
+                )
+        return True
 
     def _collect_trusts(
         self,
@@ -2077,6 +2410,24 @@ class ADscanLDAPCollector:
             directory_roles = collected_directory_roles(
                 self._shell, domain=domain, result=result
             )
+            # ESC10's input: the domain controllers' certificate binding
+            # setting, through the same memoized SSOT read the ESC9 / ESC14
+            # confirmations use. The bind's own credential reads it; without a
+            # session shell there is nothing to read with and ESC10 is
+            # declared not assessed by the collector.
+            dc_binding_probe = None
+            if self._shell is not None:
+                from adscan_internal.services.adcs.scbe_observation import (
+                    build_dc_binding_probe,
+                )
+
+                dc_binding_probe = build_dc_binding_probe(
+                    self._shell,
+                    credential=conn_config,
+                    dc_ip=str(conn_dc_ip) if conn_dc_ip else None,
+                    auth_domain=getattr(conn_config, "auth_domain", None) or domain,
+                    auth_kdc=getattr(conn_config, "auth_kdc", None),
+                )
             adcs_result = ADCSCollector(
                 connection=conn,
                 domain=domain,
@@ -2087,6 +2438,7 @@ class ADscanLDAPCollector:
                     dc_ip=str(conn_dc_ip) if conn_dc_ip else None,
                     directory_roles=directory_roles,
                 ),
+                dc_binding_probe=dc_binding_probe,
                 shell=self._shell,
                 directory_roles=directory_roles,
                 defer_unresolved_registry=self._defer_ca_registry_rerun,

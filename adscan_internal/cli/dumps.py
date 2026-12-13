@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 import asyncio
+import functools
 import os
 import re
 import time
@@ -35,6 +36,13 @@ from rich.prompt import Confirm
 if TYPE_CHECKING:
     from adscan_internal.cli.repl_args import ReplArgumentParser
 
+from adscan_core.reporting.attack_path_execution_events import (
+    FOLLOWUP_CREDENTIAL_REUSE_VALIDATION,
+)
+from adscan_internal.services.attack_path_execution_run import (
+    run_after_step_settles,
+    store_then_crack_after_step,
+)
 from adscan_internal.services.endpoint_defense_attempts import (
     outcome_for,
     record_attempt,
@@ -132,6 +140,8 @@ from adscan_internal.services.engagement_scope_targets import (
     prepare_targets_for_scope,
 )
 from adscan_internal.services.engagement_scope import (
+    ScopePartition,
+    partition_hosts_in_domain_scope,
     partition_targets_in_scope,
     require_host_in_scope,
 )
@@ -1221,13 +1231,53 @@ def _load_native_bulk_hosts(path: str) -> list[str]:
 _DUMP_SCOPE_SURFACE = "credential_dump"
 
 
+def _dump_targets_in_scope(
+    shell: Any,
+    hosts: list[Any],
+    *,
+    domain: str,
+    what: str,
+    surface: str = _DUMP_SCOPE_SURFACE,
+) -> ScopePartition:
+    """Both halves of the engagement scope for a dump fan-out, before any contact.
+
+    The DOMAIN half first (``partition_hosts_in_domain_scope``): a host whose
+    domain is outside the scope is never contacted, with or without an asset
+    scope, and neither is any host when the dump's own domain is outside it.
+    Then the ASSET half (``partition_targets_in_scope``) on what is left. The
+    refused hosts of both are returned together, so the sweep's coverage
+    records every one of them as outside the scope.
+    """
+    scope_domain = str(domain or "").strip() or None
+    by_domain = partition_hosts_in_domain_scope(
+        shell, hosts, domain=scope_domain, surface=surface, what=what
+    )
+    prepare_targets_for_scope(shell, by_domain.allowed, domain=scope_domain)
+    by_asset = partition_targets_in_scope(
+        shell, by_domain.allowed, surface=surface, what=what, domain=scope_domain
+    )
+    return ScopePartition(
+        allowed=by_asset.allowed, refused=[*by_domain.refused, *by_asset.refused]
+    )
+
+
 def _dump_host_in_scope(shell: Any, host: str, domain: str, dump_label: str) -> bool:
     """Engagement-scope gate of a single-host dump, asked before any contact.
 
-    A dump is host assessment, so the purpose is the ordinary host purpose: a
-    domain controller the scope keeps to directory reads is refused here too.
-    Returns False after the scope SSOT told the operator why.
+    Both halves: the host's domain must be in the scope (asked with or without
+    an asset scope), then the host itself. A dump is host assessment, so the
+    purpose is the ordinary host purpose: a domain controller the scope keeps
+    to directory reads is refused here too. Returns False after the scope SSOT
+    told the operator why.
     """
+    if not partition_hosts_in_domain_scope(
+        shell,
+        [host],
+        domain=str(domain or "").strip() or None,
+        surface=_DUMP_SCOPE_SURFACE,
+        what=f"{dump_label} dump",
+    ).allowed:
+        return False
     prepare_targets_for_scope(shell, [host], domain=str(domain or "").strip() or None)
     return require_host_in_scope(
         shell,
@@ -1576,6 +1626,75 @@ def _record_bulk_credential(
         hosts.add(str(host).strip() if host else "")
 
 
+#: What the immediate store of a dumped hash leaves out when its cracking is
+#: handed to the running attack-path step's follow-up: the crack, the sign-in
+#: and any follow-up prompt. The full persist call, made once the step has
+#: reported, does all three exactly as before.
+_STORE_ONLY_DOMAIN: dict[str, Any] = {
+    "skip_hash_cracking": True,
+    "verify_credential": False,
+    "prompt_for_user_privs_after": False,
+    "skip_user_privs_enumeration": True,
+    "ensure_fresh_kerberos_ticket": False,
+}
+_STORE_ONLY_LOCAL: dict[str, Any] = {
+    "skip_hash_cracking": True,
+    "verify_local_credential": False,
+    "prompt_local_reuse_after": False,
+}
+
+
+def _persist_dumped_credential(
+    shell: Any,
+    domain: str,
+    username: str,
+    secret: str,
+    host: str | None = None,
+    service: str | None = None,
+    *,
+    credential_origin: str | None = None,
+    **add_kwargs: Any,
+) -> None:
+    """Persist one dumped secret; inside an attack-path step, crack it afterwards.
+
+    A dump's result is the hashes it read, so inside a running attack-path step
+    they are stored at once and the offline password recovery runs as the
+    step's follow-up (``store_then_crack_after_step``), instead of keeping the
+    step "running" for the length of a local cracking budget. Outside a step,
+    or for a plaintext secret, this is the single ``add_credential`` call it
+    replaces.
+    """
+
+    def _persist(**overrides: Any) -> None:
+        kwargs = {**add_kwargs, **overrides}
+        if host is None:
+            shell.add_credential(
+                domain, username, secret, credential_origin=credential_origin, **kwargs
+            )
+        else:
+            shell.add_credential(
+                domain,
+                username,
+                secret,
+                host,
+                service,
+                credential_origin=credential_origin,
+                **kwargs,
+            )
+
+    if add_kwargs.get("skip_hash_cracking"):
+        _persist()
+        return
+    store_then_crack_after_step(
+        shell,
+        secrets=[secret],
+        store_without_cracking=functools.partial(
+            _persist, **(_STORE_ONLY_DOMAIN if host is None else _STORE_ONLY_LOCAL)
+        ),
+        store_and_crack=_persist,
+    )
+
+
 def _persist_bulk_credentials(
     shell: Any,
     *,
@@ -1638,10 +1757,12 @@ def _persist_bulk_credentials(
             add_kwargs["skip_hash_cracking"] = True
         if source_steps:
             add_kwargs["source_steps"] = source_steps
-        shell.add_credential(
+        _persist_dumped_credential(
+            shell,
             domain,
             username,
             credential,
+            credential_origin=add_kwargs.pop("credential_origin", None),
             **add_kwargs,
         )
 
@@ -1692,14 +1813,31 @@ def _persist_bulk_sam_local_credentials(
     add_local_batch = getattr(shell, "add_local_credentials_batch", None)
     if callable(add_local_batch):
         try:
-            add_local_batch(
-                domain=domain,
-                credentials=expanded,
-                skip_hash_cracking=False,
-                verify_local_credential=False,
-                prompt_local_reuse_after=False,
-                ui_silent=True,
-                credential_origin="sam_dump",
+            # Inside an attack-path step the hashes are stored now and cracked
+            # as the step's follow-up; outside one this is the single call.
+            store_then_crack_after_step(
+                shell,
+                secrets=[credential for _host, _svc, _user, credential in expanded],
+                store_without_cracking=functools.partial(
+                    add_local_batch,
+                    domain=domain,
+                    credentials=expanded,
+                    skip_hash_cracking=True,
+                    verify_local_credential=False,
+                    prompt_local_reuse_after=False,
+                    ui_silent=True,
+                    credential_origin="sam_dump",
+                ),
+                store_and_crack=functools.partial(
+                    add_local_batch,
+                    domain=domain,
+                    credentials=expanded,
+                    skip_hash_cracking=False,
+                    verify_local_credential=False,
+                    prompt_local_reuse_after=False,
+                    ui_silent=True,
+                    credential_origin="sam_dump",
+                ),
             )
             return
         except TypeError:
@@ -1707,12 +1845,13 @@ def _persist_bulk_sam_local_credentials(
             pass
 
     for host, service, username, credential in expanded:
-        shell.add_credential(
+        _persist_dumped_credential(
+            shell,
             domain,
             username,
             credential,
-            host=host,
-            service=service,
+            host,
+            service,
             prompt_for_user_privs_after=False,
             verify_local_credential=False,
             prompt_local_reuse_after=False,
@@ -2070,12 +2209,15 @@ def _run_optional_domain_account_reuse_validation(
         local_validation_results=local_validation_results or [],
     )
     auth_state = str(shell.domains_data.get(domain, {}).get("auth", "")).strip().lower()
-    if validated_domain_hits and auth_state != "pwned":
+    if validated_domain_hits:
+        # Stored and attributed in every state; on a compromised domain only the
+        # attack-path offer is withheld (post-compromise validation owns it).
         handle_validated_domain_hits_followup(
             shell,
             domain=domain,
             hits=validated_domain_hits,
             discovery_label="validated",
+            offer_routes=auth_state != "pwned",
         )
 
 
@@ -3078,7 +3220,8 @@ def run_dump_registries(
                 verify_credential=False,
             )
         else:
-            shell.add_credential(
+            _persist_dumped_credential(
+                shell,
                 domain,
                 acct,
                 nt,
@@ -3446,13 +3589,8 @@ async def _run_native_dump_batch(
     paying the SMB + dump cost (especially important for LSASS which can spend
     30s+ in remote-registry timeouts on an unreachable target).
     """
-    prepare_targets_for_scope(shell, hosts, domain=domain)
-    hosts = partition_targets_in_scope(
-        shell,
-        hosts,
-        surface=_DUMP_SCOPE_SURFACE,
-        what=f"{dump_kind.upper()} bulk dump",
-        domain=domain,
+    hosts = _dump_targets_in_scope(
+        shell, hosts, domain=domain, what=f"{dump_kind.upper()} bulk dump"
     ).allowed
     if hosts:
         reach = await filter_reachable_hosts(hosts, port=445, scope_surface=_DUMP_SCOPE_SURFACE)
@@ -3535,13 +3673,8 @@ async def _run_native_dump_batch_live(
 
     # Engagement scope first: an excluded host gets neither the 445 probe below
     # nor a dump, and is never counted as targeted or failed.
-    prepare_targets_for_scope(shell, hosts, domain=domain)
-    scope = partition_targets_in_scope(
-        shell,
-        hosts,
-        surface=_DUMP_SCOPE_SURFACE,
-        what=f"{dump_kind.upper()} bulk dump",
-        domain=domain,
+    scope = _dump_targets_in_scope(
+        shell, hosts, domain=domain, what=f"{dump_kind.upper()} bulk dump"
     )
     note_outside_scope(coverage, scope.refused_items)
     hosts = scope.allowed
@@ -3732,14 +3865,7 @@ async def _run_lsass_campaign_async(
     default the running step's) keeps every host already dumped; ``coverage``
     names the hosts it left undumped.
     """
-    prepare_targets_for_scope(shell, hosts, domain=domain)
-    scope = partition_targets_in_scope(
-        shell,
-        hosts,
-        surface=_DUMP_SCOPE_SURFACE,
-        what="LSASS bulk dump",
-        domain=domain,
-    )
+    scope = _dump_targets_in_scope(shell, hosts, domain=domain, what="LSASS bulk dump")
     note_outside_scope(coverage, scope.refused_items)
     hosts = scope.allowed
     concurrency = _native_dump_concurrency("lsass")
@@ -3827,7 +3953,8 @@ async def _run_lsass_campaign_async(
                             f"  [{_MUTED}]→  {secret[:32]}[/{_MUTED}]"
                         )
                         try:
-                            shell.add_credential(
+                            _persist_dumped_credential(
+                                shell,
                                 domain or cred.domain,
                                 cred.username,
                                 secret,
@@ -4142,15 +4269,10 @@ def _native_execute_dump_lsass_bulk(
     # the resolved list and the domain controllers the smart targeting adds.
     smart_hosts, tier_label = _lsass_smart_targets(shell, domain)
     candidates = list(dict.fromkeys([*smart_hosts, *hosts]))
-    prepare_targets_for_scope(shell, candidates, domain=domain)
     in_scope = {
         str(host).strip().lower()
-        for host in partition_targets_in_scope(
-            shell,
-            candidates,
-            surface=_DUMP_SCOPE_SURFACE,
-            what="LSASS bulk dump",
-            domain=domain,
+        for host in _dump_targets_in_scope(
+            shell, candidates, domain=domain, what="LSASS bulk dump"
         ).allowed
     }
     hosts = [host for host in hosts if str(host).strip().lower() in in_scope]
@@ -4394,13 +4516,12 @@ async def _run_native_local_admin_reuse_check_async(
         )
     # Engagement scope before the 445 probe: nothing is refused when the caller
     # already partitioned (``hosts_in_scope``), so the operator reads one line.
-    prepare_targets_for_scope(shell, hosts, domain=domain)
-    scope = partition_targets_in_scope(
+    scope = _dump_targets_in_scope(
         shell,
         hosts,
-        surface="local_admin_reuse_check",
-        what="Local admin reuse check",
         domain=domain,
+        what="Local admin reuse check",
+        surface="local_admin_reuse_check",
     )
     note_outside_scope(coverage, scope.refused_items)
     hosts = scope.allowed
@@ -4573,13 +4694,12 @@ def _offer_native_local_admin_reuse(
     announce_skipped_domain_controllers(skipped_dcs, domain=domain)
     # One engagement-scope partition for the whole run (every recovered
     # credential is tried against the same hosts), before the prompt counts them.
-    prepare_targets_for_scope(shell, member_hosts, domain=domain)
-    member_hosts = partition_targets_in_scope(
+    member_hosts = _dump_targets_in_scope(
         shell,
         member_hosts,
-        surface="local_admin_reuse_check",
-        what="Local admin reuse check",
         domain=domain,
+        what="Local admin reuse check",
+        surface="local_admin_reuse_check",
     ).allowed
     n_hosts = len(member_hosts)
     if not n_hosts:
@@ -4880,7 +5000,8 @@ def _native_execute_dump_sam(
             )
             continue
         try:
-            shell.add_credential(
+            _persist_dumped_credential(
+                shell,
                 domain,
                 cred.username,
                 cred.nt_hash,
@@ -4900,23 +5021,32 @@ def _native_execute_dump_sam(
 
     display.summary(counts, sum(counts.values()), host, elapsed=0)
 
-    # Offer native local admin reuse check for single-host dumps
-    if admin_creds:
-        _offer_native_local_admin_reuse(shell, domain, admin_creds)
+    # The reuse checks (local admin reuse across hosts, domain-account reuse,
+    # and the cracking that feeds them) follow from the dump's result; they are
+    # not the dump. Inside an attack-path step they run once the step has
+    # reported; outside one they run here, as before.
+    _sam_credentials = list(result.credentials)
 
-    _run_optional_domain_account_reuse_validation(
-        shell=shell,
-        domain=domain,
-        candidates=_resolve_reuse_candidate_credentials(
+    def _validate_sam_reuse() -> None:
+        # Offer native local admin reuse check for single-host dumps
+        if admin_creds:
+            _offer_native_local_admin_reuse(shell, domain, admin_creds)
+
+        _run_optional_domain_account_reuse_validation(
             shell=shell,
-            candidates=_build_native_sam_reuse_candidates(
-                credentials=list(result.credentials),
-                source_host=host,
+            domain=domain,
+            candidates=_resolve_reuse_candidate_credentials(
+                shell=shell,
+                candidates=_build_native_sam_reuse_candidates(
+                    credentials=_sam_credentials,
+                    source_host=host,
+                ),
             ),
-        ),
-        source_scope="SAM dump (single host)",
-        local_validation_results=[],
-    )
+            source_scope="SAM dump (single host)",
+            local_validation_results=[],
+        )
+
+    run_after_step_settles(shell, FOLLOWUP_CREDENTIAL_REUSE_VALIDATION, _validate_sam_reuse)
 
 
 # ---------------------------------------------------------------------------
@@ -5116,7 +5246,8 @@ def _persist_attributed_lsa_secrets(
                 continue
 
             if attributed.scope is LsaSecretScope.LOCAL:
-                shell.add_credential(
+                _persist_dumped_credential(
+                    shell,
                     domain,
                     attributed.principal,
                     attributed.secret,
@@ -5129,7 +5260,8 @@ def _persist_attributed_lsa_secrets(
                 )
                 continue
 
-            shell.add_credential(
+            _persist_dumped_credential(
+                shell,
                 domain,
                 attributed.principal,
                 attributed.secret,
@@ -5563,7 +5695,8 @@ def _native_execute_dump_lsass(
         if cred.username and (cred.nt_hash or cred.lm_hash or cred.sha1):
             secret = cred.nt_hash or cred.lm_hash or cred.sha1 or ""
             try:
-                shell.add_credential(
+                _persist_dumped_credential(
+                    shell,
                     domain or cred.domain,
                     cred.username,
                     secret,
@@ -5586,6 +5719,28 @@ def _native_execute_dump_lsass(
             except Exception as add_exc:
                 telemetry.capture_exception(add_exc)
                 print_exception(exception=add_exc)
+
+
+def _dpapi_backup_key_host_in_scope(
+    shell: Any, *, domain: str, pdc_ip: str, pdc_hostname: str | None
+) -> bool:
+    """Whether the scope lets a DPAPI dump read the domain backup key off the PDC.
+
+    Asked as host work on the controller (the backup-key read is not a
+    directory-plane contact). Returns False after one operator line.
+    """
+    host = str(pdc_hostname or pdc_ip or "").strip()
+    if not host:
+        return True
+    prepare_targets_for_scope(shell, [host], address=lambda _host: pdc_ip, domain=domain)
+    return require_host_in_scope(
+        shell,
+        host=host,
+        connect_address=pdc_ip or None,
+        surface=_DUMP_SCOPE_SURFACE,
+        what="DPAPI domain backup key read",
+        domain=domain,
+    )
 
 
 def _native_execute_dump_dpapi(
@@ -5623,6 +5778,16 @@ def _native_execute_dump_dpapi(
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
+
+    # The domain backup key is read off the PDC (MS-BKRP over LSARPC): host
+    # work on the controller, a second host beside the one being dumped. When
+    # the scope keeps the PDC from host work (a deny entry, an allow-list that
+    # does not name it, directory-only access to controllers), the dump takes
+    # the non-DA route and the key is never requested.
+    if known_da is not False and not _dpapi_backup_key_host_in_scope(
+        shell, domain=domain, pdc_ip=pdc_ip, pdc_hostname=pdc_hostname
+    ):
+        known_da = False
 
     # Determine mode label for header (may be updated after live probe)
     mode_label = (
@@ -6748,8 +6913,13 @@ async def run_intelligent_lsass_dump(
             secret = cred.nt_hash or cred.lm_hash or cred.sha1 or ""
             if cred.username and secret:
                 try:
-                    shell.add_credential(domain or cred.domain, cred.username, secret,
-                                         credential_origin="lsass_dump")
+                    _persist_dumped_credential(
+                        shell,
+                        domain or cred.domain,
+                        cred.username,
+                        secret,
+                        credential_origin="lsass_dump",
+                    )
                     saved += 1
                 except Exception as exc:
                     telemetry.capture_exception(exc)

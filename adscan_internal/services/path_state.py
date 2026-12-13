@@ -17,6 +17,7 @@ from __future__ import annotations
 from enum import Enum
 
 from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
+from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
 
 #: Statuses that count as PROVEN domain compromise — the single source of truth
 #: for "is this path proven?". Strict on purpose: only a demonstrably-reached
@@ -109,20 +110,20 @@ SAFETY_WITHHELD_BUCKET: str = "safety_blocked"
 #: segment ADscan executed, and an ``unsupported`` chain badged "Theoretical"
 #: claims a route was mapped when it was not assessed at all.
 _NONPROVEN_CLIENT_STATUS_LABELS: dict[str, str] = {
-    "partial": "Partially Validated",
-    "attempted": "Attempted",
-    "failed": "Attempted",
-    "error": "Attempted",
-    "post_ex_failed": "Attempted",
-    "unavailable": "Not Assessed",
-    "unsupported": "Not Assessed",
-    NOT_ASSESSED_BUCKET: "Not Assessed",
-    "blocked": "Not Executed for Safety",
-    "safety_blocked": "Not Executed for Safety",
-    "closed_by_configuration": "Attack Surface Reduced",
-    COVERAGE_SAMPLE_STATUS: "Reachable (route sampled)",
-    NOT_VULNERABLE_STATUS: "Not Vulnerable",
-    "theoretical": "Theoretical",
+    "partial": gettext_noop("Partially Validated"),
+    "attempted": gettext_noop("Attempted"),
+    "failed": gettext_noop("Attempted"),
+    "error": gettext_noop("Attempted"),
+    "post_ex_failed": gettext_noop("Attempted"),
+    "unavailable": gettext_noop("Not Assessed"),
+    "unsupported": gettext_noop("Not Assessed"),
+    NOT_ASSESSED_BUCKET: gettext_noop("Not Assessed"),
+    "blocked": gettext_noop("Not Executed for Safety"),
+    "safety_blocked": gettext_noop("Not Executed for Safety"),
+    "closed_by_configuration": gettext_noop("Attack Surface Reduced"),
+    COVERAGE_SAMPLE_STATUS: gettext_noop("Reachable (route sampled)"),
+    NOT_VULNERABLE_STATUS: gettext_noop("Not Vulnerable"),
+    "theoretical": gettext_noop("Theoretical"),
 }
 
 #: The semantic TONE of every status, shared by the LITE report (a CSS class)
@@ -163,7 +164,12 @@ def is_not_assessed(raw: object) -> bool:
     return str(raw or "").strip().lower() in NOT_ASSESSED_STATUSES
 
 
-def client_status_label(status: object, *, proven_label: str = "Validated") -> str:
+#: The proven words the two tiers pass as ``proven_label`` (LITE, PRO), marked
+#: here so either reads in the report language.
+_PROVEN_LABELS: tuple[str, ...] = (gettext_noop("Validated"), gettext_noop("Exploited"))
+
+
+def client_status_label(status: object, *, proven_label: str = _PROVEN_LABELS[0]) -> str:
     """Return the client-facing badge text for a path or step status.
 
     Args:
@@ -174,13 +180,13 @@ def client_status_label(status: object, *, proven_label: str = "Validated") -> s
             deliverable says ``"Exploited"``, matching its own legend.
 
     Returns:
-        The badge text. An unknown token falls back to ``"Theoretical"``, the
-        most conservative claim available.
+        The badge text in the active report language. An unknown token falls
+        back to ``"Theoretical"``, the most conservative claim available.
     """
     token = str(status or "").strip().lower()
     if token in _PROVEN_STATUSES:
-        return proven_label
-    return _NONPROVEN_CLIENT_STATUS_LABELS.get(token, "Theoretical")
+        return gettext(proven_label)
+    return gettext(_NONPROVEN_CLIENT_STATUS_LABELS.get(token, _NONPROVEN_CLIENT_STATUS_LABELS["theoretical"]))
 
 
 class PathState(str, Enum):
@@ -201,3 +207,60 @@ class PathState(str, Enum):
             PathState.POST_EX_FAILED,
             PathState.DOMAIN_COMPROMISED,
         }
+
+
+def report_status_bucket(raw_status: object) -> str:
+    """Normalize a raw execution-status string to the report's display vocabulary.
+
+    Single source of truth (shared by the PRO deliverable and the route
+    diagrams of both tiers) for the ``exploited`` / ``partial`` / ``attempted`` /
+    ``theoretical`` mapping — used both for the per-path status chip and the
+    per-step status badge, so the two granularities never diverge on what counts
+    as "confirmed" vs "partially validated" vs "attempted but not completed".
+
+    ``partial`` is a validated SEGMENT: at least one step of the chain succeeded
+    but the chain did not execute end-to-end. The proven step can be the entry
+    or a later one (``route_execution_gap`` says which, per route). It is
+    stronger than ``attempted`` and must
+    NOT be folded into it — that hid ADscan's strongest "validated, not
+    estimated" evidence from the client deliverable.
+
+    ``not_assessed`` is the other bucket that must stay out of ``theoretical``:
+    the report legend defines Theoretical as "mapped from configuration
+    analysis", which an avenue ADscan had no surface to assess did not earn. An
+    auditor counting badges was getting a total that no headline matched.
+
+    A bare ``blocked`` maps to ``attempted``, the same answer
+    ``attack_path_render.group_attack_paths_by_status`` gives it: ADscan proves
+    exposure and never attributes a non-execution to a control in the client's
+    environment. Before this it fell through to the ``theoretical`` default, so a
+    route the engine had marked ``blocked`` printed the THEORETICAL chip beside
+    its own prose saying it was withheld from execution: one card, two
+    contradictory claims. Restraint is a MARKER-level fact, not a token-level
+    one, so :data:`SAFETY_WITHHELD_BUCKET` is resolved by the caller (which holds
+    the path or step and can read the safety marker), never here.
+
+    Args:
+        raw_status: The raw ``status`` field carried on a path or step record
+            (``"success"``, ``"exploited"``, ``"partial"``, ``"attempted"``, ...).
+
+    Returns:
+        ``"exploited"``, ``"partial"``, ``"attempted"``, ``"not_assessed"``, or
+        ``"theoretical"`` (the default for an unset/unrecognised status).
+    """
+    s = str(raw_status or "theoretical").strip().lower()
+    if s in {"exploited", "success", "succeeded"}:
+        return "exploited"
+    if s == "partial":
+        return "partial"
+    if is_not_assessed(s):
+        return NOT_ASSESSED_BUCKET
+    if s in {"attempted", "failed", "error", "blocked"}:
+        return "attempted"
+    if s == "structural":
+        # A structural / context hop (MemberOf, credential-reuse pivot) — baked
+        # upstream by ``derive_step_display_status``. A FACT that needs no
+        # execution, so it is NOT folded into ``theoretical``; the step display
+        # renders it as "Structural".
+        return "structural"
+    return "theoretical"

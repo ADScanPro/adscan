@@ -107,14 +107,26 @@ _RULES: tuple[tuple[str, ArtifactClass], ...] = (
     ("**/*.hashcat", _S),
     ("**/*.pot", _S),
     ("**/*.potfile", _S),
+    # hashcat's --debug-mode output beside the pot: the list word, the rule and
+    # the recovered plaintext of every recovery (cracking.potfile).
+    ("**/*.crackdebug", _S),
     ("**/gpp_*.json", _S),  # recovered Group Policy Preference passwords
     ("domains/*/cracking/**", _S),
+    # The credential testing ledger (adscan_core.credential_ledger): its key,
+    # the recovered plaintexts kept for verify-first, and the ledger itself
+    # (keyed candidate fingerprints). Node-only; the console reads the
+    # per-account projection in technical_report.json.
+    ("credential_ledger/**", _S),
     ("domains/_unattributed/**", _S),  # captured hashes not yet tied to a domain
     ("domains/captured/**", _S),  # legacy name of the same bucket
     ("domains/*/smb/**/*.zip", _S),  # files retrieved from hosts
     # Found by the workspace secret purge on a lab scan (2026-11-09): each of
     # these held a recovered secret under a name no rule above caught.
     ("cracking/**", _S),  # workspace-level cracking input (NT hash lists)
+    # Sealed copies of the ticket and password-recovery files (Enterprise
+    # workspace sealing, adscan_core.workspace_sealed_files): ciphertext, and
+    # still the engagement's secrets, so the purge and the node keep them apart.
+    ("sealed/**", _S),
     ("**/loot/**", _S),  # files retrieved from hosts by share hunting
     ("smb/spidering/**", _S),  # credentials found inside retrieved files
     ("**/gpp_*.log", _S),  # Group Policy Preference extraction output
@@ -123,9 +135,26 @@ _RULES: tuple[tuple[str, ArtifactClass], ...] = (
     # Share-artifact processing: the report recorded each NTLM hash it found and
     # the cache replays the full records. The writer now strips the values; the
     # class stays SECRET as the second defence (content, not name, decided it).
+    # Password spraying: every candidate the run tried, clear, failed ones
+    # included. kerbrute runs with ``-v`` (one line per attempt, password
+    # included) and some log names carry the sprayed password itself; the
+    # combo files, the adaptive-year and variation plans and the deferred
+    # candidate lists hold the generated passwords. None of them is history a
+    # report reads, so they go with every other secret file.
+    ("domains/*/spraying/**", _S),
+    ("domains/*/kerberos/*spray*", _S),
+    ("domains/*/kerberos/adaptive_year_plan_*", _S),
+    # AS-REP roastable account list the unauthenticated enumeration writes: an
+    # attack worklist, read by nothing after the scan (the roast reads the
+    # inventory), so it goes with the other secret files.
+    ("domains/*/kerberos/asreproast_*", _S),
+    # RODC Key List output: the recovered Kerberos keys of the listed accounts.
+    ("domains/*/kerberos/key_list/**", _S),
+    ("**/linkedin_session.json", _S),  # the operator's cached LinkedIn session cookies
     ("**/artifact_processing_report.json", _S),
     ("**/analysis_history.json", _S),
     ("logs/**", _S),  # the operator terminal shows recovered secrets in cleartext
+    ("console/**", _S),  # a platform scan's terminal transcript, same reason
     ("flags/**", _S),
     (".adscan_history", _S),
     # ── summary: identifier-free counts and lifecycle ONLY ─────────────────

@@ -34,6 +34,13 @@ from adscan_core.reporting.vuln_catalog_meta import (
 )
 from adscan_core.scan_policy import model as m
 from adscan_internal.services import cleanup_taxonomy as _tax
+from adscan_internal.services.acl_technique_model import (
+    FOLDED_INTO_TECHNIQUE,
+    RENAMED_CHECKS,
+    RIGHT_TECHNIQUES,
+    TECHNIQUE_DECLARATIONS,
+    TechniqueDeclaration,
+)
 from adscan_internal.services.attack_relation_labels import format_relation_label
 from adscan_internal.services.attack_step_catalog import (
     ATTACK_STEP_CATALOG,
@@ -72,6 +79,15 @@ from adscan_internal.services.scan_phases import (
 ALIAS_FOLDS: dict[str, str] = {
     "coerceandrelayntlmtoadcs": "adcsesc8",
     "sqlaccess": "sqladmin",
+}
+
+#: Relations that are the SAME technique as another relation's check (not an
+#: execution alias): AddSelf is the validated write "add/remove self as
+#: member", the same technique as AddMember, so one switch ("Add members to
+#: groups") governs both. The old id is recorded as renamed
+#: (``acl_technique_model.RENAMED_CHECKS``).
+TECHNIQUE_FOLDS: dict[str, str] = {
+    "addself": "addmember",
 }
 
 #: Whole phases a technique check also gates (the phase is skipped only when
@@ -113,6 +129,36 @@ ROLLBACK_DETAIL_OVERRIDES: dict[str, str] = {
         "Any other user's session runs one read-only command, and no account or "
         "membership is written."
     ),
+    # The SYSVOL and directory edits are undone by the author's own write on the
+    # GPO; the administrator the task creates on the item-targeted computer can
+    # be deleted only by an account that administers that computer.
+    "step:grouppolicyabuse": (
+        "One scheduled task item written to the Group Policy object in SYSVOL and "
+        "its version number, removed at the end and re-read to confirm, or listed "
+        "for manual cleanup if that fails. The task runs on one computer the policy "
+        "applies to and creates an administrator account there. That administrator "
+        "is what undoes the step: the task item is removed first, then the account "
+        "is deleted, by the cleanup account or another privileged account ADscan "
+        "holds, or by the account itself as the last step, and re-read to confirm. "
+        "A deletion that cannot be confirmed is listed for your team to remove."
+    ),
+    # Through GenericAll or WriteDacl on the domain object the grant is the two
+    # replication extended rights (exploits.run_exploit_write_dacl, right
+    # "dcsync"); through ownership of the domain object it is one full-control
+    # entry (exploits.run_exploit_owns). Either is removed exactly as written.
+    "step:grantreplicationrights": (
+        "Access control entries added to the domain object: the two directory "
+        "replication rights (DS-Replication-Get-Changes and "
+        "DS-Replication-Get-Changes-All), or one full-control entry when the step "
+        "starts from ownership of the domain object. Removed at the end and "
+        "re-read to confirm, or listed for manual cleanup if that fails."
+    ),
+    # One inheritable full-control entry on the OU (run_exploit_generic_all_ou).
+    "step:ouinheritanceabuse": (
+        "One inheritable full-control entry added to the organizational unit, "
+        "which the objects in it inherit. Removed at the end and re-read to "
+        "confirm, or listed for manual cleanup if that fails."
+    ),
     "module:password_rotation_on_required_change": (
         "Sets a new password on an account whose current password the domain "
         "refuses until it is changed. The old password cannot be restored; the "
@@ -120,11 +166,58 @@ ROLLBACK_DETAIL_OVERRIDES: dict[str, str] = {
     ),
 }
 
+#: Steps whose access check signs in to the host interactively, so Windows
+#: itself creates the account's user profile there (a folder under C:\Users and
+#: its ProfileList registry entry) the first time that account signs in. The RDP
+#: check (``rdp_login_service`` through aardwolf ``connect()``) completes the
+#: whole Remote Desktop connection sequence, a full sign-in that can also leave
+#: the session disconnected until the host signs it out; the remote PowerShell
+#: check opens a runspace, which loads (and on first sign-in creates) the
+#: profile. ADscan writes none of this and removes none of it, so the step leaves
+#: something the client cleans up: it is never "modifies nothing" and never runs
+#: under Production-sensitive. Client-facing; prepended to the rollback line.
+HOST_SIGN_IN_RESIDUE: dict[str, str] = {
+    "step:canrdp": (
+        "Signing in over Remote Desktop makes Windows create the account's user "
+        "profile on the host (a folder under C:\\Users and its registry entry) the "
+        "first time that account signs in there, and can leave the session "
+        "disconnected until the host signs it out. ADscan removes neither; both "
+        "are left in place for your team to remove."
+    ),
+    "step:canpsremote": (
+        "Signing in over remote PowerShell makes Windows create the account's "
+        "user profile on the host (a folder under C:\\Users and its registry entry) "
+        "the first time that account signs in there. ADscan does not remove it; "
+        "it is left in place for your team to remove."
+    ),
+}
+
+
+def _sign_in_residue_values(cid: str, values: dict[str, Any]) -> dict[str, Any]:
+    """Apply :data:`HOST_SIGN_IN_RESIDUE` to a step record's derived values."""
+    residue = HOST_SIGN_IN_RESIDUE.get(cid)
+    if not residue:
+        return values
+    scope = list(values.get("change_scope") or [])
+    if "host" not in scope:
+        scope.append("host")
+    detail = " ".join(part for part in (residue, values.get("rollback_detail") or "") if part)
+    env = values.get("environment_change")
+    if env not in {m.ENV_NOT_REVERSIBLE, m.ENV_NEVER_EXECUTED, m.UNDECLARED}:
+        env = m.ENV_MANUAL_CLEANUP
+    return {**values, "environment_change": env, "change_scope": scope, "rollback_detail": detail}
+
+
 #: Client-facing titles where the relation label alone would be ambiguous: a
 #: relation the destructive-action policy splits by target keeps its runnable
 #: half under the relation's id and gets a locked sibling per blocked target.
 TITLE_OVERRIDES: dict[str, str] = {
     "step:forcechangepassword": "ForceChangePassword on a user account",
+    # Techniques named by what they do: every ACL right that reaches them
+    # (acl_technique_model.RIGHT_TECHNIQUES) is governed by this one switch.
+    "step:addkeycredentiallink": "Shadow credentials",
+    "step:writespn": "Targeted Kerberoast (write an SPN)",
+    "step:addmember": "Add members to groups",
 }
 
 #: Titles of the locked per-target siblings, keyed by target class.
@@ -206,6 +299,18 @@ def derive_revert_requirement(kinds: tuple[str, ...] | None) -> dict[str, Any]:
     }
 
 
+def _reads_credential_material(entry: AttackStepCatalogEntry) -> bool:
+    """Whether running the step takes secret material out of the client's control.
+
+    A credential-dumping step by family, or any step that declares a key-material
+    exposure kind (a copied CA signing key): exposing a secret is a containment
+    obligation, counted here, whatever the step writes besides.
+    """
+    if entry.family == "credential_dumping":
+        return True
+    return bool(set(entry.environment_change_kinds or ()) & _tax.KEY_MATERIAL_EXPOSURE_KINDS)
+
+
 def _change_scope(kinds: tuple[str, ...] | None) -> list[str]:
     return list(dict.fromkeys(change_scope_token_for_kind(k) for k in (kinds or ())))
 
@@ -264,13 +369,18 @@ def _executable(entry: AttackStepCatalogEntry) -> bool:
 
 def _step_records() -> list[dict[str, Any]]:
     folded_into: dict[str, list[str]] = {}
-    for alias, target in ALIAS_FOLDS.items():
+    for alias, target in {**ALIAS_FOLDS, **TECHNIQUE_FOLDS}.items():
         folded_into.setdefault(target, []).append(alias)
     records: list[dict[str, Any]] = []
     for relation, entry in sorted(ATTACK_STEP_CATALOG.items()):
-        if not _executable(entry) or relation in ALIAS_FOLDS:
+        if not _executable(entry) or relation in ALIAS_FOLDS or relation in TECHNIQUE_FOLDS:
+            continue
+        if relation in FOLDED_INTO_TECHNIQUE:
             continue
         cid = f"step:{relation}"
+        if relation in RIGHT_TECHNIQUES and entry.support_kind == "supported":
+            records.append(_right_record(relation, entry))
+            continue
         never = entry.support_kind == "policy_blocked"
         kinds = entry.environment_change_kinds
         event_ids, events_state = _entry_events(entry)
@@ -284,12 +394,17 @@ def _step_records() -> list[dict[str, Any]]:
                 title=TITLE_OVERRIDES.get(cid) or format_relation_label(relation),
                 selectable=not never,
                 locked_state=m.LOCKED_NEVER_EXECUTED if never else "",
-                environment_change=derive_environment_change(
-                    kinds, relation=relation, never_executed=never
+                **_sign_in_residue_values(
+                    cid,
+                    {
+                        "environment_change": derive_environment_change(
+                            kinds, relation=relation, never_executed=never
+                        ),
+                        "change_scope": _change_scope(kinds),
+                        "rollback_detail": ROLLBACK_DETAIL_OVERRIDES.get(cid)
+                        or derive_rollback_detail(kinds, relation=relation),
+                    },
                 ),
-                change_scope=_change_scope(kinds),
-                rollback_detail=ROLLBACK_DETAIL_OVERRIDES.get(cid)
-                or derive_rollback_detail(kinds, relation=relation),
                 lockout_risk=entry.lockout_risk,
                 lockout_guard=entry.lockout_guard,
                 service_interference=entry.service_interference,
@@ -301,11 +416,104 @@ def _step_records() -> list[dict[str, Any]]:
                 requires=list(CHECK_REQUIREMENTS.get(cid, ())),
                 related=[f"finding:{vuln_key}"] if vuln_key else [],
                 mitre=[entry.mitre_technique_id] if entry.mitre_technique_id else [],
-                reads_credential_material=entry.family == "credential_dumping",
+                reads_credential_material=_reads_credential_material(entry),
                 **({} if never else derive_revert_requirement(kinds)),
             )
         )
     records.extend(_target_variant_records())
+    records.extend(_technique_records())
+    return records
+
+
+def _right_record(relation: str, entry: AttackStepCatalogEntry) -> dict[str, Any]:
+    """An ACL right: kept for the relation lookup, decided by its techniques.
+
+    It carries no safety metadata of its own: what a step over it writes, how
+    that is undone and whether a policy runs it are the metadata of the
+    technique it is executed through (``technique_candidates``). Recording the
+    right's former worst-case aggregate here would leak into every policy-wide
+    derivation that reads the effective checks (the permitted change classes).
+    """
+    event_ids, events_state = _entry_events(entry)
+    return _base_record(
+        check_id=f"step:{relation}",
+        kind=m.KIND_TECHNIQUE,
+        source=m.SOURCE_ATTACK_STEP,
+        family=entry.family,
+        title=format_relation_label(relation),
+        selectable=False,
+        locked_state=m.LOCKED_DERIVED,
+        environment_change=m.ENV_NOT_APPLICABLE,
+        change_scope=[],
+        rollback_detail="",
+        lockout_risk=entry.lockout_risk,
+        lockout_guard=entry.lockout_guard,
+        service_interference=entry.service_interference,
+        event_ids=event_ids,
+        events_declared=events_state,
+        relations=[relation],
+        related=(
+            [f"finding:{entry.vuln_key}"] if entry.vuln_key in VULN_CATALOG_META else []
+        ),
+        mitre=[entry.mitre_technique_id] if entry.mitre_technique_id else [],
+        technique_candidates={
+            kind: list(ids) for kind, ids in RIGHT_TECHNIQUES[relation].items()
+        },
+    )
+
+
+def _technique_environment_change(decl: TechniqueDeclaration) -> str:
+    """A declared technique's ``environment_change``.
+
+    Derived from its change kinds like every other check, then raised to
+    ``reverted_when_permitted`` when undoing it needs a right only some
+    accounts hold (``required_revert_rights``): its author cannot.
+    """
+    derived = derive_environment_change(decl.change_kinds)
+    if decl.required_revert_rights and derived in {
+        m.ENV_NONE,
+        m.ENV_REVERTED_AUTO,
+        m.ENV_REVERTED_AT_EXIT,
+    }:
+        return m.ENV_REVERTED_WHEN_PERMITTED
+    return derived
+
+
+def _technique_records() -> list[dict[str, Any]]:
+    """The techniques reached only through a right (acl_technique_model)."""
+    records: list[dict[str, Any]] = []
+    for decl in TECHNIQUE_DECLARATIONS:
+        kinds = decl.change_kinds
+        revert = derive_revert_requirement(kinds)
+        rights = sorted({*revert["revert_rights"], *decl.required_revert_rights})
+        records.append(
+            _base_record(
+                check_id=decl.check_id,
+                kind=m.KIND_TECHNIQUE,
+                source=m.SOURCE_ATTACK_STEP,
+                family=decl.family,
+                title=decl.title,
+                selectable=True,
+                locked_state="",
+                environment_change=_technique_environment_change(decl),
+                change_scope=_change_scope(kinds),
+                rollback_detail=ROLLBACK_DETAIL_OVERRIDES.get(decl.check_id)
+                or derive_rollback_detail(kinds),
+                lockout_risk=m.LOCKOUT_NOT_APPLICABLE,
+                lockout_guard="",
+                service_interference=m.INTERFERENCE_NONE,
+                event_ids=list(decl.event_ids),
+                events_declared=m.EVENTS_DECLARED,
+                relations=list(decl.relations),
+                mitre=[decl.mitre] if decl.mitre else [],
+                revert_requires=(
+                    m.REVERT_REQUIRES_SELF_PROVIDED
+                    if decl.revert_self_provided
+                    else (m.REVERT_REQUIRES_CLEANUP_ACCOUNT if rights else "")
+                ),
+                revert_rights=rights,
+            )
+        )
     return records
 
 
@@ -615,7 +823,7 @@ def build_registry_payload(
         record["introduced_in"] = int(before["introduced_in"]) if before else version
     retired = dict(previous_retired or {})
     for gone in sorted(set(prev) - new_ids):
-        retired.setdefault(gone, None)
+        retired.setdefault(gone, RENAMED_CHECKS.get(gone))
     # An id that returns (a technique that had no executor and gained one, such
     # as ScheduledTask) is live again, so it leaves ``RETIRED``: the snapshot
     # never lists one id as both. It re-enters as a NEW check (``introduced_in``
@@ -636,6 +844,7 @@ __all__ = (
     "CHECK_REQUIREMENTS",
     "ROLLBACK_DETAIL_OVERRIDES",
     "STEP_PHASE_BINDINGS",
+    "TECHNIQUE_FOLDS",
     "TITLE_OVERRIDES",
     "build_check_records",
     "derive_availability",

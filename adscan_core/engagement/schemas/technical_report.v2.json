@@ -4,112 +4,284 @@
   "title": "ADscan technical report v2",
   "description": "technical_report.json: every finding, positive control and event a scan recorded, per domain, plus the report-time blocks the deliverables and the web platform read instead of recomputing (exposure score, KPIs, compliance, coverage statements). Written by one writer (adscan_core/reporting/technical_report.py). Version marker: schema_version, '2.<minor>'. A minor bump adds optional fields or blocks; a reader of any 2.x accepts every 2.x file. Objects that list their properties are declared: within a major an engine may add fields to them, so do not reject unknown keys. Objects without properties (details, evidence entries, knowledge, the per-domain report blocks) are opaque: their content is not frozen by this contract, and the blocks that carry their own schema_version (exposure_kpis, compliance, ...) version themselves. No recovered password, hash or key value is ever written into this file.",
   "type": "object",
-  "required": ["schema_version", "generated_at", "domains"],
+  "required": [
+    "schema_version",
+    "generated_at",
+    "domains"
+  ],
   "properties": {
-    "schema_version": {"type": "string", "pattern": "^2\\.[0-9]+$"},
-    "generated_at": {"$ref": "#/$defs/timestamp"},
-    "coverage_run_id": {"type": "string", "maxLength": 64, "$comment": "Id of the recorded run that last wrote the file; coverage.json is trusted for this file only when its run_id matches."},
+    "schema_version": {
+      "type": "string",
+      "pattern": "^2\\.[0-9]+$"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "coverage_run_id": {
+      "type": "string",
+      "maxLength": 64,
+      "$comment": "Id of the recorded run that last wrote the file; coverage.json is trusted for this file only when its run_id matches."
+    },
     "licence": {
       "type": "object",
       "$comment": "Since 2.5. Present only when the run was made under a PRO licence: the identifiers the licence server issued (grant, licence document, installation), so a report traces back to the grant that produced it. Never a secret.",
-      "required": ["license_id", "grant_id"],
+      "required": [
+        "license_id",
+        "grant_id"
+      ],
       "properties": {
-        "license_id": {"type": "string"},
-        "grant_id": {"type": "string"},
-        "installation_id": {"type": "string"},
-        "edition": {"type": "string"},
-        "partner_tag": {"type": "string"}
+        "license_id": {
+          "type": "string"
+        },
+        "grant_id": {
+          "type": "string"
+        },
+        "installation_id": {
+          "type": "string"
+        },
+        "edition": {
+          "type": "string"
+        },
+        "partner_tag": {
+          "type": "string"
+        }
       }
     },
     "domains": {
       "type": "object",
       "$comment": "Keyed by domain FQDN (lower case). A domain is listed as soon as any producer names it; assessment.enumerated says whether it was actually enumerated.",
-      "additionalProperties": {"$ref": "#/$defs/domain"}
+      "additionalProperties": {
+        "$ref": "#/$defs/domain"
+      }
     },
     "asset_scope": {
       "type": "object",
       "$comment": "Since 2.9. Present when the run had an asset scope: the scope revision and digest it ended under (scope.json asset_scope), who decided it and when, and the run-wide counts. Per-domain detail is in domains.<d>.asset_scope_coverage.",
-      "required": ["revision", "digest", "mode"],
+      "required": [
+        "revision",
+        "digest",
+        "mode"
+      ],
       "properties": {
-        "revision": {"type": "integer"},
-        "digest": {"type": "string"},
-        "decided_by": {"type": "string"},
-        "decided_at": {"type": "string"},
-        "clock_frame": {"type": "string"},
-        "mode": {"type": "string", "enum": ["allow", "deny", "allow_and_deny"]},
-        "dc_access": {"type": "string"},
-        "entries_allow": {"type": "integer"},
-        "entries_deny": {"type": "integer"},
-        "entries_unresolved": {"type": "integer"},
-        "excluded_computers": {"type": "integer"},
-        "excluded_accounts": {"type": "integer"},
-        "excluded_other": {"type": "integer"},
-        "unconfirmed_computers": {"type": "integer"},
-        "unconfirmed_accounts": {"type": "integer"},
-        "unconfirmed_other": {"type": "integer"},
-        "refused_contacts": {"type": "integer"},
-        "backstop_hits": {"type": "integer"}
+        "revision": {
+          "type": "integer"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "decided_by": {
+          "type": "string"
+        },
+        "decided_at": {
+          "type": "string"
+        },
+        "clock_frame": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "allow",
+            "deny",
+            "allow_and_deny"
+          ]
+        },
+        "dc_access": {
+          "type": "string"
+        },
+        "entries_allow": {
+          "type": "integer"
+        },
+        "entries_deny": {
+          "type": "integer"
+        },
+        "entries_unresolved": {
+          "type": "integer"
+        },
+        "excluded_computers": {
+          "type": "integer"
+        },
+        "excluded_accounts": {
+          "type": "integer"
+        },
+        "excluded_other": {
+          "type": "integer"
+        },
+        "unconfirmed_computers": {
+          "type": "integer"
+        },
+        "unconfirmed_accounts": {
+          "type": "integer"
+        },
+        "unconfirmed_other": {
+          "type": "integer"
+        },
+        "refused_contacts": {
+          "type": "integer"
+        },
+        "backstop_hits": {
+          "type": "integer"
+        }
       }
     },
-    "environment_changes": {"type": "object", "$comment": "Copy of the change ledger attached at session end ({summary, changes}); environment_changes.json is the authoritative file."},
-    "attack_fanout_rollup": {"type": "array", "items": {"type": "object"}},
-    "engagement_timeline": {"type": "object"},
-    "workspace_remediation": {"type": "object"},
+    "environment_changes": {
+      "type": "object",
+      "$comment": "Copy of the change ledger attached at session end ({summary, changes}); environment_changes.json is the authoritative file."
+    },
+    "attack_fanout_rollup": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "engagement_timeline": {
+      "type": "object"
+    },
+    "workspace_remediation": {
+      "type": "object"
+    },
     "compliance_decision": {
       "type": "object",
       "$comment": "Added in 2.3. The compliance-framework answer the last scan or render ran with: decision 'frameworks' lists the selected framework keys; decision 'none' means the assessor decided no compliance framework applies to the organisation, so the report carries no compliance mapping. Absent means no decision was recorded (nothing was chosen), never 'none applies'.",
-      "required": ["decision", "frameworks"],
+      "required": [
+        "decision",
+        "frameworks"
+      ],
       "properties": {
-        "decision": {"type": "string", "enum": ["frameworks", "none"]},
-        "frameworks": {"type": "array", "items": {"type": "string"}}
+        "decision": {
+          "type": "string",
+          "enum": [
+            "frameworks",
+            "none"
+          ]
+        },
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     }
   },
   "$defs": {
-    "timestamp": {"type": "string", "minLength": 10, "maxLength": 64},
+    "timestamp": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 64
+    },
     "asset_scope_item": {
       "type": "object",
       "$comment": "Since 2.7. One object the asset scope kept out of the assessment. entry_written_as is how the deciding scope entry was written and known_as how the target was known, so an address entry that matched a host reached by name is stated in both forms.",
-      "required": ["kind", "label", "reason"],
+      "required": [
+        "kind",
+        "label",
+        "reason"
+      ],
       "properties": {
-        "kind": {"type": "string"},
-        "label": {"type": "string"},
-        "object_id": {"type": "string"},
-        "reason": {"type": "string"},
-        "entry": {"type": "string"},
-        "how": {"type": "string"},
-        "entry_written_as": {"type": "string"},
-        "known_as": {"type": "string"},
-        "cause": {"type": "string"}
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "object_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "how": {
+          "type": "string"
+        },
+        "entry_written_as": {
+          "type": "string"
+        },
+        "known_as": {
+          "type": "string"
+        },
+        "cause": {
+          "type": "string"
+        }
       }
     },
     "domain": {
       "type": "object",
-      "required": ["findings", "control_evidence", "events", "attack_paths"],
+      "required": [
+        "findings",
+        "control_evidence",
+        "events",
+        "attack_paths"
+      ],
       "properties": {
-        "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
-        "control_evidence": {"type": "array", "items": {"$ref": "#/$defs/control_evidence"}},
-        "events": {"type": "array", "items": {"$ref": "#/$defs/event"}},
-        "attack_paths": {"type": "array", "items": {"type": "object"}},
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "control_evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/control_evidence"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/event"
+          }
+        },
+        "attack_paths": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
         "assessment": {
           "type": "object",
           "$comment": "Whether the domain was enumerated (record_domain_assessment) and, since 2.11, whether the assessment finished (record_assessment_integrity). complete is false and incomplete_phases names each phase that ran but did not finish its work (a domain controller that stopped answering, a lost collection connection, a memory stop, an operator stop); both are absent when no phase was recorded incomplete, which is not by itself a claim that every check ran. A reason starting target_unreachable means the phase's domain controller stopped answering and its checks were not evaluated.",
           "properties": {
-            "enumerated": {"type": "boolean"},
-            "recorded_at": {"type": "string"},
-            "basis": {"type": "string"},
-            "complete": {"type": "boolean"},
+            "enumerated": {
+              "type": "boolean"
+            },
+            "recorded_at": {
+              "type": "string"
+            },
+            "basis": {
+              "type": "string"
+            },
+            "complete": {
+              "type": "boolean"
+            },
             "incomplete_phases": {
               "type": "array",
               "items": {
                 "type": "object",
                 "properties": {
-                  "phase_id": {"type": "string"},
-                  "title": {"type": "string"},
-                  "reasons": {"type": "array", "items": {"type": "string"}},
-                  "detail": {"type": "string"}
+                  "phase_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "reasons": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
                 },
-                "required": ["phase_id", "reasons"]
+                "required": [
+                  "phase_id",
+                  "reasons"
+                ]
               }
             }
           }
@@ -117,61 +289,146 @@
         "asset_scope_coverage": {
           "type": "object",
           "$comment": "Since 2.9. Present when the run had an asset scope (an allow or deny list of hosts and directory objects, scope.json asset_scope). Built by adscan_core/reporting/engagement_scope.py build_asset_scope_coverage. excluded lists the objects of this domain the scope kept out of the assessment (at most 200; excluded_omitted counts the rest), each with how it was identified; the counts are exact. directory_only_dcs are domain controllers used for directory reads only. routes_not_executed and steps_not_executed are null until the scan counted them. statement is the sentence the report prints. An excluded object was never contacted or acted on: it is never a finding and never clean.",
-          "required": ["format", "entries", "excluded_computers", "excluded_accounts", "excluded", "statement"],
+          "required": [
+            "format",
+            "entries",
+            "excluded_computers",
+            "excluded_accounts",
+            "excluded",
+            "statement"
+          ],
           "properties": {
-            "format": {"type": "integer"},
-            "domain": {"type": "string"},
-            "revision": {"type": "integer"},
-            "digest": {"type": "string"},
-            "decided_by": {"type": "string"},
-            "decided_by_label": {"type": "string"},
-            "decided_at": {"type": "string"},
-            "clock_frame": {"type": "string"},
-            "mode": {"type": "string", "enum": ["allow", "deny", "allow_and_deny"]},
-            "dc_access": {"type": "string"},
+            "format": {
+              "type": "integer"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "integer"
+            },
+            "digest": {
+              "type": "string"
+            },
+            "decided_by": {
+              "type": "string"
+            },
+            "decided_by_label": {
+              "type": "string"
+            },
+            "decided_at": {
+              "type": "string"
+            },
+            "clock_frame": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "allow",
+                "deny",
+                "allow_and_deny"
+              ]
+            },
+            "dc_access": {
+              "type": "string"
+            },
             "entries": {
               "type": "object",
               "properties": {
-                "allow": {"type": "integer"},
-                "deny": {"type": "integer"},
-                "by_type": {"type": "object"}
+                "allow": {
+                  "type": "integer"
+                },
+                "deny": {
+                  "type": "integer"
+                },
+                "by_type": {
+                  "type": "object"
+                }
               }
             },
-            "excluded_computers": {"type": "integer"},
-            "excluded_accounts": {"type": "integer"},
-            "excluded_other": {"type": "integer"},
+            "excluded_computers": {
+              "type": "integer"
+            },
+            "excluded_accounts": {
+              "type": "integer"
+            },
+            "excluded_other": {
+              "type": "integer"
+            },
             "excluded": {
               "type": "array",
               "$comment": "Population 1: objects the client excluded, or did not list on an allow list (reason denied_entry or not_in_allow_list).",
-              "items": {"$ref": "#/$defs/asset_scope_item"}
+              "items": {
+                "$ref": "#/$defs/asset_scope_item"
+              }
             },
-            "excluded_omitted": {"type": "integer"},
-            "unconfirmed_computers": {"type": "integer"},
-            "unconfirmed_accounts": {"type": "integer"},
-            "unconfirmed_other": {"type": "integer"},
+            "excluded_omitted": {
+              "type": "integer"
+            },
+            "unconfirmed_computers": {
+              "type": "integer"
+            },
+            "unconfirmed_accounts": {
+              "type": "integer"
+            },
+            "unconfirmed_other": {
+              "type": "integer"
+            },
             "unconfirmed": {
               "type": "array",
               "$comment": "Population 2, never merged with the first: objects ADscan could not confirm as within the scope and left alone as a precaution (reason identity_undetermined or scope_record_unreadable). cause says what was missing: name_not_resolved, address_not_attributed, entry_not_matched, affected_hosts_unknown, scope_record_unreadable or unknown.",
-              "items": {"$ref": "#/$defs/asset_scope_item"}
+              "items": {
+                "$ref": "#/$defs/asset_scope_item"
+              }
             },
-            "unconfirmed_omitted": {"type": "integer"},
-            "routes_unconfirmed": {"type": ["integer", "null"]},
-            "steps_unconfirmed": {"type": ["integer", "null"]},
-            "directory_only_dcs": {"type": "array", "items": {"type": "string"}},
+            "unconfirmed_omitted": {
+              "type": "integer"
+            },
+            "routes_unconfirmed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps_unconfirmed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "directory_only_dcs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "unresolved_entries": {
               "type": "array",
               "items": {
                 "type": "object",
                 "properties": {
-                  "id": {"type": "string"},
-                  "list": {"type": "string"},
-                  "type": {"type": "string"},
-                  "value": {"type": "string"},
-                  "status": {"type": "string"}
+                  "id": {
+                    "type": "string"
+                  },
+                  "list": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  }
                 }
               }
             },
-            "unresolved_omitted": {"type": "integer"},
+            "unresolved_omitted": {
+              "type": "integer"
+            },
             "entry_outcomes": {
               "type": "object",
               "$comment": "Since 2.10. What became of each scope entry the client wrote, for this domain: entries (at most 200, the ones needing attention first; omitted counts the rest), counts by outcome, and deny_matched_nothing. outcome is one of matched, matched_assessed, matched_excluded, matched_not_reached, matched_not_confirmed, matched_nothing. An entry tied to no domain (an address no computer holds, a name that matched nothing) is listed under every domain.",
@@ -180,148 +437,1016 @@
                   "type": "array",
                   "items": {
                     "type": "object",
-                    "required": ["id", "side", "type", "value", "outcome", "matched", "statement"],
+                    "required": [
+                      "id",
+                      "side",
+                      "type",
+                      "value",
+                      "outcome",
+                      "matched",
+                      "statement"
+                    ],
                     "properties": {
-                      "id": {"type": "string"},
-                      "side": {"type": "string", "enum": ["allow", "deny"]},
-                      "type": {"type": "string"},
-                      "value": {"type": "string"},
-                      "outcome": {"type": "string", "enum": ["matched", "matched_assessed", "matched_excluded", "matched_not_reached", "matched_not_confirmed", "matched_nothing"]},
-                      "cause": {"type": "string"},
+                      "id": {
+                        "type": "string"
+                      },
+                      "side": {
+                        "type": "string",
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ]
+                      },
+                      "type": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      },
+                      "outcome": {
+                        "type": "string",
+                        "enum": [
+                          "matched",
+                          "matched_assessed",
+                          "matched_excluded",
+                          "matched_not_reached",
+                          "matched_not_confirmed",
+                          "matched_nothing"
+                        ]
+                      },
+                      "cause": {
+                        "type": "string"
+                      },
                       "matched": {
                         "type": "object",
                         "properties": {
-                          "computers": {"type": "integer"},
-                          "accounts": {"type": "integer"},
-                          "other": {"type": "integer"}
+                          "computers": {
+                            "type": "integer"
+                          },
+                          "accounts": {
+                            "type": "integer"
+                          },
+                          "other": {
+                            "type": "integer"
+                          }
                         }
                       },
-                      "labels": {"type": "array", "items": {"type": "string"}},
-                      "labels_omitted": {"type": "integer"},
-                      "states": {"type": "object"},
-                      "statement": {"type": "string"}
+                      "labels": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "labels_omitted": {
+                        "type": "integer"
+                      },
+                      "states": {
+                        "type": "object"
+                      },
+                      "statement": {
+                        "type": "string"
+                      }
                     }
                   }
                 },
-                "omitted": {"type": "integer"},
-                "counts": {"type": "object"},
-                "deny_matched_nothing": {"type": "integer"}
+                "omitted": {
+                  "type": "integer"
+                },
+                "counts": {
+                  "type": "object"
+                },
+                "deny_matched_nothing": {
+                  "type": "integer"
+                }
               }
             },
-            "routes_not_executed": {"type": ["integer", "null"]},
-            "steps_not_executed": {"type": ["integer", "null"]},
-            "statement": {"type": "string"}
+            "routes_not_executed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "steps_not_executed": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "statement": {
+              "type": "string"
+            }
           }
         },
-        "attack_path_coverage": {"type": "object"},
-        "chokepoint_cardinality": {"type": "object"},
-        "collection_coverage": {"type": "object"},
-        "compliance": {"type": "object"},
-        "cracking_coverage": {"type": "object"},
-        "endpoint_defense": {"type": "object"},
-        "exposure_kpis": {"type": "object"},
-        "exposure_score": {"type": "object"},
-        "host_enrichment_coverage": {"type": "object"},
+        "attack_path_coverage": {
+          "type": "object"
+        },
+        "chokepoint_cardinality": {
+          "type": "object"
+        },
+        "remediation_plan": {
+          "type": "object",
+          "$comment": "Since 2.33; inventory-only since 2.34. The scan-time stamp carries the candidate/instance inventory (actions with alone null) and the baseline; it no longer measures. The measured verified curve, per-action impact and minimum set are generated on demand (adscan remediation / the platform Remediation page) and live in a remediation_plan_result/1 document under deliverables/remediation_plans/, never in this block. A measured 'this closes N routes' figure comes only from that generated plan. Design: docs/superpowers/specs/2026-11-28-remediation-plan-on-demand.md \u00a7 2.4.",
+          "properties": {
+            "schema": {
+              "type": "string"
+            },
+            "basis": {
+              "type": "string",
+              "$comment": "\"inventory\" since 2.41 (nothing measured at scan end); \"graph_recompute\" on a report written before it."
+            },
+            "oracle": {
+              "type": "string"
+            },
+            "baseline": {
+              "type": "object",
+              "properties": {
+                "routes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sources_reaching": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reach_users": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reachable": {
+                  "type": "object",
+                  "properties": {
+                    "domain": {
+                      "type": "boolean"
+                    },
+                    "tier0": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "bar_routes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "$comment": "Since 2.38. The open routes that reach the domain object (the plan's bar, the report headline figure)."
+                },
+                "exposure_bar_routes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "$comment": "Since 2.47. The open routes to the domain object that the report counts as exposure (the report's exposure_total)."
+                },
+                "unassessed_bar_routes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "$comment": "Since 2.47. The open routes to the domain object that rest on a step ADscan mapped but did not run itself; bar_routes = exposure_bar_routes + unassessed_bar_routes."
+                }
+              }
+            },
+            "actions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "parent_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lever_id": {
+                    "type": "string"
+                  },
+                  "technique": {
+                    "type": "string"
+                  },
+                  "label_key": {
+                    "type": "string"
+                  },
+                  "instances": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "remediable": {
+                    "type": "boolean"
+                  },
+                  "why_not": {
+                    "type": "string"
+                  },
+                  "inherent": {
+                    "type": "boolean"
+                  },
+                  "strength": {
+                    "type": "string"
+                  },
+                  "methods_cut": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "effort": {
+                    "type": "string"
+                  },
+                  "verify_ref": {
+                    "type": "string"
+                  },
+                  "recheck_depth": {
+                    "type": "string"
+                  },
+                  "evaluated": {
+                    "type": "boolean"
+                  },
+                  "alone": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "routes_closed_net": {
+                        "type": "integer"
+                      },
+                      "routes_removed": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "routes_revealed": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "sources_cut": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "reach_users_cut": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "closes": {
+                        "type": "object",
+                        "properties": {
+                          "domain": {
+                            "type": "boolean"
+                          },
+                          "tier0": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "minimum_sets": {
+              "type": "object",
+              "$comment": "Deprecated at the scan-time stamp since 2.34: the inventory-only stamp no longer writes it, so it is absent on a report written by 2.34 or later. The measured minimum set is generated on demand and ships in a remediation_plan_result/1 document. Declared here (optional) so a report written by 2.33 still validates. When present: one entry per bar (today domain), each either a solved set (action_ids, size, lower_bound, exact, verified, solver, weights) or a status entry (status none_exists with blocking_routes, or not_computed with reason).",
+              "properties": {
+                "domain": {
+                  "type": "object",
+                  "properties": {
+                    "action_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "size": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "lower_bound": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "exact": {
+                      "type": "boolean"
+                    },
+                    "verified": {
+                      "type": "boolean"
+                    },
+                    "solver": {
+                      "type": "string"
+                    },
+                    "weights": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "blocking_routes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "coverage": {
+              "type": "object",
+              "$comment": "Deprecated at the scan-time stamp since 2.41: the scan no longer measures remediation, so the inventory stamp does not write it (absent on a report written by 2.41 or later). Declared (optional) so a report from an earlier version still validates.",
+              "properties": {
+                "bounded": {
+                  "type": "boolean"
+                },
+                "stage": {
+                  "type": "string"
+                },
+                "evaluated_actions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate_actions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "inherited_gaps": {
+                  "type": "array"
+                }
+              }
+            },
+            "configure": {
+              "type": "object",
+              "$comment": "The finding-first CONFIGURE view (static decision-support inventory; opaque). Added in 2.35. Since 2.42 an AD CS template or authority entity of an object may carry adcs_state and adcs_state_label (its state as an instance of the step, as on the finding's affected assets). Absent on a scan made before it shipped. Since 2.38 it is seeded from the plan's bar (the open routes that reach the domain object) and carries bar_routes, scan_id, stamped_at, open_finding_count, off_bar_finding_count and off_bar_finding_keys; each finding carries objects[] (one row per object the method acts on: entity, nested, closes[], mitigations[], recommended_lever_id, covered_by[]), object_count, object_noun, mitigation_only and short_description; an instance carries mitigations[]; a domain_wide entry carries change_id, strength, removes_count, partial_count and affected[]."
+            }
+          }
+        },
+        "collection_coverage": {
+          "type": "object"
+        },
+        "compliance": {
+          "type": "object",
+          "$comment": "Per-framework compliance block (opaque). Since 2.44 frameworks.<framework>.scorecard.verified_clear_controls counts the framework's measures with no findings in the AD checks (the same figure as scorecard.evidence_counts.no_findings) and verified_clear_codes lists their citations; before 2.44 they counted the coverage checks that came back clear under the framework's codes, a different unit."
+        },
+        "cracking_coverage": {
+          "type": "object",
+          "$comment": "Since 2.17 it may carry language_profile: the languages the password candidates covered and why (entries: code, label, share 0..1, confidence, origin detected|chosen|both|always, status run|detected_not_used|detected_over_cap, evidence: objects with a class and counts, never a name or a password), mode automatic|add|only, chosen, choice_source policy|run, countries [[ISO alpha-2, share]]. locale_statement then words it. Since 2.18 it may carry context_attribution: how many recovered passwords came from candidates built from the organisation's own context, as counts per class (service, site, organisation, account, account_identifier, culture, operator, other), never an account, a word or a password; context_statement then words it. 2.18 may also carry context_accounts_not_reached: how many accounts the per-account context attack did not reach within the chosen effort (a count, never an account); context_coverage_statement then words it. 2.18 may also carry corpus_tiers: for each extra password-list tier that ran (today kaonashi, the Kaonashi14M list filtered against the audit wordlist), {ran: true, recovered: how many recovered passwords it accounted for} (counts only); corpus_tier_statement then words it and names the list with its licence. Since 2.20 it may carry time_capped_accounts: how many accounts had a password recovery pass stop at its time budget (a per-hash cap) without recovering the password; complete is then false and statement says those passwords are not shown to be strong (a count, never an account)."
+        },
+        "credential_testing": {
+          "type": "object",
+          "$comment": "Since 2.20. What ADscan tried against the domain's passwords and did not get, per account (record_credential_testing, built by adscan_core.reporting.credential_testing). offline counts the accounts whose hash a crack pass ran against and their outcome (recovered; truncated when a time budget or a stop ended a pass before it finished; resisted when every pass that ran completed without a recovery). spray counts the accounts sent a guess, the categories tried and recovered, the candidates the run budget did not reach (not_run_by_category) and the accounts left out by reason (owned, crackable_hash_held, managed_service_account, lockout_margin, locked_out, out_of_scope, cleanup_account). accounts names at most 200 accounts, recovered first; accounts_not_listed counts the rest per outcome. origin.kind is this_scan for an account tested in this scan, or (since 2.21) earlier_scan, with the date in origin.at, for an account whose password is unchanged since an earlier scan of the workspace tested it, so this scan did not repeat those tests; earlier_scan counts those accounts. Since 2.24, a recovered offline row may carry source (the published list the password came from: lists, derivation exact, variant or unknown, and the kinds of change of a variant in rule_classes; adscan_core.reporting.recovery_sources), and offline.by_source counts every recovered account by list. Since 2.25, already_recovered maps every account whose password the assessment holds to the route it came by, so a finding can say a hash was never attacked because the password was already recovered, instead of calling the account untested. Never a password, a candidate, a list word, a rule or a hash.",
+          "properties": {
+            "earlier_scan": {
+              "type": "object",
+              "properties": {
+                "accounts": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "recovered": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "offline": {
+              "type": "object",
+              "properties": {
+                "accounts_tested": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "recovered": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "truncated": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "resisted": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "passes_run": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "by_kind": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "by_source": {
+                  "type": "object",
+                  "$comment": "Since 2.24. The recovered accounts traced to a list (attributed), those whose password is in a published list as written or as a variant (published, split into published_exact and published_variant), and by_list, accounts per list token (hashmob, kerberoast_pws, kaonashi, rockyou, audit_base, recovered, context, custom, locale:<code>, licensed:<source>).",
+                  "properties": {
+                    "attributed": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_exact": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "published_variant": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "by_list": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "spray": {
+              "type": "object",
+              "properties": {
+                "ran": {
+                  "type": "boolean"
+                },
+                "accounts_sprayed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "recovered": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "hits_by_category": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "tried_by_category": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "not_run_by_category": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "excluded_by_reason": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "reserve_attempts": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "threshold_ignored": {
+                  "type": "boolean"
+                },
+                "lockout_enforced": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "account",
+                  "outcome"
+                ],
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "recovered",
+                      "truncated",
+                      "resisted",
+                      "not_tested"
+                    ]
+                  },
+                  "offline": {
+                    "type": "object",
+                    "properties": {
+                      "kinds": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "enum": [
+                            "kerberoast",
+                            "asreproast",
+                            "netntlm",
+                            "nt",
+                            "other"
+                          ]
+                        }
+                      },
+                      "passes": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "pass": {
+                              "type": "string"
+                            },
+                            "status": {
+                              "type": "string",
+                              "enum": [
+                                "completed",
+                                "truncated"
+                              ]
+                            },
+                            "rules": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      },
+                      "outcome": {
+                        "type": "string",
+                        "enum": [
+                          "recovered",
+                          "truncated",
+                          "resisted",
+                          "not_tested"
+                        ]
+                      },
+                      "recovered_pass": {
+                        "type": "string"
+                      },
+                      "source": {
+                        "type": "object",
+                        "$comment": "Since 2.24.",
+                        "properties": {
+                          "lists": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "derivation": {
+                            "type": "string",
+                            "enum": [
+                              "exact",
+                              "variant",
+                              "unknown"
+                            ]
+                          },
+                          "rule_classes": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "case",
+                                "append",
+                                "prepend",
+                                "substitute",
+                                "insert_delete",
+                                "reorder",
+                                "duplicate",
+                                "other"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "spray": {
+                    "type": "object",
+                    "properties": {
+                      "categories": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "outcome": {
+                        "type": "string",
+                        "enum": [
+                          "recovered",
+                          "truncated",
+                          "resisted",
+                          "not_tested"
+                        ]
+                      },
+                      "recovered_category": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "origin": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "this_scan",
+                          "earlier_scan"
+                        ]
+                      },
+                      "at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "accounts_total": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "accounts_listed": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "already_recovered": {
+              "type": "object",
+              "$comment": "Since 2.25. Every account whose password the assessment holds, mapped to the route it came by (cracked_hash, guessed, environment, other). Not bounded by the account row limit. A finding whose kind of hash was never attacked for such an account reports it as already_recovered rather than not_tested, so a password ADscan holds is never rendered as one it did not reach. Never a password.",
+              "additionalProperties": {
+                "type": "string",
+                "enum": [
+                  "cracked_hash",
+                  "guessed",
+                  "environment",
+                  "other"
+                ]
+              }
+            },
+            "accounts_not_listed": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "endpoint_defense": {
+          "type": "object"
+        },
+        "exposure_kpis": {
+          "type": "object",
+          "$comment": "The exposure figures the deliverables and the web platform print, stamped by the engine and versioned by its own schema_version. Since 2.16 it may carry validated_accounts: an object of compromise class to the count of ordinary (Tier 2) accounts holding a route of that class that ADscan executed end to end, never a route proven only in part. Only domain_breaker is stamped today. Absent when the count cannot be stated (a validated route whose accounts were never named, or no tier data)."
+        },
+        "exposure_score": {
+          "type": "object"
+        },
+        "host_enrichment_coverage": {
+          "type": "object"
+        },
         "guest_access_coverage": {
           "type": "object",
           "$comment": "Since 2.8. Hosts guest SMB access was never asked of, because the guest name's absence from the directory could not be confirmed and guest probing stopped after a few refusals (adscan_core/reporting/guest_access_coverage.py). Absent when every host was asked.",
           "properties": {
-            "complete": {"type": "boolean"},
-            "reason": {"type": "string"},
-            "hosts_not_checked": {"type": "integer"},
-            "statement": {"type": "string"}
+            "complete": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "hosts_not_checked": {
+              "type": "integer"
+            },
+            "statement": {
+              "type": "string"
+            }
           }
         },
-        "host_reach_coverage": {"type": "object"},
-        "kit_facts": {"type": "object"},
+        "mssql_rce_coverage": {
+          "type": "object",
+          "$comment": "Since 2.30. Accounts that can sign in to a SQL Server instance whose ability to run operating-system commands there (xp_cmdshell) could not be checked, because the assessment could not read their permissions on that server (adscan_core/reporting/mssql_rce_coverage.py). No route through them is drawn and none is ruled out. Absent when every such account was checked. Server administrators never count: they reach it by definition.",
+          "properties": {
+            "complete": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "accounts_not_checked": {
+              "type": "integer"
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "statement": {
+              "type": "string"
+            }
+          }
+        },
+        "host_reach_coverage": {
+          "type": "object"
+        },
+        "poisoning_coverage": {
+          "type": "object",
+          "$comment": "Since 2.26. Where broadcast name-resolution poisoning (LLMNR, NBT-NS, mDNS) listened and what it heard: schema_version, ran, interfaces (interface, scanner_addresses, networks as CIDR, listened_seconds, answers per protocol, hosts, captures), hosts (interface, network, source_ip, host when the inventory names it, requests: name, protocols, count, first_seen, last_seen as host-clock ISO-8601, first_seen_frame and last_seen_frame naming the clock each came from (target_agreed or unverified); captures: account, version, protocol, queried_name, recovered; times_seen), not_poisoned (interfaces with in-scope AD assets where poisoning did not run: interface, scanner_addresses, networks, routed_asset_count), captures_not_placed and records_dropped (counts)."
+        },
+        "kit_facts": {
+          "type": "object"
+        },
         "resource_coverage": {
           "type": "object",
-          "$comment": "Since 2.6. Every pipeline stage that stopped at the memory ceiling for this domain (adscan_core/reporting/resource_coverage.py): stage is collection, graph_build, graph_export, attack_paths, report or unknown (no stage was running); examined and total count the stage's unit; statement is the sentence the report prints. Absent when every stage finished. Since 2.12 a stage may also be mssql_post_auth (the work on a database server after sign-in) or mssql_file_review (the file listing on a database server), and reason may be listing_limit: the listing stopped at its fixed bound, with examined the files listed. Since 2.13 a stage may also be winrm_post_auth (the file search on a host over Windows Remote Management after sign-in) or winrm_file_review (the file listing on such a host, which stops at a fixed bound the same way), share_mapping (the file review of network shares, counted in shares, stopped for memory) or share_file_listing (shares whose file listing was cut short: examined counts the shares listed whole, total every share listed), and reason may also be listing_incomplete: a listing ran out of its time budget or ended on an error.",
+          "$comment": "Since 2.6. Every pipeline stage that stopped at the memory ceiling for this domain (adscan_core/reporting/resource_coverage.py): stage is collection, graph_build, graph_export, attack_paths, report or unknown (no stage was running); examined and total count the stage's unit; statement is the sentence the report prints. Absent when every stage finished. Since 2.12 a stage may also be mssql_post_auth (the work on a database server after sign-in) or mssql_file_review (the file listing on a database server), and reason may be listing_limit: the listing stopped at its fixed bound, with examined the files listed. Since 2.13 a stage may also be winrm_post_auth (the file search on a host over Windows Remote Management after sign-in) or winrm_file_review (the file listing on such a host, which stops at a fixed bound the same way), share_mapping (the file review of network shares, counted in shares, stopped for memory) or share_file_listing (shares whose file listing was cut short: examined counts the shares listed whole, total every share listed), and reason may also be listing_incomplete: a listing ran out of its time budget or ended on an error. Since 2.14 a stage may also be share_content_review (the review of file contents on network shares: examined counts the shares every phase read whole, total every share reviewed), and reason may be disk_limit: the copies the review may hold at one time reached their bound, or files flagged for a manual look could not all be kept. Since 2.15 a stage may also be winrm_content_review (the review of file contents on a host over Windows Remote Management, counted in hosts) or mssql_content_review (the review of file contents on a database server, counted in database servers), recorded on the same disk_limit bound. Since 2.46 a stage may also be share_content_analysis (the analysis of the files the review of network shares copied: the credential scan of each file and the parsing of archives and dumps, counted in files, stopped for memory; examined counts the files analysed, total every file the analysis had in front of it).",
           "properties": {
-            "complete": {"type": "boolean"},
+            "complete": {
+              "type": "boolean"
+            },
             "stages": {
               "type": "array",
               "items": {
                 "type": "object",
                 "properties": {
-                  "stage": {"type": "string"},
-                  "unit": {"type": "string"},
-                  "examined": {"type": ["integer", "null"], "$comment": "null when the stage's progress is unknown (the memory sentinel stopped a stage that does not count its units)."},
-                  "total": {"type": ["integer", "null"]},
-                  "reason": {"type": "string"},
-                  "statement": {"type": "string"},
+                  "stage": {
+                    "type": "string"
+                  },
+                  "unit": {
+                    "type": "string"
+                  },
+                  "examined": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "$comment": "null when the stage's progress is unknown (the memory sentinel stopped a stage that does not count its units)."
+                  },
+                  "total": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "statement": {
+                    "type": "string"
+                  },
                   "run_id": {
                     "type": "string",
                     "$comment": "Since 2.7. The run that recorded the stop: the same run does not retry a stopped graph build, a later run does and clears the stop on success."
                   }
                 },
-                "required": ["stage", "statement"]
+                "required": [
+                  "stage",
+                  "statement"
+                ]
               }
             }
           },
-          "required": ["stages"]
+          "required": [
+            "stages"
+          ]
         },
-        "operator_stop_coverage": {"type": "object", "$comment": "Since 2.4. {stops: [{action, step_id, label, phase_id, phase_title, examined, total, unit, source, statement}]}: every step the operator stopped, phase skipped or scan stopped early, with the client statement (adscan_core/reporting/operator_stop_coverage.py). Absent when nothing was stopped."},
-        "scan_pacing": {"type": "object"},
-        "scan_policy_coverage": {"type": "object", "$comment": "Self-versioned block (adscan_core/scan_policy/coverage.py). Since 2.2 it may carry agreed_policy: {name, revision, digest, matches, reason?}, the policy agreed with the client for the engagement and whether this run's digest matches it; absent when none was agreed."},
-        "vantage_coverage": {"type": "object"}
+        "operator_stop_coverage": {
+          "type": "object",
+          "$comment": "Since 2.4. {stops: [{action, step_id, label, phase_id, phase_title, examined, total, unit, source, statement}]}: every step the operator stopped, phase skipped or scan stopped early, with the client statement (adscan_core/reporting/operator_stop_coverage.py). Absent when nothing was stopped."
+        },
+        "scan_pacing": {
+          "type": "object"
+        },
+        "scan_policy_coverage": {
+          "type": "object",
+          "$comment": "Self-versioned block (adscan_core/scan_policy/coverage.py). Since 2.2 it may carry agreed_policy: {name, revision, digest, matches, reason?}, the policy agreed with the client for the engagement and whether this run's digest matches it; absent when none was agreed. Since 2.26 it may carry run_execution: {mode, reason, schedule, set_by}, the execution mode a scheduled run honoured (mode unattended: the policy's enabled attack steps ran without an operator), recorded apart from the policy and its digest. Since 2.32 it may carry operator_live_changes: [{check_id, title, by, at}], the checks the operator turned on during an interactive run when a route reached a step the policy kept off by default. Since 2.36 it may carry cleanup_dependent: {present, policy_name, cause, headline, count, checks, families, ways_out}, the steps the policy left out at their default state for want of a cleanup account (cause no_cleanup_account, right_not_confirmed, not_yet_confirmed or depends_on_cleanup_account), each with its reason and the revert rights it needs, and the ways to proceed; and excluded_relation_causes: {relation: cause}, which excluded relations are off for that reason. Each excluded[] row of such a step carries cleanup_cause and cleanup_reason. Since 2.37 it may carry routes_by_operator_decision: {declined, no_answer, timeout_seconds}, how many mapped routes an attended run left unexecuted because an operator declined them or because the approval request got no answer (with the longest wait); absent when neither happened. Since 2.40 routes_by_operator_decision may carry questions: {step_approval, route_choice, unknown}, how many of the unanswered routes lapsed on each kind of question. Since 2.43 revert_permission may carry explicit_unrevertable: [check_id], the checks the policy turned on although no account known before the scan can undo their change. Since 2.45 it may carry operator_decided_steps: [{relation, technique_phrase, technique_token, source, target, reason, over_several_routes, domain, declined_by?, declined_at?, timeout_seconds?, absent_since?, question?}], every attack step an operator decision kept from running (reason operator_declined or operator_required), each with its own reason and time, including steps on routes outside the domain-compromise listing; over_several_routes is true when the decision was one answer for every route left."
+        },
+        "vantage_coverage": {
+          "type": "object"
+        },
+        "forest_dns_name": {
+          "type": "string",
+          "$comment": "Since 2.39. DNS name of the forest root this domain belongs to, from the engine's forest record (CLDAP netlogon answer or WITHIN_FOREST trusts; never guessed from the name). Absent when the forest is unknown. Read by the scope block every deliverable prints (adscan_core.reporting.assessment_scope_block)."
+        }
       }
     },
     "finding": {
       "type": "object",
       "$comment": "One weakness per key and domain. severity is the authored baseline band; adscan_severity is ADscan's contextual rating of this instance and the one a report counts.",
-      "required": ["id", "key", "title", "severity", "status", "details"],
+      "required": [
+        "id",
+        "key",
+        "title",
+        "severity",
+        "status",
+        "details"
+      ],
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 64},
-        "key": {"type": "string", "minLength": 1, "maxLength": 128},
-        "title": {"type": "string"},
-        "severity": {"$ref": "#/$defs/severity"},
-        "category": {"type": "string"},
-        "status": {"type": "string", "minLength": 1, "maxLength": 64},
-        "from_attack_graph": {"type": "boolean"},
-        "details": {"type": "object"},
-        "evidence": {"type": "array", "items": {"type": "object"}},
-        "discovered_at": {"$ref": "#/$defs/timestamp"},
-        "first_seen": {"$ref": "#/$defs/timestamp"},
-        "last_seen": {"$ref": "#/$defs/timestamp"},
-        "alias_keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "$comment": "Present only on a merged finding: the keys of every producer that recorded the same weakness (an alias family), in document order. The finding carries the family's canonical key."},
-        "knowledge": {"type": "object"},
-        "cvss_base": {"type": "number", "minimum": 0, "maximum": 10, "$comment": "Present only together with cvss_base_vector, which reproduces it."},
-        "cvss_base_vector": {"type": "string"},
-        "adscan_severity": {"$ref": "#/$defs/severity"},
-        "adscan_priority_score": {"type": "number", "minimum": 0},
-        "adscan_baseline_score": {"type": "number", "minimum": 0},
-        "adscan_severity_elevated": {"type": "boolean"}
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity",
+          "description": "The catalog BASELINE band: what the technique is worth in any directory. It is not the finding's rating; a surface shows it only when labelled as the baseline."
+        },
+        "category": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "from_attack_graph": {
+          "type": "boolean"
+        },
+        "details": {
+          "type": "object",
+          "$comment": "Opaque per finding key. Since 2.31 each entry of a file finding's secret_locations (smb_share_secrets) may carry readers: who can read that file and on what proof, from the share read set ({principals: [{sid, label, verification, method}], others: [same shape], source_basis, verification_reason}). verification is one of self_mxac, ntfs_computed, folder_acl_only, share_acl_only. source_basis scan_account_read means no read set was measured for the share and principals names the account that read the file, whose own access is proven. The attack step built from the same file carries the same record on notes.origins[*].readers. Since 2.42 an AD CS finding's attack_graph_edges[*].notes may carry adcs_instances, ca_used_for_run and ca_host_used_for_run (see adscan.attack_graph/2, notes), and each template (type template) or authority (type ca) entry of _affected_assets_struct carries adcs_state (executed, attempted, confirmed_by_configuration, data_gap, not_run or hygiene: its state as an instance of the step) and adcs_state_label."
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "discovered_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "first_seen": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "last_seen": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "alias_keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "$comment": "Present only on a merged finding: the keys of every producer that recorded the same weakness (an alias family), in document order. The finding carries the family's canonical key."
+        },
+        "knowledge": {
+          "type": "object"
+        },
+        "cvss_base": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10,
+          "$comment": "Present only together with cvss_base_vector, which reproduces it."
+        },
+        "cvss_base_vector": {
+          "type": "string"
+        },
+        "adscan_severity": {
+          "$ref": "#/$defs/severity",
+          "description": "The finding's rating: the contextual ADscan band the scan stamped from this directory's conditions. Counts, sorting, filters and severity chips group on this band. Absent means not rated, never Informational."
+        },
+        "adscan_priority_score": {
+          "type": "number",
+          "minimum": 0
+        },
+        "adscan_baseline_score": {
+          "type": "number",
+          "minimum": 0
+        },
+        "adscan_severity_elevated": {
+          "type": "boolean"
+        },
+        "severity_once_confirmed": {
+          "$ref": "#/$defs/severity",
+          "$comment": "Since 2.22. Present only while the finding rests on an inference the client has to confirm (adscan_core.reporting.finding_confidence): severity then holds the grade the evidence supports, and this field the grade the finding takes once confirmed."
+        }
       }
     },
     "control_evidence": {
       "type": "object",
       "$comment": "A positive or neutral observation (a control verified in place, a check that ran and found the weakness absent). Never a finding.",
-      "required": ["id", "key", "title", "category", "status", "details"],
+      "required": [
+        "id",
+        "key",
+        "title",
+        "category",
+        "status",
+        "details"
+      ],
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 64},
-        "key": {"type": "string", "minLength": 1, "maxLength": 128},
-        "title": {"type": "string"},
-        "category": {"type": "string"},
-        "status": {"type": "string", "minLength": 1, "maxLength": 64},
-        "details": {"type": "object"},
-        "evidence": {"type": "array", "items": {"type": "object"}},
-        "discovered_at": {"$ref": "#/$defs/timestamp"},
-        "first_seen": {"$ref": "#/$defs/timestamp"},
-        "last_seen": {"$ref": "#/$defs/timestamp"}
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "details": {
+          "type": "object",
+          "$comment": "Opaque per key. Since 2.19 the password_hygiene entry's details may carry recovered_by_pass ({counts: {pass: n}, executed: [pass], total: the sum of counts, unattributed: recoveries no pass accounts for}, so total + unattributed equals recovered_total; pass is one of reuse, account_context, org_context, language, generic, kaonashi; a pass absent from executed did not run), predictable_pattern_count (how many recovered passwords follow a predictable pattern, null when none were analysed) and predictable_assessed_total (how many were analysed). Counts only, never an account or a password. Since 2.23 it may also carry latent_disabled, the disabled accounts kept apart from the figures: accounts (the disabled accounts extracted, by name; krbtgt and the built-in Guest, DefaultAccount and WDAGUtilityAccount are never listed), recovered (each disabled account whose password was recovered: account, tier, last_logon as a date or empty, last_logon_days or null) and reuse_with_enabled (each password a disabled account shares with enabled accounts: disabled_accounts, enabled_accounts, recovered, enabled_segment_counts). Names and tiers only, never a password or a hash."
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "discovered_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "first_seen": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "last_seen": {
+          "$ref": "#/$defs/timestamp"
+        }
       }
     },
     "event": {
       "type": "object",
-      "required": ["id", "type", "message", "details", "timestamp"],
+      "required": [
+        "id",
+        "type",
+        "message",
+        "details",
+        "timestamp"
+      ],
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 64},
-        "type": {"type": "string", "minLength": 1, "maxLength": 128},
-        "message": {"type": "string"},
-        "details": {"type": "object"},
-        "timestamp": {"$ref": "#/$defs/timestamp"}
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
       }
     },
-    "severity": {"enum": ["critical", "high", "medium", "low", "info"]}
+    "severity": {
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "info"
+      ]
+    }
   }
 }

@@ -125,7 +125,7 @@ def build_spray_coverage_plan(
 #     pass — not the old single `month_season`, so ci sprays both.
 # The relative order of the user-account types matches _SPRAY_CI_TYPES; keep them
 # in lockstep on those, differing only by pre2k's presence.
-_SEQUENCE = ("pre2k", "useraspass", "month_year", "season_year", "reuse", "blank")
+_SEQUENCE = ("pre2k", "useraspass", "month_year", "season_year", "context", "reuse", "blank")
 
 
 def ordered_spray_types(selected: Iterable[str]) -> list[str]:

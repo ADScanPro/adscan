@@ -16,7 +16,8 @@
       "properties": {
         "name": {"$ref": "#/$defs/workspace_name"},
         "type": {"enum": ["ctf", "audit"]},
-        "ephemeral": {"type": "boolean"}
+        "ephemeral": {"type": "boolean"},
+        "overwrite_interactive": {"type": "boolean"}
       }
     },
     "target": {
@@ -69,6 +70,25 @@
         "auto_revert": {
           "enum": ["on", "off"],
           "$comment": "The --auto-revert flag: automatic reversion of ADscan's directory changes (default by workspace type: on for audit, off for ctf)."
+        },
+        "downloaded_files": {
+          "enum": ["all", "reviewable", "evidence_only", "none"],
+          "$comment": "The --downloaded-files flag: what this run keeps of the files it copied from shares and hosts to read them (default: the scan policy's downloaded_files setting)."
+        },
+        "downloaded_files_expiry": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3650,
+          "$comment": "The --downloaded-files-expiry flag: days the kept copies stay in the workspace, 0 keeps them until the workspace is deleted (default: the scan policy's downloaded_file_expiry setting)."
+        },
+        "environment_languages": {
+          "type": "string",
+          "maxLength": 512,
+          "$comment": "The --environment-languages flag: comma-separated language codes of the directory-locale registry (es,fr) this run uses besides English (default: the scan policy's environment_languages setting)."
+        },
+        "environment_languages_mode": {
+          "enum": ["add", "only"],
+          "$comment": "The --environment-languages-mode flag: add (with the detected languages) or only (just those and English)."
         }
       }
     },
@@ -89,6 +109,7 @@
         "client": {"$ref": "#/$defs/label"},
         "engagement": {"$ref": "#/$defs/label"},
         "branding": {"enum": ["adscan", "cobrand", "whitelabel"]},
+        "language": {"enum": ["en", "es", "zh-TW"], "$comment": "The --lang flag. The enum mirrors REPORT_LANGUAGES (locked by a contract test)."},
         "emit": {"$ref": "#/$defs/slug_list"},
         "no_navigator": {"type": "boolean"},
         "client_logo": {"$ref": "#/$defs/file_reference"},
@@ -197,6 +218,7 @@
         "theme": {"$ref": "#/$defs/token"},
         "report_theme": {"$ref": "#/$defs/token"},
         "branding": {"enum": ["adscan", "cobrand", "whitelabel"]},
+        "language": {"enum": ["en", "es", "zh-TW"], "$comment": "The --lang flag. The enum mirrors REPORT_LANGUAGES (locked by a contract test)."},
         "emit": {"$ref": "#/$defs/slug_list"},
         "client_logo": {"$ref": "#/$defs/file_reference"},
         "client_cover": {"$ref": "#/$defs/file_reference"},
@@ -429,6 +451,18 @@
             "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{1,64}$"}
           }
         },
+        "run_execution": {
+          "type": "object",
+          "$comment": "A scheduled run's execution mode (adscan_core/scan_policy/execution.py RUN_EXECUTION_KEYS). mode unattended executes the policy's enabled attack steps without an operator; attended has an analyst decide each one during the scan. Never changes which checks run; disclosed in the report.",
+          "additionalProperties": false,
+          "required": ["mode", "reason"],
+          "properties": {
+            "mode": {"type": "string", "enum": ["unattended", "attended"]},
+            "reason": {"type": "string", "enum": ["scheduled"]},
+            "schedule": {"type": "string", "maxLength": 255},
+            "set_by": {"type": "string", "maxLength": 255}
+          }
+        },
         "asset_scope": {
           "type": "object",
           "$comment": "The asset-level engagement scope (adscan_internal/services/scan_config.py ASSET_SCOPE_KEYS; grammar adscan_core/engagement_scope_model.py, validated by the engine). Present, even with both lists empty, it REPLACES the workspace's recorded scope; absent keeps it. Entries only, never a file path.",
@@ -436,6 +470,7 @@
           "properties": {
             "allow": {"type": "array", "maxItems": 100000, "items": {"type": "string", "minLength": 1, "maxLength": 1024}},
             "deny": {"type": "array", "maxItems": 100000, "items": {"type": "string", "minLength": 1, "maxLength": 1024}},
+            "domains": {"type": "array", "maxItems": 1000, "items": {"type": "string", "minLength": 1, "maxLength": 255}, "$comment": "The engagement domain list: the declarative allow-list of in-scope domains. Present, even empty, it replaces the recorded list."},
             "dc_access": {"enum": ["directory", "directory_only", "full"]},
             "decided_by": {"enum": ["scan_configuration", "web_user"]},
             "decided_by_label": {"type": "string", "maxLength": 200}

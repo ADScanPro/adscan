@@ -36,28 +36,48 @@ def _build_ca_smb_config(
     ccache_path: Optional[str],
     dc_ip: Optional[str],
     posture_snapshot,
+    host_domain: str,
+    host_kdc: Optional[str],
+    aes_key: Optional[str] = None,
 ):
     """Build a posture-aware SMBConfig for the CA host (mirrors the collector).
 
-    Kerberos is used only when a ``ccache_path`` is supplied (posture-aware via
+    Two realms, never collapsed (``ca_host_access.ca_host_smb_realms``):
+    ``domain`` is the credential's own domain, whose KDC (``dc_ip``) mints the
+    TGT; ``host_domain`` is the domain that owns the CA host, whose KDC
+    (``host_kdc``) issues the service ticket after the cross-realm referral.
+    Both are required so no caller can build a CA connection in one realm by
+    omission; use ``ca_connection.ca_admin_smb_config``, which resolves them.
+    Collapsing both onto the credential's domain asked that
+    domain's KDC for the CA host's ticket: it returned the referral TGT, and the
+    CA host rejected it (``KRB_ERR_GENERIC`` / ``0xC000006A``).
+
+    Kerberos is used up front when a ``ccache_path`` or ``aes_key`` is supplied (posture-aware via
     ``posture_snapshot``); otherwise NTLM / pass-the-hash with the recovered
-    secret. ``SMBConfig.__post_init__`` normalises ``target_hostname`` to an FQDN
-    (SPN helper) when Kerberos is requested; an IP is preserved as-is.
+    secret, upgraded to Kerberos by the transport's posture plan. ``SMBConfig.
+    __post_init__`` normalises ``target_hostname`` to an FQDN (SPN helper) when
+    Kerberos is requested; an IP is preserved as-is.
     """
+    from adscan_internal.services.adcs.ca_host_access import ca_host_smb_realms
     from adscan_internal.services.smb_transport import SMBConfig
 
+    realms = ca_host_smb_realms(
+        host_domain=str(host_domain or domain),
+        credential_domain=str(domain),
+        auth_kdc=dc_ip,
+        target_kdc=host_kdc or dc_ip,
+    )
     return SMBConfig(
         target_ip=ca_host,
         target_hostname=ca_host,
-        domain=str(domain),
-        auth_domain=str(domain),
         username=str(username),
         password=password or None,
         nt_hash=nt_hash,
+        aes_key=aes_key or None,
         ccache_path=ccache_path,
-        kdc_ip=str(dc_ip) if dc_ip else None,
-        use_kerberos=bool(ccache_path),
+        use_kerberos=bool(ccache_path or aes_key),
         posture_snapshot=posture_snapshot,
+        **realms,
     )
 
 
@@ -138,12 +158,21 @@ def _modify_ca_right(
     target_username: str,
     right: int,
     add: bool,
+    host_domain: str,
+    host_kdc: Optional[str],
+    auth_kdc: Optional[str] = None,
     nt_hash: Optional[str] = None,
     ccache_path: Optional[str] = None,
     posture_snapshot=None,
     outcome: Optional[dict] = None,
 ) -> tuple[bool, Optional[str]]:
     """Add or remove a CA right (ManageCA=1 or ManageCertificates=2) for target_username.
+
+    ``domain`` is the account's domain, ``dc_ip`` the domain controller the
+    trustee's SID is read from; the CA connection signs in with the account's
+    TGT from ``auth_kdc`` (default ``dc_ip``) and asks ``host_domain`` (the
+    domain that owns the CA host, ``ca_connection.ca_host_realm``) at
+    ``host_kdc`` for the CA host's ticket.
 
     Native aiosmb DCOM (GetCASecurity → winacl SD edit → SetCASecurity).
     Synchronous — call via ``asyncio.to_thread`` from async contexts or directly.
@@ -167,8 +196,9 @@ def _modify_ca_right(
 
         smb_config = _build_ca_smb_config(
             ca_host=ca_host, domain=domain, username=username, password=password,
-            nt_hash=nt_hash, ccache_path=ccache_path, dc_ip=dc_ip,
+            nt_hash=nt_hash, ccache_path=ccache_path, dc_ip=auth_kdc or dc_ip,
             posture_snapshot=posture_snapshot,
+            host_domain=host_domain, host_kdc=host_kdc,
         )
 
         async def _run() -> tuple[bool, int]:
@@ -277,6 +307,7 @@ def revoke_ca_right_confirmed(
 def add_officer(
     *, ca_host: str, ca_name: str, dc_ip: str, domain: str,
     username: str, password: str, target_username: str,
+    host_domain: str, host_kdc: Optional[str], auth_kdc: Optional[str] = None,
     nt_hash: Optional[str] = None, ccache_path: Optional[str] = None,
     posture_snapshot=None, outcome: Optional[dict] = None,
 ) -> tuple[bool, Optional[str]]:
@@ -285,6 +316,7 @@ def add_officer(
         ca_host=ca_host, ca_name=ca_name, dc_ip=dc_ip, domain=domain,
         username=username, password=password, target_username=target_username,
         right=CA_RIGHT_MANAGE_CERTIFICATES, add=True,
+        host_domain=host_domain, host_kdc=host_kdc, auth_kdc=auth_kdc,
         nt_hash=nt_hash, ccache_path=ccache_path, posture_snapshot=posture_snapshot,
         outcome=outcome,
     )
@@ -293,6 +325,7 @@ def add_officer(
 def remove_officer(
     *, ca_host: str, ca_name: str, dc_ip: str, domain: str,
     username: str, password: str, target_username: str,
+    host_domain: str, host_kdc: Optional[str], auth_kdc: Optional[str] = None,
     nt_hash: Optional[str] = None, ccache_path: Optional[str] = None,
     posture_snapshot=None,
 ) -> tuple[bool, Optional[str]]:
@@ -301,6 +334,7 @@ def remove_officer(
         ca_host=ca_host, ca_name=ca_name, dc_ip=dc_ip, domain=domain,
         username=username, password=password, target_username=target_username,
         right=CA_RIGHT_MANAGE_CERTIFICATES, add=False,
+        host_domain=host_domain, host_kdc=host_kdc, auth_kdc=auth_kdc,
         nt_hash=nt_hash, ccache_path=ccache_path, posture_snapshot=posture_snapshot,
     )
 
@@ -313,6 +347,8 @@ def issue_pending_request(
     username: str,
     password: str,
     domain: str,
+    host_domain: str,
+    host_kdc: Optional[str],
     nt_hash: Optional[str] = None,
     dc_ip: Optional[str] = None,
     ccache_path: Optional[str] = None,
@@ -321,13 +357,16 @@ def issue_pending_request(
     """Issue a pending/denied certificate request via ICertAdminD.ResubmitRequest.
 
     Requires ManageCertificates right. Native aiosmb DCOM. Synchronous — call via
-    ``asyncio.to_thread`` from async contexts or directly.
+    ``asyncio.to_thread`` from async contexts or directly. ``domain``/``dc_ip``
+    are the account's realm and KDC; ``host_domain``/``host_kdc`` the realm that
+    owns the CA host (``ca_connection.ca_host_realm``).
     """
     try:
         smb_config = _build_ca_smb_config(
             ca_host=ca_host, domain=domain, username=username, password=password,
             nt_hash=nt_hash, ccache_path=ccache_path, dc_ip=dc_ip,
             posture_snapshot=posture_snapshot,
+            host_domain=host_domain, host_kdc=host_kdc,
         )
 
         print_info(

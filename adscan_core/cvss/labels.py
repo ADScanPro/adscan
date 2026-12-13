@@ -18,19 +18,21 @@ Two scores, and only one of them is CVSS:
 
 from __future__ import annotations
 
+from adscan_core.reporting.i18n import gettext_noop
+
 #: The ADscan-derived priority score, as the client reads it.
-ADSCAN_PRIORITY_LABEL = "ADscan Priority"
+ADSCAN_PRIORITY_LABEL = gettext_noop("ADscan Priority")
 
 #: Short form for a table column or a compact chip where the row context
 #: already establishes what is being scored.
-ADSCAN_PRIORITY_SHORT_LABEL = "Priority"
+ADSCAN_PRIORITY_SHORT_LABEL = gettext_noop("Priority")
 
 #: The formal CVSS Base score. Only ever printed next to a Base vector.
-CVSS_BASE_LABEL = "CVSS Base"
+CVSS_BASE_LABEL = gettext_noop("CVSS Base")
 
 #: The threshold prose the compliance section uses to split major from minor
 #: non-conformities. Named here so the section cannot drift back to "CVSS".
-PRIORITY_THRESHOLD_NOUN = "ADscan Priority"
+PRIORITY_THRESHOLD_NOUN = gettext_noop("ADscan Priority")
 
 __all__ = [
     "ADSCAN_PRIORITY_LABEL",

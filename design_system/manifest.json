@@ -1,0 +1,96 @@
+{
+  "schema": "adscan.design_system_manifest/1",
+  "about": "Repo copies of the shared ADscan design-system library. Each target is GENERATED from its library source by scripts/sync_design_system.py (sync) and verified by the same script (check) and tests/unit/test_design_system_sync.py. Never edit a target by hand: change the library, run the sync, commit. 'source' is relative to the library root given by ADSCAN_DESIGN_SYSTEM. 'transform' is a declared generation step (default 'copy': the library bytes, plus a provenance comment for SVG/CSS/TS/JS).",
+  "copies": [
+    {
+      "target": "adscan_internal/assets/logos/logo-master-light.svg",
+      "source": "logos/svg/adscan-lockup-light.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-master-dark.svg",
+      "source": "logos/svg/adscan-lockup-dark.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-mono.svg",
+      "source": "logos/svg/adscan-lockup-mono.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-favicon-light.svg",
+      "source": "logos/svg/adscan-mark-light.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-favicon-dark.svg",
+      "source": "logos/svg/adscan-mark-dark.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-wordmark.png",
+      "source": "logos/png/adscan-lockup-dark@2x.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_internal/assets/logos/logo-wordmark-dark.png",
+      "source": "logos/png/adscan-lockup-light@2x.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/logo-light.svg",
+      "source": "logos/svg/adscan-lockup-light.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/logo-dark.svg",
+      "source": "logos/svg/adscan-lockup-dark.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/logo-wordmark.png",
+      "source": "logos/png/adscan-lockup-dark@2x.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/favicon.svg",
+      "source": "logos/svg/adscan-mark-app.svg",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/favicon.ico",
+      "source": "logos/favicon/favicon.ico",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/favicon-16x16.png",
+      "source": "logos/favicon/favicon-16x16.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/favicon-32x32.png",
+      "source": "logos/favicon/favicon-32x32.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/favicon-96x96.png",
+      "source": "logos/favicon/favicon-96x96.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/apple-touch-icon.png",
+      "source": "logos/favicon/apple-touch-icon.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/android-chrome-192x192.png",
+      "source": "logos/favicon/android-chrome-192x192.png",
+      "transform": "copy"
+    },
+    {
+      "target": "adscan_web/frontend/public/android-chrome-512x512.png",
+      "source": "logos/favicon/android-chrome-512x512.png",
+      "transform": "copy"
+    }
+  ]
+}

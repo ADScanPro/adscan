@@ -85,7 +85,7 @@ _POSTURE_POSITIVES: tuple[
         TriState.REQUIRED,
         "ldap_signing_required",
         "LDAP Signing Enforced",
-        "The domain controller rejected an unsigned LDAP bind — LDAP signing is required.",
+        "The domain controller rejected an unsigned LDAP bind, so LDAP signing is required.",
     ),
     (
         ConstraintCategory.LDAP_CHANNEL_BINDING,
@@ -122,8 +122,8 @@ _POSTURE_POSITIVES: tuple[
         TriState.ENABLED,
         "kerberos_aes_only",
         "Kerberos AES Encryption Enforced (RC4 Refused)",
-        "The KDC refused the legacy RC4 (arcfour-hmac) Kerberos encryption type — "
-        "only AES etypes are accepted.",
+        "The KDC refused the legacy RC4 (arcfour-hmac) Kerberos encryption type. "
+        "Only AES etypes are accepted.",
     ),
 )
 
@@ -226,6 +226,17 @@ def emit_password_policy_positive(shell: Any, domain: str) -> None:
         snapshot = posture.password_policy
         if snapshot is None or not _password_policy_meets_cis(snapshot):
             return
+        # The other settings the same read returned, so a framework whose
+        # requirements are one setting each grades each on its value
+        # (``adscan_core.reporting.password_policy_settings``). An unread one is
+        # left out, never written as a default: an absent value stays not
+        # assessed. ``max_age_days`` None means "never expires" OR unread, so it
+        # is carried only when it is a number.
+        read_settings: dict[str, int] = {}
+        if snapshot.password_history_length is not None:
+            read_settings["password_history_length"] = snapshot.password_history_length
+        if snapshot.max_age_days is not None:
+            read_settings["max_age_days"] = snapshot.max_age_days
         recorder(
             shell,
             domain_name,
@@ -238,6 +249,7 @@ def emit_password_policy_positive(shell: Any, domain: str) -> None:
                 "min_length": snapshot.min_length,
                 "require_complexity": bool(snapshot.require_complexity),
                 "lockout_threshold": snapshot.lockout_threshold,
+                **read_settings,
                 "reversible_encryption_disabled": True,
                 "source": snapshot.source,
                 "evidence": (
@@ -369,8 +381,8 @@ def emit_domain_policy_positives(
                     "machine_account_quota": 0,
                     "source": "directory",
                     "evidence": (
-                        "ms-DS-MachineAccountQuota read via directory and equals 0 — "
-                        "no standard domain user can join a computer account, closing "
+                        "ms-DS-MachineAccountQuota read via directory and equals 0. "
+                        "No standard domain user can join a computer account, closing "
                         "the machine-account creation avenue for RBCD/shadow-credential "
                         "abuse."
                     ),
@@ -386,17 +398,35 @@ def emit_domain_policy_positives(
 _CVE_NOT_VULNERABLE_POSITIVES: dict[str, tuple[str, str]] = {
     "CVE-2020-1472": (
         "zerologon_not_vulnerable",
-        "Zerologon Not Exploitable — Domain Controller Patched",
+        "Domain Controller Patched Against Zerologon",
     ),
     "CVE-2021-42278": (
         "nopac_not_vulnerable",
-        "NoPac (sAMAccountName spoofing) Not Exploitable — Domain Controller Patched",
+        "Domain Controller Patched Against NoPac (sAMAccountName Spoofing)",
     ),
     "CVE-2017-0144": (
         "ms17_010_not_present",
-        "MS17-010 (EternalBlue) Not Present — Host Patched",
+        "Host Patched Against MS17-010 (EternalBlue)",
     ),
 }
+
+
+def positive_control_title(key: str) -> str:
+    """The current title of a table-defined positive control, or ``""``.
+
+    A scan stores the title it emitted, so a workspace written before a title
+    was reworded carries the old wording (an em-dash shipped in a client's
+    Control Coverage Report that way). A renderer reads the title here first
+    and falls back to the stored one only for a key these tables do not define.
+    """
+    wanted = str(key or "").strip()
+    for _category, _state, positive_key, title, _evidence in _POSTURE_POSITIVES:
+        if positive_key == wanted:
+            return title
+    for positive_key, title in _CVE_NOT_VULNERABLE_POSITIVES.values():
+        if positive_key == wanted:
+            return title
+    return ""
 
 
 def emit_cve_not_vulnerable_positives(
@@ -802,8 +832,8 @@ def emit_endpoint_protection_positive(shell: Any, domain: str, nodes: Any) -> No
                 f"Active endpoint protection observed on {len(good_hosts)} of "
                 f"{assessed_total} examined computer(s); not confirmed on "
                 f"{len(unconfirmed_hosts)}, and {not_examined} computer(s) in the "
-                "directory were not examined. A control is credited only when "
-                "every host it covers was observed protected."
+                "directory were not examined. The control carries no verdict until "
+                "every host it covers is observed protected."
             )
         else:
             status = STATUS_OBSERVED
@@ -1672,7 +1702,7 @@ def emit_esc9_hardened_positive(
                 "ESC10 escalation is not exploitable on this domain. Note the "
                 "underlying certificate template still carries "
                 "CT_FLAG_NO_SECURITY_EXTENSION, so the escalation would become "
-                "exploitable again if strong certificate binding is lowered — keep "
+                "exploitable again if strong certificate binding is lowered. Keep "
                 "StrongCertificateBindingEnforcement at Full and remove the flag "
                 "from the template for defence in depth."
             ),
@@ -1817,6 +1847,50 @@ def emit_ca_role_separation_evidence(shell: Any, domain: str, nodes: Any) -> Non
         print_info_debug(f"[positive-control] CA role separation emit failed: {exc}")
 
 
+def emit_mssql_os_command_control(shell: Any, domain: str, arrivals: Any) -> None:
+    """Record whether accounts that do not administer SQL Server can run OS commands.
+
+    Decided by :func:`adscan_core.reporting.mssql_rce_coverage.build_os_command_control`
+    from the per-account ``xp_cmdshell`` verdicts the MSSQL collector read
+    read-only. Only an OBSERVED closure is ``observed`` (green); an account whose
+    permissions could not be read keeps the control ``incomplete`` or
+    ``not_assessed``, never green. ``contradicted`` when such an account can run
+    commands (its route is drawn in the attack graph). Nothing is recorded when
+    only the servers' administrators can sign in. Best-effort: never raises.
+    """
+    recorder = _resolve_recorder()
+    if recorder is None:
+        return
+    domain_name = str(domain or "").strip()
+    if not domain_name:
+        return
+    try:
+        from adscan_core.reporting.mssql_rce_coverage import (  # noqa: PLC0415
+            CONTROL_CATEGORY,
+            CONTROL_KEY,
+            CONTROL_TITLE,
+            build_os_command_control,
+        )
+
+        control = build_os_command_control(list(arrivals or ()))
+        if control is None:
+            return
+        recorder(
+            shell,
+            domain_name,
+            key=CONTROL_KEY,
+            # Persisted in English; translated when a report renders it.
+            title=CONTROL_TITLE,
+            category=CONTROL_CATEGORY,
+            status=control.status,
+            details=control.details(),
+        )
+    except Exception as exc:  # pragma: no cover - best effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_info_debug(f"[positive-control] SQL Server OS-command control emit failed: {exc}")
+
+
 def _cleanup_probe_flag_reader(shell: Any, domain: str) -> Callable[[str, str], Optional[int]]:
     """``(ca_host, ca_name) -> flag`` from the cleanup probe, in-scope domains only."""
     try:
@@ -1903,6 +1977,7 @@ def emit_enumerated_surface_positives(
 
 __all__ = [
     "emit_ca_role_separation_evidence",
+    "emit_mssql_os_command_control",
     "emit_enumerated_surface_positives",
     "emit_posture_positives",
     "emit_password_policy_positive",

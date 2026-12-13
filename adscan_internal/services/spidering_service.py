@@ -383,6 +383,8 @@ class SpideringService(BaseService):
                 "processed_files": 0,
                 "files_with_findings": 0,
                 "ntlm_hash_findings": [],
+                "evidence_paths": [],
+                "review_paths": [],
             }
 
         root = Path(str(root_path or "")).expanduser().resolve(strict=False)
@@ -392,6 +394,8 @@ class SpideringService(BaseService):
                 "processed_files": 0,
                 "files_with_findings": 0,
                 "ntlm_hash_findings": [],
+                "evidence_paths": [],
+                "review_paths": [],
             }
 
         candidates: list[tuple[str, str]] = []
@@ -463,7 +467,22 @@ class SpideringService(BaseService):
         processed = 0
         files_with_findings = 0
         ntlm_hash_findings: list[dict[str, str]] = []
-        for file_path, scan_type in candidates:
+        # The share review keeps a copied file only when a result names it
+        # (share_content_retention): name the files this pass took evidence
+        # from, and the ones the operator has to open.
+        records: list[ArtifactProcessingRecord] = []
+        from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+            analysis_should_stop,
+            mark_analysis_skipped,
+            register_analysis_files,
+        )
+
+        register_analysis_files(file_path for file_path, _ in candidates)
+        for position, (file_path, scan_type) in enumerate(candidates):
+            if analysis_should_stop():
+                # Past the memory line: open no further file, keep what was found.
+                mark_analysis_skipped(path for path, _ in candidates[position:])
+                break
             record = self.process_found_file(
                 file_path,
                 domain,
@@ -475,6 +494,8 @@ class SpideringService(BaseService):
                 apply_actions=apply_actions,
             )
             processed += 1
+            if isinstance(record, ArtifactProcessingRecord):
+                records.append(record)
             if str(getattr(record, "status", "") or "").strip() == "processed":
                 files_with_findings += 1
             details = getattr(record, "details", None)
@@ -503,11 +524,18 @@ class SpideringService(BaseService):
             f"files_with_findings={files_with_findings} "
             f"root={root}"
         )
+        from adscan_internal.services.share_content_retention import (  # noqa: PLC0415
+            split_artifact_records,
+        )
+
+        evidence_paths, review_paths = split_artifact_records(records)
         return {
             "candidate_files": len(candidates),
             "processed_files": processed,
             "files_with_findings": files_with_findings,
             "ntlm_hash_findings": ntlm_hash_findings,
+            "evidence_paths": evidence_paths,
+            "review_paths": review_paths,
         }
 
     def _find_xml_cpassword_candidates(self, root: Path) -> list[str] | None:

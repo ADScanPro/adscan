@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Mapping, Tuple
+import functools
 import os
 import re
 
@@ -540,6 +541,8 @@ def _build_password_hygiene_for_dump(
     cracked_rows: list[dict[str, str]],
     uncracked_rows: list[dict[str, str]],
     high_value_usernames: Iterable[str] = (),
+    enabled_hint: Mapping[str, bool] | None = None,
+    rid_hint: Mapping[str, int] | None = None,
 ) -> Any:
     """Project the dump's rows onto the shared password-hygiene SSOT.
 
@@ -581,6 +584,53 @@ def _build_password_hygiene_for_dump(
     cracked_rows = [row for row in cracked_rows if _client_row(row)]
     uncracked_rows = [row for row in uncracked_rows if _client_row(row)]
 
+    # The credential the client supplied (the account the scan ran as, one
+    # entered by hand) is never "recovered", even when its hash cracks against
+    # the known-password list: that is ONE population of recovered accounts,
+    # the same predicate the recovered-password finding applies
+    # (``credential_origins.is_recovered_credential_origin``). The account
+    # stays in the extracted population, counted as not recovered.
+    from adscan_core.credential_origins import is_recovered_credential_origin
+
+    _meta = ((getattr(shell, "domains_data", None) or {}).get(domain) or {}).get("credentials_meta")
+    _supplied = {
+        str(name or "").strip().casefold()
+        for name, meta in (_meta.items() if isinstance(_meta, dict) else ())
+        if isinstance(meta, dict)
+        and meta.get("credential_origin")
+        and not is_recovered_credential_origin(meta.get("credential_origin"))
+    }
+    if _supplied:
+        uncracked_rows = [
+            *uncracked_rows,
+            *(row for row in cracked_rows if str(row.get("raw_user") or "").strip().casefold() in _supplied),
+        ]
+        cracked_rows = [
+            row for row in cracked_rows if str(row.get("raw_user") or "").strip().casefold() not in _supplied
+        ]
+
+    # A password FOUND in the environment (a description, a share, a policy file)
+    # and proven by a sign-in is a recovered password even when the dump now holds
+    # the account's NT hash, which replaced the plaintext in the store. Read from
+    # the provenance record, so the fact and its source count and the password is
+    # never read. It joins the recovered side with the hash as its reuse key, and
+    # is marked so the pattern analysis does not treat a hash as a password.
+    from adscan_core.credential_origins import environment_found_origin
+    from adscan_core.reporting.recovery_passes import PASS_FOUND_IN_ENVIRONMENT, pass_account_key
+
+    found_in_environment: set[str] = set()
+    if isinstance(_meta, dict):
+        found_in_environment = {
+            str(name or "").strip().casefold()
+            for name, meta in _meta.items()
+            if environment_found_origin(meta)
+        } - _supplied
+    found_rows = [
+        row for row in uncracked_rows if str(row.get("raw_user") or "").strip().casefold() in found_in_environment
+    ]
+    if found_rows:
+        uncracked_rows = [row for row in uncracked_rows if row not in found_rows]
+
     accounts: list[dict[str, Any]] = []
     tier_by_username: dict[str, str] = {}
     for row, recovered in ((r, True) for r in cracked_rows):
@@ -591,6 +641,15 @@ def _build_password_hygiene_for_dump(
                 "recovered": recovered,
             }
         )
+    for row in found_rows:
+        accounts.append(
+            {
+                "samaccountname": row.get("raw_user") or "",
+                "secret": row.get("raw_credential") or "",
+                "secret_is_hash": True,
+                "recovered": True,
+            }
+        )
     for row in uncracked_rows:
         accounts.append(
             {
@@ -599,20 +658,74 @@ def _build_password_hygiene_for_dump(
                 "recovered": False,
             }
         )
-    for row in [*cracked_rows, *uncracked_rows]:
+    for row in [*cracked_rows, *found_rows, *uncracked_rows]:
         user = str(row.get("raw_user") or "").strip()
         tier = str(row.get("privilege_tier") or "").strip()
         if user and tier:
             tier_by_username[user] = tier
 
+    # Which pass recovered each account, recorded by every crack lane before this
+    # point (the breach lookup and the local attack both run synchronously in
+    # the resolve that produced these rows). Names and pass tokens only.
+    from adscan_internal.services.context_crack_attribution import crack_pass_state
+
+    pass_by_account, executed_passes = crack_pass_state(shell, domain)
+    if found_rows:
+        pass_by_account = dict(pass_by_account)
+        for row in found_rows:
+            pass_by_account.setdefault(
+                pass_account_key(row.get("raw_user")), PASS_FOUND_IN_ENVIRONMENT
+            )
+        executed_passes = (*executed_passes, PASS_FOUND_IN_ENVIRONMENT)
+    # The figures count the domain's account population, the ONE population
+    # every account figure of the kit reads (CLAUDE.md "Enabled users" rule);
+    # krbtgt and disabled or built-in accounts are stated apart by the block.
+    # An unreadable population keeps the older every-extracted basis.
+    from adscan_internal.services.account_population import resolve_account_population
+
+    _population = resolve_account_population(shell, domain)
+    # The disabled accounts among the extracted ones, reported apart as latent
+    # risk (recovered, privileged, sharing a password with an enabled account).
+    # The replication's own userAccountControl decides; the graph fills in.
+    from adscan_internal.services.password_hygiene_persistence import (
+        resolve_disabled_extracted_accounts,
+    )
+
+    _disabled = (
+        resolve_disabled_extracted_accounts(
+            shell,
+            domain,
+            [str(row.get("raw_user") or "") for row in (*cracked_rows, *uncracked_rows)],
+            enabled_hint=enabled_hint,
+            rid_hint=rid_hint,
+        )
+        if _population.available
+        else None
+    )
     return build_password_hygiene(
+        population=_population.accounts if _population.available else None,
+        disabled_accounts=_disabled,
         accounts=accounts,
         tier_by_username=tier_by_username,
         high_value_usernames=high_value_usernames,
         cracking_attempted=_dcsync_cracking_attempted(
             shell, recovered_any=bool(cracked_rows), domain=domain
         ),
+        pass_by_account=pass_by_account,
+        executed_passes=executed_passes,
     )
+
+
+def _local_recovery_in_flight(shell: Any, domain: str) -> bool:
+    """Whether a background job still owes a result for this domain's NT hashes."""
+    try:
+        from adscan_internal.services.cracking.nt_recovery_lane import (
+            recovery_in_flight,
+        )
+
+        return bool(domain and recovery_in_flight(shell, domain))
+    except Exception:  # noqa: BLE001 - unknown reads as not in flight
+        return False
 
 
 def _record_password_hygiene(shell: Any, domain: str, hygiene: Any) -> None:
@@ -629,6 +742,17 @@ def _record_password_hygiene(shell: Any, domain: str, hygiene: Any) -> None:
     """
     try:
         if not getattr(hygiene, "has_figures", False):
+            # No attempt is proven yet. When the local attack on these hashes
+            # is still running in a background job, the derived block is kept
+            # in memory (never written without an attempt), so the job's result
+            # can bring it into existence with the figures a finished attack
+            # would have written here.
+            if int(getattr(hygiene, "extracted_total", 0) or 0) > 0:
+                from adscan_internal.services.cracking.nt_recovery_lane import (
+                    stash_pending_hygiene,
+                )
+
+                stash_pending_hygiene(shell, domain, hygiene.as_dict())
             return
         from adscan_internal.services.password_hygiene_persistence import (
             persist_password_hygiene_details,
@@ -645,6 +769,8 @@ def _render_dcsync_batch_cracking_summary(
     shell: Any,
     domain: str,
     credentials: list[tuple[str, str]],
+    enabled_hint: Mapping[str, bool] | None = None,
+    rid_hint: Mapping[str, int] | None = None,
 ) -> None:
     """Render compact cracking summary for DCSync All batch processing.
 
@@ -769,8 +895,22 @@ def _render_dcsync_batch_cracking_summary(
         cracked_rows=cracked_rows,
         uncracked_rows=uncracked_rows,
         high_value_usernames=high_value_users,
+        enabled_hint=enabled_hint,
+        rid_hint=rid_hint,
     )
     if not hygiene.has_figures:
+        if _local_recovery_in_flight(shell, domain):
+            # The quick stages recovered nothing and the longest stage is still
+            # running in a background job: there is no finished test to report
+            # a rate from yet. The derived block is kept (in memory) so that
+            # job's result can write it.
+            _record_password_hygiene(shell, domain, hygiene)
+            print_info(
+                "Password recovery is still running in the background for these "
+                "hashes, so no recovery figures are reported yet. They are reported "
+                "at the end of the scan."
+            )
+            return
         print_info(
             "Password recovery did not run for these hashes, so no recovery "
             "figures are reported. The extracted material is in the credential "
@@ -1002,6 +1142,14 @@ def _render_dcsync_batch_cracking_summary(
         border_style=ICE_BLUE,
         expand=False,
     )
+    if _local_recovery_in_flight(shell, domain):
+        # These are the figures of the stages that ran in the scan flow. The
+        # longest stage is still running; the whole picture is the scan end's.
+        print_info(
+            "These figures cover the quick recovery stages. The longest stage is "
+            "still running in the background, and the final recovery figures are "
+            "reported at the end of the scan."
+        )
 
     # ------------------------------------------------------------------
     # Golden ticket banner — only when krbtgt was cracked
@@ -1281,6 +1429,24 @@ def execute_dcsync_native(
     if not gate_relation_runner(shell, "dcsync"):
         return None
 
+    # Engagement scope: the one DRSUAPI seam every DCSync reaches (run_dcsync,
+    # the RaiseChild forest-root loot, the cross-organisation delegation), so a
+    # caller that skipped its own check still never replicates a domain, or
+    # signs in to one, outside the scope. A read: no contact before it.
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        gate_cross_domain_technique,
+    )
+
+    if not gate_cross_domain_technique(
+        shell,
+        technique="DCSync",
+        source_domain=auth_domain or domain,
+        target_domain=domain,
+        surface="dcsync",
+        note_edge=False,
+    ):
+        return None
+
     from adscan_internal.services.async_bridge import run_async_sync
     import time
 
@@ -1289,7 +1455,9 @@ def execute_dcsync_native(
     )
     from adscan_internal.services.exploitation.dump_display import (
         DumpDisplay,
+        DcsyncFailure,
         classify_dcsync_failure,
+        dcsync_auth_rejection_detail,
     )
     from adscan_internal.services.smb_transport import SMBConfig
     from adscan_internal.principal_utils import is_machine_account
@@ -1696,6 +1864,25 @@ def execute_dcsync_native(
 
         print_error(f"DCSync failed: {_cause}")
         print_exception(show_locals=False, exception=exc)
+        # A refused sign-in is a known cause, not "the replication did not run
+        # for a transport reason": hand it to the calling step in the same shape
+        # the stream-error path uses, so the step records what the domain
+        # controller actually answered.
+        from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+            exception_chain_text,
+        )
+
+        _raised_texts = [exception_chain_text(exc)]
+        if classify_dcsync_failure(_raised_texts) is DcsyncFailure.AUTH_REJECTED:
+            return {
+                "krbtgt": False,
+                "tier0_count": 0,
+                "total": 0,
+                "vantage_unreachable": False,
+                "auth_rejected": True,
+                "auth_rejection_detail": dcsync_auth_rejection_detail(_raised_texts) or "",
+                "failure_class": DcsyncFailure.AUTH_REJECTED.value,
+            }
         return None
 
     elapsed = time.monotonic() - start_time
@@ -1705,6 +1892,11 @@ def execute_dcsync_native(
     _dcsync_failure = (
         classify_dcsync_failure(_stream_error_texts)
         if (not raw_credentials and _stream_error_texts)
+        else None
+    )
+    _auth_rejection_detail = (
+        dcsync_auth_rejection_detail(_stream_error_texts)
+        if _dcsync_failure is DcsyncFailure.AUTH_REJECTED
         else None
     )
     display.dcsync_summary(
@@ -1797,6 +1989,16 @@ def execute_dcsync_native(
                 "Dynamic RPC ports (49152-65535) unreachable. "
                 "DCSync requires open access to the DC's dynamic port range."
             )
+        elif _dcsync_failure is DcsyncFailure.AUTH_REJECTED:
+            # The sign-in was refused before the replication interface was
+            # bound: nothing about the account's replication rights was tested,
+            # so "check DCSync rights" would send the operator to the wrong fix.
+            _no_cred_reason = (
+                "The domain controller rejected the sign-in as "
+                f"{mark_sensitive(username, 'user')} ({_auth_rejection_detail}) "
+                "before any replication was requested."
+            )
+            print_warning(_no_cred_reason)
         else:
             _no_cred_reason = (
                 f"{errors_seen} stream error(s). Check DCSync rights on "
@@ -1824,6 +2026,12 @@ def execute_dcsync_native(
                 errors_seen > 0
                 and "timeout" in " ".join(_stream_error_types).lower()
             ),
+            # ``auth_rejected`` is the other cause the calling step cannot guess
+            # from an empty result: the domain controller refused the sign-in, so
+            # no replication was requested and the principal's rights are untested.
+            "auth_rejected": _dcsync_failure is DcsyncFailure.AUTH_REJECTED,
+            "auth_rejection_detail": _auth_rejection_detail or "",
+            "failure_class": _dcsync_failure.value if _dcsync_failure else "",
         }
 
     # ------------------------------------------------------------------ #
@@ -1833,6 +2041,18 @@ def execute_dcsync_native(
     creds_to_persist: List[Tuple[str, str]] = []
     display_rows: List[Dict[str, str]] = []
 
+    # Inside an attack-path step, recovering the passwords behind the
+    # replicated hashes is the step's follow-up (it can take minutes; the
+    # replication took under a second), so the targeted branch stores the
+    # hashes and hands the cracking off below. Outside a step it cracks here,
+    # exactly as before.
+    from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+        get_active_execution_run,
+        store_then_crack_after_step,
+    )
+
+    _active_run = get_active_execution_run(shell)
+    crack_after_step = _active_run is not None and _active_run.can_defer_followup()
     if verify_credential:
         for acct, nt in raw_credentials:
             md = mark_sensitive(domain, "domain")
@@ -1842,10 +2062,11 @@ def execute_dcsync_native(
 
         for acct, nt in raw_credentials:
             cred_to_store = nt
-            try:
-                cred_to_store, _ = shell._handle_hash_cracking(domain, acct, nt)
-            except Exception:
-                cred_to_store = nt
+            if not crack_after_step:
+                try:
+                    cred_to_store, _ = shell._handle_hash_cracking(domain, acct, nt)
+                except Exception:
+                    cred_to_store = nt
             creds_to_persist.append((acct, cred_to_store))
     else:
         from adscan_internal.cli.creds import add_credentials_batch
@@ -1870,26 +2091,97 @@ def execute_dcsync_native(
                 telemetry.capture_exception(exc)
                 print_exception(exception=exc)
 
+        _batch_kwargs: dict[str, Any] = {
+            "verify_credential": False,
+            "prompt_for_user_privs_after": False,
+            "ensure_fresh_kerberos_ticket": False,
+            "ui_silent": False,
+            "metadata_by_user": metadata_by_user,
+        }
+        # The replicated hashes are the step's result: store them now, so the
+        # domain-compromise promotion below (and anything it queues) finds the
+        # Tier-0 credentials whatever happens to the cracking.
         creds_to_persist = add_credentials_batch(
             shell=shell,
             domain=domain,
             credentials=raw_credentials,
-            skip_hash_cracking=False,
-            verify_credential=False,
-            prompt_for_user_privs_after=False,
-            ensure_fresh_kerberos_ticket=False,
-            ui_silent=False,
-            metadata_by_user=metadata_by_user,
+            skip_hash_cracking=True,
             # Full DRSUAPI replication (DCSync-All): krbtgt + every user's hash.
             # Tag the provenance so the Compromised Credentials views (web card,
             # report, `creds show`) attribute each account to DCSync instead of
             # rendering an empty/"via unknown" method.
             credential_origin="dcsync",
+            **_batch_kwargs,
         )
-        _render_dcsync_batch_cracking_summary(
-            shell=shell,
-            domain=domain,
-            credentials=creds_to_persist,
+        # Recovering the passwords behind those hashes is a follow-up of the
+        # replication, not part of it: it can take minutes (a budgeted local
+        # wordlist attack) while the replication took under a second. Inside
+        # an attack-path step it runs once the step's outcome is reported, so
+        # the step never reads as running while the hashes are cracked; outside
+        # one it runs right here, as it always did.
+        _replicated = list(raw_credentials)
+
+        def _recover_replicated_passwords() -> None:
+            from adscan_internal.cli.creds import (  # noqa: PLC0415
+                resolve_credential_pairs_for_batch,
+            )
+
+            recovered_from: dict[str, str] = {}
+            resolved = resolve_credential_pairs_for_batch(
+                shell,
+                credentials=_replicated,
+                domain=domain,
+                skip_hash_cracking=False,
+                offline_crack_outcome=recovered_from,
+            )
+            recovered = [
+                (user, secret)
+                for user, secret in resolved
+                if str(user).lower() in recovered_from
+            ]
+            if recovered:
+                add_credentials_batch(
+                    shell=shell,
+                    domain=domain,
+                    credentials=recovered,
+                    skip_hash_cracking=True,
+                    offline_crack_sources=recovered_from,
+                    credential_origin="dcsync",
+                    **_batch_kwargs,
+                )
+            _render_dcsync_batch_cracking_summary(
+                shell=shell,
+                domain=domain,
+                credentials=resolved,
+                enabled_hint=dict(enabled_by_account),
+                rid_hint=dict(rid_by_account),
+            )
+            if recovered:
+                try:
+                    from adscan_internal.services.dcsync_inventory_persistence import (  # noqa: PLC0415
+                        write_dcsync_dump_file,
+                    )
+
+                    write_dcsync_dump_file(
+                        shell,
+                        domain=domain,
+                        raw_credentials=_replicated,
+                        plaintext_recovered_users=[user for user, _ in recovered],
+                        sid_by_account=sid_by_account,
+                    )
+                except Exception as _inv_exc:  # noqa: BLE001
+                    telemetry.capture_exception(_inv_exc)
+                    print_exception(exception=_inv_exc)
+
+        from adscan_internal.services.attack_path_execution_run import (  # noqa: PLC0415
+            run_after_step_settles,
+        )
+        from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
+            FOLLOWUP_OFFLINE_PASSWORD_RECOVERY,
+        )
+
+        run_after_step_settles(
+            shell, FOLLOWUP_OFFLINE_PASSWORD_RECOVERY, _recover_replicated_passwords
         )
         try:
             created_domain_reuse_edges = _record_dcsync_domain_password_reuse(
@@ -2000,19 +2292,46 @@ def execute_dcsync_native(
     # ACCESS_DENIED on C$).  Calling add_credential first ensures the picker
     # finds the DA credential and uses it for flags.
     if verify_credential:
+        from adscan_internal.cli.creds import add_credential as _add_credential  # noqa: PLC0415
+
+        def _persist_replicated(acct: str, secret: str, *, cracked_from: str | None = None) -> None:
+            _add_credential(
+                shell=shell,
+                domain=domain,
+                user=acct,
+                cred=secret,
+                skip_hash_cracking=True,
+                verify_credential=True,
+                # DCSync already announced the credential — suppress the
+                # duplicate verification panel and TGT-generation messages.
+                ui_silent=True,
+                credential_origin="dcsync",
+                offline_crack_source_hash=cracked_from,
+            )
+
+        def _crack_and_persist(acct: str, nt: str) -> None:
+            try:
+                recovered, still_hash = shell._handle_hash_cracking(domain, acct, nt)
+            except Exception:  # noqa: BLE001 - the stored hash stays usable
+                return
+            if not still_hash and recovered and recovered != nt:
+                _persist_replicated(acct, recovered, cracked_from=nt)
+
         for acct, cred_value in creds_to_persist:
             try:
-                shell.add_credential(
-                    domain,
-                    acct,
-                    cred_value,
-                    skip_hash_cracking=True,
-                    verify_credential=True,
-                    # DCSync already announced the credential — suppress the
-                    # duplicate verification panel and TGT-generation messages.
-                    ui_silent=True,
-                    credential_origin="dcsync",
-                )
+                if crack_after_step:
+                    store_then_crack_after_step(
+                        shell,
+                        secrets=[cred_value],
+                        store_without_cracking=functools.partial(
+                            _persist_replicated, acct, cred_value
+                        ),
+                        store_and_crack=functools.partial(
+                            _crack_and_persist, acct, cred_value
+                        ),
+                    )
+                else:
+                    _persist_replicated(acct, cred_value)
             except Exception as _ac_exc:  # noqa: BLE001
                 telemetry.capture_exception(_ac_exc)
                 print_exception(exception=_ac_exc)

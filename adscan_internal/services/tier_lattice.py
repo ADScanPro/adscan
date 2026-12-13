@@ -37,8 +37,10 @@ from adscan_internal.services.compromise_class import (
 )
 from adscan_internal.services.edge_kind import EdgeKind, classify_edge_kind
 from adscan_internal.services.post_exploitation.access_followups import (
+    ARRIVAL_ACCESS,
+    ARRIVAL_CLASS_RELATIONS,
+    arrival_class_for_target,
     get_access_lane,
-    grants_host_system_session,
     is_principal_compromise_followup,
     is_self_credential_followup,
 )
@@ -82,38 +84,37 @@ class TargetTier:
 
 
 def source_grants_local_admin_for_relation(
-    relation: str | None, source_node: Mapping[str, Any] | None
+    relation: str | None,
+    source_node: Mapping[str, Any] | None,
+    target_node: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True when ``relation`` from ``source_node`` yields local admin.
+    """Return True when ``relation`` onto ``target_node`` yields local admin.
 
     The access-lane model (``access_followups._ACCESS_LANES``) is the single
     truth for which ACCESS relations confer a local-admin session
-    (``unlocks_self_credential``). ``SPNJack`` is the only non-access
-    (ESCALATION) relation that deterministically grants local admin.
-    ``AllowedToDelegate`` does so ONLY when the source has protocol transition
-    (``hastrustedtoauth`` / TrustedToAuthForDelegation) — the C1 conditional.
-    The MSSQL SYSTEM-escalation self-loops (``MssqlSeImpersonateEscalation`` /
-    ``MssqlTokenTheftEscalation``) grant local admin unconditionally: reaching
-    ``NT AUTHORITY\\SYSTEM`` on the host IS the host machine account, so the
-    self-credential DumpLSA bridge and the direct-DCSync bridge (F6) both unlock
-    off them, exactly as they do off ``AdminTo`` (``grants_host_system_session``).
+    (``unlocks_self_credential``). The target-dependent relations
+    (``ARRIVAL_CLASS_RELATIONS``: the delegation-class steps with or without
+    protocol transition, and GPOImmediateTask) confer it when their arrival is
+    ACCESS, that is on a member computer; on a writable domain controller or a
+    group they are a compromise, not a session. The MSSQL SYSTEM escalations
+    (``MssqlSeImpersonateEscalation`` / ``MssqlTokenTheftEscalation``) are in that
+    set: on a member they mint a local administrator (ACCESS), on a writable DC
+    a member of BUILTIN\\Administrators (COMPROMISE).
+
+    ``source_node`` is kept for callers; no rule reads it any more (protocol
+    transition changes how the ticket is obtained, not what it yields).
     """
+    del source_node
     rel = str(relation or "").strip().lower()
     lane = get_access_lane(rel)
     if lane is not None:
         return lane.unlocks_self_credential
-    if rel == "spnjack":
-        return True
-    if grants_host_system_session(rel):
-        return True
-    if rel == "allowedtodelegate":
-        props = (
-            source_node.get("properties")
-            if isinstance(source_node, Mapping)
-            and isinstance(source_node.get("properties"), Mapping)
-            else {}
-        )
-        return bool(props.get("hastrustedtoauth"))
+    if rel in ARRIVAL_CLASS_RELATIONS:
+        if target_node is None:
+            # No target to judge: the relation in general, which lands on a
+            # member computer as a local-admin session.
+            return True
+        return arrival_class_for_target(target_node) == ARRIVAL_ACCESS
     return False
 
 
@@ -122,13 +123,14 @@ def edge_grants_local_admin_session(
 ) -> bool:
     """Return True when this edge yields a deterministic local-admin session.
 
-    Relocated from attack_graph_core (unchanged behavior). Resolves the source
-    node from ``nodes_map`` and defers to
+    Resolves the edge's target from ``nodes_map`` and defers to
     :func:`source_grants_local_admin_for_relation`.
     """
-    source_node = nodes_map.get(str(edge.get("from") or "").strip())
+    target_node = nodes_map.get(str(edge.get("to") or "").strip())
     return source_grants_local_admin_for_relation(
-        edge.get("relation"), source_node if isinstance(source_node, dict) else None
+        edge.get("relation"),
+        None,
+        target_node if isinstance(target_node, dict) else {},
     )
 
 
@@ -195,7 +197,7 @@ def classify_target_tier(
 
     # 4. Local-admin-conferring escalation/delegation (SPNJack, AllowedToDelegate
     #    with T2A4D). The C1 conditional lives in source_grants_local_admin_*.
-    if source_grants_local_admin_for_relation(rel, source_node):
+    if source_grants_local_admin_for_relation(rel, source_node, target_node):
         return TargetTier(lane="os", level=PrivLevel.LOCAL_ADMIN.rank)
 
     # 5. EdgeKind fallback for unmapped-semantics edges (research §1c/§1d).

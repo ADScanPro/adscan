@@ -19,10 +19,14 @@ from adscan_core.engagement.model import (
     ACTIVE_STATUSES,
     RUN_COMPLETE,
     RUN_UNKNOWN,
+    STATUS_OBJECT_REMOVED,
     STATUS_REMEDIATED,
     TERMINAL_STATUSES,
     CheckCoverage,
+    OBJECT_DELETED,
+    OBJECT_NOT_SEEN,
     CheckStatus,
+    DirectoryPresence,
     ItemResult,
     Observed,
     PriorItem,
@@ -56,6 +60,14 @@ REASON_CHECK_PARTIAL = "check_partial"
 REASON_CHECK_FAILED = "check_failed"
 REASON_SCOPE_MISMATCH = "scope_mismatch"
 REASON_VANTAGE = "vantage"
+#: The object the item acts on was neither found live nor found deleted by the
+#: run: gone, or hidden from the run's account by its permissions. The run
+#: cannot tell which, so the item is left as it was.
+REASON_OBJECT_NOT_SEEN = "object_not_seen"
+
+#: Statuses of an item that is closed and absent: nothing to decide while it
+#: stays absent, reopened when it comes back.
+_CLOSED_STATUSES = frozenset({STATUS_REMEDIATED, STATUS_OBJECT_REMOVED})
 
 
 def _coverage_for(
@@ -172,6 +184,7 @@ def _absent(
     item: PriorItem,
     coverage: RunCoverage,
     spec_lookup: SpecLookup,
+    presence: Optional[DirectoryPresence] = None,
 ) -> ItemResult:
     if coverage.run_status == RUN_UNKNOWN:
         return ItemResult(item.item_id, Transition.NOT_REEVALUATED, REASON_COVERAGE_UNKNOWN)
@@ -187,6 +200,15 @@ def _absent(
     failure = _check_failure(item, spec, coverage)
     if failure is not None:
         return ItemResult(item.item_id, Transition.NOT_REEVALUATED, failure)
+    # The checks ran. An item whose object the run did not find live vanished
+    # with the object, which is not a fix of the item's condition (gate finding
+    # R54). Only a deletion the run READ closes it; an object the run could not
+    # see (gone, or hidden from its account) leaves it not re-checked.
+    absence = presence.absence(item.object_id) if presence is not None else None
+    if absence == OBJECT_DELETED:
+        return ItemResult(item.item_id, Transition.OBJECT_REMOVED)
+    if absence == OBJECT_NOT_SEEN:
+        return ItemResult(item.item_id, Transition.NOT_REEVALUATED, REASON_OBJECT_NOT_SEEN)
     return ItemResult(item.item_id, Transition.REMEDIATED)
 
 
@@ -198,6 +220,7 @@ def reconcile(
     spec_lookup: SpecLookup = spec_for,
     terminal_ids: frozenset[str] = frozenset(),
     absence_reason: Optional[str] = None,
+    presence: Optional[DirectoryPresence] = None,
 ) -> list[ItemResult]:
     """Decide the lifecycle transition of every item for one run.
 
@@ -212,6 +235,12 @@ def reconcile(
             (the artifact listing what is present was unreadable): every absent
             active item is then ``NOT_REEVALUATED`` with this reason, whatever
             the coverage says.
+        presence: What this run established about the domain's principals.
+            An absent item (whose checks ran) is ``OBJECT_REMOVED`` when the
+            run read its object deleted, and ``NOT_REEVALUATED``
+            (``object_not_seen``) when the run did not find the object at all;
+            never ``REMEDIATED`` in either case. ``None`` keeps the absence
+            rule alone (a recheck, which reads no directory).
 
     Returns:
         One :class:`ItemResult` per item that needs a decision, ordered by
@@ -228,7 +257,7 @@ def reconcile(
             results[obs.item_id] = ItemResult(obs.item_id, Transition.NEW)
         elif obs.item_id in terminal_ids or before.status in TERMINAL_STATUSES:
             results[obs.item_id] = ItemResult(obs.item_id, Transition.TERMINAL_UNCHANGED)
-        elif before.status == STATUS_REMEDIATED:
+        elif before.status in _CLOSED_STATUSES:
             results[obs.item_id] = ItemResult(obs.item_id, Transition.REOPENED)
         else:
             results[obs.item_id] = ItemResult(obs.item_id, Transition.STILL_PRESENT)
@@ -244,8 +273,9 @@ def reconcile(
                     item.item_id, Transition.NOT_REEVALUATED, absence_reason
                 )
             else:
-                results[item.item_id] = _absent(item, coverage, spec_lookup)
-        # Already remediated and still absent: nothing to decide.
+                results[item.item_id] = _absent(item, coverage, spec_lookup, presence)
+        # Already closed (remediated, or its object removed) and still absent:
+        # nothing to decide.
 
     return [results[k] for k in sorted(results)]
 
@@ -284,7 +314,7 @@ def reconcile_path(
             return ItemResult(path_id, Transition.NEW)
         if prior_status in TERMINAL_STATUSES:
             return ItemResult(path_id, Transition.TERMINAL_UNCHANGED)
-        if prior_status == STATUS_REMEDIATED:
+        if prior_status in _CLOSED_STATUSES:
             return ItemResult(path_id, Transition.REOPENED)
         return ItemResult(path_id, Transition.STILL_PRESENT)
     if prior_status in TERMINAL_STATUSES:
@@ -295,4 +325,8 @@ def reconcile_path(
         return ItemResult(path_id, Transition.NOT_REEVALUATED, REASON_NO_STEP_EVIDENCE)
     if Transition.REMEDIATED in step_transitions:
         return ItemResult(path_id, Transition.REMEDIATED)
+    if Transition.OBJECT_REMOVED in step_transitions:
+        # The route vanished because an object one of its steps acts on left
+        # the directory: not a fix, and nothing left to act on.
+        return ItemResult(path_id, Transition.OBJECT_REMOVED)
     return ItemResult(path_id, Transition.NOT_REEVALUATED, REASON_STEP_UNVERIFIED)

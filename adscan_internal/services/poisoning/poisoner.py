@@ -24,7 +24,11 @@ import contextlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from adscan_internal.rich_output import print_info_debug
+from rich.markup import escape as escape_markup
+
+from adscan_internal.rich_output import mark_sensitive, print_info_debug
+from adscan_internal.services.poisoning import query_ledger as ql
+from adscan_internal.services.poisoning.interface_scope import InterfaceScope
 from adscan_internal.services.poisoning.packets import (
     build_llmnr_response,
     build_mdns_response,
@@ -98,6 +102,28 @@ def _interface_ipv4_addresses(interface_name: str) -> list[str]:
         return []
 
 
+def _interface_ipv4_networks(interface_name: str) -> list[str]:
+    """Return the IPv4 networks ``interface_name`` sits on (possibly empty)."""
+
+    from adscan_core.pal import net as pal_net
+
+    try:
+        return list(pal_net.interface_ipv4_networks_for(interface_name) or [])
+    except Exception:  # noqa: BLE001 - unreadable networks answer nothing
+        return []
+
+
+def _interface_index(interface_name: str) -> int | None:
+    """Return the kernel index of ``interface_name`` (``None`` when not checkable)."""
+
+    from adscan_core.pal import net as pal_net
+
+    try:
+        return pal_net.interface_index(interface_name)
+    except Exception:  # noqa: BLE001 - no index, the source-network check stands alone
+        return None
+
+
 def _kernel_source_toward(victim_ip: str) -> str | None:
     """The source address the kernel would use toward ``victim_ip`` (or ``None``)."""
 
@@ -124,6 +150,35 @@ def _querying_host_in_scope(victim_ip: str) -> bool:
     return host_scope_verdict(None, host=victim_ip, connect_address=victim_ip).allowed
 
 
+def _skip_reason(
+    config: PoisonerConfig,
+    *,
+    our_ipv4: str | None,
+    victim_ip: str,
+    queried_name: str,
+) -> str | None:
+    """Why this query must NOT be answered, or ``None`` to answer it.
+
+    Applies the allow/deny filters, the engagement scope first. Called for
+    every datagram, so a scope change made while the job runs applies to the
+    next query. A querying host the engagement scope excludes is never
+    answered. The returned token is the decision the query ledger records.
+    """
+
+    if victim_ip in config.ip_denylist:
+        return ql.SKIP_IP_DENYLIST
+    if not _querying_host_in_scope(victim_ip):
+        return ql.SKIP_OUT_OF_SCOPE
+    if our_ipv4 and victim_ip == our_ipv4:
+        # Don't poison our own probes.
+        return ql.SKIP_OWN_PROBE
+    if config.name_allowlist:
+        lowered = queried_name.casefold()
+        if not any(token.casefold() in lowered for token in config.name_allowlist):
+            return ql.SKIP_NAME_FILTERED
+    return None
+
+
 def _should_respond(
     config: PoisonerConfig,
     *,
@@ -131,25 +186,14 @@ def _should_respond(
     victim_ip: str,
     queried_name: str,
 ) -> bool:
-    """Apply allow/deny filters, the engagement scope first.
+    """Whether this query is answered (see :func:`_skip_reason`)."""
 
-    Called for every datagram, so a scope change made while the job runs
-    applies to the next query. A querying host the engagement scope excludes
-    is never answered.
-    """
-
-    if victim_ip in config.ip_denylist:
-        return False
-    if not _querying_host_in_scope(victim_ip):
-        return False
-    if our_ipv4 and victim_ip == our_ipv4:
-        # Don't poison our own probes.
-        return False
-    if config.name_allowlist:
-        lowered = queried_name.casefold()
-        if not any(token.casefold() in lowered for token in config.name_allowlist):
-            return False
-    return True
+    return (
+        _skip_reason(
+            config, our_ipv4=our_ipv4, victim_ip=victim_ip, queried_name=queried_name
+        )
+        is None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +224,14 @@ class _Poisoner:
             _interface_ipv4_addresses(config.interface_name)
         ) | ({self._our_ipv4} if self._our_ipv4 else set())
         self._raw_socket = None  # set in start() after asysocks binds
+        # Until the socket says the kernel reports arrival interfaces (start()),
+        # only the source-network half of the interface scope can be checked.
+        self._interface_scope = InterfaceScope.build(
+            config.interface_name,
+            ifindex=None,
+            networks=_interface_ipv4_networks(config.interface_name),
+        )
+        self._ledger = ql.QueryLedger(self.protocol)
 
     def _advertise_ipv4_for(self, victim_ip: str) -> str | None:
         """Return the address to put in the poisoned answer for ``victim_ip``.
@@ -222,7 +274,14 @@ class _Poisoner:
             self._listen_port(),
             UniProto.SERVER_UDP,
         )
-        self._server = UniServer(target, Packetizer(), bindtype=self.bindtype)
+        # The interface's addresses come from the PAL, so the server joins its
+        # groups on a platform where the vendored lookup has no backend (Windows).
+        self._server = UniServer(
+            target,
+            Packetizer(),
+            bindtype=self.bindtype,
+            interface_ips=_interface_ipv4_addresses(self._config.interface_name) or None,
+        )
         ok, err = await self._server.start_udp_server()
         if not ok:
             raise RuntimeError(
@@ -230,14 +289,35 @@ class _Poisoner:
                 f"{self._config.interface_name}: {err}"
             )
         in_queue: asyncio.Queue = self._server.udpprotocol.in_queue
+        socket_scope = dict(getattr(self._server, "udp_interface_scope", None) or {})
+        self._interface_scope = InterfaceScope.build(
+            self._config.interface_name,
+            ifindex=(
+                _interface_index(self._config.interface_name)
+                if socket_scope.get("arrival_interface")
+                else None
+            ),
+            networks=_interface_ipv4_networks(self._config.interface_name),
+        )
         # asyncio.trsock.TransportSocket (Python ≥3.12) has no sendto().
         # Use the raw socket stored on udpsocket instead.
         self._raw_socket = self._server.udpsocket
         self._stop_event.clear()
         self._task = asyncio.create_task(self._dispatch_loop(in_queue))
         print_info_debug(
-            f"[{self.protocol}-poisoner] listening on iface "
-            f"{self._config.interface_name}, advertising {self._our_ipv4}"
+            f"poisoner {self.protocol}: listening on iface "
+            f"{self._config.interface_name}, advertising "
+            f"{mark_sensitive(self._our_ipv4 or '-', 'ip')}; "
+            f"{self._interface_scope.describe()} (socket bound to the interface: "
+            f"{'yes' if socket_scope.get('device_bound') else 'no'}, own multicast "
+            f"groups only: {'yes' if socket_scope.get('own_groups_only') else 'no'}"
+            + (
+                f", receives the interface's broadcasts: "
+                f"{'yes' if socket_scope.get('receives_broadcast') else 'no'}"
+                if "receives_broadcast" in socket_scope
+                else ""
+            )
+            + ")"
         )
 
     async def stop(self) -> None:
@@ -255,16 +335,76 @@ class _Poisoner:
                 with contextlib.suppress(Exception):
                     transport.close()
             self._server = None
+        self._ledger.summarize(final=True)
 
     # -- subclass hooks ----------------------------------------------------
 
     def _listen_port(self) -> int:
         raise NotImplementedError
 
-    async def _handle_datagram(
-        self, sock, data: bytes, addr: tuple[str, int]
-    ) -> None:
+    def _parse(self, data: bytes):  # noqa: ANN202 - protocol-specific query type
         raise NotImplementedError
+
+    def _build_reply(self, query, our_ipv4: str | None) -> bytes | None:  # noqa: ANN001
+        raise NotImplementedError
+
+    def _requires_ipv4(self) -> bool:
+        return False
+
+    async def _handle_datagram(
+        self,
+        sock,  # noqa: ANN001, ARG002
+        data: bytes,
+        addr: tuple[str, int],
+        arrival_ifindex: int | None = None,
+    ) -> None:
+        """Parse, decide, answer, and record the decision in the query ledger.
+
+        The interface scope comes first: a datagram that arrived on another
+        interface, or from an address outside this interface's networks, is
+        discarded before it is read as a query, and only counted.
+        """
+
+        victim_ip = addr[0].replace("::ffff:", "")
+        refusal = self._interface_scope.refusal(victim_ip, arrival_ifindex=arrival_ifindex)
+        if refusal is not None:
+            self._ledger.record_out_of_interface_scope(source_ip=victim_ip, reason=refusal)
+            return
+        query = self._parse(data)
+        if query is None:
+            self._ledger.record(
+                querier_ip=victim_ip, queried_name="", decision=ql.SKIP_UNPARSED
+            )
+            return
+        name = query.name
+        if self._is_own_address(victim_ip):
+            self._ledger.record(
+                querier_ip=victim_ip, queried_name=name, decision=ql.SKIP_OWN_ADDRESS
+            )
+            return
+        our_ipv4 = self._advertise_ipv4_for(victim_ip)
+        reason = _skip_reason(
+            self._config, our_ipv4=our_ipv4, victim_ip=victim_ip, queried_name=name
+        )
+        if reason is None and self._requires_ipv4() and our_ipv4 is None:
+            reason = ql.SKIP_NO_IPV4
+        if reason is not None:
+            self._ledger.record(querier_ip=victim_ip, queried_name=name, decision=reason)
+            return
+        reply = self._build_reply(query, our_ipv4)
+        if reply is None:
+            self._ledger.record(
+                querier_ip=victim_ip, queried_name=name, decision=ql.SKIP_NO_REPLY
+            )
+            return
+        if self._raw_socket is None:
+            self._ledger.record(
+                querier_ip=victim_ip, queried_name=name, decision=ql.SKIP_NO_SOCKET
+            )
+            return
+        self._raw_socket.sendto(reply, addr)
+        self._ledger.record(querier_ip=victim_ip, queried_name=name, decision=ql.ANSWERED)
+        await self._emit(PoisonObservation(self.protocol, victim_ip, name))
 
     # -- main loop ---------------------------------------------------------
 
@@ -274,15 +414,19 @@ class _Poisoner:
                 item = await asyncio.wait_for(in_queue.get(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
-            if not isinstance(item, tuple) or len(item) != 3:
+            if not isinstance(item, tuple) or len(item) not in (3, 4):
                 # connection_lost path: (None, exc) — exit cleanly.
                 return
-            sock, data, addr = item
+            # A fourth element is the arrival interface the kernel reported.
+            sock, data, addr = item[:3]
+            arrival_ifindex = item[3] if len(item) == 4 else None
             try:
-                await self._handle_datagram(sock, data, addr)
+                await self._handle_datagram(sock, data, addr, arrival_ifindex)
             except Exception as exc:  # noqa: BLE001
                 print_info_debug(
-                    f"[{self.protocol}-poisoner] handler error from {addr}: {exc}"
+                    f"poisoner {self.protocol}: handler error from "
+                    f"{mark_sensitive(str(addr[0] if addr else '-'), 'ip')}: "
+                    f"{escape_markup(str(exc))}"
                 )
 
     async def _emit(self, observation: PoisonObservation) -> None:
@@ -302,28 +446,17 @@ class LLMNRPoisoner(_Poisoner):
     def _listen_port(self) -> int:
         return 5355
 
-    async def _handle_datagram(self, sock, data: bytes, addr: tuple[str, int]) -> None:
-        query = parse_llmnr_query(data)
-        if query is None:
-            return
-        victim_ip = addr[0].replace("::ffff:", "")
-        if self._is_own_address(victim_ip):
-            return
-        our_ipv4 = self._advertise_ipv4_for(victim_ip)
-        if not _should_respond(self._config, our_ipv4=our_ipv4, victim_ip=victim_ip, queried_name=query.name):
-            return
+    def _parse(self, data: bytes):  # noqa: ANN202
+        return parse_llmnr_query(data)
+
+    def _build_reply(self, query, our_ipv4: str | None) -> bytes | None:  # noqa: ANN001
         ttl = self._config.ttl_seconds if self._config.ttl_seconds is not None else 30
-        reply = build_llmnr_response(
+        return build_llmnr_response(
             query,
             our_ipv4=our_ipv4,
             our_ipv6=self._our_ipv6,
             ttl_seconds=ttl,
         )
-        if reply is None:
-            return
-        if self._raw_socket is not None:
-            self._raw_socket.sendto(reply, addr)
-        await self._emit(PoisonObservation("llmnr", victim_ip, query.name))
 
 
 # ---------------------------------------------------------------------------
@@ -337,28 +470,17 @@ class MDNSPoisoner(_Poisoner):
     def _listen_port(self) -> int:
         return 5353
 
-    async def _handle_datagram(self, sock, data: bytes, addr: tuple[str, int]) -> None:
-        query = parse_mdns_query(data)
-        if query is None:
-            return
-        victim_ip = addr[0].replace("::ffff:", "")
-        if self._is_own_address(victim_ip):
-            return
-        our_ipv4 = self._advertise_ipv4_for(victim_ip)
-        if not _should_respond(self._config, our_ipv4=our_ipv4, victim_ip=victim_ip, queried_name=query.name):
-            return
+    def _parse(self, data: bytes):  # noqa: ANN202
+        return parse_mdns_query(data)
+
+    def _build_reply(self, query, our_ipv4: str | None) -> bytes | None:  # noqa: ANN001
         ttl = self._config.ttl_seconds if self._config.ttl_seconds is not None else 120
-        reply = build_mdns_response(
+        return build_mdns_response(
             query,
             our_ipv4=our_ipv4,
             our_ipv6=self._our_ipv6,
             ttl_seconds=ttl,
         )
-        if reply is None:
-            return
-        if self._raw_socket is not None:
-            self._raw_socket.sendto(reply, addr)
-        await self._emit(PoisonObservation("mdns", victim_ip, query.name))
 
 
 # ---------------------------------------------------------------------------
@@ -372,27 +494,17 @@ class NBTNSPoisoner(_Poisoner):
     def _listen_port(self) -> int:
         return 137
 
-    async def _handle_datagram(self, sock, data: bytes, addr: tuple[str, int]) -> None:
-        query = parse_nbtns_query(data)
-        if query is None:
-            return
-        victim_ip = addr[0].replace("::ffff:", "")
-        if self._is_own_address(victim_ip):
-            return
-        our_ipv4 = self._advertise_ipv4_for(victim_ip)
-        if not _should_respond(self._config, our_ipv4=our_ipv4, victim_ip=victim_ip, queried_name=query.name):
-            return
-        if our_ipv4 is None:
-            return  # NBT-NS is IPv4-only — can't respond without an IPv4.
+    def _requires_ipv4(self) -> bool:
+        return True  # NBT-NS is IPv4-only — can't respond without an IPv4.
+
+    def _parse(self, data: bytes):  # noqa: ANN202
+        return parse_nbtns_query(data)
+
+    def _build_reply(self, query, our_ipv4: str | None) -> bytes | None:  # noqa: ANN001
         ttl = (
             self._config.ttl_seconds if self._config.ttl_seconds is not None else 165
         )
-        reply = build_nbtns_response(
-            query, our_ipv4=our_ipv4, ttl_seconds=ttl
-        )
-        if self._raw_socket is not None:
-            self._raw_socket.sendto(reply, addr)
-        await self._emit(PoisonObservation("nbtns", victim_ip, query.name))
+        return build_nbtns_response(query, our_ipv4=our_ipv4, ttl_seconds=ttl)
 
 
 __all__ = [

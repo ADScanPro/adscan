@@ -121,7 +121,12 @@ class CarriedCredential:
 
 
 # Which material source a resolved step actor came from — ranked by specificity
-# of proof (a purpose-minted scoped ticket outranks a generic machine account).
+# of proof. Material THIS route produced (the account a create/promote step of the
+# route minted, or the ticket it holds) is the MOST specific proof: a route proves
+# itself with its own material, never with another route's ticket or machine account.
+ACTOR_SOURCE_ROUTE_MATERIAL: Final[str] = "route_material"
+#: Ranked below route material (a purpose-minted scoped ticket outranks a generic
+#: machine account), but a scoped ticket this route did NOT produce is foreign.
 ACTOR_SOURCE_SCOPED_TICKET: Final[str] = "scoped_ticket"
 ACTOR_SOURCE_CARRY_FORWARD: Final[str] = "carry_forward"
 ACTOR_SOURCE_MACHINE_ACCOUNT: Final[str] = "machine_account"
@@ -132,11 +137,46 @@ ACTOR_SOURCE_GENERIC_HOST: Final[str] = "generic_host"
 #: the SAME bind that proved the no-credential read during enrichment. This is the
 #: fifth actionable route alongside the four above; it carries NO password/hash.
 ACTOR_SOURCE_UNAUTHENTICATED: Final[str] = "unauthenticated"
+#: An in-SQL step (xp_cmdshell, the SYSTEM escalations, an OPENROWSET read, a
+#: linked-server hop) run in the SQL session the route ARRIVED with: the login of
+#: its SQLAdmin / SQLAccess step, never the account of the host node the step is
+#: drawn on. Own lineage is decided per actor (the arrival login is the route's
+#: own; a login picked only because nothing else was held is not).
+ACTOR_SOURCE_MSSQL_SESSION: Final[str] = "mssql_session"
+
+#: Actor sources that are unconditionally the executing route's OWN lineage: material
+#: the route produced, the credential-less entry bind that proved the route, a prior
+#: access foothold of the route, and the route's own source principal (ANY owned
+#: principal that is the step's source or a member of it is valid proof). A scoped
+#: ticket is own ONLY when this route minted it; a machine account or a generic host
+#: credential ONLY when this route recovered or created its credential (or it can act
+#: as the step's source after all). The resolver decides, once, per actor
+#: (``StepExecutionActor.own_material``); this set is the unconditional half.
+OWN_LINEAGE_ACTOR_SOURCES: Final[frozenset[str]] = frozenset(
+    {
+        ACTOR_SOURCE_ROUTE_MATERIAL,
+        ACTOR_SOURCE_UNAUTHENTICATED,
+        ACTOR_SOURCE_CARRY_FORWARD,
+        ACTOR_SOURCE_SOURCE_OWNED,
+    }
+)
 
 #: The two credential-less bind kinds the unauthenticated actor can carry. Keyed
 #: off the synthetic entry's ``reached_via`` token, never string-parsed from a label.
 BIND_KIND_NULL: Final[str] = "null"
 BIND_KIND_GUEST: Final[str] = "guest"
+#: Not a bind: the entry is a capture the run already made from a position on the
+#: network (broadcast poisoning, cracked offline). Nothing is re-sent; executing it
+#: hands the recovered credential to the next step.
+BIND_KIND_CAPTURE: Final[str] = "capture"
+
+#: The ``reached_via`` token each actor kind stands for, so a re-recorded entry step
+#: keeps its real origin (``adscan_core.reporting.unauthenticated_reach`` tokens).
+REACHED_VIA_FOR_BIND_KIND: Final[dict[str, str]] = {
+    BIND_KIND_NULL: "null_session",
+    BIND_KIND_GUEST: "guest_session",
+    BIND_KIND_CAPTURE: "broadcast_poisoning",
+}
 
 
 @dataclass(frozen=True)
@@ -170,6 +210,20 @@ class StepExecutionActor:
     islocal: str = "false"
     source: str = ""
     bind_kind: str | None = None
+    #: Whether this material is the executing ROUTE'S OWN lineage: ``True`` (the
+    #: route's source principal, its carried foothold, the entry bind, material it
+    #: produced, a ticket it minted), ``False`` (material another route minted or
+    #: recovered, used because the route has none of its own), ``None`` when no
+    #: route is executing (there is no lineage to speak of). Computed ONCE, by the
+    #: resolver; a step run with ``False`` never makes its route ``exploited``.
+    own_material: bool | None = None
+    #: The account is one ADscan CREATED for the executing route (and removes when
+    #: the route ends), as opposed to a credential the route recovered.
+    created_by_route: bool = False
+    #: For foreign material, the route that produced it when known
+    #: (``{"source", "target"}`` graph labels), so the report can say where the
+    #: credential that ran this step came from.
+    material_origin: Any = None
 
     @property
     def is_ccache(self) -> bool:
@@ -502,8 +556,11 @@ __all__ = [
     "ACTOR_SOURCE_CARRY_FORWARD",
     "ACTOR_SOURCE_GENERIC_HOST",
     "ACTOR_SOURCE_MACHINE_ACCOUNT",
+    "ACTOR_SOURCE_MSSQL_SESSION",
+    "ACTOR_SOURCE_ROUTE_MATERIAL",
     "ACTOR_SOURCE_SCOPED_TICKET",
     "ACTOR_SOURCE_SOURCE_OWNED",
+    "OWN_LINEAGE_ACTOR_SOURCES",
     "APPLIED_DOMAIN",
     "APPLIED_LOCAL",
     "CarriedCredential",

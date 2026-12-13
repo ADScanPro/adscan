@@ -71,12 +71,22 @@ def _scope_excluded_hostnames(report: dict[str, Any] | None) -> set[str]:
     }
 
 
-def _interface_can_receive_callback(name: str) -> bool:
+def _interface_can_receive_callback(name: str, shell: Any = None, domain: str | None = None) -> bool:
     from adscan_core.callback_interfaces import (  # noqa: PLC0415
         interface_can_receive_callback,
     )
 
-    return interface_can_receive_callback(name)
+    asset_ips: list[str] | None = None
+    if shell is not None:
+        try:
+            from adscan_internal.services.network_segments import (  # noqa: PLC0415
+                collect_in_scope_asset_ips,
+            )
+
+            asset_ips = collect_in_scope_asset_ips(shell, domain=domain)
+        except Exception:  # noqa: BLE001 - judge by kind only
+            asset_ips = None
+    return interface_can_receive_callback(name, asset_ips=asset_ips)
 
 
 def _resolve_vantage(shell: Any, domain: str | None = None) -> dict[str, Any]:
@@ -100,7 +110,7 @@ def _resolve_vantage(shell: Any, domain: str | None = None) -> dict[str, Any]:
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
     interface = str(getattr(shell, "interface", "") or "").strip()
-    if interface and not _interface_can_receive_callback(interface):
+    if interface and not _interface_can_receive_callback(interface, shell, domain):
         interface = ""
     address = ""
     if interface:
@@ -118,6 +128,18 @@ def _resolve_vantage(shell: Any, domain: str | None = None) -> dict[str, Any]:
         if myip_is_declared(shell):
             address = str(getattr(shell, "myip", "") or "").strip()
     return {"interface": interface, "address": address, "interfaces": []}
+
+
+def _resolve_excluded_interfaces(shell: Any) -> list[dict[str, str]]:
+    """Adapters AD traffic used that automatic selection left out (gateway-only, virtual)."""
+    try:
+        from adscan_internal.services import network_segments  # noqa: PLC0415
+
+        return network_segments.excluded_interfaces(shell)
+    except Exception as exc:  # noqa: BLE001 - a declaration aid, never a blocker
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
 
 
 def _resolve_idle_interfaces(shell: Any) -> list[dict[str, str]]:
@@ -231,6 +253,7 @@ def stamp_host_reach_coverage(shell: Any, domain: str) -> dict[str, Any] | None:
             reachability_report=report,
             vantage=_resolve_vantage(shell, domain),
             idle_interfaces=_resolve_idle_interfaces(shell),
+            excluded_interfaces=_resolve_excluded_interfaces(shell),
             excluded_hosts=excluded_hosts,
             unconfirmed_hosts=unconfirmed_hosts,
         )

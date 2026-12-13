@@ -11,11 +11,18 @@ deployment is not Enterprise, at the same three seams:
   grace the licence states for a new code, 7 days by default; offline
   engagement: the environment ledger).
 * :func:`record_pro_scan_bands` — at scan end: the identity band of each
-  admitted forest, queued as a band report when it changed, and written on
+  admitted forest (the sum of its domains' account populations,
+  :mod:`adscan_internal.services.licence_billing_count`), queued as a band report when it changed, and written on
   this run's usage line with the run's size counts and run status
-  (:mod:`adscan_internal.services.licence_run_size`). A partner licence also
-  reports those counts on the band report; every other edition keeps them in
-  its local register.
+  (:mod:`adscan_internal.services.licence_run_size`). A trial or partner
+  licence also reports those counts on the band report
+  (:data:`adscan_core.pro_license.model.RUN_SIZE_EDITIONS`); every other
+  edition keeps them in its local register.
+* :func:`record_pro_domain_collected` — the collector completed the directory
+  read of a domain and persisted it: under a paid or partner licence THIS is
+  when the full scan counts (:func:`adscan_core.pro_license.evaluation.record_collection`).
+  A run that fails or is stopped before it counts for nothing; one killed after
+  it is counted, because the report is queued here, not at scan end.
 * :func:`record_pro_recheck_usage` — after ``adscan recheck``: a usage line
   ``run_kind=recheck`` with its parent scan for each code that scan assessed.
   Nothing is queued for the server: a recheck is never billable.
@@ -58,7 +65,7 @@ from adscan_core.pro_license import client as pro_client
 from adscan_core.pro_license import documents as pro_docs
 from adscan_core.pro_license import evaluation as pro_eval
 from adscan_core.pro_license.billable_engagements import RUN_KIND_FULL_SCAN, RUN_KIND_RECHECK
-from adscan_core.pro_license.model import POLICY_OFFLINE, ProLicense
+from adscan_core.pro_license.model import EDITION_TRIAL, POLICY_OFFLINE, ProLicense
 from adscan_core.pro_license.state import ProLicenseStore
 from adscan_internal import print_error, print_exception, print_info, print_warning, telemetry
 from adscan_internal.rich_output import mark_sensitive
@@ -80,6 +87,19 @@ def _is_pro() -> bool:
 
 def _store() -> ProLicenseStore:
     return ProLicenseStore()
+
+
+def _assert_licence_code_intact() -> None:
+    """In the PRO binary, raise when the licence code was replaced after the build.
+
+    A no-op in source and LITE (the ``# pyarmor:`` line is a comment there). The
+    callers run it inside their ``try``, so a failure refuses exactly like a
+    verifier crash. See :mod:`adscan_internal.cli.licence_integrity`.
+    """
+    from adscan_internal.cli.licence_integrity import assert_licence_closure_armored
+
+    # pyarmor: __assert_armored__(assert_licence_closure_armored)
+    assert_licence_closure_armored()
 
 
 def _required(store: ProLicenseStore) -> bool:
@@ -165,6 +185,7 @@ def ensure_pro_license_allows_new_scan(command_name: str, *, workspace_dir: str 
     later decision of this run reads.
     """
     try:
+        _assert_licence_code_intact()
         store = _store()
         if not _required(store):
             return True
@@ -191,7 +212,7 @@ def ensure_pro_license_allows_new_scan(command_name: str, *, workspace_dir: str 
             "notice_level": status.notice_level,
         },
     )
-    announced = _announce_licence_notice(store, status, check_in_result)
+    _announce_licence_notice(store, status, check_in_result)
     if not status.scans_allowed:
         print_error(status.message)
         if workspace_dir:
@@ -200,12 +221,17 @@ def ensure_pro_license_allows_new_scan(command_name: str, *, workspace_dir: str 
             _write_refusal_marker_in(workspace_dir, f"pro_license_{status.state}", status.message)
         return False
     try:
-        from adscan_core.pro_license.status_view import print_launch_notice
+        from adscan_core.pro_license.launch_messages import KIND_STATUS, launch_messages
+        from adscan_core.pro_license.status_view import print_status_notice
         from adscan_internal.interaction import is_non_interactive
 
-        # The connection notice already covers a document this machine could not refresh.
-        if not (announced and status.refresh_notice):
-            print_launch_notice(status, interactive=not is_non_interactive())
+        # Which messages a launch shows is decided once, for the terminal and
+        # the PRO console alike (adscan_core.pro_license.launch_messages); the
+        # connection message above is the plan's first.
+        plan = launch_messages(store, status, check_in=check_in_result)
+        message = plan.message(KIND_STATUS)
+        if message is not None:
+            print_status_notice(message.level, message.lines[0][1], interactive=not is_non_interactive())
     except Exception as exc:  # noqa: BLE001 - a notice never blocks an allowed launch
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -269,11 +295,114 @@ def _admit_offline(shell: Any, store: ProLicenseStore, licence: ProLicense, iden
     return admission.allowed, admission.message, admission.reason_code or ""
 
 
+def _trust_origin_code(shell: Any, identity: Any, store: ProLicenseStore, licence: ProLicense) -> str | None:
+    """The code of a forest this licence admitted that ``identity`` is reached from through a trust.
+
+    The free trial covers the client environment found from its origin: every
+    forest linked to an admitted forest by a trust ADscan read from an
+    assessed domain controller (direct or transitive, either direction;
+    :func:`adscan_core.environment_ledger.trust_reachable_names`). The admitted
+    forests are this session's (the admission memo) AND every forest this
+    licence admitted before, found by the one-way name tags on its register
+    entries, so a later session that targets the trusted forest directly, or a
+    resume that admits it before the origin, still links it. The server accepts
+    such a registration beyond the trial's one-forest limit when the named code
+    is one this grant registered (founder decision 2026-11-23). None when no
+    admitted forest links to it.
+    """
+    from adscan_core.environment_ledger import trust_reachable_names
+    from adscan_core.pro_license.domain_code import code_for_identity
+
+    own_code, _basis = code_for_identity(licence.domain_code_key, identity)
+    goal = {getattr(identity, "forest_dns_name", ""), getattr(identity, "domain_dns_name", "")} - {""}
+    reachable = trust_reachable_names(getattr(shell, "domains_data", None) or {}, goal)
+    if not reachable:
+        return None
+    for entry in pro_admission_memo(shell).values():
+        known = entry.get("identity")
+        if not entry.get("allowed") or not entry.get("domain_code") or known is None:
+            continue
+        if entry["domain_code"] == own_code:
+            continue
+        names = {getattr(known, "forest_dns_name", ""), getattr(known, "domain_dns_name", "")} - {""}
+        if {n.lower().rstrip(".") for n in names} & reachable:
+            return str(entry["domain_code"])
+    return pro_eval.registered_code_for_trust_names(store, licence, reachable, exclude=own_code)
+
+
+#: Where a workspace keeps the forest identity a run confirmed for a domain
+#: (``domains_data[<domain>]``): deleted with the workspace, never in the
+#: licence directory.
+FOREST_IDENTITY_KEY = "forest_identity"
+
+
+def _stored_forest_identity(shell: Any, domain_norm: str) -> Any:
+    """The confirmed forest identity this workspace kept for ``domain_norm`` (None: none)."""
+    from adscan_core.environment_ledger import ForestIdentity
+
+    data = (getattr(shell, "domains_data", None) or {}).get(domain_norm)
+    record = data.get(FOREST_IDENTITY_KEY) if isinstance(data, dict) else None
+    if not isinstance(record, dict):
+        return None
+    try:
+        identity = ForestIdentity(
+            forest_dns_name=str(record.get("forest_dns_name") or ""),
+            domain_dns_name=str(record.get("domain_dns_name") or ""),
+            root_domain_guid=record.get("root_domain_guid"),
+            domain_guid=record.get("domain_guid"),
+            root_sid=record.get("root_sid") or None,
+            source=str(record.get("source") or ""),
+        )
+    except Exception:  # noqa: BLE001 - an unreadable record is no record
+        return None
+    if identity.provisional or identity.domain_dns_name != domain_norm:
+        return None
+    return identity
+
+
+def _keep_forest_identity(shell: Any, domain_norm: str, identity: Any) -> None:
+    """Keep a confirmed forest identity in the workspace's record of ``domain_norm``."""
+    domains_data = getattr(shell, "domains_data", None)
+    if not isinstance(domains_data, dict) or identity.provisional:
+        return
+    data = domains_data.setdefault(domain_norm, {})
+    if not isinstance(data, dict):
+        return
+    data[FOREST_IDENTITY_KEY] = {
+        "forest_dns_name": identity.forest_dns_name,
+        "domain_dns_name": identity.domain_dns_name,
+        "root_domain_guid": identity.root_domain_guid,
+        "domain_guid": identity.domain_guid,
+        "root_sid": identity.root_sid,
+        "source": identity.source,
+    }
+
+
+def _known_identity(
+    shell: Any, domain_norm: str, store: ProLicenseStore, licence: ProLicense, previous: Any
+) -> Any:
+    """The identity an admission starts from, never weaker than one already confirmed.
+
+    This session's confirmed identity first; then the one the workspace kept,
+    only when this licence vouches for it (the code is in its register and was
+    confirmed for this very domain); otherwise this session's provisional one,
+    which the admission resolves again. A confirmed identity is never replaced
+    by a provisional answer, and is reused without contacting the forest root.
+    """
+    if previous is not None and not getattr(previous, "provisional", True):
+        return previous
+    stored = _stored_forest_identity(shell, domain_norm)
+    if stored is not None and pro_eval.confirmed_identity_vouched(store, licence, stored):
+        return stored
+    return previous
+
+
 def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | None = None, phase: str = "unauth") -> bool:
     """True when assessment of ``domain_norm`` may start under the PRO licence."""
     from adscan_internal.cli.enterprise_license_gate import PHASE_AUTH, resolve_identity_for_admission
 
     try:
+        _assert_licence_code_intact()
         store = _store()
         if not _required(store):
             return True
@@ -301,7 +430,10 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
         run_kind = assessment_run_kind(shell)
         run_id = _run_id()
         identity = resolve_identity_for_admission(
-            shell, domain_norm, dc_ip=dc_ip, known=(previous or {}).get("identity")
+            shell,
+            domain_norm,
+            dc_ip=dc_ip,
+            known=_known_identity(shell, domain_norm, store, licence, (previous or {}).get("identity")),
         )
         supersedes = None
         if previous and previous.get("code_basis") != "root_guid" and previous.get("domain_code"):
@@ -314,6 +446,11 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
             outcome = "offline_admitted" if allowed else "offline_refused"
         else:
             sender = _channel_sender(licence) if run_kind != RUN_KIND_RECHECK else None
+            trust_origin = (
+                _trust_origin_code(shell, identity, store, licence)
+                if licence.edition == EDITION_TRIAL and run_kind == RUN_KIND_FULL_SCAN
+                else None
+            )
             result = pro_eval.admit_domain(
                 store,
                 licence,
@@ -324,6 +461,7 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
                 supersedes=supersedes,
                 run_kind=run_kind,
                 run_id=run_id,
+                trust_origin_code=trust_origin,
             )
             allowed, message, reason = result.allowed, result.message, result.reason_code
             code, basis, outcome = result.domain_code, result.code_basis, result.outcome
@@ -332,6 +470,12 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
             if sender is not None and sender.reached:
                 # The server answered: send whatever else is queued (older domains, reports).
                 sender.flush(store)
+        if not identity.provisional:
+            # The forest root answered (now or in an earlier run): keep the
+            # confirmed identity with the workspace, and let this licence vouch
+            # for it, so a later run that cannot reach the root repeats the code.
+            pro_eval.remember_confirmed_identity(store, licence, code, identity)
+            _keep_forest_identity(shell, domain_norm, identity)
         if allowed and run_kind == RUN_KIND_FULL_SCAN:
             pro_eval.record_assessment(
                 store,
@@ -352,6 +496,13 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
         pro_admission_memo(shell)[domain_norm] = {"allowed": False}
         return False
 
+    if allowed and licence.edition == EDITION_TRIAL and run_kind == RUN_KIND_FULL_SCAN:
+        # One-way tags of this forest's names, so a later session can link a
+        # forest it reaches through a trust back to this one.
+        try:
+            pro_eval.remember_trust_tags(store, licence, code, identity)
+        except Exception as exc:  # noqa: BLE001 - a missing tag only loses a future link
+            telemetry.capture_exception(exc)
     memo[domain_norm] = {
         "allowed": allowed,
         "identity": identity,
@@ -375,22 +526,207 @@ def ensure_pro_domain_admitted(shell: Any, domain_norm: str, *, dc_ip: str | Non
     return True
 
 
-def _identity_count(shell: Any, domain: str) -> int | None:
-    from adscan_internal.services.estate_size_telemetry import build_estate_size_properties
+_COLLECTED_ATTR = "_pro_collected_identities"
 
-    count = build_estate_size_properties(shell, domain).get("user_count")
-    return int(count) if count is not None else None
+
+def _band_rank(band: str) -> int:
+    """Order of a size band label (``b0`` < ``b1`` < ...); -1 for none or ``pending``."""
+    text = str(band or "")
+    return int(text[1:]) if text.startswith("b") and text[1:].isdigit() else -1
+
+
+def _forest_identities(shell: Any, code: str, domain: str, identities: int | None) -> int | None:
+    """This run's account population for the forest ``code``: the sum over the domains collected so far.
+
+    One code is one forest (``domain_code.code_for_identity``), and every
+    domain of the forest this run assessed belongs to it, so the forest is
+    banded by the sum of its domains' populations: a second, larger domain
+    raises the band, never leaves it uncharged.
+    """
+    memo = getattr(shell, _COLLECTED_ATTR, None)
+    if not isinstance(memo, dict):
+        memo = {}
+        try:
+            setattr(shell, _COLLECTED_ATTR, memo)
+        except Exception:  # noqa: BLE001
+            pass
+    per_domain = memo.setdefault(code, {})
+    if identities is not None and identities >= 0:
+        per_domain[domain] = int(identities)
+    else:
+        per_domain.setdefault(domain, None)
+    known = [value for value in per_domain.values() if value is not None]
+    return sum(known) if known else None
+
+
+def _kept_out_of_scope(shell: Any, domain: str) -> bool:
+    """True when a recorded engagement-scope decision keeps ``domain`` out (never bills it).
+
+    Only a definite exclusion counts (the domain list does not name it, or the
+    trust decision excluded it). An undecided domain is not judged here: the
+    collector only reads a domain the scope lets it contact, so a domain it
+    collected is one the run assessed.
+    """
+    from adscan_internal.services.engagement_scope import (
+        BASIS_EXCLUDED,
+        BASIS_NOT_IN_SCOPE_DOMAINS,
+        domain_scope_verdict,
+    )
+
+    verdict = domain_scope_verdict(shell, domain)
+    return not verdict.in_scope and verdict.basis in (BASIS_EXCLUDED, BASIS_NOT_IN_SCOPE_DOMAINS)
+
+
+def record_pro_domain_collected(shell: Any, domain: str, *, identities: int | None = None) -> bool:
+    """The directory of ``domain`` was read and stored in this run. Never raises.
+
+    Called by the collector right after it committed the domain's directory
+    read (:func:`adscan_internal.services.collector.collection_integrity.directory_read_succeeded`),
+    and by a resumed or replayed run that analyses a stored directory
+    (:func:`record_pro_stored_directory`). Under a licence that counts at
+    collection the run's usage line gets its collection instant and an
+    engagement report is queued, then sent at once when the server answers
+    (short budget). ``identities`` is the domain's account population
+    (:mod:`adscan_internal.services.licence_billing_count`); the forest is
+    banded by the sum of its domains, and a later domain that raises the band
+    queues a band report. Returns True when something was recorded. Dormant, a
+    recheck, a domain this run did not admit, and a licence that counts at
+    admission record nothing.
+    """
+    try:
+        domain_norm = str(domain or "").strip().rstrip(".").lower()
+        entry = pro_admission_memo(shell).get(domain_norm) or {}
+        if not entry.get("allowed") or not entry.get("domain_code"):
+            return False
+        if assessment_run_kind(shell) != RUN_KIND_FULL_SCAN:
+            return False
+        if _kept_out_of_scope(shell, domain_norm):
+            # Mapped, never assessed: it neither counts nor adds to the band.
+            return False
+        # The domains this run assessed, for the scan-end band of every edition.
+        code = entry["domain_code"]
+        total = _forest_identities(shell, code, domain_norm, identities)
+        store = _store()
+        if not _required(store):
+            return False
+        licence, _error = store.load_licence()
+        if licence is None or not licence.counts_at_collection:
+            return False
+        run_id = _run_id()
+        outcome = pro_eval.record_collection(
+            store,
+            licence,
+            domain_code=code,
+            run_id=run_id,
+            now=pro_eval.session_now(),
+            engine_version=pro_client.engine_version(),
+            identities=total,
+        )
+        recorded = outcome is not None
+        if outcome is None and total is not None:
+            # Another domain of a forest this run already counted: the forest's
+            # band may rise with it.
+            line = next((r for r in store.assessment_records() if r.run_id == run_id and r.domain_code == code), None)
+            band = licence.band_for(total)
+            if line is not None and line.collected_at is not None and _band_rank(band) > _band_rank(line.band):
+                store.set_assessment_band(run_id, code, band)
+                recorded = pro_client.queue_band_report(store, licence, code, total)
+        if not recorded:
+            return False
+        sender = _channel_sender(licence)
+        if sender is not None:
+            # Sent now when the code is registered; otherwise it waits, queued,
+            # behind its registration (flush_pending's rule).
+            sender.flush(store)
+        return True
+    except Exception as exc:  # noqa: BLE001 - usage recording never breaks a collection
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
+def record_pro_stored_directory(shell: Any, domain: str) -> bool:
+    """A resumed or replayed run analyses ``domain``'s STORED directory without collecting it.
+
+    The analysis of a stored directory is the same assessment as one that
+    collects it, so it counts at the same point: the domain is admitted (as a
+    collection would be) and counted like a collection, with the band of the
+    stored graph's account population. Inside the window of an engagement
+    already open for the code it is a free retest, exactly like a collecting
+    rerun. Returns False only when the licence refuses the domain, in which
+    case the caller must not run the analysis. Never raises (an unexpected
+    failure on a required licence refuses, like admission).
+    """
+    try:
+        from adscan_internal.cli.enterprise_license_gate import PHASE_AUTH, ensure_environment_admitted
+        from adscan_internal.services.licence_billing_count import count_from_graph
+
+        if not ensure_environment_admitted(shell, domain, phase=PHASE_AUTH):
+            return False
+        store = _store()
+        if not _required(store):
+            return True
+        # Every edition notes the domain as assessed (its scan-end band); only
+        # a licence that counts at collection also counts it here.
+        record_pro_domain_collected(shell, domain, identities=count_from_graph(shell, domain))
+        return True
+    except Exception as exc:  # noqa: BLE001 - must not fail open on a required licence
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        try:
+            return not _required(_store())
+        except Exception:  # noqa: BLE001
+            return False
+
+
+def _forest_band_counts(shell: Any) -> dict[str, int]:
+    """Each forest code's account population this run: the sum over the domains the run ASSESSED.
+
+    Founder decision 2026-11-23: the band is the sum of the enabled identities
+    of the domains the run had in scope and collected (or analysed from a
+    stored directory), never every domain of the forest, and never a domain
+    that was only admitted, kept out of scope, or failed before its
+    collection. Each figure is re-read from the stored graph at scan end, the
+    same population the count point used (``licence_billing_count``).
+    """
+    from adscan_internal.services.licence_billing_count import count_from_graph
+
+    collected = getattr(shell, _COLLECTED_ATTR, None)
+    if not isinstance(collected, dict):
+        return {}
+    totals: dict[str, int] = {}
+    for code, per_domain in collected.items():
+        if not isinstance(per_domain, dict):
+            continue
+        for domain, at_collection in per_domain.items():
+            count = count_from_graph(shell, domain)
+            if count is None:
+                count = at_collection
+            if count is None:
+                continue
+            totals[code] = totals.get(code, 0) + int(count)
+    return totals
 
 
 def _record_run_sizes(shell: Any, store: ProLicenseStore, licence: ProLicense) -> list[str]:
     """Write this run's size counts and run status on each admitted code's line.
 
     One line per code (a forest): its ``domain_sizes`` lists the counts of each
-    domain of that forest this run assessed. Returns the codes whose line
-    changed. Never raises.
+    domain of that forest this run ASSESSED (collected, or analysed from a
+    stored directory), the same set the band sums (founder decision
+    2026-11-23). An admitted domain the run did not assess adds no sizes, but
+    its code's line still gets the run status, so a run that failed before
+    its collection reads ``partial`` or ``interrupted`` rather than nothing.
+    Returns the codes whose line changed. Never raises.
     """
     from adscan_internal.services.licence_run_size import domain_size_counts, run_completion_status
 
+    assessed = getattr(shell, _COLLECTED_ATTR, None)
+    assessed_domains = (
+        {d for per_domain in assessed.values() if isinstance(per_domain, dict) for d in per_domain}
+        if isinstance(assessed, dict)
+        else set()
+    )
     by_code: dict[str, list[dict[str, Any]]] = {}
     baselines: list[Any] = []
     for domain, entry in pro_admission_memo(shell).items():
@@ -398,7 +734,9 @@ def _record_run_sizes(shell: Any, store: ProLicenseStore, licence: ProLicense) -
             continue
         baseline = entry.get("size_baseline")
         baselines.append(baseline)
-        by_code.setdefault(entry["domain_code"], []).append(domain_size_counts(shell, domain, baseline))
+        sizes = by_code.setdefault(entry["domain_code"], [])
+        if domain in assessed_domains:
+            sizes.append(domain_size_counts(shell, domain, baseline))
     if not by_code:
         return []
     status = run_completion_status(shell, baseline=next((b for b in baselines if b), None))
@@ -414,7 +752,7 @@ def record_pro_scan_bands(shell: Any) -> None:
     """At scan end: the band, the size counts and the run status of each admitted forest. Never raises.
 
     Every edition records them on its local usage line. A band report is
-    queued when the band changed; a partner licence also reports the run's
+    queued when the band changed; a trial or partner licence also reports the run's
     counts (:func:`adscan_core.pro_license.client.queue_run_size_report`).
     """
     try:
@@ -424,22 +762,16 @@ def record_pro_scan_bands(shell: Any) -> None:
         licence, _error = store.load_licence()
         if licence is None:
             return
+        totals = _forest_band_counts(shell)
         if licence.registration_policy == POLICY_OFFLINE:
-            for domain, entry in pro_admission_memo(shell).items():
-                count = _identity_count(shell, domain) if entry.get("allowed") and entry.get("domain_code") else None
-                if count is not None:
-                    store.set_assessment_band(_run_id(), entry["domain_code"], licence.band_for(int(count)))
+            for code, count in totals.items():
+                store.set_assessment_band(_run_id(), code, licence.band_for(count))
             _record_run_sizes(shell, store, licence)
             return
         queued = 0
-        for domain, entry in pro_admission_memo(shell).items():
-            if not entry.get("allowed") or not entry.get("domain_code"):
-                continue
-            count = _identity_count(shell, domain)
-            if count is None:
-                continue
-            store.set_assessment_band(_run_id(), entry["domain_code"], licence.band_for(int(count)))
-            if pro_client.queue_band_report(store, licence, entry["domain_code"], count):
+        for code, count in totals.items():
+            store.set_assessment_band(_run_id(), code, licence.band_for(count))
+            if pro_client.queue_band_report(store, licence, code, count):
                 queued += 1
         for code in _record_run_sizes(shell, store, licence):
             line = next(
@@ -509,6 +841,8 @@ __all__ = [
     "ensure_pro_domain_admitted",
     "ensure_pro_license_allows_new_scan",
     "pro_admission_memo",
+    "record_pro_domain_collected",
+    "record_pro_stored_directory",
     "record_pro_recheck_usage",
     "record_pro_scan_bands",
 ]

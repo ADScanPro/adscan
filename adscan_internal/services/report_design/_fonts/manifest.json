@@ -8,7 +8,17 @@
   "Archivo": "OFL-Archivo.txt",
   "JetBrains Mono": "OFL-JetBrainsMono.txt",
   "Spline Sans Mono": "OFL-SplineSansMono.txt",
-  "Spectral": "OFL-Spectral.txt"
+  "Spectral": "OFL-Spectral.txt",
+  "Noto Sans TC": "OFL-NotoSansTC.txt",
+  "Noto Sans KR": "OFL-NotoSansKR.txt",
+  "Noto Sans SC": "OFL-NotoSansSC.txt",
+  "Noto Sans JP": "OFL-NotoSansJP.txt",
+  "Noto Sans Arabic": "OFL-NotoSansArabic.txt",
+  "Noto Sans Hebrew": "OFL-NotoSansHebrew.txt",
+  "Noto Sans Devanagari": "OFL-NotoSansDevanagari.txt",
+  "Noto Sans Bengali": "OFL-NotoSansBengali.txt",
+  "Noto Sans Tamil": "OFL-NotoSansTamil.txt",
+  "Noto Sans Thai": "OFL-NotoSansThai.txt"
  },
  "faces": [
   {
@@ -591,6 +601,146 @@
    "weight": 700,
    "opsz": null,
    "file": "JetBrainsMono-700.woff2"
+  },
+  {
+   "family": "Noto Sans Arabic",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansArabic-400.woff2"
+  },
+  {
+   "family": "Noto Sans Arabic",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansArabic-700.woff2"
+  },
+  {
+   "family": "Noto Sans Bengali",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansBengali-400.woff2"
+  },
+  {
+   "family": "Noto Sans Bengali",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansBengali-700.woff2"
+  },
+  {
+   "family": "Noto Sans Devanagari",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansDevanagari-400.woff2"
+  },
+  {
+   "family": "Noto Sans Devanagari",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansDevanagari-700.woff2"
+  },
+  {
+   "family": "Noto Sans Hebrew",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansHebrew-400.woff2"
+  },
+  {
+   "family": "Noto Sans Hebrew",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansHebrew-700.woff2"
+  },
+  {
+   "family": "Noto Sans JP",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansJP-400.woff2"
+  },
+  {
+   "family": "Noto Sans JP",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansJP-700.woff2"
+  },
+  {
+   "family": "Noto Sans KR",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansKR-400.woff2"
+  },
+  {
+   "family": "Noto Sans KR",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansKR-700.woff2"
+  },
+  {
+   "family": "Noto Sans SC",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansSC-400.woff2"
+  },
+  {
+   "family": "Noto Sans SC",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansSC-700.woff2"
+  },
+  {
+   "family": "Noto Sans TC",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansTC-400.woff2"
+  },
+  {
+   "family": "Noto Sans TC",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansTC-700.woff2"
+  },
+  {
+   "family": "Noto Sans Tamil",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansTamil-400.woff2"
+  },
+  {
+   "family": "Noto Sans Tamil",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansTamil-700.woff2"
+  },
+  {
+   "family": "Noto Sans Thai",
+   "style": "normal",
+   "weight": 400,
+   "opsz": null,
+   "file": "NotoSansThai-400.woff2"
+  },
+  {
+   "family": "Noto Sans Thai",
+   "style": "normal",
+   "weight": 700,
+   "opsz": null,
+   "file": "NotoSansThai-700.woff2"
   },
   {
    "family": "Source Serif 4",

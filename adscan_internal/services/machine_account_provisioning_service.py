@@ -316,6 +316,11 @@ class MachineAccountLease:
     created: bool = False
     ledger_change_id: str | None = None
     policy: str = POLICY_REVERT_EACH_RUN
+    #: True when the account is one the assessment ALREADY controlled (a dumped
+    #: machine secret, a compromised host) and ADscan did not create. Nothing was
+    #: written to obtain it, so nothing is recorded, retired or deleted: a caller
+    #: must never delete an owned lease (``created`` is False for it too).
+    owned: bool = False
 
 
 def resolve_machine_account_policy(shell: Any) -> str:
@@ -411,8 +416,13 @@ def register_provisioned_machine_account(
     durable: bool = True,
     extra_detail: dict[str, Any] | None = None,
     allow_retention: bool = True,
+    intent_change_id: str | None = None,
 ) -> str | None:
     """Record a computer account ADscan created: ONE shape for every creator.
+
+    ``intent_change_id`` names the write-ahead record registered before the
+    creation; it is confirmed (and its lifecycle class set) instead of
+    registering a second record.
 
     ``durable`` objects (an RBCD delegate a later step may reuse) are
     ``operator_confirmed`` and resolved at workspace exit; a step-scoped one
@@ -456,15 +466,21 @@ def register_provisioned_machine_account(
 
         # The shared disclosure copy recognises the kept account by this method.
         method = RETAINED_ACCOUNT_METHOD
+    change_class = CHANGE_CLASS_OPERATOR_CONFIRMED if durable else CHANGE_CLASS_AUTO_REVERT
     try:
-        change_id = ledger.register_change(
-            kind=ledger_kind,
-            domain=domain,
-            target=sam,
-            detail=detail,
-            method=method,
-            change_class=CHANGE_CLASS_OPERATOR_CONFIRMED if durable else CHANGE_CLASS_AUTO_REVERT,
-        )
+        if intent_change_id and ledger.get_change(intent_change_id) is not None:
+            change_id = intent_change_id
+            ledger.set_change_class(change_id, change_class, method=method)
+            ledger.confirm_write(change_id, detail=detail)
+        else:
+            change_id = ledger.register_change(
+                kind=ledger_kind,
+                domain=domain,
+                target=sam,
+                detail=detail,
+                method=method,
+                change_class=change_class,
+            )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -577,6 +593,165 @@ def _verify_retained_account(
         return False
 
 
+def _owned_account_secret(shell: Any, *, domain: str, sam_lower: str) -> tuple[str, str] | None:
+    """``(stored name, secret)`` for an owned account, or ``None`` without a usable secret.
+
+    A ccache is not a usable secret here: the callers sign in as the account
+    or flip a ticket with its long-term key.
+    """
+    from adscan_internal.services.pivot_auth_context_service import (  # noqa: PLC0415
+        _looks_like_ccache,
+    )
+
+    domains_data = getattr(shell, "domains_data", None) or {}
+    bucket = domains_data.get(domain) if isinstance(domains_data, dict) else None
+    creds = (bucket or {}).get("credentials") if isinstance(bucket, dict) else None
+    if not isinstance(creds, dict):
+        return None
+    for name, secret in creds.items():
+        if str(name).strip().lower() != sam_lower:
+            continue
+        if not isinstance(secret, str) or not secret.strip() or _looks_like_ccache(secret):
+            return None
+        return str(name).strip(), secret
+    return None
+
+
+#: ``userAccountControl`` bits of a domain controller's own account: a writable
+#: one (SERVER_TRUST_ACCOUNT) and a read-only one (PARTIAL_SECRETS_ACCOUNT).
+_UAC_DOMAIN_CONTROLLER_BITS = 0x2000 | 0x04000000
+
+
+def _verify_owned_account(
+    actor_ldap_config: ADscanLDAPConfig,
+    sam_account_name: str,
+    secret: str,
+    *,
+    allow_domain_controllers: bool = True,
+) -> MachineAccountLease | None:
+    """Read the owned account from the directory and prove its secret, or ``None``.
+
+    The directory decides what it is (``objectClass`` computer, never the name's
+    shape) and whether it is enabled, and supplies the DN and SID the callers
+    write with; one sign-in with the stored secret proves it still works. Any
+    doubt returns ``None`` and the caller falls through to creation.
+    """
+    import dataclasses  # noqa: PLC0415
+
+    try:
+        with ADscanLDAPConnection(actor_ldap_config) as conn:
+            conn.search(
+                search_base=conn.domain_dn,
+                search_filter=f"(sAMAccountName={_escape_filter_value(sam_account_name)})",
+                attributes=["objectClass", "userAccountControl", "distinguishedName"],
+            )
+            if not conn.entries:
+                return None
+            entry = conn.entries[0]
+            attrs = entry.entry_attributes_as_dict
+            classes = {
+                (c.decode() if isinstance(c, bytes) else str(c)).strip().lower()
+                for c in (attrs.get("objectClass") or [])
+            }
+            if "computer" not in classes:
+                return None
+            uac = entry["userAccountControl"].value
+            if uac is not None and int(str(uac)) & 0x2:
+                return None
+            if not allow_domain_controllers and (
+                uac is None or int(str(uac)) & _UAC_DOMAIN_CONTROLLER_BITS
+            ):
+                # The caller needs a member computer (its step enrolls on a
+                # template whose rights go to Domain Computers, which a domain
+                # controller's account is not a member of). An unreadable
+                # account type is not assumed to be a member.
+                return None
+            dn = str(entry["distinguishedName"].value or "") or None
+            sid = _resolve_principal_sid(conn, sam_account_name)
+        # A password or an NT hash both travel in the config's ``password``
+        # slot, which the transport recognises as a hash.
+        machine_cfg = dataclasses.replace(
+            actor_ldap_config,
+            username=sam_account_name,
+            password=secret,
+            use_kerberos=False,
+            ccache_path=None,
+            aes_key=None,
+        )
+        with ADscanLDAPConnection(machine_cfg):
+            pass
+    except Exception as exc:  # noqa: BLE001 - an unverifiable account is not reused
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+    return MachineAccountLease(
+        sam_account_name=normalize_machine_account(sam_account_name),
+        password=secret,
+        dn=dn,
+        sid=sid,
+        created=False,
+        owned=True,
+    )
+
+
+def owned_controlled_machine_account(
+    shell: Any,
+    *,
+    domain: str,
+    actor_ldap_config: ADscanLDAPConfig,
+    exclude: Any = (),
+    allow_domain_controllers: bool = True,
+) -> MachineAccountLease | None:
+    """Step 0: a computer account the assessment already controls, ADscan did not create.
+
+    ``allow_domain_controllers=False`` skips a domain controller's own account
+    (decided by the directory's ``userAccountControl``, never by the name): a
+    step that enrolls a certificate as the account on a member-computer template
+    is refused for it by the certification authority.
+
+    The lowest-footprint way to get a controlled computer account is to use one
+    already held (a compromised host's machine secret): nothing is created in
+    the client's directory, so nothing is recorded or deleted for it. Only an
+    account in a domain inside the engagement scope is used, never one named in
+    ``exclude`` (an account the step itself acts on), and only after the
+    directory confirms it is an enabled computer and its stored secret signs in.
+
+    Returns the first verified candidate (in name order, so a re-run picks the
+    same one) as a lease with ``created=False, owned=True``, or ``None``.
+    """
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        domain_in_engagement_scope,
+    )
+
+    try:
+        if not domain_in_engagement_scope(shell, domain):
+            return None
+    except Exception as exc:  # noqa: BLE001 - an undecidable scope never reuses
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+    excluded = {
+        normalize_machine_account(str(name)).lower()
+        for name in (exclude or ())
+        if str(name or "").strip()
+    }
+    for sam_lower in sorted(non_adscan_controlled_computer_accounts(shell, domain=domain)):
+        if sam_lower in excluded:
+            continue
+        stored = _owned_account_secret(shell, domain=domain, sam_lower=sam_lower)
+        if stored is None:
+            continue
+        lease = _verify_owned_account(
+            actor_ldap_config,
+            stored[0],
+            stored[1],
+            allow_domain_controllers=allow_domain_controllers,
+        )
+        if lease is not None:
+            return lease
+    return None
+
+
 def acquire_controlled_machine_account(
     shell: Any,
     *,
@@ -591,6 +766,9 @@ def acquire_controlled_machine_account(
     ledger_kind: str = "machine_account_created",
     extra_detail: dict[str, Any] | None = None,
     respect_capacity: bool = False,
+    reuse_owned: bool = True,
+    exclude_owned: Any = (),
+    reuse_owned_domain_controllers: bool = True,
 ) -> MachineAccountLease | None:
     """THE way an attack step gets a computer account it controls.
 
@@ -598,6 +776,10 @@ def acquire_controlled_machine_account(
     delegate, ESC14's enrollment account and weak-mapping victim); a structural
     test forbids calling :func:`provision_machine_account` from anywhere else.
 
+    0. ``reuse_owned`` (default): reuse a computer account the assessment already
+       controls and ADscan did not create (:func:`owned_controlled_machine_account`).
+       Nothing is written to the client's directory, so nothing is recorded or
+       deleted for it. The lowest footprint, tried first.
     1. Re-read the actor's capacity this run (never cached across runs).
     2. Apply the retention rules (retire the retained account when the policy
        ended or the domain quota is 0).
@@ -618,13 +800,33 @@ def acquire_controlled_machine_account(
             shows impossible (the domain quota is 0 or the actor's quota is
             used). Callers whose actor may be privileged (and so not bound by the
             quota) leave it off.
+        reuse_owned: Try step 0 (an already-controlled computer account) first.
+            A caller that must create a fresh account whose attributes it will
+            rewrite and revert (ESC14's weak-mapping victim) turns it off.
+        exclude_owned: Computer accounts step 0 must not pick (the account the
+            step itself acts on, so the delegate differs from the delegator).
+        reuse_owned_domain_controllers: Whether step 0 may pick a domain
+            controller's own account. Off for a step that enrolls a certificate
+            as the account on a member-computer template (ESC14).
 
     Returns ``None`` when no account could be obtained (the reason is printed
     and a real quota exhaustion is recorded for the actor). A lease with
-    ``created=False`` is the retained account, which the caller must not delete.
+    ``created=False`` is a reused account (owned, or the retained one), which the
+    caller must not delete.
     """
     from adscan_core.rich_output import print_warning  # noqa: PLC0415
     from adscan_internal.services.async_bridge import run_async_sync  # noqa: PLC0415
+
+    if reuse_owned:
+        owned = owned_controlled_machine_account(
+            shell,
+            domain=domain,
+            actor_ldap_config=actor_ldap_config,
+            exclude=exclude_owned,
+            allow_domain_controllers=reuse_owned_domain_controllers,
+        )
+        if owned is not None:
+            return owned
 
     capacity = assess_machine_account_capacity(
         ldap_config=actor_ldap_config, actor_username=actor_username, shell=shell
@@ -649,16 +851,60 @@ def acquire_controlled_machine_account(
             f"{capacity.blocked_reason or 'MachineAccountQuota does not allow it'}."
         )
         return None
-    # Its creator cannot delete a quota-created computer account; under a policy
-    # that allows no manual cleanup it is created only when the client's cleanup
-    # account is verified as an administrator of this domain.
-    from adscan_internal.services.revert_permission import (  # noqa: PLC0415
-        cleanup_write_permitted,
+    # Creating a computer account is the "Create computer accounts" switch of the
+    # scan policy (account effects). Its creator cannot delete a quota-created
+    # account, so the Audit default is on only when the cleanup account was
+    # verified, before the attack phase, to delete it; an explicit "on" always
+    # runs and a change nobody can undo is listed for manual cleanup. Nothing is
+    # re-verified here.
+    from adscan_core.scan_policy.account_effects import (  # noqa: PLC0415
+        EFFECT_CREATE_COMPUTER_ACCOUNT,
+    )
+    from adscan_internal.services.account_effect_gate import (  # noqa: PLC0415
+        account_effect_permitted,
     )
 
-    if not cleanup_write_permitted(
-        shell, domain=domain, kinds=(ledger_kind,), surface=purpose, target=str(computer_name or "")
+    if not account_effect_permitted(
+        shell,
+        EFFECT_CREATE_COMPUTER_ACCOUNT,
+        domain=domain,
+        target=str(computer_name or ""),
+        surface=purpose,
     ):
+        return None
+    from adscan_internal.services.write_intent import (  # noqa: PLC0415
+        WriteIntent,
+        WriteIntentNotPersisted,
+        is_transport_error,
+    )
+
+    # Write-ahead: the account's name is fixed and recorded BEFORE it is
+    # created, so a kill during the creation leaves a record the next session
+    # settles by looking the name up.
+    computer_name = str(computer_name or generate_machine_account_name()).rstrip("$")
+    creation_intent = WriteIntent(
+        shell,
+        kind=ledger_kind,
+        domain=domain,
+        target_domain=domain,
+        target=normalize_machine_account(computer_name),
+        exec_username=actor_username,
+        exec_password="",
+        method=method,
+        detail={
+            "sam": normalize_machine_account(computer_name),
+            "purpose": purpose,
+            "provisioned_by_adscan": True,
+        },
+        queue_cleanup=False,
+    )
+    try:
+        creation_intent.plan()
+    except WriteIntentNotPersisted:
+        print_warning(
+            "No computer account was created: the change record could not be written "
+            "to disk first."
+        )
         return None
     result = run_async_sync(
         provision_machine_account(
@@ -667,6 +913,9 @@ def acquire_controlled_machine_account(
     )
     if not getattr(result, "success", False):
         reason = str(getattr(result, "error", "") or "")
+        if is_transport_error(reason):
+            creation_intent.mark_outcome_unknown()
+        creation_intent.not_applied()
         record_machine_account_creation_result(
             shell,
             domain=domain,
@@ -712,7 +961,9 @@ def acquire_controlled_machine_account(
             # For the burn forecast: the domain quota this actor creates under.
             "actor_domain_quota": capacity.domain_quota,
         },
+        intent_change_id=creation_intent.change_id,
     )
+    creation_intent.state = "applied"
     register_managed_machine_account(
         shell,
         domain=domain,
@@ -1037,6 +1288,7 @@ __all__ = [
     "mark_machine_account_retained",
     "non_adscan_controlled_computer_accounts",
     "observed_domain_machine_account_quota",
+    "owned_controlled_machine_account",
     "provision_machine_account",
     "reconcile_retained_machine_account",
     "register_provisioned_machine_account",

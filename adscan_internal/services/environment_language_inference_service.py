@@ -633,32 +633,40 @@ def spray_languages_for(
     shell: Any,
     domain: str,
     *,
-    default: tuple[str, ...] = ("en", "es"),
+    default: tuple[str, ...] = ("en",),
 ) -> tuple[str, ...]:
-    """Return the ordered language list a spray should generate for a domain.
+    """Return the ordered language list a month/season spray should use for a domain.
 
-    Convenience adapter for the spraying consumer: resolves the environment
-    language cache-first and translates it into the ``languages`` tuple the
-    month/season generator expects.
-
-    * A confident ``en``/``es`` result -> just that language (halves the
-      per-user candidate count where the language is known).
-    * ``unknown`` / ``low`` -> the ``default`` (both languages), because a spray
-      must never silently DROP a language it is unsure about.
+    The environment language profile decides
+    (``environment_language_profile.resolve_language_profile``): the languages
+    it runs, in its order, that have month or season words. A language is
+    never assumed: with no signal this is English alone. The install language
+    this module infers is one of the profile's signals, weighted low, because
+    an English AD install says nothing about the language a French or German
+    company's people type.
 
     Args:
         shell: Active shell.
         domain: Target domain.
-        default: Fallback language order when the environment language is
-            unknown or low-confidence.
+        default: Returned only when the profile cannot be read at all.
 
     Returns:
         An ordered, de-duplicated tuple of language codes.
     """
-    resolved = get_environment_language(shell, domain)
-    if resolved.language in ("en", "es") and resolved.confidence in ("high", "medium"):
-        return (resolved.language,)
-    return default
+    try:
+        from adscan_internal.services.environment_language_profile import (  # noqa: PLC0415
+            resolve_language_profile,
+        )
+        from adscan_internal.services.password_month_season_generator import (  # noqa: PLC0415
+            languages_with_calendar_words,
+        )
+
+        profile = resolve_language_profile(shell, domain)
+        return languages_with_calendar_words(tuple(profile.run_languages)) or ("en",)
+    except Exception as exc:  # noqa: BLE001 - never block a spray on its language
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return tuple(default) or ("en",)
 
 
 __all__ = [

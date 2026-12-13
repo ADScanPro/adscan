@@ -15,8 +15,33 @@ MSADInfo_ATTRS = [
 	'objectGUID', 'objectSid', 'pwdHistoryLength', 
 	'pwdProperties', 'serverState', 'systemFlags', 'uASCompat', 'uSNChanged', 
 	'uSNCreated', 'whenChanged', 'whenCreated', 'rIDManagerReference',
-	'msDS-Behavior-Version', 'description', 'isDeleted', 'gPLink', 'ms-DS-MachineAccountQuota'
+	'msDS-Behavior-Version', 'description', 'isDeleted', 'gPLink', 'ms-DS-MachineAccountQuota',
+	'wellKnownObjects',
 ]
+
+# wellKnownObjects GUID of the domain's default computers container (MS-ADTS 6.1.1.4).
+# ADSCAN PATCH: the container is named in the domain's creation language and can be
+# redirected (redircmp), so it is read from wellKnownObjects, never assumed to be
+# CN=Computers. Locked by tests/unit/vendor/test_badldap_default_computers_container.py.
+COMPUTERS_CONTAINER_WKGUID = 'AA312825768811D1ADED00C04FD8D5CD'
+
+
+def well_known_object_dn(values, wkguid):
+	"""Return the DN wellKnownObjects maps ``wkguid`` to, or None.
+
+	Each value is DN-with-binary: ``B:32:<GUID hex>:<DN>``.
+	"""
+	wanted = str(wkguid or '').strip().upper()
+	if isinstance(values, (str, bytes)):
+		values = [values]
+	for raw in values or ():
+		text = raw.decode('utf-8', 'ignore') if isinstance(raw, bytes) else str(raw or '')
+		parts = text.split(':', 3)
+		if len(parts) == 4 and parts[0].upper() == 'B' and parts[2].strip().upper() == wanted:
+			dn = parts[3].strip()
+			if dn:
+				return dn
+	return None
 
 class MSADInfo:
 	def __init__(self):
@@ -55,6 +80,14 @@ class MSADInfo:
 		self.isDeleted = None
 		self.gPLink = None
 		self.machineAccountQuota = None
+		self.wellKnownObjects = None
+	
+	def default_computers_dn(self):
+		"""The domain's default computers container DN (localized/redirected aware)."""
+		dn = well_known_object_dn(self.wellKnownObjects, COMPUTERS_CONTAINER_WKGUID)
+		if dn:
+			return dn
+		return 'CN=Computers,%s' % self.distinguishedName
 	
 	@staticmethod
 	def from_ldap(entry):
@@ -93,6 +126,7 @@ class MSADInfo:
 		adi.isDeleted = entry['attributes'].get('isDeleted')
 		adi.gPLink = entry['attributes'].get('gPLink')
 		adi.machineAccountQuota = entry['attributes'].get('ms-DS-MachineAccountQuota')
+		adi.wellKnownObjects = entry['attributes'].get('wellKnownObjects')
 
 		#https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/564dc969-6db3-49b3-891a-f2f8d0a68a7f
 		adi.domainmodelevel = entry['attributes'].get('msDS-Behavior-Version')
