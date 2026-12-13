@@ -9,6 +9,8 @@ introduce import cycles back into `adscan.py`.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import importlib
@@ -81,12 +83,6 @@ def _runtime_managed_john_paths() -> tuple[str, ...]:
     )
 
 
-_REQUIRED_JOHN_CONVERTERS = (
-    "keepass2john",
-    "zip2john",
-    "pfx2john",
-    "ansible2john",
-)
 _RUNTIME_PYTHON_DEPENDENCIES = (
     ("netifaces", "netifaces", "required for ADscan network/runtime startup flows"),
     ("gssapi", "gssapi", "required for Kerberos runtime authentication"),
@@ -110,11 +106,6 @@ _RUNTIME_PYTHON_DEPENDENCIES = (
     ("magic", "python-magic", "used for runtime file type detection"),
     ("rustworkx", "rustworkx", "used for runtime attack-graph processing"),
     ("redis", "redis", "used for web service interactive prompt delegation"),
-    (
-        "credsweeper",
-        "credsweeper",
-        "used for share-spidering credential extraction with the multilang ruleset",
-    ),
 )
 _RUNTIME_PYTHON_DISTRIBUTION_NAMES = {
     "netifaces": "netifaces",
@@ -135,7 +126,6 @@ _RUNTIME_PYTHON_DISTRIBUTION_NAMES = {
     "magic": "python-magic",
     "rustworkx": "rustworkx",
     "redis": "redis",
-    "credsweeper": "credsweeper",
 }
 
 
@@ -149,8 +139,8 @@ def _runtime_license_mode() -> str:
 
     PRO is the PyArmor + PyInstaller ``--onefile`` binary; LITE runs from
     Python source inside the runtime container. Several runtime checks
-    (notably the bundled-asset integrity probes for CredSweeper and other
-    packages with non-Python data files) behave differently
+    (notably the bundled-asset integrity probes for packages with
+    non-Python data files) behave differently
     between the two tiers and surface different remediation paths.
 
     Resolution order:
@@ -510,77 +500,6 @@ def get_check_failure_recovery_guidance(
         instruction="Try: adscan check --fix",
         interactive_prompt="Try to fix automatically now (runs `adscan check --fix`)?",
     )
-
-
-def _resolve_runtime_managed_john_converter_path(converter_name: str) -> str | None:
-    """Resolve one runtime-managed ``*2john`` converter path."""
-    normalized_name = str(converter_name or "").strip()
-    if not normalized_name:
-        return None
-
-    bin_base = pal_paths.bin_dir()
-    john_run_base = pal_paths.tools_dir() / "john" / "run"
-    candidates = [
-        shutil.which(normalized_name),
-        shutil.which(f"{normalized_name}.py"),
-        shutil.which(f"{normalized_name}.pl"),
-        str(bin_base / normalized_name),
-        str(bin_base / f"{normalized_name}.py"),
-        str(bin_base / f"{normalized_name}.pl"),
-        str(john_run_base / normalized_name),
-        str(john_run_base / f"{normalized_name}.py"),
-        str(john_run_base / f"{normalized_name}.pl"),
-    ]
-    for candidate in candidates:
-        normalized_candidate = str(candidate or "").strip()
-        if (
-            normalized_candidate
-            and os.path.exists(normalized_candidate)
-            and os.access(normalized_candidate, os.X_OK)
-        ):
-            return os.path.realpath(normalized_candidate)
-    return None
-
-
-def _validate_runtime_managed_john_converters(
-    *,
-    john_executable: str,
-    deps: Any,
-) -> list[str]:
-    """Validate the John converters ADscan uses for artifact cracking."""
-    normalized_john = str(john_executable or "").strip()
-    if not normalized_john:
-        return []
-    adscan_home_prefix = str(pal_paths.get_adscan_home_dir()) + os.sep
-    if (
-        normalized_john not in _runtime_managed_john_paths()
-        and not normalized_john.startswith(adscan_home_prefix)
-    ):
-        return []
-
-    missing_converters: list[str] = []
-    for converter_name in _REQUIRED_JOHN_CONVERTERS:
-        converter_path = _resolve_runtime_managed_john_converter_path(converter_name)
-        if converter_path:
-            deps.print_info_debug(
-                "[check] Found required John converter: "
-                f"{converter_name} -> {converter_path}"
-            )
-            continue
-        missing_converters.append(converter_name)
-
-    if not missing_converters:
-        deps.print_success(
-            "Required John artifact converters are available "
-            f"({', '.join(_REQUIRED_JOHN_CONVERTERS)})"
-        )
-        return []
-
-    return [
-        "John the Ripper runtime is missing required artifact converters: "
-        + ", ".join(missing_converters)
-        + "."
-    ]
 
 
 def should_offer_interactive_check_repair(
@@ -1110,7 +1029,6 @@ class ExternalToolsCheckDeps:
     build_venv_exec_env: Callable[..., Dict[str, str]]
     check_executable_help_works: Callable[..., bool]
     fix_isolated_python_tool_venv: Callable[[str], bool]
-    diagnose_manspider_help_failure: Callable[..., None]
     ensure_isolated_tool_extra_specs_installed: Callable[..., bool]
     get_clean_env_for_compilation: Callable[[], Dict[str, str]]
     get_python_package_version: Callable[..., str | None]
@@ -1225,11 +1143,6 @@ def check_external_tools(
                         )
 
                 if not help_ok:
-                    if tool_dir_name == "manspider":
-                        deps.diagnose_manspider_help_failure(
-                            tool_python=tool_specific_python,
-                            env=exec_env,
-                        )
                     deps.print_error(
                         f"{tool_dir_name}: executable exists but failed to run (--help/-h)."
                     )
@@ -1902,12 +1815,6 @@ def _normalize_missing_system_packages_for_runtime(
                         f"John the Ripper is available via PATH ({john_executable})"
                     )
                     normalized_missing.remove("john")
-                    issues.extend(
-                        _validate_runtime_managed_john_converters(
-                            john_executable=john_executable,
-                            deps=deps,
-                        )
-                    )
                 else:
                     stdout_text = (getattr(result, "stdout", "") or "").strip()
                     stderr_text = (getattr(result, "stderr", "") or "").strip()
@@ -2235,74 +2142,6 @@ def check_ligolo_ng_runtime_tooling(
     return True
 
 
-# Bundled-asset paths CredSweeper resolves relative to its own package
-# directory. Eager loads happen at import time (``keyword_checklist.txt``,
-# rule catalogue); lazy loads happen on first inference (the ONNX model).
-# Listing both classes here lets ``adscan check`` surface a clean report
-# before any scan touches them.
-_CREDSWEEPER_BUNDLED_ASSETS: tuple[tuple[str, str, str], ...] = (
-    ("common", "keyword_checklist.txt", "import-time keyword dictionary"),
-    ("rules", "config.yaml", "default rule catalogue"),
-    ("ml_model", "ml_model.onnx", "BiLSTM scorer used for English ML triage"),
-    ("ml_model", "ml_config.json", "ML model configuration metadata"),
-)
-
-
-def _verify_credsweeper_bundled_assets(deps: Any) -> bool:
-    """Verify CredSweeper's non-Python data files survived the PRO bundle.
-
-    The PyInstaller ``--onefile`` bundle extracts itself to ``/tmp/_MEI*``
-    at runtime. PyInstaller only collects files it can reach via static
-    ``import`` analysis; sibling data files (``.txt``/``.yaml``/``.onnx``)
-    require an explicit hook declaration under ``pyinstaller_hooks/``.
-
-    A regression in the build (missing hook, refactored ``--collect-data``
-    flag) leaves the ``.py`` modules in the bundle but strips the data
-    files. The first symptom is a runtime ``FileNotFoundError`` deep in
-    CredSweeper's import chain. This check raises it to the surface so
-    operators see the problem before a scan starts.
-
-    Returns ``True`` when every expected asset is present, ``False``
-    otherwise. The function never raises — diagnostics go through the
-    provided ``deps`` reporter so the broader ``check`` flow continues
-    to evaluate other dependencies.
-    """
-    try:
-        credsweeper_pkg = importlib.import_module("credsweeper")
-    except Exception as exc:  # noqa: BLE001 — diagnostics path must not crash
-        deps.print_info_verbose(
-            f"CredSweeper package could not be imported for asset audit: {exc}"
-        )
-        # If the import failed, the upstream import-loop already reported
-        # the failure with full remediation guidance. Don't double-report.
-        return True
-
-    package_root = getattr(credsweeper_pkg, "__file__", None)
-    if not package_root:
-        deps.print_warning(
-            "CredSweeper package imported but has no resolvable file path; "
-            "skipping bundled-asset audit."
-        )
-        return True
-
-    package_dir = os.path.dirname(package_root)
-    all_ok = True
-    for subdir, filename, usage in _CREDSWEEPER_BUNDLED_ASSETS:
-        asset_path = os.path.join(package_dir, subdir, filename)
-        if os.path.isfile(asset_path):
-            deps.print_success(
-                f"CredSweeper bundled asset present: {subdir}/{filename} ({usage})."
-            )
-            continue
-        deps.print_error(
-            f"CredSweeper bundled asset missing: {subdir}/{filename} ({usage})."
-        )
-        deps.print_info_verbose(f"Expected at: {asset_path}")
-        deps.print_instruction(_bundled_asset_remediation_hint("credsweeper"))
-        all_ok = False
-    return all_ok
-
-
 def check_runtime_python_dependencies(
     *, full_container_runtime: bool, deps: Any
 ) -> bool:
@@ -2370,16 +2209,6 @@ def check_runtime_python_dependencies(
             deps.print_success(
                 f"Runtime Python dependency '{display_name}' is importable{version_suffix}."
             )
-
-        # PRO-specific bundled-asset integrity: even when the import-time
-        # eager loads (e.g. credsweeper/common/keyword_checklist.txt)
-        # succeed, lazily-loaded assets (the BiLSTM ONNX model, the rules
-        # YAML catalogue) may still be missing from the --onefile bundle
-        # and would only crash later, mid-engagement. Verify their
-        # presence eagerly here so an operator running ``adscan check``
-        # gets the full picture before any scan starts.
-        if license_mode == "PRO" and not _verify_credsweeper_bundled_assets(deps):
-            all_ok = False
         return all_ok
 
     runtime_python_candidates = [
@@ -3282,7 +3111,6 @@ class CheckDeps:
     build_venv_exec_env: Callable[..., Dict[str, str]]
     check_executable_help_works: Callable[..., bool]
     fix_isolated_python_tool_venv: Callable[..., bool]
-    diagnose_manspider_help_failure: Callable[..., None]
     ensure_isolated_tool_extra_specs_installed: Callable[..., bool]
     verify_system_packages: Callable[..., tuple[bool, List[str]]]
     apply_effective_user_home_to_env: Callable[..., Dict[str, str]]
@@ -3536,7 +3364,6 @@ def run_check(
                 build_venv_exec_env=deps.build_venv_exec_env,
                 check_executable_help_works=deps.check_executable_help_works,
                 fix_isolated_python_tool_venv=deps.fix_isolated_python_tool_venv,
-                diagnose_manspider_help_failure=deps.diagnose_manspider_help_failure,
                 ensure_isolated_tool_extra_specs_installed=deps.ensure_isolated_tool_extra_specs_installed,
                 get_clean_env_for_compilation=deps.get_clean_env_for_compilation,
                 get_python_package_version=deps.get_python_package_version,
@@ -3902,7 +3729,7 @@ def run_check(
                 },
             )
             deps.print_warning("Some issues can often be fixed automatically.")
-            proceed = deps.confirm_ask(
+            proceed = _prompt_events.ask_as("check.run_check.confirm_ask", deps.confirm_ask)(
                 str(recovery_guidance.interactive_prompt),
                 default=True,
             )
@@ -3939,7 +3766,7 @@ def run_check(
             deps.print_warning(
                 "You can continue anyway, but some features may fail or behave incorrectly until the issues above are repaired."
             )
-            proceed_anyway = deps.confirm_ask(
+            proceed_anyway = _prompt_events.ask_as("check.run_check.continue_using_anyway_despite", deps.confirm_ask)(
                 "Continue using ADscan anyway despite failed checks?",
                 default=False,
             )
@@ -4001,7 +3828,6 @@ def build_check_config_deps(
     build_venv_exec_env: Callable[..., Dict[str, str]],
     check_executable_help_works: Callable[..., bool],
     fix_isolated_python_tool_venv: Callable[..., bool],
-    diagnose_manspider_help_failure: Callable[..., None],
     ensure_isolated_tool_extra_specs_installed: Callable[..., bool],
     verify_system_packages: Callable[..., tuple[bool, List[str]]],
     apply_effective_user_home_to_env: Callable[..., Dict[str, str]],
@@ -4108,7 +3934,6 @@ def build_check_config_deps(
         build_venv_exec_env=build_venv_exec_env,
         check_executable_help_works=check_executable_help_works,
         fix_isolated_python_tool_venv=fix_isolated_python_tool_venv,
-        diagnose_manspider_help_failure=diagnose_manspider_help_failure,
         ensure_isolated_tool_extra_specs_installed=ensure_isolated_tool_extra_specs_installed,
         verify_system_packages=verify_system_packages,
         apply_effective_user_home_to_env=apply_effective_user_home_to_env,
@@ -4217,7 +4042,6 @@ class AdscanCheckContext:
     build_venv_exec_env: Callable[..., Dict[str, str]]
     check_executable_help_works: Callable[..., bool]
     fix_isolated_python_tool_venv: Callable[..., bool]
-    diagnose_manspider_help_failure: Callable[..., None]
     ensure_isolated_tool_extra_specs_installed: Callable[..., bool]
     verify_system_packages: Callable[..., tuple[bool, List[str]]]
     apply_effective_user_home_to_env: Callable[..., Dict[str, str]]
@@ -4314,7 +4138,6 @@ def build_adscan_check_context(
     build_venv_exec_env: Callable[..., Dict[str, str]],
     check_executable_help_works: Callable[..., bool],
     fix_isolated_python_tool_venv: Callable[..., bool],
-    diagnose_manspider_help_failure: Callable[..., None],
     ensure_isolated_tool_extra_specs_installed: Callable[..., bool],
     verify_system_packages: Callable[..., tuple[bool, List[str]]],
     apply_effective_user_home_to_env: Callable[..., Dict[str, str]],
@@ -4417,7 +4240,6 @@ def build_adscan_check_context(
         build_venv_exec_env=build_venv_exec_env,
         check_executable_help_works=check_executable_help_works,
         fix_isolated_python_tool_venv=fix_isolated_python_tool_venv,
-        diagnose_manspider_help_failure=diagnose_manspider_help_failure,
         ensure_isolated_tool_extra_specs_installed=ensure_isolated_tool_extra_specs_installed,
         verify_system_packages=verify_system_packages,
         apply_effective_user_home_to_env=apply_effective_user_home_to_env,
@@ -4533,7 +4355,6 @@ def build_check_from_adscan_context(
         build_venv_exec_env=context.build_venv_exec_env,
         check_executable_help_works=context.check_executable_help_works,
         fix_isolated_python_tool_venv=context.fix_isolated_python_tool_venv,
-        diagnose_manspider_help_failure=context.diagnose_manspider_help_failure,
         ensure_isolated_tool_extra_specs_installed=context.ensure_isolated_tool_extra_specs_installed,
         verify_system_packages=context.verify_system_packages,
         apply_effective_user_home_to_env=context.apply_effective_user_home_to_env,

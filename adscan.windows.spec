@@ -24,7 +24,7 @@ VALIDATED (proven by the hand-assembled folder-bundle that compromised a domain)
   * the engine-source layout (adscan.py + adscan_internal + adscan_core, LITE).
 
 TODO (author-only here; NOT yet proven end-to-end in onefile form):
-  * embedded tool binaries under ``tools\\`` (hashcat/john/rclone/kerbrute/
+  * embedded tool binaries under ``tools\\`` (hashcat/john/kerbrute/
     PKINITtools) and Chromium — the recipe stages the dirs; the actual pinned
     downloads are marked TODO in the recipe. The ``binaries``/``datas`` globs
     below pick them up once staged, but onefile packaging of large native
@@ -127,7 +127,7 @@ if os.path.isdir(_bundle_wordlists):
     datas.append((_bundle_wordlists, "wordlists"))
 
 binaries = []
-# tools\ holds the embedded native helper binaries (hashcat/john/rclone/
+# tools\ holds the embedded native helper binaries (hashcat/john/
 # kerbrute/PKINITtools) and, when staged, the bundled Chromium. They are
 # executables, so they go into `binaries` (marked as data-like via a nested
 # dest dir); the Windows Playwright runtime hook points Chromium at _MEIPASS.
@@ -180,6 +180,8 @@ hiddenimports = [
     "dns.resolver",
     "rich",
     "pypdf",
+    "msoffcrypto",
+    "olefile",
     "questionary",
     "prompt_toolkit",
     "wcwidth",
@@ -205,6 +207,20 @@ hiddenimports = [
     "sqlite3",
     "adscan_core.graph_store.sqlite_backend",
 ]
+
+# The share secret engine's compiled extension, its password judge and the
+# judge's pinned model, when the recipe installed the pinned wheel into site\
+# (-SecretEngineWheelhouse). Imported only through a guarded import in its
+# facade, so analysis must be told; absent, it is skipped.
+try:
+    import importlib.util as _ilu
+
+    if _ilu.find_spec("adscan_secret_engine") is not None:
+        _se_datas, _se_bins, _se_mods = collect_all("adscan_secret_engine")
+        hiddenimports += ["adscan_secret_engine", "adscan_secret_engine._core", *_se_mods]
+        datas += _se_datas
+except Exception:  # noqa: BLE001 - optional component; the facade states its absence
+    pass
 
 # collect_submodules pulls in the deep module trees of the vendored stack so no
 # dynamically-imported submodule is dropped from the onefile archive.

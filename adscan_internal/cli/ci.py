@@ -1427,15 +1427,18 @@ def run_ci(*, config: CiConfig, deps: CiDeps) -> int:
     if not _claim_ci_engagement_history(shell):
         return 2
 
-    # The client's cleanup-only account: passed by reference (scan config section
-    # or ADSCAN_CLEANUP_* environment, held for this run only), else the one saved
-    # in the workspace, announced as such. After the workspace load on purpose:
-    # the load is what restores the saved account.
+    # The client's cleanup-only account: passed with this run (--cleanup-* flags,
+    # then ADSCAN_CLEANUP_* environment, then the scan config section; held for
+    # this run only), else the one saved in the workspace, announced as such.
+    # After the workspace load on purpose: the load restores the saved account.
+    from adscan_core.cleanup_account_cli import CleanupAccountArguments  # noqa: PLC0415
     from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
         load_cleanup_credential_for_run,
     )
 
-    load_cleanup_credential_for_run(shell)
+    load_cleanup_credential_for_run(
+        shell, arguments=CleanupAccountArguments.from_namespace(args)
+    )
     # The asset-level engagement scope, recorded after the workspace load (the
     # load rehydrates the scope an earlier run recorded) and before anything is
     # sent. A run that names a scope replaces the recorded one; a run that names

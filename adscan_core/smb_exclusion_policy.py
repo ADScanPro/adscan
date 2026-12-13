@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import PurePosixPath
-import shlex
 
 
 GLOBAL_SMB_EXCLUDED_SHARE_NAMES: tuple[str, ...] = (
@@ -83,22 +82,6 @@ def filter_share_map_by_global_smb_exclusions(
     return filtered
 
 
-def build_manspider_exclusion_args() -> str:
-    """Return shared ``manspider`` exclusion arguments."""
-    args = [
-        "--exclude-sharenames "
-        + " ".join(shlex.quote(share) for share in GLOBAL_SMB_EXCLUDE_FILTER_TOKENS)
-    ]
-    if GLOBAL_SMB_EXCLUDED_DIRECTORIES:
-        args.append(
-            "--exclude-dirnames "
-            + " ".join(
-                shlex.quote(directory) for directory in GLOBAL_SMB_EXCLUDED_DIRECTORIES
-            )
-        )
-    return " ".join(args)
-
-
 def is_globally_excluded_smb_relative_path(relative_path: str) -> bool:
     """Return ``True`` when one SMB relative path matches excluded directories."""
     normalized = str(relative_path or "").strip().replace("\\", "/")
@@ -130,7 +113,6 @@ __all__ = [
     "GLOBAL_SMB_EXCLUDED_SHARE_NAMES",
     "GLOBAL_SMB_EXCLUDE_FILTER_TOKENS",
     "GLOBAL_SMB_MAPPING_EXCLUDED_EXTENSIONS",
-    "build_manspider_exclusion_args",
     "filter_share_map_by_global_smb_exclusions",
     "filter_shares_by_global_smb_exclusions",
     "is_globally_excluded_smb_relative_path",

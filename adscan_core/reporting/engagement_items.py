@@ -24,6 +24,7 @@ from adscan_core.attack_graph_edge_identity import (
     attack_graph_edge_fingerprint,
     edge_identity_discriminator,
 )
+from adscan_core.engagement.finding_succession import successor_continues_retired
 from adscan_core.engagement.identity import finding_id, object_id_from_node, step_id
 from adscan_core.directory_object_state import is_tombstoned
 from adscan_core.engagement.model import DirectoryPresence, Observed
@@ -58,6 +59,7 @@ def finding_items(report_domain: Mapping[str, Any], domain: str) -> list[LedgerI
                 domain_id=domain_id,
                 label=str(finding.get("title") or key),
                 legacy_alias=key,
+                continues_retired=successor_continues_retired(key, finding),
             ),
         )
     return [items[k] for k in sorted(items)]
@@ -212,7 +214,12 @@ def directory_presence(graph: Any, domain: str = "") -> DirectoryPresence:
 
 def observed(items: list[LedgerItem]) -> list[Observed]:
     """The reconciliation view of present items."""
-    return [Observed(i.item_id, i.kind, i.key, i.domain_id, i.object_id) for i in items]
+    return [
+        Observed(
+            i.item_id, i.kind, i.key, i.domain_id, i.object_id, i.continues_retired
+        )
+        for i in items
+    ]
 
 
 __all__ = (

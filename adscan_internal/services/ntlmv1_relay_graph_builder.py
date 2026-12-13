@@ -41,7 +41,11 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from adscan_core import telemetry
 from adscan_core.rich_output import print_error, print_exception, print_info_verbose
 from adscan_internal.rich_output import mark_sensitive
-from adscan_internal.models.domain import DomainControllers, resolve_dc_ip
+from adscan_internal.models.domain import (
+    DomainControllers,
+    resolve_dc_ip,
+    self_relay_only,
+)
 
 _RBCD_BADGE = "Local Admin via NTLMv1→RBCD relay"
 _SHADOW_BADGE = "Computer credential via NTLMv1→Shadow Creds relay"
@@ -130,7 +134,11 @@ def _select_relay_target(
         )
         for d in dc_nodes
     )
-    if controllers.has_alternate_dc(str(coerced_node_id or "")):
+    # The shared self-relay decision (``dc_topology.self_relay_only``), the same
+    # one the AD CS relay steps use: ``False`` means a DC distinct from the
+    # coerced one exists. An indeterminate answer keeps this builder's historic
+    # reading (no alternate proven, so the relay is reflection-blocked).
+    if self_relay_only(controllers, str(coerced_node_id or "")) is False:
         fqdn = str(controllers.alternate_dc_fqdn(str(coerced_node_id or "")) or "").strip()
         if fqdn:
             return fqdn, None

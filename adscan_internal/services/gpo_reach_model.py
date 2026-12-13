@@ -45,6 +45,10 @@ class GpoLink:
     som_dn: str
     som_kind: str
     enforced: bool
+    #: Position of this entry in the SOM's ``gPLink`` value (0 = first), which
+    #: MS-GPOL 2.2.2 makes the link order. ``None`` when the collection did not
+    #: record it (stores collected before 15.1.1).
+    link_position: int | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,115 @@ def _resolve_inheritance(
     return confirmed, False
 
 
+@dataclass(frozen=True)
+class AppliedGpo:
+    """One GPO in the order Group Policy applies it to one object.
+
+    Attributes:
+        gpo_id: The GPO's node id.
+        link: The link through which it applies.
+        som_rank: The SOM's distance from the domain root (domain = 0, each OU
+            below it one more), so two entries with the same rank share a SOM
+            depth on the object's path.
+    """
+
+    gpo_id: str
+    link: GpoLink
+    som_rank: int
+
+
+@dataclass(frozen=True)
+class ApplicationOrder:
+    """The GPOs that apply to one object, in the order they are applied.
+
+    The LAST entry setting a value wins (MS-GPOL policy processing: later GPOs override
+    earlier ones). Site-linked GPOs are not in ``ordered``: which site an object
+    is in is decided by its IP subnet at run time, so they are listed apart in
+    ``site_links`` and a reader decides what an unplaced site GPO means for it.
+    """
+
+    ordered: tuple[AppliedGpo, ...]
+    site_links: tuple[AppliedGpo, ...]
+
+
+def gpo_application_order(
+    *,
+    object_dn: str,
+    links_by_gpo: dict[str, list[GpoLink]],
+    block_inheritance_by_dn: dict[str, bool],
+    domain_root_dn: str,
+) -> ApplicationOrder:
+    """Return the domain and OU GPOs that apply to ``object_dn``, in application order.
+
+    Follows the list construction of MS-GPOL 3.2.5.1.5 ("GPO Search"): walk the
+    SOMs from the object's own OU up to the domain; within a SOM take the gPLink
+    entries in their stored order; a non-enforced link is PREPENDED to the
+    non-enforced list (so the nearest OU's first entry ends last, and applies
+    last), an enforced link is APPENDED to the enforced list; once a SOM blocks
+    inheritance only enforced links of the SOMs above it still count. The result
+    is the non-enforced list followed by the enforced list, which is the order
+    the client applies them in, so the last entry setting a value wins.
+
+    The caller resolves every block-inheritance state first: this function takes
+    them as known. ``block_inheritance_by_dn`` is case-folded DN -> blocks; a DN
+    absent from it does not block. Entries without a ``link_position`` keep the
+    order they were given in.
+
+    Args:
+        object_dn: The DN of the computer (or user) the policy applies to.
+        links_by_gpo: Every GPO's enabled links (disabled links already removed).
+        block_inheritance_by_dn: Known block-inheritance state per SOM DN.
+        domain_root_dn: The domain object's DN.
+    """
+    object_cf = object_dn.strip().casefold()
+    root_cf = domain_root_dn.strip().casefold()
+    # SOMs on the object's path, nearest first: OUs, then the domain. A
+    # container (CN=) is not a SOM (MS-GPOL 3.2.5.1.3).
+    soms: list[str] = []
+    for ancestor in _ancestor_dns(object_cf):
+        if ancestor == root_cf:
+            soms.append(ancestor)
+            break
+        if ancestor.startswith("ou="):
+            soms.append(ancestor)
+    if root_cf and root_cf not in soms and _is_under(object_cf, root_cf):
+        soms.append(root_cf)
+    depth = len(soms)
+    links_by_som: dict[str, list[tuple[str, GpoLink]]] = {}
+    site_entries: list[AppliedGpo] = []
+    for gpo_id, links in links_by_gpo.items():
+        for link in links:
+            if link.som_kind == "site":
+                site_entries.append(AppliedGpo(gpo_id=gpo_id, link=link, som_rank=-1))
+                continue
+            som_cf = link.som_dn.strip().casefold()
+            if som_cf in soms:
+                links_by_som.setdefault(som_cf, []).append((gpo_id, link))
+    non_enforced: list[AppliedGpo] = []
+    enforced: list[AppliedGpo] = []
+    enforced_only = False
+    for index, som in enumerate(soms):
+        rank = depth - 1 - index
+        entries = sorted(
+            links_by_som.get(som, []),
+            key=lambda item: (
+                item[1].link_position is None,
+                item[1].link_position if item[1].link_position is not None else 0,
+            ),
+        )
+        for gpo_id, link in entries:
+            applied = AppliedGpo(gpo_id=gpo_id, link=link, som_rank=rank)
+            if link.enforced:
+                enforced.append(applied)
+            elif not enforced_only:
+                non_enforced.insert(0, applied)
+        if block_inheritance_by_dn.get(som):
+            enforced_only = True
+    return ApplicationOrder(
+        ordered=tuple(non_enforced + enforced), site_links=tuple(site_entries)
+    )
+
+
 def _stronger(
     current: ComputerReach | None, candidate: ComputerReach
 ) -> ComputerReach:
@@ -172,3 +285,47 @@ def _stronger(
     current_rank = (current.enforced, current.inheritance_confirmed)
     candidate_rank = (candidate.enforced, candidate.inheritance_confirmed)
     return candidate if candidate_rank > current_rank else current
+
+
+#: SIDs every computer's token carries (Everyone, Authenticated Users).
+_ALWAYS_IN_COMPUTER_TOKEN = ("S-1-1-0", "S-1-5-11")
+
+
+def gpo_security_filter_verdict(
+    *,
+    allow: list[str] | tuple[str, ...] | None,
+    deny: list[str] | tuple[str, ...] | None,
+    token_sids: set[str],
+) -> bool | None:
+    """Whether a GPO's security filtering lets it apply to a computer.
+
+    A GPO applies to a computer only when the computer's token holds the Apply
+    Group Policy right on it (an allow ACE for a SID in the token) and no deny of
+    that right names a SID in the token.
+
+    Args:
+        allow: SIDs granted Apply Group Policy (``None`` when the GPO's security
+            descriptor was not read).
+        deny: SIDs denied it.
+        token_sids: The computer's SID and the SIDs of its groups (upper-cased).
+            Everyone and Authenticated Users are added here.
+
+    Returns:
+        ``True`` (applies), ``False`` (filtered out), or ``None`` when the
+        descriptor was not read (unknown, never "applies to everyone").
+    """
+    if allow is None:
+        return None
+    token = {str(sid).upper() for sid in token_sids} | set(_ALWAYS_IN_COMPUTER_TOKEN)
+    if any(str(sid).upper() in token for sid in deny or ()):
+        return False
+    return any(str(sid).upper() in token for sid in allow)
+
+
+def gpo_security_filter_is_default(
+    allow: list[str] | tuple[str, ...] | None, deny: list[str] | tuple[str, ...] | None
+) -> bool:
+    """Whether the filtering applies the GPO to every computer (Authenticated Users, no deny)."""
+    if allow is None or deny:
+        return False
+    return any(str(sid).upper() in _ALWAYS_IN_COMPUTER_TOKEN for sid in allow)

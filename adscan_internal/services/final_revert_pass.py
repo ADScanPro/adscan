@@ -43,7 +43,8 @@ platform reads to tell a client which leftover changes a review can undo.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional
 
 from adscan_core import telemetry
 from adscan_core.rich_output import print_exception, print_info, print_info_debug
@@ -272,6 +273,28 @@ def _has_untried_candidate(shell: Any, entry: dict[str, Any], tried: set[str]) -
     return bool(candidates)
 
 
+def revert_will_be_attempted(shell: Any, entry: dict[str, Any]) -> bool:
+    """Whether this pass will try to undo ``entry``, whoever it runs as.
+
+    The pass's own gate (the automatic reversion switch, :func:`entry_is_retryable`
+    and a dispatcher for the kind), without the credential question: a change
+    made before the run holds an account with the right is still attempted if
+    one is held by the end. :func:`scheduled_reverter` adds who. Never raises.
+    """
+    try:
+        from adscan_internal.services.durable_change_policy import (  # noqa: PLC0415
+            resolve_auto_revert,
+        )
+
+        if not resolve_auto_revert(shell).enabled or not entry_is_retryable(entry):
+            return False
+        return _dispatcher_for(str(entry.get("kind") or "")) is not None
+    except Exception as exc:  # noqa: BLE001 - an unknown answer is "not attempted"
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
 def scheduled_reverter(shell: Any, entry: dict[str, Any]) -> str:
     """Who this pass will try to undo ``entry`` as, in operator words (``""``: nobody).
 
@@ -282,18 +305,13 @@ def scheduled_reverter(shell: Any, entry: dict[str, Any]) -> str:
     what the pass later does cannot disagree. Never raises.
     """
     try:
-        from adscan_internal.services.durable_change_policy import (  # noqa: PLC0415
-            resolve_auto_revert,
-        )
         from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
             ROLE_CLEANUP,
             ROLE_CLEANUP_SAVED,
             revert_candidates,
         )
 
-        if not resolve_auto_revert(shell).enabled or not entry_is_retryable(entry):
-            return ""
-        if _dispatcher_for(str(entry.get("kind") or "")) is None:
+        if not revert_will_be_attempted(shell, entry):
             return ""
         detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
         candidates = revert_candidates(
@@ -370,11 +388,59 @@ def revert_one_entry(
             if settle_without_candidate:
                 _settle_inherited_without_candidate(shell, ledger, entry, tried)
             return False
-        return bool(dispatch(shell, ledger=ledger, entry=entry, exclude=tuple(tried)))
+        with _own_change_reach(shell, ledger, entry):
+            return bool(dispatch(shell, ledger=ledger, entry=entry, exclude=tuple(tried)))
     except Exception as exc:  # noqa: BLE001 - one entry never blocks the rest
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         return False
+
+
+#: Detail keys naming a member host a change was made on (a file, a local account).
+_REVERT_HOST_DETAIL_KEYS: tuple[str, ...] = ("target_host", "host", "hostname", "computer")
+
+
+@contextmanager
+def _own_change_reach(shell: Any, ledger: Any, entry: dict[str, Any]) -> Iterator[None]:
+    """Let the revert of ``entry`` reach its domain even when the scope keeps it out.
+
+    Undoing ADscan's own change restores the client's state, so it is never
+    refused by the engagement scope. When the change's domain (or its host) is
+    outside the scope, the revert is announced and noted on the change, and the
+    dispatch runs inside the narrow ``reverting_own_change`` allowance for that
+    domain's controllers and the change's own host only. A certificate is the
+    CA's revert seam's (``ca_connection.run_ca_revert``), which does the same
+    for the CA host.
+    """
+    if str(entry.get("kind") or "") in _CERTIFICATE_KINDS:
+        yield
+        return
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        note_revert_outside_scope,
+        own_change_revert_targets,
+        revert_outside_scope,
+        reverting_own_change,
+    )
+
+    detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
+    domain = _revert_domain(shell, entry)
+    hosts = [
+        str((detail or {}).get(key) or "").strip()
+        for key in _REVERT_HOST_DETAIL_KEYS
+        if str((detail or {}).get(key) or "").strip()
+    ]
+    if not revert_outside_scope(shell, domain, *hosts):
+        yield
+        return
+    note_revert_outside_scope(
+        shell,
+        ledger=ledger,
+        change_id=str(entry.get("change_id") or ""),
+        domain=domain,
+        what=hosts[0] if hosts else "",
+    )
+    with reverting_own_change(*hosts, *own_change_revert_targets(shell, domain)):
+        yield
 
 
 def _settle_inherited_without_candidate(

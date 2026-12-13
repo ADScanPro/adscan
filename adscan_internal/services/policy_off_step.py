@@ -15,6 +15,8 @@ is False there and the policy stays a hard stop.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -267,7 +269,7 @@ def _ask(shell: Any, *, card: dict[str, Any]) -> str:
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
     options = [ANSWER_LABELS[a] for a in ANSWERS]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("policy_off_step.ask", questionary_select_index)(
         title=ask_question(int(card.get("position") or 0), int(card.get("total") or 0)),
         options=options,
         default_idx=ANSWERS.index(DEFAULT_ANSWER),

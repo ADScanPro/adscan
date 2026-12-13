@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from adscan_core.kerberos_roasting import AccountSignals
+from adscan_core.reporting.attack_step_reason_codes import REASON_CODE_KEY
 from adscan_core.kerberos_roasting import (
     is_managed_service_account as _node_is_managed_service_account,
 )
@@ -372,6 +373,39 @@ def collect_http_spn_findings(
             )
 
 
+def _network_access_entry_id(graph: dict[str, Any], domain: str) -> str:
+    """Insert the stored ``Unauthenticated (network access)`` entry node, return its id.
+
+    The node record is the network-position SSOT
+    (``attack_graph_service.network_position_entry_node_record``), the same one the
+    runtime recorder writes, so the derivation and the recorder key ONE node.
+    """
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_NETWORK_ACCESS,
+    )
+
+    record = attack_graph_service.network_position_entry_node_record(
+        domain, REACHED_VIA_NETWORK_ACCESS
+    )
+    ids = attack_graph_service.upsert_nodes(graph, [record])
+    return next(iter(ids.values()), "")
+
+
+def _asrep_unauthenticated_notes() -> dict[str, Any]:
+    """Notes of the AS-REP edge drawn from the network-access entry."""
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        REACHED_VIA_NETWORK_ACCESS,
+        unauthenticated_entry_notes,
+    )
+
+    notes = {
+        "collector_method": "derived_asreproastable_user",
+        "source_property": "userAccountControl",
+    }
+    notes.update(unauthenticated_entry_notes(REACHED_VIA_NETWORK_ACCESS))
+    return notes
+
+
 def derive_roasting_edges(
     graph: dict[str, Any],
     *,
@@ -379,11 +413,22 @@ def derive_roasting_edges(
     sid_to_graph_id: dict[str, str],
     kerberos_tally: Any | None = None,
     edge_index: "attack_graph_service.EdgeUpsertIndex | None" = None,
+    domain: str = "",
 ) -> int:
     """Derive ``Kerberoasting`` / ``ASREPRoasting`` edges from collected account properties.
 
     ``kerberos_tally`` counts the offline-cracking surface the walk examines into
     the enumerated-surface census (optional; the graph build passes none).
+
+    AS-REP roasting needs no credential: the domain controller answers an AS-REQ
+    for an account that does not require pre-authentication to anyone who names
+    it. Its edge is therefore drawn from the stored ``Unauthenticated (network
+    access)`` entry node, which the attack-path engine admits as a route start, so
+    the route says it begins with no account. The ``Authenticated Users`` edge is
+    kept beside it: a route computed from an owned account (user and owned scope)
+    must still reach the step, and the domain listing drops that well-known twin
+    (``attack_paths_core.suppress_wellknown_start_duplicates_of_unauthenticated_entry``).
+    ``domain`` keys the entry node (``result.domain`` when not given).
     """
     # Kerberoasting and AS-REP Roasting only require the requester to be
     # *authenticated* against the target realm — NOT to be a member of the
@@ -396,6 +441,8 @@ def derive_roasting_edges(
     # node is guaranteed present: the orchestrator injects it and wires every
     # enabled principal's MemberOf into it before persistence runs.
     authenticated_users_id = _find_authenticated_users_graph_id(sid_to_graph_id)
+    entry_domain = str(domain or getattr(result, "domain", "") or "").strip()
+    network_access_entry_id = ""
     if edge_index is None:
         edge_index = attack_graph_service.EdgeUpsertIndex()
     created = 0
@@ -444,4 +491,156 @@ def derive_roasting_edges(
                         "source_property": "userAccountControl",
                     },
                 )
+                if not network_access_entry_id:
+                    network_access_entry_id = _network_access_entry_id(graph, entry_domain)
+                if network_access_entry_id:
+                    created += _upsert_derived_edge(
+                        graph,
+                        edge_index=edge_index,
+                        from_id=network_access_entry_id,
+                        to_id=graph_id,
+                        relation="ASREPRoasting",
+                        notes=_asrep_unauthenticated_notes(),
+                    )
     return created
+
+
+#: The execution record of a roasting step: what the recorder and the cracking
+#: outcome write on the edge. Everything else on the notes is about the source
+#: (the no-credential flag) or the derivation, and stays per edge.
+_ROAST_EXECUTION_NOTE_KEYS: tuple[str, ...] = ("attempts", "crack_pass", REASON_CODE_KEY)
+
+
+def _operator_decision_of(notes: dict[str, Any]) -> dict[str, Any]:
+    """The operator-decision notes an AS-REP source carries, or ``{}``."""
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        NOTE_REASON_KEY,
+        OPERATOR_DECISION_NOTE_KEYS,
+        REASON_AWAITING_APPROVAL,
+        REASON_OPERATOR_DECLINED,
+    )
+
+    reason = str(notes.get(NOTE_REASON_KEY) or "").strip().lower()
+    if reason not in {REASON_AWAITING_APPROVAL, REASON_OPERATOR_DECLINED}:
+        return {}
+    return {key: notes[key] for key in OPERATOR_DECISION_NOTE_KEYS if key in notes}
+
+
+def _twin_operator_decision(twins: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ONE operator decision of an AS-REP step drawn from several sources.
+
+    Chosen with the edge-note merge rule (``keeps_existing_operator_decision``):
+    a decision about the step itself wins over one recorded while another route
+    waited on it, and over one taken over several routes at once.
+    """
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        keeps_existing_operator_decision,
+    )
+
+    chosen: dict[str, Any] = {}
+    for edge in twins:
+        notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+        decision = _operator_decision_of(notes)
+        if decision and not (chosen and keeps_existing_operator_decision(chosen, decision)):
+            chosen = decision
+    return chosen
+
+
+def sync_asrep_source_twins(
+    graph: dict[str, Any], *, edges: list[dict[str, Any]] | None = None
+) -> int:
+    """Give both sources of one AS-REP roasting step the same execution status and decision.
+
+    The step is drawn twice (``derive_roasting_edges``): from the
+    ``Unauthenticated (network access)`` entry and from Authenticated Users. It
+    is ONE request to the domain controller for ONE account, so it has one
+    outcome. A writer that recorded it on one source only (a workspace written
+    before the network-access source existed, or a route executed from an owned
+    account) would leave the other reading ``discovered``. Post-overlay: the
+    higher-ranked status and its execution notes are copied onto the twin, and
+    so is the operator decision about the step (an approval nobody answered, a
+    decline): the operator was asked once, and the network-access source the
+    domain listing draws must not read "it was not put to an operator".
+
+    ``edges`` restricts the sync to the accounts those edges roast (the
+    touched-edge pass of the live graph, ``graph_runtime._finish_touched_edges``);
+    ``None`` syncs every account (the build).
+
+    Returns:
+        The number of edges changed (0 on a second run).
+    """
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        is_unauthenticated_entry_label,
+    )
+    from adscan_core.scan_policy.annotate import (  # noqa: PLC0415
+        NOTE_REASON_KEY,
+        OPERATOR_DECISION_NOTE_KEYS,
+    )
+    from adscan_internal.services.attack_graph_core import (  # noqa: PLC0415
+        _node_is_synthetic_unauthenticated_entry,
+    )
+
+    nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
+    all_edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
+    only_targets: set[str] | None = None
+    if edges is not None:
+        only_targets = {
+            str(edge.get("to") or "")
+            for edge in edges
+            if isinstance(edge, dict) and str(edge.get("relation") or "") == "ASREPRoasting"
+        }
+        if not only_targets:
+            return 0
+    by_target: dict[str, list[dict[str, Any]]] = {}
+    for edge in all_edges:
+        if isinstance(edge, dict) and str(edge.get("relation") or "") == "ASREPRoasting":
+            target = str(edge.get("to") or "")
+            if only_targets is None or target in only_targets:
+                by_target.setdefault(target, []).append(edge)
+    changed = 0
+    for twins in by_target.values():
+        if len(twins) < 2:
+            continue
+        has_entry = any(
+            _node_is_synthetic_unauthenticated_entry(nodes.get(str(edge.get("from") or "")))
+            or is_unauthenticated_entry_label(
+                (nodes.get(str(edge.get("from") or "")) or {}).get("label")
+            )
+            for edge in twins
+        )
+        if not has_entry:
+            continue
+        best = max(
+            twins,
+            key=lambda edge: attack_graph_service._status_rank(  # noqa: SLF001
+                str(edge.get("status") or "")
+            ),
+        )
+        best_rank = attack_graph_service._status_rank(str(best.get("status") or ""))  # noqa: SLF001
+        best_notes = best.get("notes") if isinstance(best.get("notes"), dict) else {}
+        decision = _twin_operator_decision(twins)
+        for edge in twins:
+            if edge is best and (not decision or _operator_decision_of(best_notes) == decision):
+                continue
+            rank = attack_graph_service._status_rank(str(edge.get("status") or ""))  # noqa: SLF001
+            notes = dict(edge.get("notes")) if isinstance(edge.get("notes"), dict) else {}
+            new_notes = dict(notes)
+            for key in _ROAST_EXECUTION_NOTE_KEYS:
+                if key in best_notes:
+                    new_notes[key] = best_notes[key]
+            if decision and _operator_decision_of(new_notes) != decision:
+                # One request for one account: the operator was asked once, so
+                # every source of the step carries that answer (or its wait).
+                # A reason that is not an operator decision (a policy
+                # exclusion, the scope) is left as the edge wrote it.
+                if not new_notes.get(NOTE_REASON_KEY) or _operator_decision_of(new_notes):
+                    for key in OPERATOR_DECISION_NOTE_KEYS:
+                        new_notes.pop(key, None)
+                    new_notes.update(decision)
+            if rank >= best_rank and new_notes == notes:
+                continue
+            if rank < best_rank:
+                edge["status"] = best.get("status")
+            edge["notes"] = new_notes
+            changed += 1
+    return changed

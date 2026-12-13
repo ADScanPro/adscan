@@ -60,7 +60,18 @@ _CONDITION_SEPARATOR = ":"
 VERBATIM_KEYS = frozenset({"command", "platform", "audience", "url", "requires", "cvss", "cwe", "severity", "id"})
 
 _COMMANDS = [{"intro": TEXT}]
-_VERIFICATION = {"verify": [{"intro": TEXT}], "exploit": [{"intro": TEXT}], "references": [{"title": TEXT}]}
+#: A verify / exploit command: its ``intro`` and its ``fixed_when`` status line
+#: (what the command's output shows once the weakness is fixed) are both prose.
+_VERIFY_ITEM = {"intro": TEXT, "fixed_when": TEXT}
+#: A declared coverage gap: only its operator-facing ``reason`` is translated;
+#: ``method`` / ``kind`` are verbatim tokens the overlay keeps from English.
+_GAPS = [{"reason": TEXT}]
+_VERIFICATION = {
+    "verify": [_VERIFY_ITEM],
+    "exploit": [_VERIFY_ITEM],
+    "references": [{"title": TEXT}],
+    "gaps": _GAPS,
+}
 
 #: The translatable leaves of a ``VULN_CATALOG`` entry (spec § 3.1).
 TRANSLATABLE_VULN_FIELDS: Mapping[str, Any] = {
@@ -92,15 +103,22 @@ TRANSLATABLE_STEP_FIELDS: Mapping[str, Any] = {
     "long": TEXT,
     "short": TEXT,
     "remediation": [TEXT],
-    "verify": [{"intro": TEXT}],
-    "exploit": [{"intro": TEXT}],
+    "verify": [_VERIFY_ITEM],
+    "exploit": [_VERIFY_ITEM],
     "references": [{"title": TEXT}],
+    "gaps": _GAPS,
     "description": TEXT,
     "remediation_effort": TEXT,
 }
 
 #: Where an overlay dict keeps the digests of the English fields it translates.
 SOURCE_KEY = "_src"
+
+#: A field whose English is still this sentinel has no authored copy yet, so it
+#: is not translatable and not a translation gap until the writer delivers it.
+#: Mirrors ``verification_model.WRITER_PENDING_PREFIX``; this module is
+#: stdlib-only by contract and must not import it.
+_WRITER_PENDING_PREFIX = "WRITER-PENDING:"
 
 
 class OverlayShapeError(ValueError):
@@ -137,7 +155,11 @@ def translatable_view(english: Any, schema: Any) -> Any:
     positional; a list with nothing to translate at all is dropped.
     """
     if schema == TEXT:
-        return english if isinstance(english, str) and english.strip() else None
+        if not (isinstance(english, str) and english.strip()):
+            return None
+        if english.startswith(_WRITER_PENDING_PREFIX):
+            return None
+        return english
     if isinstance(schema, list):
         if not isinstance(english, (list, tuple)):
             return None

@@ -55,6 +55,7 @@ from adscan_core.reporting.technical_report import (
 )
 from adscan_core import graph_file_reader, telemetry
 from adscan_core.cvss.roasting import grades_per_account
+from adscan_core.reporting.step_evidence import is_proven_status
 from adscan_core.reporting.constrained_delegation import (
     KERBEROS_ONLY_EFFECT_DETAIL_KEY as CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY,
     VARIANT_DETAIL_KEY as CD_VARIANT_DETAIL_KEY,
@@ -68,6 +69,7 @@ from adscan_core.reporting.gpo_reach_presentation import (
 )
 from adscan_core.reporting.unauthenticated_reach import reached_via_from_notes
 from adscan_core.reporting.value_identity import UniqueAppender
+from adscan_core.severity_model.finding import SEVERITY_INSTANCES_DETAIL_KEY
 from adscan_core.rich_output import (
     mark_sensitive,
     print_exception,
@@ -523,6 +525,11 @@ def _source_is_broad_or_dynamic_identity(source_node: dict[str, Any]) -> bool:
     predicates (:func:`is_broad_domain_source` /
     :func:`is_wellknown_all_principals_source`) plus the dynamic-identity SSOT
     (:func:`principal_is_dynamic_identity`).
+
+    A group the tier-finalisation step sized as a POPULATION
+    (``privilege_population_model.group_scope``: larger than a role could be, by
+    size, never by name) counts the same way: its ``privilege_scope`` or
+    ``tier0_population_nesting`` stamp says so.
     """
     from adscan_internal.cli.ace_step_execution import (  # noqa: PLC0415
         is_broad_domain_source,
@@ -537,6 +544,11 @@ def _source_is_broad_or_dynamic_identity(source_node: dict[str, Any]) -> bool:
     props = source_node.get("properties")
     if isinstance(props, dict):
         sid = str(props.get("objectid") or "").strip()
+        scope = props.get("privilege_scope")
+        if isinstance(scope, dict) and scope.get("scope") == "population":
+            return True
+        if isinstance(props.get("tier0_population_nesting"), dict):
+            return True
     if not sid:
         sid = str(source_node.get("objectId") or "").strip()
     if is_broad_domain_source(label, sid=sid) or is_wellknown_all_principals_source(
@@ -1158,13 +1170,19 @@ def _stamp_adcs_confirmation_into_details(
     A confirmed instance wins over a pending one (a proven-exploitable candidate in
     the finding makes it a real non-conformity regardless of other candidates). When
     no edge carries a confirmation marker, neither flag is set and the static
-    ``CONFIRMATION_PENDING_FINDING_KEYS`` default (pending) stands.
+    ``CONFIRMATION_PENDING_FINDING_KEYS`` default (pending) stands. An EXECUTED
+    contributing edge (a proven status) resolves the finding as well: what ran
+    and landed is proven, not inferred.
     """
     resolved = False
     pending = False
     for edge in raw_edges:
         if not isinstance(edge, dict):
             continue
+        if is_proven_status(edge.get("status")):
+            # An executed instance is proven, never "pending confirmation",
+            # whatever marker collection left on it (step evidence SSOT).
+            resolved = True
         notes = edge.get("notes")
         if not isinstance(notes, dict):
             continue
@@ -1178,6 +1196,41 @@ def _stamp_adcs_confirmation_into_details(
     elif pending:
         details["confirmation_pending"] = True
         details.pop("confirmation_resolved", None)
+
+
+#: Findings whose instances can rest on something ADscan could not settle: a
+#: logon right it could not read (a Remote Desktop session onto a domain
+#: controller, ``builtin_remote_access``) or a Group Policy local-group grant
+#: whose applicability was not evaluated (``gpo_local_access``). Those passes
+#: mark such an edge ``confirmation_pending``.
+_LOGON_RIGHT_PENDING_VULN_KEYS: frozenset[str] = frozenset(
+    {"cross_tier_local_admin", "cross_tier_remote_session"}
+)
+
+
+def _stamp_all_edges_pending_into_details(
+    details: dict[str, Any],
+    raw_edges: list[dict[str, Any]],
+) -> None:
+    """Hold a finding at pending evidence only when EVERY instance is a lead.
+
+    A finding that also carries a settled instance (a session the scan read, or
+    one it executed) is asserted on that instance, so one pending edge never
+    softens it. Only when every contributing edge carries the per-instance
+    ``confirmation_pending`` marker, and none ran, is the whole finding an
+    inference this run.
+    """
+    edges = [edge for edge in raw_edges if isinstance(edge, dict)]
+    pending = bool(edges) and all(
+        not is_proven_status(edge.get("status"))
+        and isinstance(edge.get("notes"), dict)
+        and _esc15_note_flag_is_true(edge["notes"].get("confirmation_pending"))
+        for edge in edges
+    )
+    if pending:
+        details["confirmation_pending"] = True
+    else:
+        details.pop("confirmation_pending", None)
 
 
 def _stamp_esc15_confirmation_into_details(
@@ -1352,6 +1405,27 @@ def _session_edge_is_tier_violation(
     return user_tier < host_tier
 
 
+
+def _edge_finding_vuln_key(edge: dict[str, Any], relation: str) -> str:
+    """The finding key an edge reports under, or ``""`` when it reports none.
+
+    An edge is an exploitation step when EITHER its relation names a catalog
+    technique or the graph persisted it as one. The persisted ``category`` of an
+    edge is a stamp from the build that wrote it, so it cannot veto the current
+    catalog: a relation the catalog later promoted to a finding (the cross-tier
+    access steps) was written ``relationship`` by every earlier build, and
+    honouring that stamp left a re-rendered older workspace without the finding
+    while the correlation guard reported the edge as unmatched. The persisted
+    ``vuln_key`` wins over the derived one when present.
+    """
+    derived_category, derived_vuln_key = classify_edge_relation(relation)
+    if (
+        derived_category != "exploitation"
+        and str(edge.get("category") or "") != "exploitation"
+    ):
+        return ""
+    return str(edge.get("vuln_key") or "").strip() or str(derived_vuln_key or "")
+
 def _group_reportable_edges_by_key(
     edges: list[Any],
     nodes_map: dict[str, Any],
@@ -1394,14 +1468,7 @@ def _group_reportable_edges_by_key(
         relation = str(edge.get("relation") or "").strip()
         if not relation:
             continue
-        category, derived_vuln_key = classify_edge_relation(relation)
-        if edge.get("category") is not None:
-            category = str(edge.get("category") or "")
-        if category != "exploitation":
-            continue
-        vuln_key = str(edge.get("vuln_key") or "").strip() or str(
-            derived_vuln_key or ""
-        )
+        vuln_key = _edge_finding_vuln_key(edge, relation)
         if not vuln_key:
             continue
         # Register the key for gating BEFORE any per-edge suppression, so a key
@@ -1641,14 +1708,7 @@ def _suppressed_tier0_edge_entries_by_key(
         relation = str(edge.get("relation") or "").strip()
         if not relation:
             continue
-        category, derived_vuln_key = classify_edge_relation(relation)
-        if edge.get("category") is not None:
-            category = str(edge.get("category") or "")
-        if category != "exploitation":
-            continue
-        vuln_key = str(edge.get("vuln_key") or "").strip() or str(
-            derived_vuln_key or ""
-        )
+        vuln_key = _edge_finding_vuln_key(edge, relation)
         if not vuln_key:
             continue
         if not _tier_gated_edge_suppressed(edge, nodes_map, domains_data):
@@ -1793,6 +1853,54 @@ _SPECIFICS_WEAVER: Any = None
 _SPECIFICS_WEAVER_RESOLVED = False
 
 
+
+def _stamp_instance_severity_into_details(
+    details: dict[str, Any],
+    raw_edges: list[dict[str, Any]],
+    *,
+    graph: dict[str, Any],
+    domain: str,
+    shell: Any,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Stamp one entry per graded instance (vector + endpoints) on a step finding.
+
+    The per-instance severity model (``adscan_core.severity_model``) grades the
+    finding from these vectors at the one stamp seam
+    (``technical_report.stamp_adscan_severity``). The facts come from the
+    engine's SSOTs through ``instance_severity_facts``; the context (population,
+    membership, route reach) is built once per sync pass and kept in ``state``.
+    Best-effort: a failure leaves the previous instances in place and the
+    finding keeps the contextual rating.
+    """
+    from adscan_internal.services.instance_severity_facts import (  # noqa: PLC0415
+        build_severity_context,
+        load_route_snapshot,
+        severity_instances_for_edges,
+    )
+
+    try:
+        ctx = state.get("ctx")
+        if ctx is None:
+            ctx = build_severity_context(
+                graph,
+                domain,
+                route_paths=load_route_snapshot(
+                    getattr(shell, "current_workspace_dir", None), domain
+                ),
+            )
+            state["ctx"] = ctx
+        instances = severity_instances_for_edges(ctx, raw_edges)
+    except Exception as exc:  # noqa: BLE001 - severity stays on the contextual rating
+        telemetry.capture_exception(exc)
+        print_exception(show_locals=False, exception=exc)
+        return state
+    if instances:
+        details[SEVERITY_INSTANCES_DETAIL_KEY] = instances
+    else:
+        details.pop(SEVERITY_INSTANCES_DETAIL_KEY, None)
+    return state
+
 def _resolve_specifics_weaver() -> Any:
     """Resolve the PRO per-instance knowledge weaver once (``None`` in LITE).
 
@@ -1871,7 +1979,7 @@ def _uplift_finding_severity(catalog_base: str, edge_severity: Severity) -> str:
 #: ``unauthenticated_reachable``/``reached_via`` on its own details at record
 #: time (``scan.py``'s unauth-enrichment path). ``smb_share_secrets`` (any
 #: other credential found in a readable share file, ``cli/creds.py``'s
-#: CredSweeper path) does NOT — its details only carry ``unc_path``/
+#: secret review path) does NOT — its details only carry ``unc_path``/
 #: ``username``, so the link below must PROPAGATE both from the matched edge.
 _UNAUTH_ENTRY_LINK_FINDING_KEYS: frozenset[str] = frozenset(
     {"gpp_passwords", "smb_share_secrets"}
@@ -2372,13 +2480,19 @@ def _stamp_anonymous_bind_dc_context(
     """Stamp the DC-target context a proven anonymous bind carries onto the finding.
 
     A successful anonymous LDAP bind is, by construction, accepted BY a domain
-    controller (the LDAP server it bound to). Recording the DC among the finding's
-    ``details`` lets the shared contextual-CVSS overlay (``ldap_anonymous`` ->
-    ``CONDITION_DC_TARGETS``) elevate the finding's ADscan Priority so it lands in
-    the immediate remediation window, matching the executive summary's "close first"
-    ranking. Honest: the DC is the host that accepted the credential-less bind, not
-    a claim of domain compromise. Idempotent — only writes when the value changes.
+    controller (the LDAP server it bound to). The DC is recorded among the finding's
+    ``details`` as the host that accepted the credential-less bind, not a claim of
+    domain compromise. The finding is graded by what it disclosed (the directory
+    read anonymously, a disclosure instance, never above Medium), so the DC context
+    never raises it. Idempotent — only writes when a value changes.
     """
+    from adscan_core.severity_model.disclosure import (  # noqa: PLC0415
+        ldap_anonymous_instance_rows,
+    )
+    from adscan_core.severity_model.finding import (  # noqa: PLC0415
+        SEVERITY_INSTANCES_DETAIL_KEY,
+    )
+
     notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
     dc = str(notes.get("pdc") or notes.get("dc") or notes.get("dc_ip") or "").strip()
     details = finding.get("details")
@@ -2387,6 +2501,10 @@ def _stamp_anonymous_bind_dc_context(
     changed = False
     if dc and details.get("dc_hosts") != [dc]:
         details["dc_hosts"] = [dc]
+        changed = True
+    rows = ldap_anonymous_instance_rows()
+    if details.get(SEVERITY_INSTANCES_DETAIL_KEY) != rows:
+        details[SEVERITY_INSTANCES_DETAIL_KEY] = rows
         changed = True
     finding["details"] = details
     if changed:
@@ -2453,6 +2571,23 @@ def _materialize_anonymous_ldap_bind_finding(
     return True
 
 
+def _record_tier_overrides(shell: ReportShell, domain: str, graph: dict[str, Any]) -> None:
+    """Persist the graph's ``tier_overrides`` block into the technical report."""
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            record_tier_overrides,
+        )
+        from adscan_internal.services.tier_finalization import (  # noqa: PLC0415
+            TIER_OVERRIDES_GRAPH_KEY,
+        )
+
+        block = graph.get(TIER_OVERRIDES_GRAPH_KEY)
+        record_tier_overrides(shell, domain, block=block if isinstance(block, dict) else None)
+    except Exception as exc:  # noqa: BLE001 - provenance never breaks the findings sync
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
 def sync_attack_graph_findings(
     shell: ReportShell,
     domain: str,
@@ -2489,6 +2624,11 @@ def sync_attack_graph_findings(
     # analyzer deliberately emits none), so this one in particular would never
     # fire below the early return.
     _reconcile_shadow_credential_segmentation(shell, domain, graph)
+
+    # The client's tier corrections and what the build did with each, so the
+    # report and the web state the provenance (who, when, why) of every tier
+    # the client assigned. Node-driven like the two above.
+    _record_tier_overrides(shell, domain, graph)
 
     if not edges:
         return False
@@ -2573,6 +2713,8 @@ def sync_attack_graph_findings(
 
     updated = False
     now = _utc_now_iso()
+    # Built on first use and shared by every finding of this pass.
+    severity_state: dict[str, Any] = {}
 
     # S7, the same gate ``record_technical_finding`` applies: a detection the scan
     # policy left unchecked is never reported as confirmed, so the document cannot
@@ -2711,6 +2853,7 @@ def sync_attack_graph_findings(
             CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY: details.get(
                 CD_KERBEROS_ONLY_EFFECT_DETAIL_KEY
             ),
+            SEVERITY_INSTANCES_DETAIL_KEY: details.get(SEVERITY_INSTANCES_DETAIL_KEY),
         }
         _stamp_attack_graph_context_into_details(
             details,
@@ -2739,6 +2882,14 @@ def sync_attack_graph_findings(
             details,
             raw_edges_by_key.get(vuln_key, []),
         )
+        severity_state = _stamp_instance_severity_into_details(
+            details,
+            raw_edges_by_key.get(vuln_key, []),
+            graph=graph,
+            domain=domain,
+            shell=shell,
+            state=severity_state,
+        )
         if vuln_key == _ESC15_VULN_KEY:
             # Lift the ESC15 collection-time confirmation verdict (stamped on the
             # derived edge notes by the confirmation phase) to a top-level finding
@@ -2762,6 +2913,11 @@ def sync_attack_graph_findings(
             # executed variant so the report / web CTEM render every open avenue and
             # the single root remediation, not one finding per variant.
             _stamp_esc14_variant_summary_into_details(
+                details,
+                raw_edges_by_key.get(vuln_key, []),
+            )
+        if vuln_key in _LOGON_RIGHT_PENDING_VULN_KEYS:
+            _stamp_all_edges_pending_into_details(
                 details,
                 raw_edges_by_key.get(vuln_key, []),
             )
@@ -2894,7 +3050,14 @@ def validate_attack_graph_findings_correlation(
         # gate as the derivation, so the two can never disagree.
         if _tier_gated_edge_suppressed(edge, nodes_map, trust_domains_data):
             continue
-        if not str(edge.get("vuln_key") or "").strip():
+        # A missing ``vuln_key`` is a writer defect when the edge carries no
+        # classification at all (or calls itself exploitation without a key). An
+        # edge an earlier build stamped ``relationship`` was classified correctly
+        # for its catalog; the derivation reads the key from the current catalog,
+        # so it is not reported here.
+        if not str(edge.get("vuln_key") or "").strip() and str(
+            edge.get("category") or ""
+        ) != "relationship":
             errors.append(f"Exploitation edge {relation} missing vuln_key")
 
     reportable, gated = _group_reportable_edges_by_key(

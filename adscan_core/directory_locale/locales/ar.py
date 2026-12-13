@@ -15,7 +15,12 @@ comes from Unix tools.
 from __future__ import annotations
 
 from adscan_core.directory_locale.locales import _sources
-from adscan_core.directory_locale.model import DirectoryLocale, account, password
+from adscan_core.directory_locale.model import (
+    DirectoryLocale,
+    account,
+    concept,
+    password,
+)
 from adscan_core.directory_locale.scripts import ARABIC
 
 LOCALE = DirectoryLocale(
@@ -30,6 +35,19 @@ LOCALE = DirectoryLocale(
         account("اسم المستخدم", joins_left=True),
         account("اسم مستخدم", joins_left=True),
     ),
+    concepts=(
+        concept("pin", "رقم التعريف الشخصي", sources=(_sources.WIKTIONARY_PIN,)),
+        concept("access_code", "رمز الوصول", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept(
+            "credentials",
+            "بيانات اعتماد",
+            "بيانات الاعتماد",
+            "معلومات تسجيل الدخول",
+            sources=(_sources.MICROSOFT_TERMINOLOGY,),
+        ),
+        concept("passphrase", "عبارة المرور", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("secret_key", "مفتاح سري", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+    ),
     legacy_encodings=("cp1256", "iso8859_6"),
     spaced_connectors=("هي",),
     # Arabic comma, semicolon and question mark.
@@ -39,5 +57,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_USERNAME,
         _sources.PYTHON_CODECS,
         "Bidirectional controls: Unicode Standard Annex #9, https://www.unicode.org/reports/tr9/",
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

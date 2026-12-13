@@ -39,6 +39,7 @@ from adscan_core.cli_passthrough_spec import (
     EXECUTE_PASSTHROUGH,
     ENGAGEMENT_PASSTHROUGH,
     RECHECK_PASSTHROUGH,
+    RECOVER_PASSTHROUGH,
     REMEDIATION_PASSTHROUGH,
     PACE_PASSTHROUGH,
     POLICY_PASSTHROUGH,
@@ -265,6 +266,7 @@ class _DeliverablesAwareParser(argparse.ArgumentParser):
             "ci": "Autonomous, non-interactive scanning",
             "execute": "One REPL command from a shell or a script",
             "recheck": "Re-verify findings, steps and attack paths",
+            "recover": "Resume the password recovery a scan left",
             "remediation": "Project a set of remediation changes onto the attack paths",
         }
         automation_names = [
@@ -814,6 +816,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     recheck_p.add_argument(
         "recheck_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to the container.",
+    )
+    recover_p = sub.add_parser(
+        "recover",
+        help="[PRO] Resume the password recovery a scan left in a workspace.",
+        description=(
+            "Run the password recovery a scan left untried, in the foreground, until every "
+            "wordlist and rule of its effort has been tried or you stop it. Each recovered "
+            "password is applied to the workspace as it lands. Exits 0 when nothing is left, "
+            "3 when accounts are left to try."
+        ),
+        epilog=render_passthrough_epilog(RECOVER_PASSTHROUGH),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    recover_p.add_argument(
+        "recover_args",
         nargs=argparse.REMAINDER,
         help="Arguments forwarded to the container.",
     )
@@ -3469,7 +3488,7 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(PRO_GATE_EXIT_CODE)
         raise SystemExit(int(_run_rc))
 
-    if cmd in ("execute", "doctor", "recheck", "remediation"):
+    if cmd in ("execute", "doctor", "recheck", "recover", "remediation"):
         # Container passthrough with launcher preflight + session capture.
         # The REMAINDER args were captured on the dest named "<cmd>_args"; any
         # leading option-looking token (e.g. `execute --list`) lands in

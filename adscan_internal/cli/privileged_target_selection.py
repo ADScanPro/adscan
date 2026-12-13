@@ -8,6 +8,8 @@ eligibility filters (e.g. NOT_DELEGATED and Protected Users).
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any
 
 from rich.prompt import Prompt
@@ -66,9 +68,9 @@ def _select_option_index(
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
         try:
-            return selector(title, options, default_idx=default_idx)
+            return _prompt_events.ask_as("privileged_target_selection.select_option_index.selector", selector)(title, options, default_idx=default_idx)
         except TypeError:
-            return selector(title, options)
+            return _prompt_events.ask_as("privileged_target_selection.select_option_index.selector_2", selector)(title, options)
     return default_idx
 
 
@@ -282,7 +284,7 @@ def resolve_privileged_target_user(
         print_warning(
             f"Unable to resolve eligible privileged targets for {marked_domain} ({purpose})."
         )
-        manual = Prompt.ask(
+        manual = _prompt_events.ask_as("privileged_target_selection.resolve_privileged_target_user.specify_privileged_username_leave", Prompt.ask)(
             (
                 f"Specify a privileged username for {marked_domain} "
                 "(leave blank to cancel)"
@@ -311,7 +313,7 @@ def resolve_privileged_target_user(
     if selected == "Cancel":
         return None
     if selected == "Enter manually":
-        manual = Prompt.ask(
+        manual = _prompt_events.ask_as("privileged_target_selection.resolve_privileged_target_user.specify_privileged_username_leave_2", Prompt.ask)(
             (
                 f"Specify a privileged username for {marked_domain} "
                 "(leave blank to cancel)"

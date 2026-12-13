@@ -23,6 +23,8 @@ re-asserting the lockout against every remaining host across both steps.
 """
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from typing import TYPE_CHECKING, Any, Callable
@@ -256,7 +258,7 @@ def _select_shares_for_hunt(
         )
     else:
         default_values = options
-    chosen = checkbox(
+    chosen = _prompt_events.ask_as("share_exposure.select_shares_for_hunt", checkbox)(
         "Select readable shares to scan for credentials:",
         options,
         default_values=default_values,
@@ -339,7 +341,7 @@ def _select_writable_hosts_for_capture(
             f"Pre-selected the top {_AUDIT_HUNT_SHARE_LIMIT} of {len(options)} "
             "writable hosts by risk; select more to widen the capture."
         )
-    chosen = checkbox(
+    chosen = _prompt_events.ask_as("share_exposure.select_writable_hosts_for_capture", checkbox)(
         "Select writable hosts to plant NTLMv2 capture bait on "
         "(a browsing user then leaks a hash; the bait is tracked and removed at scan end):",
         options,

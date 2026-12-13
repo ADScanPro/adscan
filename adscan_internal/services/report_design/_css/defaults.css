@@ -10,10 +10,10 @@
   --line: rgba(148,163,184,0.12); --line-2: rgba(148,163,184,0.22);
   --text: #f1f5f9; --text-2: #cbd5e1; --text-3: #94a3b8; --text-4: #64748b;
   --accent: #1AA0AE; --accent-2: #0E6E78; --accent-3: #3CC5D3;
-  --critical: #dc2626; --critical-bg: rgba(220,38,38,0.16); --critical-bd: rgba(220,38,38,0.45);
-  --red: #ef4444; --red-bg: rgba(239,68,68,0.12); --red-bd: rgba(239,68,68,0.35);
-  --amber: #f59e0b; --amber-bg: rgba(245,158,11,0.12); --amber-bd: rgba(245,158,11,0.35);
-  --blue: #60a5fa; --blue-bg: rgba(96,165,250,0.12); --blue-bd: rgba(96,165,250,0.35);
+  --critical: #640b19; --critical-bg: rgba(100,11,25,0.08); --critical-bd: rgba(100,11,25,0.30);
+  --red: #96300c; --red-bg: rgba(150,48,12,0.08); --red-bd: rgba(150,48,12,0.30);
+  --amber: #a26000; --amber-bg: rgba(162,96,0,0.08); --amber-bd: rgba(162,96,0,0.30);
+  --blue: #6f93ae; --blue-bg: rgba(111,147,174,0.08); --blue-bd: rgba(111,147,174,0.30);
   --gray: #6b7280; --green: #10b981; --purple: #a855f7;
   --font-sans: 'Inter Tight','Inter','Carlito','Liberation Sans',system-ui,sans-serif;
   --font-serif:'Fraunces','Georgia','Times New Roman',serif;

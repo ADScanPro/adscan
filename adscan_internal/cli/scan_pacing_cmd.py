@@ -15,6 +15,8 @@ refusal names the policy (pacing spec § 6.5).
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import difflib
 import shlex
 from dataclasses import replace
@@ -321,7 +323,7 @@ def handle_set_pacing(shell: Any, variable: str, value: str) -> None:
         variable == PACING_VARIABLE
         and candidate.level == PacingLevel.FAST
         and current.level != PacingLevel.FAST
-        and not confirm_ask(f"{fast_pace_notice()} Switch to the Fast pace?", False)
+        and not _prompt_events.ask_as("scan_pacing_cmd.handle_set_pacing", confirm_ask)(f"{fast_pace_notice()} Switch to the Fast pace?", False)
     ):
         print_info("The scan pace is unchanged.")
         return

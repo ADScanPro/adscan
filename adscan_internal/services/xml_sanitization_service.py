@@ -1,7 +1,7 @@
 """Helpers for non-destructive XML sanitization during analysis.
 
 The goal of this module is to improve parser-based tooling such as
-``CredSweeper`` when XML files are almost-valid but contain bare ampersands
+the secret review when XML files are almost-valid but contain bare ampersands
 (``&``) that break XML parsing. Original evidence must remain untouched; any
 sanitization only applies to temporary analysis copies.
 """

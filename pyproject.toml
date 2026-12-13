@@ -36,8 +36,12 @@ dependencies = [
     "requests>=2.31.0,<3.0",
     "packaging>=23.0,<27.0",
     "certifi>=2023.0.0",
-    "credsweeper==1.18.3",
     "sentry-sdk>=1.40.0,<3.0",
+    # Licence and credential envelopes (cryptography) and the edition bundle
+    # format (zstandard). Both used to arrive only through CredSweeper, which is
+    # no longer a runtime dependency.
+    "cryptography>=42.0.0,<47.0.0",
+    "zstandard>=0.22,<1.0",
 ]
 
 [project.optional-dependencies]
@@ -58,6 +62,10 @@ dev = [
     "kerbad>=0.5.9",
     "impacket==0.13.1",
     "pytest>=8.0,<10.0",
+    # CredSweeper is the parity oracle of the share secret engine (tests/lab/scale/
+    # share_corpus, tests/unit/share_secrets): dev and test only. No image, bundle
+    # or launcher installs it; content reviews run on adscan_secret_engine.
+    "credsweeper==1.18.3",
     # pytest-timeout converts hung tests into explicit failures with a
     # stack trace at the deadline instead of letting them stall CI for
     # hours. Configured in pytest.ini with a 60s default per test plus
@@ -103,6 +111,10 @@ cli = [
     "pypykatz>=0.6.10",
     "psutil",
     "python-docx",
+    # Scan policies, pace profiles and scan configs (YAML) and XLSX document
+    # review. Both used to arrive only through CredSweeper.
+    "PyYAML>=6.0,<7.0",
+    "openpyxl>=3.1,<3.2",
     # PDF table extraction for the document credential table-reconstruction layer
     # (services/document_table_credentials.py). MIT-licensed; deliberately NOT
     # pymupdf/fitz, which is AGPL and license-incompatible with our commercial
@@ -113,6 +125,10 @@ cli = [
     # full-bleed client cover/back pages around the body PDF (composition-seam
     # 3-render concat in pro/reporting/orchestrator.py). BSD-licensed.
     "pypdf>=5.0,<7.0",
+    # Decrypt a password-protected Office document to memory after its password
+    # is cracked, so the credentials inside a cracked passwords.xlsx are reviewed
+    # too (services/cracking/artifact_decrypt.py). MIT-licensed; brings olefile.
+    "msoffcrypto-tool>=5.4,<7.0",
     # KeePass database extraction and Group Policy cpassword decryption. Both
     # were installed by hand in the Linux images only, so the Windows bundle
     # (built from this extra) shipped without them and the two features were off

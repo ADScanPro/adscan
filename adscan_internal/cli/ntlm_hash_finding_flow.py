@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from pathlib import Path
@@ -188,7 +190,7 @@ def _offer_ntlm_hash_domain_validation(
         )
         return
     if not bool(
-        confirmer(
+        _prompt_events.ask_as("ntlm_hash_finding.offer_ntlm_hash_domain_validation", confirmer)(
             "Validate selected extracted NTLM hashes against domain users now?",
             default=True,
         )

@@ -94,6 +94,14 @@ ORIGIN_COMPUTER_PRE2K = "computerpre2k"
 ORIGIN_CREDENTIAL_REUSE = "credential_reuse"
 ORIGIN_LOCAL_CRED_RETRY = "local_cred_retry"
 ORIGIN_CREDENTIAL_RECOVERY = "credential_recovery"
+# A password an EARLIER assessment of this workspace recovered, unchanged since
+# (same password epoch), tried and verified against the domain in THIS
+# assessment instead of being cracked again (spec
+# 2026-12-09-password-recovery-service.md section 5.3 rule 1). The sign-in
+# through the lockout guard is what proves it is still live, so the material is
+# PROVEN; it still shows the password is weak, so it counts as reused-still-weak
+# in every figure and NEVER as recovered by a crack pass of this assessment.
+ORIGIN_EARLIER_RECOVERY = "earlier_recovery"
 ORIGIN_WINRM_SESSION = "winrm_creds"
 ORIGIN_RDP_SESSION = "rdp_creds"
 ORIGIN_MSSQL_CREDS = "mssql_creds"
@@ -264,6 +272,7 @@ _ORIGIN_LABELS: dict[str, str] = {
     "credentialreuse": "password reuse",
     "localcredretry": "local→domain reuse",
     "credentialrecovery": "credential recovery",
+    "earlierrecovery": "password reuse (recovered in an earlier assessment)",
     # Shares / files.
     "passwordinshares": "password in share",
     "passwordinshare": "password in share",
@@ -582,6 +591,8 @@ PROVEN_PROVENANCE_ORIGINS: frozenset[str] = frozenset(
         ORIGIN_COMPUTER_PRE2K,
         ORIGIN_CREDENTIAL_REUSE,
         ORIGIN_LOCAL_CRED_RETRY,
+        # Verified by a sign-in through the lockout guard before it is stored.
+        ORIGIN_EARLIER_RECOVERY,
     )
 )
 

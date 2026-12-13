@@ -49,6 +49,7 @@ from adscan_core.reporting.scan_policy_copy import step_chip, stored_route_unloc
 from adscan_core.reporting.attack_path_execution_events import (
     DECLINED_REASONS,
     NOT_NEEDED_REASONS,
+    declined_reason,
 )
 from adscan_core.reporting.engagement_scope import (
     DEPENDS_ON_OUTSIDE_SCOPE_STEP_LABEL,
@@ -515,24 +516,28 @@ def _decision_identity(details: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 def _is_dependent_decision_note(
-    details: Mapping[str, Any], gate: tuple[str, str, str] | None
+    details: Mapping[str, Any],
+    gate: tuple[str, str, str] | None,
+    earlier: frozenset[tuple[str, str, str]] | set[tuple[str, str, str]] = frozenset(),
 ) -> bool:
     """True when an operator-decision note marks a step that waited on another.
 
     The engine writes :data:`NOTE_DECISION_DEPENDENT_KEY`. A note without it is
     read from the route: it is a dependent when an earlier step of THIS route
-    carries the same decision.
+    carries the same decision (``gate``, the nearest one, or any of ``earlier``).
     """
     marker = details.get(NOTE_DECISION_DEPENDENT_KEY)
     if isinstance(marker, bool):
         return marker
-    return gate is not None and _decision_identity(details) == gate
+    identity = _decision_identity(details)
+    return (gate is not None and identity == gate) or identity in earlier
 
 
 def _label_operator_decision(
     step: dict[str, Any],
     details: dict[str, Any],
     gate: tuple[str, str, str] | None = None,
+    earlier: frozenset[tuple[str, str, str]] | set[tuple[str, str, str]] = frozenset(),
 ) -> str:
     """Label a step the engine noted as not run; return its reason.
 
@@ -541,9 +546,11 @@ def _label_operator_decision(
     the wait; reason 4 (``outside_engagement_scope``) says the step leaves the
     engagement scope. A later step of a route an operator decision stopped reads
     "depends on a step awaiting approval" (or declined): it was never put to the
-    operator itself. ``gate`` is the decision an earlier step of this route
-    carries. A step that ran since loses the note. ``""`` when the step carries
-    none of them.
+    operator itself. ``gate`` is the NEAREST earlier decision of this route,
+    the one such a step names; ``earlier`` holds every earlier decision of the
+    route, so a note written before the dependent marker existed is still
+    recognised. A step that ran since loses the note. ``""`` when the step
+    carries none of them.
     """
     reason = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
     if reason not in _STEP_NOTED_REASONS:
@@ -552,7 +559,7 @@ def _label_operator_decision(
         for key in (*_OPERATOR_NOTE_KEYS, NOTE_SCOPE_DOMAIN_KEY):
             details.pop(key, None)
         return ""
-    if reason in _OPERATOR_DECISION_REASONS and _is_dependent_decision_note(details, gate):
+    if reason in _OPERATOR_DECISION_REASONS and _is_dependent_decision_note(details, gate, earlier):
         details[NOTE_LABEL_KEY] = dependent_step_label(gate[0] if gate else reason)
         details[NOTE_DECISION_DEPENDENT_KEY] = True
         if gate:
@@ -621,18 +628,29 @@ def _mark_scope_continuation(steps: list[Any]) -> str:
         step["details"] = details
     if split.prefix_only:
         continuation = continuation_sentence(split.out_domains[0] if split.out_domains else "")
-        if (split.out_objects or split.unconfirmed_objects) and (
+        if (split.out_objects or split.unconfirmed_objects or split.out_authorities) and (
             split.boundary != split.domain_boundary
         ):
-            # An excluded or unconfirmed object stopped the route before it
-            # left the scope's domains: both facts are stated, in that order.
+            # An excluded or unconfirmed object, or a certification authority
+            # outside the scope, stopped the route before it left the scope's
+            # domains: both facts are stated, in that order.
             return (
-                crossing_sentence((), split.out_objects, split.unconfirmed_objects)
+                crossing_sentence(
+                    (),
+                    split.out_objects,
+                    split.unconfirmed_objects,
+                    authorities=split.out_authorities,
+                )
                 + " "
                 + continuation
             )
         return continuation
-    return crossing_sentence(split.out_domains, split.out_objects, split.unconfirmed_objects)
+    return crossing_sentence(
+        split.out_domains,
+        split.out_objects,
+        split.unconfirmed_objects,
+        authorities=split.out_authorities,
+    )
 
 
 def policy_unlock_line(check_titles: Iterable[str]) -> str:
@@ -722,7 +740,7 @@ def _label_declined_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
     one worded in ``DECLINED_REASONS``. A stale note on a step that ran since
     is removed. Returns True when the step carried such a note.
     """
-    reason = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
+    reason = declined_reason(details)
     entry = DECLINED_REASONS.get(reason)
     if entry is None:
         return False
@@ -730,6 +748,10 @@ def _label_declined_step(step: dict[str, Any], details: dict[str, Any]) -> bool:
         details.pop(NOTE_REASON_KEY, None)
         details.pop(NOTE_LABEL_KEY, None)
         return True
+    # The reason the shared derivation settled on (an authority never contacted
+    # outranks "no account could be confirmed to revoke"), so the route-gap
+    # sentence and the chip read the same one.
+    details[NOTE_REASON_KEY] = reason
     details[NOTE_LABEL_KEY] = str(entry.get("label") or "")
     step["details"] = details
     return True
@@ -936,10 +958,13 @@ def annotate_policy_exclusions(
         cleanup_unlockable: list[dict[str, Any]] = []
         decided: list[dict[str, Any]] = []
         continuation = _mark_scope_continuation(steps)
-        #: The operator decision that stopped this route, from its first step
-        #: that carries one (the step the operator was asked about).
+        #: The NEAREST operator decision before the current step (the last step
+        #: the operator was asked about): a later step that waited on a decision
+        #: names this one. ``decisions`` keeps every decision of the route, to
+        #: recognise a dependent note written before the marker existed.
         gate: tuple[str, str, str] | None = None
         gate_reason = ""
+        decisions: set[tuple[str, str, str]] = set()
         #: What the nearest earlier step that did not run (or did not complete)
         #: was: the reason a later, un-noted step inherits in its "depends on"
         #: form. ``""`` while every earlier step ran.
@@ -1001,6 +1026,21 @@ def annotate_policy_exclusions(
                     behind = behind or REASON_DEPENDS_ON_INCOMPLETE_STEP
                 continue
             noted = str(details.get(NOTE_REASON_KEY) or "").strip().lower()
+            #: The nearest earlier stop is not an operator decision (a policy
+            #: exclusion, the scope, a step that did not complete): a step that
+            #: waits behind it names THAT stop, never a decision further up.
+            nearer_stop = bool(behind) and behind not in _OPERATOR_DECISION_REASONS
+            if (
+                gate is not None
+                and nearer_stop
+                and hit is None
+                and noted in _OPERATOR_DECISION_REASONS
+                and status_is_not_run(step.get("status"))
+                and _is_dependent_decision_note(details, gate, decisions)
+            ):
+                for key in _OPERATOR_NOTE_KEYS:
+                    details.pop(key, None)
+                noted = ""
             if (
                 noted in _OPERATOR_DECISION_REASONS
                 and status_is_not_run(step.get("status"))
@@ -1016,6 +1056,7 @@ def annotate_policy_exclusions(
                 noted = ""
             elif (
                 gate_reason
+                and not nearer_stop
                 and not noted
                 and hit is None
                 and status_is_not_run(step.get("status"))
@@ -1025,12 +1066,18 @@ def annotate_policy_exclusions(
                 # an edge the engine never noted (shared with an unasked route).
                 details[NOTE_REASON_KEY] = gate_reason
                 details[NOTE_DECISION_DEPENDENT_KEY] = True
-            decision = _label_operator_decision(step, details, gate)
+            decision = _label_operator_decision(step, details, gate, decisions)
             if decision:
                 behind = decision
-                if decision in _OPERATOR_DECISION_REASONS and gate is None:
+                if (
+                    decision in _OPERATOR_DECISION_REASONS
+                    and details.get(NOTE_DECISION_DEPENDENT_KEY) is not True
+                ):
+                    # A decision about this step itself: the nearest one for
+                    # every later step, until the next.
                     gate = _decision_identity(details)
                     gate_reason = gate[0]
+                    decisions.add(gate)
                 decided.append(
                     {
                         "step": int(step.get("step") or position),

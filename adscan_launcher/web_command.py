@@ -515,9 +515,12 @@ def runtime_values(
         # runs ON THE HOST, so it probes the host here; the worker's launcher
         # consumes this instead of probing its own (container) filesystem, so
         # every host-gated engine-run input (ligolo TUN device + NET_ADMIN, the
-        # host resolver files, ...) is decided from the host's view. SSOT:
+        # host resolver files, the NVIDIA devices and runtime verdict that
+        # decide `--gpus all`) is decided from the host's view. SSOT:
         # adscan_launcher/host_runtime_contract.py.
-        HOST_RUNTIME_CONTRACT_ENV: encode_contract(probe_host_runtime_contract()),
+        HOST_RUNTIME_CONTRACT_ENV: encode_contract(
+            probe_host_runtime_contract(include_gpu_runtime=True)
+        ),
     }
 
 

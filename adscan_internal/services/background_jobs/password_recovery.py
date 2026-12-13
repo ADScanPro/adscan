@@ -120,16 +120,19 @@ def _drain(shell: Any) -> None:
 def _already_recovered(shell: Any, domain: str) -> set[str]:
     """The accounts of ``domain`` whose password the workspace already holds (casefolded).
 
-    The credential store's recovered plaintexts and the credential testing
-    derivation's recovered set, the two sources the report's recovered figures
-    read. Best-effort: an unreadable source contributes nothing.
+    The held classification (``credential_testing_state.held_credential_map``,
+    every method: a password found stored or set by the assessment needs no
+    crack either), plus the credential store's plaintexts for the accounts
+    outside the client population the classification does not cover (a
+    disabled account's hash is still in the hash file). A scheduling decision,
+    never a client figure. Best-effort: an unreadable source contributes nothing.
     """
     held: set[str] = set()
     if not domain:
         return held
     try:
         from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
-            recovered_account_set,
+            held_credential_map,
         )
         from adscan_internal.services.recovered_password_finding import (  # noqa: PLC0415
             client_recovered_accounts_from_store,
@@ -137,7 +140,7 @@ def _already_recovered(shell: Any, domain: str) -> set[str]:
 
         stored, _found = client_recovered_accounts_from_store(shell, domain)
         held.update(str(a).casefold() for a in stored)
-        held.update(str(a).casefold() for a in recovered_account_set(shell, domain))
+        held.update(str(a).casefold() for a in held_credential_map(shell, domain))
     except Exception as exc:  # noqa: BLE001 - an unreadable source holds nothing
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -472,6 +475,8 @@ def run_password_recovery(
             for job in _running(registry, new_ids):
                 registry.stop(job.id)
         _drain(shell)
+        if stopped and sc.yield_requested(workspace_dir, cid):
+            return _yield_workspace(shell, registry, workspace_dir, cid, accounts, outcome)
         _collect_outcome(registry, accounts, outcome)
         _declare_coverage(shell, accounts, outcome, stopped)
         _finish_session(shell, bool(outcome.recovered))
@@ -529,6 +534,29 @@ def run_password_recovery(
         return outcome
 
 
+def _yield_workspace(
+    shell: Any,
+    registry: Any,
+    workspace_dir: str,
+    cid: str,
+    accounts: list[_Account],
+    outcome: RecoveryOutcome,
+) -> RecoveryOutcome:
+    """Give the workspace to a report a person asked for; nothing ends.
+
+    The parked hand-over stays parked (the next run re-queues it and the
+    ledger skips the tiers that ran), the "continues after the assessment"
+    coverage stays, and the manifest goes back to queued: the worker queues
+    the continuation again once the report is out (spec 2026-12-09 section 16).
+    """
+    _collect_outcome(registry, accounts, outcome)
+    _finish_session(shell, bool(outcome.recovered))
+    outcome.state = sc.STATE_QUEUED
+    sc.update_continuation(workspace_dir, cid, state=sc.STATE_QUEUED, summary=outcome.summary())
+    print_info("Password recovery paused while a report is generated; it continues afterwards.")
+    return outcome
+
+
 def _wait(
     shell: Any,
     registry: Any,
@@ -582,12 +610,8 @@ def rerun_recovered_routes(shell: Any, *, continuation_id: str) -> int:
     """Re-run the routes the passwords a continuation recovered moved. Returns accounts activated.
 
     Run only when a person asks (the console's "Re-run affected routes",
-    decision D6), after the continuation ended. Each recovered account is
-    activated through the scan end's own activation seam
-    (``credential_harvest_panel.activate_path_completing_harvest``): the
-    credentials that are Tier 0 or complete a validated path are added and
-    their routes run under the workspace's policy, through the engagement-scope
-    gates and the lockout guard of any run. Never raises.
+    decision D6), after the continuation ended. See
+    :func:`_activate_recovered_accounts`. Never raises.
     """
     workspace_dir = str(getattr(shell, "current_workspace_dir", "") or "")
     entry = next(
@@ -604,6 +628,40 @@ def rerun_recovered_routes(shell: Any, *, continuation_id: str) -> int:
     recovered = [
         r for r in (entry.get("summary") or {}).get("recovered_accounts") or [] if isinstance(r, dict)
     ]
+    return _activate_recovered_accounts(shell, recovered)
+
+
+def rerun_recovered_job_routes(shell: Any, *, job_keys: list[str]) -> int:
+    """Re-run the routes the passwords the recovery service recovered moved. Returns accounts activated.
+
+    The service's counterpart of :func:`rerun_recovered_routes` (spec
+    2026-12-09 section 8.4): the accounts are the named jobs of the
+    workspace's job store that ended ``recovered``; any other job is ignored.
+    Run only when a person asks on the Password recovery page. Never raises.
+    """
+    from adscan_core import password_recovery_store as prs  # noqa: PLC0415
+    from adscan_internal.services.password_recovery import routing  # noqa: PLC0415
+
+    store = routing.store_for(shell)
+    if store is None:
+        print_info("There is no such password recovery in this workspace.")
+        return 0
+    recovered = []
+    for key in dict.fromkeys(str(k) for k in job_keys if k):
+        job = store.read_job(key)
+        if job is not None and job.get("state") == prs.STATE_RECOVERED:
+            recovered.append({"user": job.get("account"), "domain": job.get("domain")})
+    return _activate_recovered_accounts(shell, recovered)
+
+
+def _activate_recovered_accounts(shell: Any, recovered: list[dict[str, Any]]) -> int:
+    """Activate each recovered account through the scan end's own seam.
+
+    ``credential_harvest_panel.activate_path_completing_harvest``: the
+    credentials that are Tier 0 or complete a validated path are added and
+    their routes run under the workspace's policy, through the
+    engagement-scope gates and the lockout guard of any run. Never raises.
+    """
     if not recovered:
         print_info("Password recovery recovered no password, so no route moved.")
         return 0
@@ -646,6 +704,7 @@ def rerun_recovered_routes(shell: Any, *, continuation_id: str) -> int:
 __all__ = (
     "RecoveryOutcome",
     "handover_pending_accounts",
+    "rerun_recovered_job_routes",
     "rerun_recovered_routes",
     "run_password_recovery",
 )

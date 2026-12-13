@@ -16,6 +16,8 @@ the pace it started from.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any, Callable
 
 from rich.markup import escape
@@ -82,11 +84,11 @@ def choose_pace(
             to refuse it (the previous pace is kept and the reason shown).
     """
     options = level_options(keep_label)
-    idx = questionary_select_index(title=title, options=options, default_idx=0, shell=shell)
+    idx = _prompt_events.ask_as("pace_prompts.choose_pace.questionary_select_index", questionary_select_index)(title=title, options=options, default_idx=0, shell=shell)
     pacing: dict[str, Any] | None = dict(keep) if keep else None
     if idx is not None and idx != 0:
         pacing = {"level": ORDERED_LEVELS[idx - 1].value}
-    if not confirm_ask("Adjust individual pace settings (hosts in parallel, request rate)?", False):
+    if not _prompt_events.ask_as("pace_prompts.choose_pace.adjust_individual_pace_settings", confirm_ask)("Adjust individual pace settings (hosts in parallel, request rate)?", False):
         return pacing
     level = PacingLevel.coerce((pacing or {}).get("level")) or PacingLevel.NORMAL
     overrides = dict((pacing or {}).get("overrides") or {})
@@ -95,13 +97,13 @@ def choose_pace(
         labels = [
             f"{k.label} ({k.key}): {knob_choice_text(k, level, overrides, ceiling)}" for k in knobs
         ] + ["Done"]
-        pick = questionary_select_index(
+        pick = _prompt_events.ask_as("pace_prompts.choose_pace.setting_adjust", questionary_select_index)(
             title="Setting to adjust", options=labels, default_idx=len(labels) - 1, shell=shell
         )
         if pick is None or pick == len(labels) - 1:
             break
         knob = knobs[pick]
-        raw = prompt_ask(
+        raw = _prompt_events.ask_as("pace_prompts.choose_pace.default_returns_level_s", prompt_ask)(
             f"{knob.label} ({knob.unit or knob.kind.value}); 'default' returns to the level's value",
             default="default", shell=shell,
         )

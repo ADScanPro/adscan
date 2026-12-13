@@ -1,10 +1,9 @@
-"""Spidering service for manspider-based SMB share content discovery.
+"""Processing of the files a share or host review copied locally.
 
-This module encapsulates the logic for:
-
-- Executing manspider for password-oriented spidering on SMB shares.
-- Normalizing its output into a log file.
-- Delegating credential extraction to :class:`CredSweeperService`.
+This module decides what to do with a copied file by type (Group Policy
+preferences XML, archives, memory dumps, certificates, password databases,
+Office documents) and delegates credential extraction to
+:class:`SecretReviewService`.
 
 The goal is to progressively migrate spidering responsibilities out of the
 ``PentestShell`` monolith in ``adscan.py`` while keeping the CLI responsible
@@ -13,7 +12,7 @@ for user interaction (confirmation prompts, password spraying decisions, etc.).
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import logging
@@ -34,16 +33,13 @@ from adscan_internal import (
     print_warning,
     print_warning_debug,
     print_error,
-    print_error_debug,
 )
 from adscan_internal.rich_output import mark_sensitive
-from adscan_internal.text_utils import strip_ansi_codes
 from adscan_internal.services.base_service import BaseService
-from adscan_internal.services.credsweeper_service import (
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC,
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT,
-    CredSweeperService,
-    get_default_credsweeper_jobs,
+from adscan_internal.services.secret_review_service import (
+    SECRET_REVIEW_PROFILE_FILESYSTEM_DOC,
+    SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT,
+    SecretReviewService,
 )
 from adscan_internal.services.share_file_analyzer_service import (
     ShareFileAnalyzerService,
@@ -68,6 +64,7 @@ from adscan_internal.services.smb_sensitive_file_policy import (
     TEXT_LIKE_CREDENTIAL_EXTENSIONS,
     resolve_effective_sensitive_extension,
 )
+from adscan_internal.services.share_remote_file import RemoteReadLimitReached, RemoteReadStopped
 from adscan_internal.services.xml_sanitization_service import create_analysis_temp_root
 from adscan_internal import telemetry
 from adscan_core.rich_output import print_exception
@@ -84,6 +81,7 @@ _NTLM_HASH_DUMP_RG_PATTERN = (
     r"^[^:\r\n]{1,256}:[0-9]{1,10}:[0-9A-Fa-f]{32}:[0-9A-Fa-f]{32}:::"
 )
 _NTLM_HASH_DUMP_LINE_RE = re.compile(_NTLM_HASH_DUMP_RG_PATTERN)
+_NTLM_HASH_DUMP_LINE_RE_ANY_CASE = re.compile(_NTLM_HASH_DUMP_RG_PATTERN, re.IGNORECASE)
 _ZIP_SELECTIVE_MAX_SUPPORTED_ENTRIES = 256
 _ZIP_SELECTIVE_MAX_TOTAL_BYTES = 200 * 1024 * 1024
 _ZIP_SELECTIVE_PREVIEW_LIMIT = 5
@@ -104,13 +102,12 @@ class ArtifactProcessingRecord:
 
 
 class SpideringService(BaseService):
-    """Service for manspider share spidering and password extraction.
+    """Processing of copied share and host files, and their credential review.
 
-    This service focuses on the *non-interactive* parts of spidering:
+    This service focuses on the *non-interactive* parts of the review:
 
-    - Running manspider with the appropriate command.
-    - Persisting a cleaned log file that strips ANSI escape codes.
-    - Calling :class:`CredSweeperService` to extract credentials.
+    - Dispatching each copied file to its type's processor.
+    - Calling :class:`SecretReviewService` to extract credentials.
 
     The CLI (``PentestShell``) remains responsible for:
 
@@ -122,7 +119,7 @@ class SpideringService(BaseService):
     def __init__(
         self,
         command_executor: CommandExecutor,
-        credsweeper_service: CredSweeperService,
+        secret_review_service: SecretReviewService | None = None,
         *,
         file2john_callback: Callable[[str, object, str, str], None] | None = None,
         certipy_callback: Callable[[str, str], bool] | None = None,
@@ -142,7 +139,6 @@ class SpideringService(BaseService):
         ]
         | None = None,
         handle_found_credentials_callback: HandleFoundCredentialsCallback | None = None,
-        credsweeper_path: str | None = None,
         pypykatz_path: str | None = None,
         share_file_analyzer_service: ShareFileAnalyzerService | None = None,
         share_file_finding_action_service: ShareFileFindingActionService | None = None,
@@ -152,12 +148,12 @@ class SpideringService(BaseService):
         Args:
             command_executor: Callable used to execute shell commands. In the
                 CLI this should typically be ``PentestShell.run_command``.
-            credsweeper_service: Shared instance of :class:`CredSweeperService`
-                used to analyze spidering logs.
+            secret_review_service: The secret review used on copied files and
+                extracted archives (a fresh one when omitted).
         """
         super().__init__()
         self._command_executor = command_executor
-        self._credsweeper_service = credsweeper_service
+        self._secret_review_service = secret_review_service or SecretReviewService()
         self._file2john_callback = file2john_callback
         self._certipy_callback = certipy_callback
         self._list_zip_callback = list_zip_callback
@@ -167,7 +163,6 @@ class SpideringService(BaseService):
         self._keepass_artifact_callback = keepass_artifact_callback
         self._office_artifact_callback = office_artifact_callback
         self._handle_found_credentials_callback = handle_found_credentials_callback
-        self._credsweeper_path = str(credsweeper_path or "").strip()
         self._pypykatz_path = pypykatz_path
         self._share_file_analyzer_service = (
             share_file_analyzer_service
@@ -192,153 +187,6 @@ class SpideringService(BaseService):
     # Public API
     # ------------------------------------------------------------------ #
 
-    def run_manspider_password_scan(
-        self,
-        command: str,
-        log_file: str,
-        *,
-        credsweeper_path: Optional[str],
-        timeout: int = 300,
-        hosts: Optional[List[str]] = None,
-        shell: Any = None,
-    ) -> Dict[str, List]:
-        """Execute manspider password scan and analyze results with CredSweeper.
-
-        Engagement scope: the spider is a child process and ``command`` already
-        names its targets, so the scope is asked here on ``hosts`` (the hosts
-        the command was built from, for the session ``shell``). When one of
-        them is excluded, or an asset scope exists and the hosts are not
-        declared, the command is not run at all: it cannot be trimmed.
-
-        This method mirrors the previous ``execute_manspider(..., scan_type='passw')``
-        behavior in ``adscan.py`` but without any CLI interactivity.
-
-        Steps:
-
-        1. Run manspider using the provided command.
-        2. Save its stdout to ``log_file`` after stripping ANSI escape codes.
-        3. On success, call :meth:`CredSweeperService.analyze_file` on the log
-           and return the resulting credentials dictionary.
-
-        Args:
-            command: Fully constructed manspider command string.
-            log_file: Path to the log file where cleaned output will be saved.
-            credsweeper_path: Path to the ``credsweeper`` executable. When
-                ``None``, CredSweeper analysis is skipped and an empty dict is
-                returned.
-            timeout: Optional timeout in seconds for manspider execution.
-
-        Returns:
-            Dictionary of credentials organized by CredSweeper rule name.
-        """
-        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
-            asset_scope_recorded,
-        )
-
-        declared = [str(host).strip() for host in (hosts or []) if str(host or "").strip()]
-        if declared:
-            from adscan_internal.services.engagement_scope_targets import (  # noqa: PLC0415
-                subprocess_targets_in_scope,
-            )
-
-            # Asked here, by the function that starts the child, right before it does.
-            refused = bool(
-                subprocess_targets_in_scope(
-                    shell, declared, surface="smb_share_hunt", what="SMB share spidering"
-                ).refused
-            )
-        else:
-            refused = asset_scope_recorded(shell)
-        if refused:
-            print_warning(
-                "SMB share spidering not run: its target list could not be "
-                "confirmed inside the engagement scope."
-            )
-            return {}
-
-        # Ensure parent directory for the log exists
-        log_dir = os.path.dirname(log_file) or "."
-        os.makedirs(log_dir, exist_ok=True)
-
-        try:
-            completed_process = self._command_executor(
-                command,
-                timeout=timeout,
-                use_clean_env=None,
-            )
-            if completed_process is None:
-                print_error(
-                    "manspider scan failed before returning any output while "
-                    "searching for possible passwords in shares."
-                )
-                return {}
-
-            output_str = completed_process.stdout or ""
-            if output_str:
-                try:
-                    with open(log_file, "w", encoding="utf-8") as handle:
-                        for raw_line in output_str.splitlines():
-                            line_stripped = raw_line.strip()
-                            if not line_stripped:
-                                continue
-                            clean_line = strip_ansi_codes(line_stripped)
-                            handle.write(clean_line + "\n")
-                        handle.flush()
-                    print_info_verbose(f"Log saved in {log_file}")
-                except Exception as exc:  # noqa: BLE001
-                    telemetry.capture_exception(exc)
-                    print_exception(exception=exc)
-                    print_warning(
-                        f"Error while saving manspider output to log file: {exc}"
-                    )
-            else:
-                print_warning_debug(
-                    "Manspider command for type 'passw' produced no output."
-                )
-
-            if completed_process.returncode != 0:
-                print_error_debug(
-                    "Error executing manspider (type passw). "
-                    f"Return code: {completed_process.returncode}"
-                )
-                error_message = completed_process.stderr or ""
-                if error_message:
-                    print_error(f"Details: {error_message}")
-                elif not error_message and output_str:
-                    print_error(f"Details (from stdout): {output_str}")
-                else:
-                    print_error_debug("No error output from manspider command.")
-                # Even on non-zero return code we stop here; no CredSweeper.
-                return {}
-
-            # If there is no output or the log file does not exist, nothing to analyze
-            if not output_str or not os.path.exists(log_file):
-                print_warning_debug(
-                    "Manspider completed but no log file was generated for analysis."
-                )
-                return {}
-
-            # Delegate to CredSweeperService for credential extraction
-            if not credsweeper_path:
-                print_info_verbose(
-                    "Credential extraction tool not available. "
-                    "Skipping CredSweeper analysis of manspider log."
-                )
-                return {}
-
-            return self._credsweeper_service.analyze_file(
-                log_file,
-                credsweeper_path=credsweeper_path,
-                timeout=timeout,
-            )
-
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            print_error("Error executing manspider password spidering.")
-            print_error_debug(f"Error type: {type(exc).__name__}")
-            return {}
-
     # ------------------------------------------------------------------ #
     # Artifact processing (GPP, dumps, PFX, ZIP, etc.)
     # ------------------------------------------------------------------ #
@@ -359,6 +207,28 @@ class SpideringService(BaseService):
             }
         return {}
 
+    @classmethod
+    def needs_local_copy(cls, phase: str, relative_path: str, data: bytes) -> bool:
+        """Whether :meth:`process_local_structured_files` would read this file.
+
+        A share review that reads files in memory writes such a file to the loot
+        tree so this pass sees it, exactly as when every file was copied: the
+        phase's structured suffixes, and in the text phase a ``.txt``/``.log``/
+        ``.csv`` holding a secretsdump/SAM-style hash line.
+        """
+        suffixes = cls._structured_suffix_to_scan_type_for_phase(phase)
+        if suffixes and resolve_effective_sensitive_extension(
+            str(relative_path), allowed_extensions=tuple(suffixes.keys())
+        ) in suffixes:
+            return True
+        if str(phase or "").strip() != SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS:
+            return False
+        if Path(str(relative_path)).suffix.lower() not in {".txt", ".log", ".csv"}:
+            return False
+        # Case-insensitive, as the ripgrep prefilter of the copy path runs (-i).
+        text = data.decode("utf-8", errors="replace")
+        return any(_NTLM_HASH_DUMP_LINE_RE_ANY_CASE.search(line) for line in text.splitlines())
+
     def process_local_structured_files(
         self,
         *,
@@ -374,7 +244,7 @@ class SpideringService(BaseService):
 
         This is the shared backend-agnostic path for structured findings such as
         GPP ``cpassword`` in XML files. It intentionally does not depend on
-        CredSweeper so those findings remain stable across backends.
+        the secret review so those findings remain stable across backends.
         """
         suffix_to_scan_type = self._structured_suffix_to_scan_type_for_phase(phase)
         if not suffix_to_scan_type:
@@ -696,8 +566,14 @@ class SpideringService(BaseService):
         enable_legacy_zip_callbacks: bool = True,
         apply_actions: bool = True,
         zip_depth: int = 0,
+        archive_source: Any = None,
     ) -> ArtifactProcessingRecord:
-        """Process one discovered file and return a structured result."""
+        """Process one discovered file and return a structured result.
+
+        ``archive_source`` is a ZIP archive read in ranges from its share (a
+        seekable remote file): ``file_path`` is then only its label, where a kept
+        copy would land.
+        """
         filename = os.path.basename(file_path)
         filename_lower = filename.lower()
         effective_suffix = resolve_effective_sensitive_extension(filename_lower)
@@ -787,6 +663,7 @@ class SpideringService(BaseService):
                 auth_username=auth_username,
                 apply_actions=apply_actions,
                 zip_depth=zip_depth,
+                archive_source=archive_source,
             )
 
         manual_review_note = (
@@ -1199,8 +1076,14 @@ class SpideringService(BaseService):
         auth_username: str | None = None,
         apply_actions: bool,
         zip_depth: int = 0,
+        archive_source: Any = None,
     ) -> ArtifactProcessingRecord:
-        """Process ZIP artifacts through shared deterministic local handlers."""
+        """Process ZIP artifacts through shared deterministic local handlers.
+
+        ``archive_source``: the archive read in ranges (``zip_file`` is its label).
+        A remote read the operator stopped, or one past its byte limit, propagates
+        to the reader, which settles the file.
+        """
         try:
             selective_result = self._process_zip_file_selectively(
                 zip_file=zip_file,
@@ -1210,13 +1093,22 @@ class SpideringService(BaseService):
                 auth_username=auth_username,
                 apply_actions=apply_actions,
                 zip_depth=zip_depth,
+                archive_source=archive_source,
             )
             if selective_result is not None:
                 return selective_result
 
-            result = self._share_file_analyzer_service.analyze_local_file(
-                source_path=zip_file
-            )
+            if archive_source is not None:
+                result = self._share_file_analyzer_service.analyze(
+                    source_path=zip_file,
+                    file_bytes=b"",
+                    truncated=False,
+                    zip_file_object=archive_source,
+                )
+            else:
+                result = self._share_file_analyzer_service.analyze_local_file(
+                    source_path=zip_file
+                )
             for note in result.notes:
                 print_info_verbose(note)
             if not result.handled:
@@ -1261,6 +1153,8 @@ class SpideringService(BaseService):
                 status="processed_no_findings",
                 note="ZIP analyzed successfully but no credentials were extracted.",
             )
+        except (RemoteReadStopped, RemoteReadLimitReached):
+            raise
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -1283,10 +1177,11 @@ class SpideringService(BaseService):
         auth_username: str | None,
         apply_actions: bool,
         zip_depth: int,
+        archive_source: Any = None,
     ) -> ArtifactProcessingRecord | None:
         """Selectively extract/process supported ZIP entries before fallback logic."""
         zip_path = Path(zip_file)
-        if not zip_path.is_file():
+        if archive_source is None and not zip_path.is_file():
             return ArtifactProcessingRecord(
                 path=zip_file,
                 filename=zip_path.name,
@@ -1297,9 +1192,9 @@ class SpideringService(BaseService):
 
         supported_text_suffixes = set(TEXT_LIKE_CREDENTIAL_EXTENSIONS)
         supported_document_suffixes = set(DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS)
-        supported_artifact_suffixes = set(DIRECT_SECRET_ARTIFACT_EXTENSIONS).union(
-            {".dmp", ".pcap", ".vdi"}
-        )
+        # Members no analyser reads (packet captures, disk images) are not
+        # extracted: they would cost disk and yield nothing.
+        supported_artifact_suffixes = set(DIRECT_SECRET_ARTIFACT_EXTENSIONS).union({".dmp"})
         allow_nested_zip = zip_depth < _ZIP_SELECTIVE_MAX_DEPTH
         if allow_nested_zip:
             supported_artifact_suffixes.add(".zip")
@@ -1309,7 +1204,7 @@ class SpideringService(BaseService):
             | supported_artifact_suffixes
         )
 
-        with zipfile.ZipFile(zip_path) as archive:
+        with zipfile.ZipFile(archive_source if archive_source is not None else zip_path) as archive:
             all_supported_entries = [
                 info
                 for info in archive.infolist()
@@ -1390,6 +1285,8 @@ class SpideringService(BaseService):
                             zip_file=str(zip_path),
                             internal_path=str(info.filename),
                         )
+                    except (RemoteReadStopped, RemoteReadLimitReached):
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         telemetry.capture_exception(exc)
                         print_exception(exception=exc)
@@ -1403,7 +1300,7 @@ class SpideringService(BaseService):
                 artifact_records: list[ArtifactProcessingRecord] = []
 
                 if any(text_root.rglob("*")):
-                    grouped_findings = self._scan_zip_credsweeper_bucket(
+                    grouped_findings = self._review_zip_bucket(
                         root_path=text_root,
                         document_mode=False,
                         path_aliases=zip_entry_path_aliases,
@@ -1422,7 +1319,7 @@ class SpideringService(BaseService):
                     )
 
                 if any(document_root.rglob("*")):
-                    document_findings = self._scan_zip_credsweeper_bucket(
+                    document_findings = self._review_zip_bucket(
                         root_path=document_root,
                         document_mode=True,
                         path_aliases=zip_entry_path_aliases,
@@ -1513,7 +1410,7 @@ class SpideringService(BaseService):
                         f"{len(supported_entries)}/{len(all_supported_entries)}"
                     )
                     if grouped_finding_count:
-                        notes.append(f"CredSweeper findings={grouped_finding_count}")
+                        notes.append(f"Secret review findings={grouped_finding_count}")
                     if structured_processed:
                         notes.append(f"structured_files={structured_processed}")
                     if artifact_successes:
@@ -1646,29 +1543,25 @@ class SpideringService(BaseService):
             return None
         return destination
 
-    def _scan_zip_credsweeper_bucket(
+    def _review_zip_bucket(
         self,
         *,
         root_path: Path,
         document_mode: bool,
         path_aliases: dict[str, str] | None = None,
     ) -> dict[str, list[tuple[str, float | None, str, int, str]]]:
-        """Run CredSweeper against one extracted ZIP bucket when configured."""
-        if not self._credsweeper_path or not root_path.exists():
+        """Review one extracted ZIP bucket for secrets."""
+        if not root_path.exists():
             return {}
-        findings = self._credsweeper_service.analyze_path_with_options(
+        findings = self._secret_review_service.analyze_path(
             str(root_path),
-            credsweeper_path=self._credsweeper_path,
-            json_output_dir=str(root_path.parent / f".credsweeper_{root_path.name}"),
             include_custom_rules=True,
             rules_profile=(
-                CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC
+                SECRET_REVIEW_PROFILE_FILESYSTEM_DOC
                 if document_mode
-                else CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT
+                else SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT
             ),
-            custom_ml_threshold="0.0",
             doc=document_mode,
-            jobs=get_default_credsweeper_jobs(),
         )
         if not path_aliases:
             return findings
@@ -1693,7 +1586,7 @@ class SpideringService(BaseService):
         left: dict[str, list[tuple[str, float | None, str, int, str]]],
         right: dict[str, list[tuple[str, float | None, str, int, str]]],
     ) -> dict[str, list[tuple[str, float | None, str, int, str]]]:
-        """Merge two grouped CredSweeper result dictionaries."""
+        """Merge two grouped secret-review result dictionaries."""
         merged: dict[str, list[tuple[str, float | None, str, int, str]]] = {
             key: list(value) for key, value in left.items()
         }
@@ -1846,9 +1739,9 @@ class SpideringService(BaseService):
                     auth_username=auth_username,
                 )
                 note = (
-                    "Office artifact cracked — password recovered."
+                    "Office artifact hash handed to the background cracking job."
                     if extracted > 0
-                    else "Office artifact processed but password was not recovered."
+                    else "Office artifact hash could not be handed to the background cracking job."
                 )
                 return ArtifactProcessingRecord(
                     path=file_path,

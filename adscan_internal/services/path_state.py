@@ -18,6 +18,7 @@ from enum import Enum
 
 from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
 from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, is_proven_status
 
 #: Statuses that count as PROVEN domain compromise — the single source of truth
 #: for "is this path proven?". Strict on purpose: only a demonstrably-reached
@@ -249,13 +250,16 @@ def report_status_bucket(raw_status: object) -> str:
         ``"theoretical"`` (the default for an unset/unrecognised status).
     """
     s = str(raw_status or "theoretical").strip().lower()
-    if s in {"exploited", "success", "succeeded"}:
+    # Proven and failed come from the step evidence SSOT, so an executed
+    # ``domain_compromised`` step never reads theoretical and a
+    # ``post_ex_failed`` step never reads mapped.
+    if is_proven_status(s):
         return "exploited"
     if s == "partial":
         return "partial"
     if is_not_assessed(s):
         return NOT_ASSESSED_BUCKET
-    if s in {"attempted", "failed", "error", "blocked"}:
+    if s in FAILED_STATUSES or s == "blocked":
         return "attempted"
     if s == "structural":
         # A structural / context hop (MemberOf, credential-reuse pivot) — baked

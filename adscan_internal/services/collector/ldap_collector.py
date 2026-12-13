@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from adscan_internal.services.domain_posture import DomainPosture
     from adscan_internal.services.posture_sink import PostureSink
 from adscan_internal.services.collector.ldap_scope import LDAPCollectionScope
+from adscan_internal.services.collector.well_known_sids import well_known_fsp_member_sid
 from adscan_internal.services.ldap_transport_service import (
     ADscanLDAPConfig,
     ADscanLDAPConnection,
@@ -49,6 +50,7 @@ from adscan_internal.services.privileged_group_classifier import (
     is_tier_zero_user_sid,
 )
 from adscan_core.reporting.password_policy_display import AD_NEVER_EXPIRES_FILETIME
+from adscan_core.reporting.well_known_principals import GROUP_MEMBERS_READ_PROPERTY
 from adscan_core.rich_output import print_exception
 
 _RODC_GROUP_IDS = {516, 521}
@@ -173,6 +175,13 @@ _COLLECT_ATTRS = [
     # not return it leaves the reach inheritance_confirmed=False (never assumed
     # inherited). Additive node property; inventory ``properties`` are opaque.
     "gPOptions",
+    # A Group Policy object's ``flags`` (bit 1: its computer settings are
+    # disabled, so its security template applies to no computer) and its WMI
+    # filter link ``gPCWQLFilter`` (a filter ADscan does not evaluate, so a
+    # setting from a filtered GPO is never asserted). Read by the logon-right
+    # resolution (gpo_logon_rights). Other classes do not return them.
+    "flags",
+    "gPCWQLFilter",
     # What a user's own record says about where they work and which language
     # they use: read by the environment language profile (which languages the
     # password candidates cover) and, for the site attributes, by the
@@ -1136,6 +1145,11 @@ def _entry_to_node(entry: Any, domain: str) -> CollectorNode | None:
         gpo_props: dict[str, Any] = {}
         _set_if_nonempty(gpo_props, "gpo_guid", policy_guid)
         _set_if_nonempty(gpo_props, "displayname", display_name)
+        gpo_flags = _int_attr(attrs, "flags")
+        if gpo_flags is not None:
+            gpo_props["gpo_flags"] = gpo_flags
+        if _first_str(attrs, "gPCWQLFilter"):
+            gpo_props["gpo_wmi_filter"] = True
         return CollectorNode(
             object_id=guid,
             kind="GPO",
@@ -1172,8 +1186,13 @@ def _entry_to_node(entry: Any, domain: str) -> CollectorNode | None:
     return None
 
 
-def _gpo_link_notes(options: int) -> dict[str, Any]:
+def _gpo_link_notes(options: int, position: int | None = None) -> dict[str, Any]:
     notes: dict[str, Any] = {"link_options": int(options)}
+    if position is not None:
+        # The entry's place in the SOM's gPLink value: MS-GPOL 2.2.2 makes it
+        # the link order, which decides which of two GPOs linked to the same
+        # container wins a setting (gpo_reach_model.gpo_application_order).
+        notes["link_position"] = int(position)
     if int(options) & _GPO_LINK_DISABLED:
         notes["link_disabled"] = True
     return notes
@@ -2005,6 +2024,13 @@ class ADscanLDAPCollector:
                                 node.kind, node.properties
                             ),
                         )
+                        if str(node.kind) == "GPO":
+                            # Security filtering: who the GPO applies to (a fact
+                            # the GPO-granted local access pass reads).
+                            trustees = acl_parser.apply_group_policy_trustees(sd_bytes)
+                            if trustees is not None:
+                                node.properties["gpo_apply_allow"] = trustees["allow"]
+                                node.properties["gpo_apply_deny"] = trustees["deny"]
                         for edge in acl_edges:
                             result.add_edge(edge)
                             # Register ACE trustees from foreign domains as FSP placeholders.
@@ -2177,6 +2203,13 @@ class ADscanLDAPCollector:
                     continue
                 for member_dn in _str_values(attrs, "member"):
                     member_sid = dn_to_id.get(member_dn.upper())
+                    method = "group.member"
+                    if not member_sid:
+                        # A well-known identity the group holds (BUILTIN\\Users
+                        # holds Authenticated Users and Interactive) is a foreign
+                        # security principal named by SID in the DN.
+                        member_sid = well_known_fsp_member_sid(member_dn)
+                        method = "group.member.fsp"
                     if not member_sid:
                         continue
                     result.add_edge(
@@ -2185,9 +2218,14 @@ class ADscanLDAPCollector:
                             target_object_id=group_sid,
                             relation="MemberOf",
                             source="ldap",
-                            method="group.member",
+                            method=method,
                         )
                     )
+                # The group's real members were read: a reader decides its
+                # membership from these edges, never from a Windows default.
+                group_node = result.nodes.get(group_sid)
+                if group_node is not None:
+                    group_node.properties[GROUP_MEMBERS_READ_PROPERTY] = True
             except Exception as exc:
                 telemetry.capture_exception(exc)
                 print_exception(exception=exc)
@@ -2234,7 +2272,9 @@ class ADscanLDAPCollector:
                 if not container_id:
                     continue
 
-                for gpo_node_id, options in gpo_link_entries(gp_link):
+                for position, (gpo_node_id, options) in enumerate(
+                    gpo_link_entries(gp_link)
+                ):
                     result.add_edge(
                         CollectorEdge(
                             source_object_id=gpo_node_id,
@@ -2242,7 +2282,7 @@ class ADscanLDAPCollector:
                             relation="GPLink",
                             source="ldap",
                             method="gPLink",
-                            notes=_gpo_link_notes(options),
+                            notes=_gpo_link_notes(options, position),
                         )
                     )
             except Exception as exc:
@@ -2283,8 +2323,10 @@ class ADscanLDAPCollector:
             if not gp_link or not raw_guid:
                 continue
             site_id = _decode_guid(raw_guid).upper()
-            for gpo_node_id, options in gpo_link_entries(gp_link):
-                notes = _gpo_link_notes(options)
+            for position, (gpo_node_id, options) in enumerate(
+                gpo_link_entries(gp_link)
+            ):
+                notes = _gpo_link_notes(options, position)
                 notes["som_kind"] = "site"
                 result.add_edge(
                     CollectorEdge(

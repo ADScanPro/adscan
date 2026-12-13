@@ -119,6 +119,49 @@ SOFTWARE.
   text is in `adscan_internal/services/report_diagrams/vendor_js/THIRD_PARTY_LICENSES.txt`,
   and the source is available from the repositories above.
 
+## CredSweeper (MIT)
+
+- Source: https://github.com/Samsung/CredSweeper (release 1.18.3)
+- Used: the rule file `credsweeper/rules/config.yaml` and its two keyword lists. They
+  are compiled, with ADscan's own rules, into the rule set of ADscan's share secret
+  engine; each compiled rule names the CredSweeper rule it came from. ADscan also runs
+  CredSweeper itself while that engine is being replaced.
+
+```
+MIT License
+
+Copyright (c) 2021 SAMSUNG
+
+Permission is hereby granted, free of charge, to any person obtaining a copy 
+of this software and associated documentation files (the "Software"), to deal 
+in the Software without restriction, including without limitation the rights 
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell 
+copies of the Software, and to permit persons to whom the Software is 
+furnished to do so, subject to the following conditions: 
+
+The above copyright notice and this permission notice shall be included in all 
+copies or substantial portions of the Software. 
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR 
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, 
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE 
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER 
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, 
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE 
+SOFTWARE.
+```
+
+## Snaffler (ideas only, by permission)
+
+- Source: https://github.com/SnaffCon/Snaffler (read at commit 50ed78372b2c), licensed
+  GNU General Public License v3.0.
+- Used: no Snaffler code, rule file, pattern or word list. With its authors' permission
+  (2026-12-10), ADscan took the idea of some of Snaffler's rules (which kinds of files
+  and lines tend to hold credentials) and wrote its own rules for them, with its own
+  names and patterns. Each such rule records the Snaffler rule whose idea it follows;
+  the full mapping ships with the rule set. Credit: the Snaffler authors (l0ss, Sh3r4
+  and contributors).
+
 ## Creative Commons Attribution 4.0 International (Richelieu)
 
 ```

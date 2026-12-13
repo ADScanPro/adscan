@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from adscan_core.engagement.coverage_io import bind_coverage_to_artifact, load_run_coverage
-from adscan_core.engagement.model import RUN_UNKNOWN, ItemResult, Transition
+from adscan_core.engagement.model import REASON_SUCCEEDS_RETIRED, RUN_UNKNOWN, ItemResult, Transition
 from adscan_core.engagement.reconcile import REASON_ARTIFACT_UNREADABLE, reconcile
 from adscan_core.engagement.specs import KIND_STRUCTURAL_STEP, edge_spec_lookup
 from adscan_core.engagement.store import (
@@ -207,6 +207,12 @@ def record_run_in_ledger(
         )
         counts = {t: 0 for t in Transition}
         for result in results:
+            if (
+                result.transition is Transition.NEW
+                and result.reason == REASON_SUCCEEDS_RETIRED
+            ):
+                # The successor of a retired key: re-expressed, not new.
+                continue
             counts[result.transition] += 1
         return LedgerOutcome(
             applied=True,

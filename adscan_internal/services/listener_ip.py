@@ -56,6 +56,8 @@ is stdlib and behaves the same on Windows.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import asyncio
@@ -724,7 +726,7 @@ def advise_on_missing_callback(
     )
     if not allow_prompt or is_non_interactive(shell) or _running_loop_in_this_thread():
         return
-    answer = prompt_ask(
+    answer = _prompt_events.ask_as("listener_ip.advise_on_missing_callback", prompt_ask)(
         "Callback address to declare now (leave empty to keep the current one)",
         default="",
         shell=shell,

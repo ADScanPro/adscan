@@ -57,6 +57,7 @@ runtime, the PRO report renderer and the web backend alike.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import is_proven_status
 import json
 import os
 from dataclasses import dataclass, field
@@ -523,7 +524,7 @@ def _step_outcome(stage: str, step_status: str) -> str:
         return OUTCOME_COMPLETED
     if stage in _NOT_PERFORMED_STAGES:
         return OUTCOME_NOT_PERFORMED
-    if stage == "path_started" and step_status == "success":
+    if stage == "path_started" and is_proven_status(step_status):
         return OUTCOME_COMPLETED
     return OUTCOME_ATTEMPTED
 

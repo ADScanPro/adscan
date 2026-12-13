@@ -70,6 +70,7 @@ from adscan_core.graph_store import (
     EdgeRef,
     GraphStore,
     GraphStoreError,
+    GraphStoreLockedError,
     OverlayOp,
     StoreGeneration,
     graph_store_dir,
@@ -137,6 +138,14 @@ class _OpenStore:
     pending_full: bool = False
     pending_edges: list[dict[str, Any]] = field(default_factory=list)
     export_dirty: bool = False
+    #: The store generation the membership reader last brought the export up to
+    #: (``ensure_sidecars_current``): it asks once per generation, so an export
+    #: that cannot be written (a frozen workspace, a failure) is never retried
+    #: on every read.
+    sidecar_checked_generation: StoreGeneration | None = None
+    #: The store's ``write_seq`` when the export was last found current, so a
+    #: read with no write since skips even the generation query.
+    sidecar_checked_seq: int | None = None
     #: The build of this store stopped at the memory ceiling in this session
     #: (``graph_runtime_memory``). It is not retried: every reader gets an empty
     #: graph, nothing is exported, and the stop is already declared.
@@ -297,9 +306,11 @@ def graph_store_for(shell: object, domain: str, *, create: bool = True) -> Graph
 
     Raises:
         ValueError: ``domain`` is empty.
-        GraphStoreError: The store exists but cannot be opened (another process
-            holds it for writing, or its schema major is newer:
-            ``GraphStoreVersionError``). Not swallowed: the caller decides.
+        GraphStoreError: The store exists but cannot be opened (its schema
+            major is newer: ``GraphStoreVersionError``), or a write path
+            (``create=True``) finds another process holding it for writing
+            (``GraphStoreLockedError``). A read path in that case opens the
+            store read-only instead. Not swallowed: the caller decides.
     """
     domain = str(domain or "").strip()
     if not domain:
@@ -313,16 +324,19 @@ def graph_store_for(shell: object, domain: str, *, create: bool = True) -> Graph
         frozen = write_blocked(store_dir)
         entry = registry.entries.get(key)
         if entry is not None:
-            if not entry.store.read_only or frozen:
+            # A read path keeps a read-only handle (a frozen workspace, or a
+            # store another process held for writing when it was opened): it
+            # reads the store's committed state either way.
+            if not entry.store.read_only or frozen or not create:
                 _touch_open(entry)
                 return entry.store
-            # Opened read-only while the workspace was frozen (a recheck);
-            # the freeze is over, so reopen it for writing.
+            # Opened read-only (a recheck freeze that is over, or another
+            # process's writer lock): a write path reopens it for writing.
             registry.entries.pop(key, None)
             _release(entry, registry)
         with _SHARED_LOCK:
             shared = _SHARED_ENTRIES.get(key)
-        if shared is not None and (not shared.store.read_only or frozen):
+        if shared is not None and (not shared.store.read_only or frozen or not create):
             # Another session of this process holds the directory: share its
             # entry (one store handle, one live graph per domain).
             _hold(shared, registry)
@@ -331,7 +345,15 @@ def graph_store_for(shell: object, domain: str, *, create: bool = True) -> Graph
             return shared.store
         if not graph_store_exists(domain_dir) and (not create or frozen):
             return None
-        store = open_graph_store(domain_dir, domain=domain, read_only=frozen, create=create)
+        try:
+            store = open_graph_store(domain_dir, domain=domain, read_only=frozen, create=create)
+        except GraphStoreLockedError:
+            if create:
+                raise
+            # A read path while another process writes the store: read it
+            # through WAL snapshots. Never fall back to the exported file,
+            # which is current only for the writer's generation and code.
+            store = open_graph_store(domain_dir, domain=domain, read_only=True, create=False)
         entry = _OpenStore(
             domain=domain,
             domain_dir=os.path.abspath(domain_dir),
@@ -698,7 +720,48 @@ def build_context_for(
         sibling_stores=siblings,
         coverage_run_id=source.run_id,
         membership_resolver=_format1_member_resolver(shell, domain),
+        tier_overrides=_tier_overrides_for(shell),
     )
+
+
+def _tier_overrides_for(shell: object) -> Any:
+    """The client's tier overrides of the shell's workspace (empty when none).
+
+    ``<workspace>/tier_overrides.json``, written by the platform's worker into
+    the scan's (execution) workspace before the scan; an unreadable file is
+    read as empty, never as a failed build.
+    """
+    from adscan_core.tier_override import (  # noqa: PLC0415
+        EMPTY_TIER_OVERRIDES,
+        load_tier_overrides,
+        tier_overrides_path,
+    )
+
+    try:
+        workspace_dir = _workspace_dir(shell)
+        path = tier_overrides_path(workspace_dir)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return EMPTY_TIER_OVERRIDES
+        signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        with _TIER_OVERRIDES_MEMO_LOCK:
+            cached = _TIER_OVERRIDES_MEMO.get(path)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        loaded = load_tier_overrides(workspace_dir)
+        with _TIER_OVERRIDES_MEMO_LOCK:
+            _TIER_OVERRIDES_MEMO[path] = (signature, loaded)
+        return loaded
+    except Exception:  # noqa: BLE001 - a build never fails on its overrides
+        return EMPTY_TIER_OVERRIDES
+
+
+# The overrides file is consulted on every graph load (the live-graph memo's
+# fingerprint carries its digest), so it is re-parsed only when it changes on
+# disk. Keyed by path; the value is a plain, immutable TierOverrideSet.
+_TIER_OVERRIDES_MEMO: dict[str, tuple[tuple[int, int, int], Any]] = {}
+_TIER_OVERRIDES_MEMO_LOCK = threading.Lock()
 
 
 def build_simulated_graph(
@@ -717,18 +780,32 @@ def build_simulated_graph(
     exact graph ``load_attack_graph`` returns, so a baseline built this way equals
     the real listing.
 
+    A domain with no store but a 14.0.x ``attack_graph.json`` (a workspace that
+    predates the store, read frozen) is simulated over an EPHEMERAL store: the
+    file imported in memory exactly as the first write would import it
+    (:func:`_ephemeral_legacy_store`), so nothing is written to the workspace.
+
     Returns ``(graph, simulated_store)`` — the caller builds the membership
-    snapshot from the same simulated store — or ``None`` when ``domain`` has no
-    store (a 14.0.x workspace, a domain not collected).
+    snapshot from the same simulated store — or ``None`` when ``domain`` has
+    neither a store nor a graph file (a domain not collected).
     """
     import dataclasses  # noqa: PLC0415
 
     from adscan_core.graph_store.simulated import SimulatedStore  # noqa: PLC0415
 
     entry = _open_entry(shell, domain, create=False)
-    if entry is None or entry.store is None:
-        return None
     domain = str(domain or "").strip()
+    if entry is None or entry.store is None:
+        store = _ephemeral_legacy_store(shell, domain)
+        if store is None:
+            return None
+        source = _context_source(shell, None)
+        with _pinned_siblings(shell, domain, source=source) as siblings:
+            context = build_context_for(shell, domain, sibling_stores=siblings, source=source)
+            context = dataclasses.replace(context, suppressions=plan)
+            simulated_store = SimulatedStore(store, plan)
+            graph, _report = graph_build_api.build_graph(simulated_store, context)
+        return graph, simulated_store
     with _using(entry):
         source = _context_source(shell, entry)
         with _pinned_siblings(shell, domain, source=source) as siblings:
@@ -739,6 +816,74 @@ def build_simulated_graph(
             simulated_store = SimulatedStore(entry.store, plan)
             graph, _report = graph_build_api.build_graph(simulated_store, context)
     return graph, simulated_store
+
+
+#: Shell attribute holding the ephemeral legacy stores of an offline analysis:
+#: ``{domain directory: (file signature, store)}``.
+_EPHEMERAL_LEGACY_ATTR = "_graph_runtime_ephemeral_legacy_stores"
+
+
+def can_simulate(shell: object, domain: str) -> bool:
+    """Whether :func:`build_simulated_graph` has something to build for ``domain``.
+
+    A store on disk, or a 14.0.x graph file the simulation imports in memory.
+    Opens nothing for writing and creates nothing.
+    """
+    domain = str(domain or "").strip()
+    if not domain:
+        return False
+    domain_dir = domain_dir_for(shell, domain)
+    return graph_store_exists(domain_dir) or os.path.isfile(
+        os.path.join(domain_dir, ATTACK_GRAPH_FILENAME)
+    )
+
+
+def _ephemeral_legacy_store(shell: object, domain: str) -> GraphStore | None:
+    """``domain``'s 14.0.x graph imported into a store held in memory, or ``None``.
+
+    The same import the first write of a 15.x session runs
+    (:func:`_import_legacy_graph_if_due`), into
+    ``adscan_core.graph_store.open_ephemeral_graph_store`` instead of the
+    workspace, from the graph as the store-less read path reads it (its
+    recovered secrets replaced by references in memory on a frozen workspace).
+    Kept on the session for the length of the analysis, keyed on the file's
+    signature, so one import serves every simulation.
+    """
+    from adscan_core.graph_store import open_ephemeral_graph_store  # noqa: PLC0415
+    from adscan_internal.services.graph_build.legacy_import import (  # noqa: PLC0415
+        import_legacy_graph,
+    )
+
+    domain_dir = domain_dir_for(shell, domain)
+    path = os.path.join(domain_dir, ATTACK_GRAPH_FILENAME)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    signature = (stat.st_mtime_ns, stat.st_size)
+    held = getattr(shell, _EPHEMERAL_LEGACY_ATTR, None)
+    if not isinstance(held, dict):
+        held = {}
+        try:
+            setattr(shell, _EPHEMERAL_LEGACY_ATTR, held)
+        except (AttributeError, TypeError):
+            pass
+    key = _path_key(domain_dir)
+    cached = held.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    graph = attack_graph_service_module().read_attack_graph_file(shell, domain, path)
+    if not isinstance(graph, dict) or not (graph.get("nodes") or graph.get("edges")):
+        return None
+    store = open_ephemeral_graph_store(domain)
+    written = import_legacy_graph(store, graph)
+    held[key] = (signature, store)
+    print_info_debug(
+        "graph runtime: imported the workspace's attack graph into a store held in memory "
+        f"for an offline analysis (nodes={len(graph.get('nodes') or {})} "
+        f"edges={len(graph.get('edges') or [])} overlay_ops={written})"
+    )
+    return store
 
 
 def _format1_member_resolver(shell: object, domain: str) -> Any:
@@ -847,10 +992,17 @@ def _stream_live(shell: object, entry: _OpenStore, *, started: float) -> bool:
         resolver = getattr(entry.live_context, "membership_resolver", None)
 
     def _sidecars(graph: Mapping[str, Any]) -> None:
+        # A reader the sidecar writers or the export hook run never starts a
+        # second export of the store being exported (ensure_sidecars_current).
+        previous = getattr(_SIDECAR_REFRESH, "active", False)
+        _SIDECAR_REFRESH.active = True
         try:
             export_sidecars(store, graph, domain_dir)
         finally:
-            attack_graph_service_module().after_graph_export(shell, domain, path, graph)
+            try:
+                attack_graph_service_module().after_graph_export(shell, domain, path, graph)
+            finally:
+                _SIDECAR_REFRESH.active = previous
 
     written = graph_export.export_built_graph(
         store,
@@ -1140,6 +1292,7 @@ def _fast_fingerprint(
             domains_data={name: entry for name, entry in source.items},
             sibling_stores=siblings,
             coverage_run_id=source.run_id,
+            tier_overrides=_tier_overrides_for(shell),
         )
         return context.fingerprint()
 
@@ -1395,6 +1548,25 @@ def _finish_touched_edges(entry: _OpenStore) -> None:
     assert graph is not None
     seen: set[int] = set()
     touched = [e for e in entry.pending_edges if not (id(e) in seen or seen.add(id(e)))]
+    # Same order as the full pass: the AS-REP twin sync, then classification
+    # (a synced twin is reclassified with the touched edges).
+    from adscan_internal.services.graph_build.passes.roasting import (  # noqa: PLC0415
+        sync_asrep_source_twins,
+    )
+
+    asrep_touched = [
+        e for e in touched if isinstance(e, dict) and str(e.get("relation") or "") == "ASREPRoasting"
+    ]
+    if asrep_touched and sync_asrep_source_twins(graph, edges=asrep_touched):
+        targets = {str(e.get("to") or "") for e in asrep_touched}
+        touched = touched + [
+            e
+            for e in graph.get("edges") or []
+            if isinstance(e, dict)
+            and str(e.get("relation") or "") == "ASREPRoasting"
+            and str(e.get("to") or "") in targets
+            and id(e) not in seen
+        ]
     ags.classify_graph_edges(graph, edges=touched)
     pruned = ags._prune_tier0_source_attack_edges(graph, only=touched)  # noqa: SLF001
     ags._flush_tier0_source_attack_edge_skip_summary(graph)  # noqa: SLF001
@@ -1471,6 +1643,87 @@ def graph_build_stopped(shell: object, domain: str) -> bool:
     except Exception:  # noqa: BLE001 - a lookup never raises
         return False
     return bool(entry is not None and entry.build_stopped)
+
+
+def _held_entry_without_waiting(shell: object, domain: str) -> _OpenStore | None:
+    """This session's open entry for ``domain``, or ``None`` when it has none
+    or the registry is busy.
+
+    Never waits on the registry lock: a reader runs inside the store's own
+    opening (the legacy import reads the membership file while the registry
+    lock is held by this thread), so waiting would deadlock. A busy registry
+    means a store is being opened or closed; the reader reads the file as it is.
+    """
+    domain = str(domain or "").strip()
+    if not domain:
+        return None
+    try:
+        registry = _registry(shell, create=False)
+        if registry is None or not registry.lock.acquire(blocking=False):
+            return None
+        try:
+            return registry.entries.get(_path_key(domain_dir_for(shell, domain)))
+        finally:
+            registry.lock.release()
+    except Exception:  # noqa: BLE001 - a lookup never raises
+        return None
+
+
+#: Set while this thread brings an export up to date for a reader, so a reader
+#: the export itself runs (a pass, a sidecar hook) never starts a second one.
+_SIDECAR_REFRESH = threading.local()
+
+
+def ensure_sidecars_current(shell: object, domain: str) -> bool:
+    """Bring ``domain``'s export (and its sidecars) up to the store before a
+    reader opens a sidecar file, when this session holds the store open.
+
+    For the readers of ``memberships.json`` and the ``inventory/*.json``
+    files, which are exports of the store: an export behind the store (an
+    interactive session exports when a reader asks, an unattended one on a
+    throttle) gives a reader the memberships of an older state, while a reader
+    that builds from the store (a projection, the live graph) sees the new one.
+
+    Cheap when the export is current: nothing when the store committed no
+    write since the last check, else one read of the store's generation (and
+    of its last export record when it moved). Opens nothing: a process with no open store for
+    the domain (the web backend, a reader of a copied workspace) reads the file
+    as it is. Asks at most once per store generation, never inside an export
+    or a build of this store on this thread, and never after a build stopped
+    at the memory ceiling. Returns whether a file was written; never raises.
+    """
+    if getattr(_SIDECAR_REFRESH, "active", False):
+        return False
+    entry = _held_entry_without_waiting(shell, domain)
+    if entry is None or entry.build_stopped or entry.store.read_only:
+        return False
+    is_owned = getattr(entry.lock, "_is_owned", None)
+    if callable(is_owned) and is_owned():
+        # This thread is inside a write, a build or an export of this store.
+        return False
+    # The writable store's own count of committed writes: unchanged since the
+    # export was last found current means nothing moved (it has no other
+    # writer). A backend without the count pays the generation query.
+    seq = getattr(entry.store, "write_seq", None)
+    if seq is not None and entry.sidecar_checked_seq == seq:
+        return False
+    try:
+        generation = entry.store.generation()
+        if entry.sidecar_checked_generation == generation:
+            entry.sidecar_checked_seq = seq
+            return False
+        record = entry.store.last_export()
+    except GraphStoreError:
+        return False
+    entry.sidecar_checked_generation = generation
+    if record is not None and record.generation == generation:
+        entry.sidecar_checked_seq = seq
+        return False
+    _SIDECAR_REFRESH.active = True
+    try:
+        return export_graph_if_due(shell, domain, force=True)
+    finally:
+        _SIDECAR_REFRESH.active = False
 
 
 # --------------------------------------------------------------------------- #
@@ -2387,6 +2640,7 @@ __all__ = (
     "diff_graph_to_ops",
     "domain_dir_for",
     "ensure_export_fresh",
+    "ensure_sidecars_current",
     "export_graph_if_due",
     "graph_store_for",
     "live_graph",

@@ -421,7 +421,8 @@ _ADJACENT_PRINCIPAL_PATTERNS: tuple[str, ...] = (
     r"(?i)PSCredential[^\n(]*\(\s*[\"']([^\"']+)[\"']",
     r"(?i)\$(?:user(?:name)?|login|account|samaccountname)\s*=\s*[\"']([^\"']+)[\"']",
     r"(?i)-User(?:name)?\s+[\"']?([^\s\"';,]+)[\"']?",
-    r"(?i)(?:^|[\s,;{])(?:user(?:name)?|login|logon|account|samaccountname)"
+    # ``User ID=`` / ``UID=`` is how a connection string names its login.
+    r"(?i)(?:^|[\s,;{])(?:user(?:name|\s*id)?|uid|login|logon|account|samaccountname)"
     r"\s*[:=]\s*[\"']?([^\s\"',;]+)[\"']?",
 )
 

@@ -59,10 +59,10 @@ class TableReview:
 
 
 #: The documents that print the finding and attack-step catalogs.
-_CATALOG_DOCUMENTS = ("executive", "playbook", "coverage-matrix", "lite")
+_CATALOG_DOCUMENTS = ("executive-report", "technical-report", "playbook", "coverage-matrix", "lite")
 
 #: The documents that print the credential-testing coverage and its recovery vocabulary.
-_CREDENTIAL_TESTING_DOCUMENTS = ("executive", "playbook", "coverage-matrix", "password-hygiene", "lite")
+_CREDENTIAL_TESTING_DOCUMENTS = ("executive-report", "technical-report", "playbook", "coverage-matrix", "password-hygiene", "lite")
 
 #: Language code to the review record of every table of that language.
 NATIVE_REVIEW: dict[str, tuple[TableReview, ...]] = {
@@ -71,13 +71,15 @@ NATIVE_REVIEW: dict[str, tuple[TableReview, ...]] = {
         TableReview("adscan_core/reporting/i18n/zh_tw/progress_core.py", ("progress",)),
         TableReview("adscan_core/reporting/i18n/zh_tw/lite.py", ("lite",)),
         TableReview(
-            "adscan_core/reporting/i18n/zh_tw/recovery_passes.py", ("executive", "password-hygiene")
+            "adscan_core/reporting/i18n/zh_tw/recovery_passes.py", ("executive-report", "technical-report", "password-hygiene")
         ),
         TableReview("adscan_internal/pro/reporting/i18n_zh_tw/progress.py", ("progress",)),
-        TableReview("adscan_internal/pro/reporting/i18n_zh_tw/sar_executive.py", ("executive",)),
+        TableReview("adscan_internal/pro/reporting/i18n_zh_tw/sar_executive.py", ("executive-report", "technical-report",)),
+        TableReview("adscan_core/reporting/i18n/zh_tw/executive_chains.py", ("executive-report", "technical-report")),
         TableReview("adscan_core/reporting/i18n/zh_tw/poisoning.py", (EVERY_DOCUMENT,)),
-        TableReview("adscan_core/reporting/i18n/zh_tw/collapsed_routes.py", ("executive", "lite")),
-        TableReview("adscan_internal/pro/reporting/i18n_zh_tw/poisoning.py", ("executive",)),
+        TableReview("adscan_core/reporting/i18n/zh_tw/severity_model.py", (EVERY_DOCUMENT,)),
+        TableReview("adscan_core/reporting/i18n/zh_tw/collapsed_routes.py", ("executive-report", "technical-report", "lite")),
+        TableReview("adscan_internal/pro/reporting/i18n_zh_tw/poisoning.py", ("executive-report", "technical-report",)),
         # Phase 2: the shared copy the LITE report, the SAR and the coverage report print.
         TableReview("adscan_core/reporting/i18n/zh_tw/shared_copy_a.py", (EVERY_DOCUMENT,)),
         TableReview("adscan_core/reporting/i18n/zh_tw/shared_copy_b.py", (EVERY_DOCUMENT,)),
@@ -89,7 +91,7 @@ NATIVE_REVIEW: dict[str, tuple[TableReview, ...]] = {
         TableReview("adscan_core/reporting/i18n/zh_tw/scan_policy_disclosure.py", (EVERY_DOCUMENT,)),
         # Scan-policy check titles and cleanup-account lines (2026-12-06).
         TableReview("adscan_core/reporting/i18n/zh_tw/scan_policy_checks.py", (EVERY_DOCUMENT,)),
-        TableReview("adscan_core/reporting/i18n/zh_tw/regulatory_titles.py", ("executive", "coverage-matrix")),
+        TableReview("adscan_core/reporting/i18n/zh_tw/regulatory_titles.py", ("executive-report", "technical-report", "coverage-matrix")),
         # The scope block, the integrity record and the history by measure
         # (2026-12-01): every kit document, the progress report and the console.
         TableReview("adscan_core/reporting/i18n/zh_tw/assessment_evidence.py", (EVERY_DOCUMENT,)),
@@ -97,41 +99,41 @@ NATIVE_REVIEW: dict[str, tuple[TableReview, ...]] = {
         TableReview("adscan_core/reporting/i18n/zh_tw/labels.py", (EVERY_DOCUMENT,)),
         TableReview("adscan_core/reporting/i18n/zh_tw/technique_labels.py", (EVERY_DOCUMENT,)),
         TableReview(
-            "adscan_core/reporting/i18n/zh_tw/password_hygiene.py", ("executive", "password-hygiene", "lite")
+            "adscan_core/reporting/i18n/zh_tw/password_hygiene.py", ("executive-report", "technical-report", "password-hygiene", "lite")
         ),
         # The companion documents (quick-start sheet, Navigator, Playbook, coverage and password hygiene).
         TableReview(
             "adscan_internal/pro/reporting/i18n_zh_tw/cheatsheet_navigator.py", ("cheatsheet", "navigator")
         ),
         TableReview(
-            "adscan_internal/pro/reporting/i18n_zh_tw/credential_testing.py", ("executive", "password-hygiene")
+            "adscan_internal/pro/reporting/i18n_zh_tw/credential_testing.py", ("executive-report", "technical-report", "password-hygiene")
         ),
         TableReview("adscan_internal/pro/reporting/i18n_zh_tw/playbook.py", ("playbook",)),
         TableReview(
             "adscan_internal/pro/reporting/i18n_zh_tw/coverage_hygiene.py",
-            ("executive", "playbook", "coverage-matrix", "password-hygiene"),
+            ("executive-report", "technical-report", "playbook", "coverage-matrix", "password-hygiene"),
         ),
         *(
             TableReview(f"adscan_core/reporting/i18n/zh_tw/{table}.py", _CREDENTIAL_TESTING_DOCUMENTS)
             for table in ("credential_testing", "recovery_sources", "spray_categories")
         ),
         # The rest of the Security Assessment Report: its diagrams, step copy, template, context and compliance.
-        TableReview("adscan_core/reporting/i18n/zh_tw/diagrams.py", ("executive", "coverage-matrix", "lite")),
+        TableReview("adscan_core/reporting/i18n/zh_tw/diagrams.py", ("executive-report", "technical-report", "coverage-matrix", "lite")),
         TableReview(
             "adscan_core/reporting/i18n/zh_tw/step_catalog.py", (*_CATALOG_DOCUMENTS, "password-hygiene")
         ),
         TableReview(
-            "adscan_internal/pro/reporting/i18n_zh_tw/catalog_labels.py", ("executive", "playbook", "coverage-matrix")
+            "adscan_internal/pro/reporting/i18n_zh_tw/catalog_labels.py", ("executive-report", "technical-report", "playbook", "coverage-matrix")
         ),
         TableReview(
             "adscan_internal/pro/reporting/i18n_zh_tw/sar_template.py",
-            ("executive", "playbook", "coverage-matrix", "password-hygiene", "lite"),
+            ("executive-report", "technical-report", "playbook", "coverage-matrix", "password-hygiene", "lite"),
         ),
         TableReview(
-            "adscan_internal/pro/reporting/i18n_zh_tw/sar_context.py", ("executive", "playbook", "coverage-matrix")
+            "adscan_internal/pro/reporting/i18n_zh_tw/sar_context.py", ("executive-report", "technical-report", "playbook", "coverage-matrix")
         ),
         TableReview(
-            "adscan_internal/pro/reporting/i18n_zh_tw/compliance.py", ("executive", "playbook", "coverage-matrix")
+            "adscan_internal/pro/reporting/i18n_zh_tw/compliance.py", ("executive-report", "technical-report", "playbook", "coverage-matrix")
         ),
         # The two catalogs, printed by every document that prints findings or attack steps.
         TableReview("adscan_core/reporting/vuln_catalog_meta_zh_tw.py", _CATALOG_DOCUMENTS),

@@ -52,14 +52,44 @@ DIRECT_SECRET_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
     ".kdbx",
 )
 
+#: Artifacts the heavy phase reads with a dedicated analyser. Packet captures
+#: are not here: no analyser reads them, so a copy cost transfer and disk and
+#: yielded nothing. VM disk images are not here either: the VM disk review reads
+#: them sparsely over SMB (``vm_artifact_service``), without a copy.
 HEAVY_ARTIFACT_EXTENSIONS: tuple[str, ...] = (
     ".zip",
     ".dmp",
-    ".pcap",
-    ".vdi",
 )
 
 DOCUMENT_CREDENTIAL_MAX_FILESIZE_BYTES: Final[int] = 10 * 1024 * 1024
+
+#: Largest memory dump the heavy phase copies and parses. A dump is copied
+#: whole (the parser runs in its own process on a file), so this bounds the
+#: disk it takes and what the parser may load. A dump above it is not read and
+#: its share is declared read in part (``resource_coverage``). An LSASS
+#: minidump is tens to hundreds of MB; a full-memory dump is the host's RAM.
+MEMORY_DUMP_MAX_BYTES_DEFAULT: Final[int] = 2 * 1024 * 1024 * 1024
+#: Operator override of :data:`MEMORY_DUMP_MAX_BYTES_DEFAULT`, in MiB.
+MEMORY_DUMP_MAX_MB_ENV: Final[str] = "ADSCAN_SHARE_REVIEW_DUMP_MAX_MB"
+
+
+def resolve_memory_dump_max_bytes() -> int:
+    """The largest memory dump a review copies and parses (SSOT).
+
+    ``ADSCAN_SHARE_REVIEW_DUMP_MAX_MB`` overrides the default; an empty,
+    non-numeric or non-positive value keeps it.
+    """
+    import os  # noqa: PLC0415
+
+    raw = os.environ.get(MEMORY_DUMP_MAX_MB_ENV, "").strip()
+    if raw:
+        try:
+            value = int(float(raw) * 1024 * 1024)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return MEMORY_DUMP_MAX_BYTES_DEFAULT
 
 SENSITIVE_FILE_WRAPPER_EXTENSIONS: tuple[str, ...] = (
     ".bak",
@@ -108,7 +138,7 @@ SMB_SENSITIVE_SCAN_PHASES: Final[
 ] = {
     SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS: {
         "label": "Text credential scan",
-        "description": "Fast pass over text-like files using CredSweeper.",
+        "description": "Fast pass over text-like files with the share secret engine.",
         "kind": "credentials",
         "profile": SMB_SENSITIVE_FILE_PROFILE_TEXT_ONLY,
     },
@@ -126,7 +156,7 @@ SMB_SENSITIVE_SCAN_PHASES: Final[
     },
     SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS: {
         "label": "Heavy artifact scan",
-        "description": "Search ZIP/DMP/PCAP/VDI artifacts with deeper analysis.",
+        "description": "Search ZIP archives and memory dumps with deeper analysis.",
         "kind": "artifacts",
         "extensions": HEAVY_ARTIFACT_EXTENSIONS,
     },
@@ -159,15 +189,6 @@ def get_sensitive_file_extensions(
     )
 
 
-def get_manspider_sensitive_extensions(
-    profile: str = DEFAULT_SMB_SENSITIVE_FILE_PROFILE,
-) -> tuple[str, ...]:
-    """Return merged unique extensions formatted for ``manspider -e``."""
-    return tuple(
-        extension.lstrip(".") for extension in get_sensitive_file_extensions(profile)
-    )
-
-
 def get_sensitive_phase_definition(phase: str) -> dict[str, object]:
     """Return metadata for one supported production SMB sensitive-data phase."""
     normalized = str(phase or "").strip().lower()
@@ -194,12 +215,9 @@ def get_sensitive_phase_max_file_size_bytes(phase: str) -> int | None:
     normalized = str(phase or "").strip().lower()
     if normalized == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS:
         return DOCUMENT_CREDENTIAL_MAX_FILESIZE_BYTES
+    if normalized == SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS:
+        return resolve_memory_dump_max_bytes()
     return None
-
-
-def get_manspider_phase_extensions(phase: str) -> tuple[str, ...]:
-    """Return extension list formatted for ``manspider -e`` for one phase."""
-    return tuple(ext.lstrip(".") for ext in get_sensitive_phase_extensions(phase))
 
 
 def get_production_sensitive_scan_phase_sequence() -> tuple[str, ...]:
@@ -255,7 +273,7 @@ def resolve_effective_sensitive_extension(
 
 
 def get_sensitive_benchmark_profile(scope: str) -> str:
-    """Map a benchmark scope into one shared CredSweeper profile."""
+    """Map a benchmark scope into one shared secret review profile."""
     normalized = str(scope or "").strip().lower()
     if normalized == SMB_SENSITIVE_BENCHMARK_SCOPE_BINARY_ONLY:
         return SMB_SENSITIVE_FILE_PROFILE_DOCUMENTS_ONLY
@@ -272,6 +290,8 @@ __all__ = [
     "DOCUMENT_CREDENTIAL_MAX_FILESIZE_BYTES",
     "DOCUMENT_LIKE_CREDENTIAL_EXTENSIONS",
     "HEAVY_ARTIFACT_EXTENSIONS",
+    "MEMORY_DUMP_MAX_BYTES_DEFAULT",
+    "MEMORY_DUMP_MAX_MB_ENV",
     "SENSITIVE_FILE_WRAPPER_EXTENSIONS",
     "SMB_SENSITIVE_FILE_PROFILES",
     "SMB_SENSITIVE_FILE_PROFILE_DOCUMENTS_ONLY",
@@ -287,11 +307,10 @@ __all__ = [
     "SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS",
     "SMB_SENSITIVE_SCAN_PHASES",
     "TEXT_LIKE_CREDENTIAL_EXTENSIONS",
-    "get_manspider_phase_extensions",
-    "get_manspider_sensitive_extensions",
     "get_sensitive_benchmark_profile",
     "get_production_sensitive_scan_phase_sequence",
     "resolve_effective_sensitive_extension",
+    "resolve_memory_dump_max_bytes",
     "get_sensitive_phase_definition",
     "get_sensitive_phase_extensions",
     "get_sensitive_phase_max_file_size_bytes",

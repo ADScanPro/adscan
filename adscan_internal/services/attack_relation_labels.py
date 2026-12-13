@@ -107,7 +107,9 @@ _TECHNICAL_RELATION_LABELS: dict[str, str] = {
     "dfscoerce": "DFSCoerce",
     "petitpotam": "PetitPotam",
     "ms17-010": "MS17-010",
-    "mseven": "EfsCoerce",
+    # MS-EVEN is the EventLog remoting coercion; EFS coercion is PetitPotam
+    # (pentester review 3, NP4).
+    "mseven": "MS-EVEN (EventLog) Coercion",
     "printerbug": "PrinterBug",
     "genericall": "GenericAll",
     "genericwrite": "GenericWrite",

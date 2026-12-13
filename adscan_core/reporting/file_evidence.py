@@ -29,15 +29,31 @@ record can never reach a deliverable through it.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from adscan_core.reporting.i18n.runtime import gettext as _, trn
 from adscan_core.reporting.share_credential_verification import file_readers_view
 from adscan_core.reporting.i18n.formatting import join_sentences
+from adscan_core.reporting.share_secret_types import (
+    classify_secret_type,
+    confidence_band,
+    confidence_label,
+    confidence_method_sentence,
+    secret_action,
+    secret_grade,
+    secret_grade_label,
+    secret_status,
+    secret_status_label,
+    secret_type_label,
+)
 
 #: Where the per-hit records live in a finding's ``details``.
 FILE_EVIDENCE_KEY = "secret_locations"
+
+#: The shape of a secret reference (``adscan_core.secret_references``).
+_REFERENCE_SHAPE = re.compile(r"‹secret:[0-9a-f]{16}›")
 
 #: Files one finding names to the client. Past this the list stops being
 #: something an administrator works through, and the count is stated instead.
@@ -64,6 +80,30 @@ class FileEvidence:
     #: ``None`` when the record carries no readers (a file not on a share, or a
     #: workspace recorded before readers existed).
     readers: Mapping[str, Any] | None = field(default=None)
+    #: One sentence naming the account the secret likely belongs to and whether a
+    #: targeted sign-in PROVED it ("Owner confirmed: ..." vs "Owner suggested by
+    #: <source>, not confirmed: ..."), or ``""`` when no owner was attributed.
+    owner: str = field(default="")
+    #: One sentence on how likely the value is a password someone chose (the share
+    #: secret engine's judge band), or ``""`` when the value was not graded.
+    likelihood: str = field(default="")
+    #: What kind of secret it is (``share_secret_types.SECRET_TYPES``) and its words.
+    secret_type: str = field(default="")
+    secret_type_label: str = field(default="")
+    #: Confirmed, owner suggested or unconfirmed, and its words.
+    status: str = field(default="")
+    status_label: str = field(default="")
+    #: The judge band (high, medium, low; ``""`` when not graded) and its words.
+    confidence: str = field(default="")
+    confidence_label: str = field(default="")
+    #: Proven domain credential or hygiene, its words, and what to do about it.
+    grade: str = field(default="")
+    grade_label: str = field(default="")
+    action: str = field(default="")
+    #: The masked reference to the value (``‹secret:<id>›``), resolvable only
+    #: through the audited reveal; ``""`` when the record carries none. Never
+    #: the value.
+    secret_ref: str = field(default="")
 
     @property
     def suffix(self) -> str:
@@ -93,6 +133,21 @@ class FileEvidence:
             "reason": self.reason,
             # Names and sentences only: never a SID or a secret.
             "readers": dict(self.readers) if self.readers else None,
+            "owner": self.owner,
+            "likelihood": self.likelihood,
+            "secret_type": self.secret_type,
+            "secret_type_label": self.secret_type_label,
+            "status": self.status,
+            "status_label": self.status_label,
+            "confidence": self.confidence,
+            "confidence_label": self.confidence_label,
+            "grade": self.grade,
+            "grade_label": self.grade_label,
+            "action": self.action,
+            "secret_ref": self.secret_ref,
+            # The type, status and band in one sentence, for a renderer that
+            # prints a line rather than chips.
+            "summary": secret_summary_sentence(self),
         }
 
 
@@ -120,6 +175,100 @@ def flag_reason(detector: Any) -> str:
     if "token" in name or "secret" in name or "api" in name or "key" in name:
         return _("The file holds a value in a key or token field.")
     return _("The file holds a value shaped like a credential.")
+
+
+# ── Owner attribution ────────────────────────────────────────────────────────
+
+
+def _owner_source_phrase(source: str) -> str:
+    """Plain words for where an owner hint came from (never the internal key)."""
+    name = str(source or "").strip().lower()
+    if name == "context_username":
+        return _("a username beside the secret")
+    if name == "profile_path":
+        return _("the profile path it sits in")
+    if name == "file_name":
+        return _("the file or folder name")
+    if name == "ntfs_owner":
+        return _("the file's NTFS owner")
+    if name == "service_account":
+        return _("a matching service account")
+    return _("the file")
+
+
+def _owner_sentence(record: Mapping[str, Any]) -> str:
+    """One sentence on the secret's likely owner, confirmed or only suggested.
+
+    Built from the attribution fields the credential pipeline stamps on the
+    record (``principal``, ``owner_hint_source``, ``owner_hint_confirmed``) and
+    the non-domain SQL fields (``non_domain_confirmed``, ``secret_target_host``).
+    Returns ``""`` when nothing was attributed.
+    """
+    account = str(record.get("principal") or "").strip()
+    # A non-domain SQL login a targeted SQL-auth proved against its instance.
+    if record.get("non_domain_confirmed"):
+        host = str(record.get("secret_target_host") or "").strip()
+        if account and host:
+            return _(
+                "Owner confirmed: {account}, a SQL login on {host} "
+                "(a targeted sign-in authenticated)."
+            ).format(account=account, host=host)
+        if account:
+            return _(
+                "Owner confirmed: {account}, a SQL login (a targeted sign-in "
+                "authenticated)."
+            ).format(account=account)
+    if not account:
+        return ""
+    if record.get("owner_hint_confirmed"):
+        return _(
+            "Owner confirmed: {account} (a targeted sign-in authenticated)."
+        ).format(account=account)
+    if record.get("sign_in_confirmed"):
+        return _(
+            "Owner confirmed: {account} (a sign-in with this value authenticated)."
+        ).format(account=account)
+    source = record.get("owner_hint_source") or "context_username"
+    return _(
+        "Owner suggested by {source}, not confirmed: {account}."
+    ).format(source=_owner_source_phrase(str(source)), account=account)
+
+
+def _likelihood_sentence(record: Mapping[str, Any]) -> str:
+    """How likely the value is a password someone chose, from the record's judge band."""
+    band = str(record.get("likelihood") or "").strip().lower()
+    if band == "high":
+        return _("This value is very likely a password chosen by a person.")
+    if band == "medium":
+        return _("This value may be a password chosen by a person.")
+    if band == "low":
+        return _(
+            "This value is unlikely to be a password chosen by a person, though ADscan still lists it "
+            "because a low rating does not prove it harmless."
+        )
+    return ""
+
+
+def _secret_fields(record: Mapping[str, Any]) -> dict[str, str]:
+    """Type, status, confidence, grade, action and the masked reference of one record."""
+    secret_type = classify_secret_type(record)
+    status = secret_status(record)
+    band = confidence_band(record)
+    grade = secret_grade(record)
+    ref = str(record.get("secret_ref") or "").strip()
+    return {
+        "secret_type": secret_type,
+        "secret_type_label": secret_type_label(secret_type),
+        "status": status,
+        "status_label": secret_status_label(status),
+        "confidence": band,
+        "confidence_label": confidence_label(band),
+        "grade": grade,
+        "grade_label": secret_grade_label(grade),
+        "action": secret_action(record),
+        # Only a well-formed reference passes: a record can never carry a value here.
+        "secret_ref": ref if _REFERENCE_SHAPE.fullmatch(ref) else "",
+    }
 
 
 # ── Reading the records ──────────────────────────────────────────────────────
@@ -190,6 +339,9 @@ def build_file_evidence(
                 line=line,
                 reason=flag_reason(record.get("detector")),
                 readers=file_readers_view(record.get("readers"), report_domain=report_domain),
+                owner=_owner_sentence(record),
+                likelihood=_likelihood_sentence(record),
+                **_secret_fields(record),
             )
         )
         if len(out) >= max(0, int(limit)):
@@ -250,10 +402,50 @@ def file_evidence_lines(
     lines: list[str] = []
     for entry in build_file_evidence(details, limit=limit, report_domain=report_domain):
         line = f"{entry.locator}{entry.suffix}. {entry.reason}"
+        line = join_sentences((line, secret_summary_sentence(entry)))
+        if entry.likelihood:
+            line = join_sentences((line, entry.likelihood))
         if entry.readers and entry.readers.get("line"):
             line = join_sentences((line, entry.readers['line']))
+        if entry.owner:
+            line = join_sentences((line, entry.owner))
+        if entry.action:
+            line = join_sentences((line, entry.action))
         lines.append(line)
     return lines
+
+
+def secret_summary_sentence(entry: FileEvidence) -> str:
+    """One sentence naming the secret's type, status and confidence band.
+
+    ``"Domain account password, owner suggested, medium confidence."``. The band
+    is left out when the value was not graded. Composed here so no renderer
+    writes the words.
+    """
+    if not entry.secret_type_label:
+        return ""
+    if entry.confidence_label:
+        return _("Type: {kind}. Status: {status}. {confidence}.").format(
+            kind=entry.secret_type_label,
+            status=entry.status_label,
+            confidence=entry.confidence_label,
+        )
+    return _("Type: {kind}. Status: {status}.").format(
+        kind=entry.secret_type_label, status=entry.status_label
+    )
+
+
+def file_evidence_method_line(
+    details: Any, *, limit: int = MAX_CLIENT_FILE_EVIDENCE
+) -> str:
+    """How the confidence band is graded, when a listed file carries one (else ``""``).
+
+    Published wherever a band is shown, the same rule as the severity method: a
+    band whose method is not stated reads as an opinion.
+    """
+    if any(entry.confidence for entry in build_file_evidence(details, limit=limit)):
+        return confidence_method_sentence()
+    return ""
 
 
 def file_evidence_omitted_line(
@@ -276,8 +468,10 @@ __all__ = (
     "FileEvidence",
     "build_file_evidence",
     "file_evidence_lines",
+    "file_evidence_method_line",
     "file_evidence_omitted",
     "file_evidence_omitted_line",
     "file_evidence_view",
     "flag_reason",
+    "secret_summary_sentence",
 )

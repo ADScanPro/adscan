@@ -45,7 +45,7 @@ Where to point the harvester:
 
 * **Not all hosts**.  GPP files do not land on random member servers.
   Hunting "credentials in shares" across the wider estate is what
-  manspider / share-spidering already covers in ADscan; this harvester
+  the share review already covers in ADscan; this harvester
   stays narrow on purpose.
 
 The same harvester runs in both the unauthenticated null-session flow and
@@ -367,6 +367,66 @@ async def _discover_gpp_policy_roots(
     return roots
 
 
+def cpassword_leaks_from_text(
+    unc_path: str, text: str, *, source_share: str, source_target: str
+) -> list["GPPCpasswordLeak"]:
+    """The ``cpassword`` leaks of one GPP XML file (empty when it carries none).
+
+    Shared by the share walk below and the collector's per-GPO SYSVOL read of
+    ``Groups.xml``, so a file is parsed the same way whichever reader opened it.
+    """
+    if "cpassword" not in text.lower():
+        return []
+    from aiosmb.commons.utils.cpasswd import parse_cpasswd  # noqa: PLC0415
+
+    try:
+        entries = parse_cpasswd(unc_path, text)
+    except Exception as parse_exc:  # noqa: BLE001
+        telemetry.capture_exception(parse_exc)
+        print_exception(exception=parse_exc)
+        entries = []
+    leaks: list[GPPCpasswordLeak] = []
+    for entry in entries:
+        cpw = entry.get("cpassword", "") or ""
+        if not cpw:
+            continue
+        try:
+            cleartext = decrypt_gpp_cpassword(cpw)
+        except Exception as decrypt_exc:  # noqa: BLE001
+            telemetry.capture_exception(decrypt_exc)
+            print_exception(exception=decrypt_exc)
+            cleartext = ""
+        leaks.append(
+            GPPCpasswordLeak(
+                unc_path=str(entry.get("filename") or unc_path),
+                username=str(entry.get("username") or ""),
+                cpassword_ciphertext=cpw,
+                cleartext=cleartext,
+                xml_type=str(entry.get("xmltype") or ""),
+                source_share=source_share,
+                source_target=source_target,
+            )
+        )
+    return leaks
+
+
+def _record_groups_xml_parse(domain: str, guid: str, data: bytes, leaks: list[Any]) -> None:
+    """Record a Groups.xml parse (preferences and leaks) for the collector."""
+    from adscan_internal.services.gpo_local_groups import parse_groups_xml  # noqa: PLC0415
+    from adscan_internal.services.sysvol_policy_reads import (  # noqa: PLC0415
+        GroupsXmlRead,
+        record_groups_xml,
+    )
+
+    try:
+        items = tuple(item.as_dict() for item in parse_groups_xml(bytes(data)))
+    except ValueError:
+        return  # malformed: the collector reads it itself and records it unread
+    record_groups_xml(
+        domain, guid, GroupsXmlRead(state="read", preference_items=items, cpassword_leaks=list(leaks))
+    )
+
+
 async def harvest_gpp_on_connection(
     connection: Any,
     *,
@@ -384,8 +444,6 @@ async def harvest_gpp_on_connection(
     denied share is recorded in ``error`` and the walker moves on to the next.
     """
     from aiosmb.commons.interfaces.file import SMBFile
-    from aiosmb.commons.utils.cpasswd import parse_cpasswd
-
     from adscan_internal.services.smb_bounded_walk import bounded_share_walk
 
     target = connection.target.get_hostname_or_ip()
@@ -404,6 +462,20 @@ async def harvest_gpp_on_connection(
         is_registry = fullpath_lower.endswith("\\registry.xml") or (
             fullpath_lower.endswith("/registry.xml")
         )
+        is_groups_xml = fullpath_lower.endswith("\\preferences\\groups\\groups.xml") or (
+            fullpath_lower.endswith("/preferences/groups/groups.xml")
+        )
+        guid = _policy_guid_from_path(str(getattr(path, "unc_path", "") or ""))
+        if is_groups_xml and guid:
+            from adscan_internal.services.sysvol_policy_reads import (  # noqa: PLC0415
+                recorded_groups_xml,
+            )
+
+            shared = recorded_groups_xml(dom, guid)
+            if shared is not None:
+                # The collector already read this file this session.
+                result.cpassword_leaks.extend(shared.cpassword_leaks)
+                return
         file_obj = SMBFile.from_uncpath(path.unc_path)
         _, ferr = await file_obj.open(connection)
         if ferr is not None:
@@ -425,7 +497,6 @@ async def harvest_gpp_on_connection(
                 parse_registry_pol_refresh_settings,
             )
 
-            guid = _policy_guid_from_path(str(getattr(path, "unc_path", "") or ""))
             if guid:
                 settings = parse_registry_pol_refresh_settings(bytes(data))
                 if not settings.is_empty:
@@ -437,34 +508,14 @@ async def harvest_gpp_on_connection(
         share = _share_from_root_unc(str(path.unc_path))
 
         # cpassword: any GPP XML with the literal substring.
-        if "cpassword" in text_lower:
-            try:
-                entries = parse_cpasswd(path.unc_path, text)
-            except Exception as parse_exc:  # noqa: BLE001
-                telemetry.capture_exception(parse_exc)
-                print_exception(exception=parse_exc)
-                entries = []
-            for entry in entries:
-                cpw = entry.get("cpassword", "") or ""
-                if not cpw:
-                    continue
-                try:
-                    cleartext = decrypt_gpp_cpassword(cpw)
-                except Exception as decrypt_exc:  # noqa: BLE001
-                    telemetry.capture_exception(decrypt_exc)
-                    print_exception(exception=decrypt_exc)
-                    cleartext = ""
-                result.cpassword_leaks.append(
-                    GPPCpasswordLeak(
-                        unc_path=str(entry.get("filename") or path.unc_path),
-                        username=str(entry.get("username") or ""),
-                        cpassword_ciphertext=cpw,
-                        cleartext=cleartext,
-                        xml_type=str(entry.get("xmltype") or ""),
-                        source_share=share,
-                        source_target=target,
-                    )
-                )
+        leaks = cpassword_leaks_from_text(
+            str(path.unc_path), text, source_share=share, source_target=target
+        )
+        result.cpassword_leaks.extend(leaks)
+        if is_groups_xml and guid:
+            # Record the parse so the collector's per-GPO SYSVOL read takes it
+            # instead of opening this file again (one read per file).
+            _record_groups_xml_parse(dom, guid, data, leaks)
 
         # autologin: Registry.xml with DefaultPassword. The quick substring check
         # before XML parsing avoids paying the parse cost on every Registry.xml.

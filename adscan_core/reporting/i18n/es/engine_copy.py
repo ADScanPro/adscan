@@ -135,6 +135,7 @@ _ASSET_ROLES: dict[str, Message] = {
     "asset role\x04Relay target": "Destino del relay",
     "asset role\x04Roastable account": "Cuenta vulnerable a roasting",
     "asset role\x04Session host": "Equipo con la sesión",
+    "asset role\x04Host or instance reached": "Equipo o instancia alcanzados",
     "asset role\x04Signed-in account": "Cuenta con sesión iniciada",
     "asset role\x04Target service": "Servicio de destino",
     "asset role\x04Vulnerable host": "Equipo vulnerable",
@@ -1006,6 +1007,12 @@ _SEVERITY_RATIONALE: dict[str, Message] = {
         "Otro hallazgo de esta evaluación depende de él, porque cualquier usuario del dominio puede crear la "
         "cuenta de equipo que ese hallazgo necesita"
     ),
+    # ``finding_confidence.once_confirmed_line``: the grade a held finding
+    # carries now and the one it takes once confirmed (PDF, LITE, platform).
+    "Rated {severity} on the evidence ADscan could observe, and {confirmed} once confirmed.": (
+        "Severidad {severity} según la evidencia que ADscan pudo observar, y {confirmed} "
+        "cuando se confirme."
+    ),
     # ``finding_confidence.CONFIRMATION_CHECKS``: what the client checks to
     # settle a confirmation-pending finding.
     "ADscan could not read the certificate binding enforcement mode of the domain controllers, which decides whether a weak mapping is accepted. To confirm it, read StrongCertificateBindingEnforcement under HKLM\\SYSTEM\\CurrentControlSet\\Services\\Kdc on every domain controller. A value of 2 refuses the weak mapping, 0 or 1 accepts it, and no value leaves the default of the installed updates in force.": (
@@ -1014,6 +1021,80 @@ _SEVERITY_RATIONALE: dict[str, Message] = {
         "en HKLM\\SYSTEM\\CurrentControlSet\\Services\\Kdc en cada controlador de dominio. Un valor de 2 rechaza "
         "el mapeo débil, 0 o 1 lo acepta, y sin valor rige el comportamiento por defecto de las "
         "actualizaciones instaladas."
+    ),
+    # ``logon_right_note``: the Remote Desktop sign-in right of a domain controller.
+    "ADscan read the Remote Desktop sign-in right of this domain controller, and it allows this account.": (
+        "ADscan leyó el derecho de inicio de sesión por Escritorio remoto de este controlador de dominio, y permite esta cuenta."
+    ),
+    "ADscan read the Remote Desktop sign-in right of this domain controller. The Group Policy {gpo} grants it to this account.": (
+        "ADscan leyó el derecho de inicio de sesión por Escritorio remoto de este controlador de dominio. La directiva de grupo {gpo} se lo concede a esta cuenta."
+    ),
+    "This step is a lead, not a proven session: ADscan could not settle whether this domain controller lets the account sign in through Remote Desktop, because {reason}.": (
+        "Este paso es una pista, no una sesión demostrada: ADscan no pudo determinar si este controlador de dominio permite a la cuenta iniciar sesión por Escritorio remoto, porque {reason}."
+    ),
+    "a policy file that could decide it could not be read": (
+        "no se pudo leer un archivo de directiva que podría decidirlo"
+    ),
+    "a policy file that could decide it was not collected": (
+        "no se recogió un archivo de directiva que podría decidirlo"
+    ),
+    "a policy linked to a site could decide it": (
+        "una directiva vinculada a un sitio podría decidirlo"
+    ),
+    "the deciding policy carries a WMI filter, which ADscan does not evaluate": (
+        "la directiva que lo decide tiene un filtro WMI, que ADscan no evalúa"
+    ),
+    "the inheritance settings of the containers were not collected": (
+        "no se recogió la configuración de herencia de los contenedores"
+    ),
+    "the order of the policy links was not collected": (
+        "no se recogió el orden de los vínculos de directiva"
+    ),
+    "the policy files were not read in this scan": (
+        "los archivos de directiva no se leyeron en este análisis"
+    ),
+    "the policy names accounts ADscan could not resolve": (
+        "la directiva nombra cuentas que ADscan no pudo resolver"
+    ),
+    # ``gpo_grant_note`` and the GPO local-access confirmation checks.
+    "Part of this access rests on a setting ADscan could not settle (a sign-in right it could not read, a WMI filter, item-level targeting or security filtering), and each step names which one. To confirm it, run gpresult /h on the computer the step names, check that the account is a member of the local group the step names, and for Remote Desktop that Allow log on through Remote Desktop Services lists it and Deny log on through Remote Desktop Services does not.": (
+        "Parte de este acceso depende de un ajuste que ADscan no pudo determinar (un derecho de inicio de sesión que no pudo leer, un filtro WMI, la segmentación de elementos o el filtrado de seguridad), y cada paso indica cuál. Para confirmarlo, ejecute gpresult /h en el equipo que indica el paso, compruebe que la cuenta es miembro del grupo local que indica el paso y, para Escritorio remoto, que Allow log on through Remote Desktop Services la incluye y Deny log on through Remote Desktop Services no la nombra."
+    ),
+    "Part of this access rests on a Group Policy setting ADscan could not settle (a WMI filter, item-level targeting, security filtering or a policy file it could not read), and each step names which one. To confirm it, run gpresult /h on the computer the step names and check that the account is a member of its local Administrators group.": (
+        "Parte de este acceso depende de un ajuste de directiva de grupo que ADscan no pudo determinar (un filtro WMI, la segmentación de elementos, el filtrado de seguridad o un archivo de directiva que no pudo leer), y cada paso indica cuál. Para confirmarlo, ejecute gpresult /h en el equipo que indica el paso y compruebe que la cuenta es miembro de su grupo local Administrators."
+    ),
+    "The Group Policy {gpos} makes this account a member of the local {group} group on this computer.": (
+        "La directiva de grupo {gpos} hace a esta cuenta miembro del grupo local {group} en este equipo."
+    ),
+    "The Group Policy {gpos} makes this account a member of the local {group} group on every computer under {where} ({total}). {folded} of them lead no further and are counted in this step; any other one appears as its own step.": (
+        "La directiva de grupo {gpos} hace a esta cuenta miembro del grupo local {group} en todos los equipos de {where} ({total}). {folded} de ellos no conducen a nada más y se cuentan en este paso; cualquier otro aparece como un paso propio."
+    ),
+    "This step is a lead, not proven: {reason}.": (
+        "Este paso es una pista, no está demostrado: {reason}."
+    ),
+    "the setting uses item-level targeting, which ADscan does not evaluate": (
+        "el ajuste usa segmentación de elementos, que ADscan no evalúa"
+    ),
+    "the policy carries a WMI filter, which ADscan does not evaluate": (
+        "la directiva tiene un filtro WMI, que ADscan no evalúa"
+    ),
+    "the security filtering of the policy could not be read": (
+        "no se pudo leer el filtrado de seguridad de la directiva"
+    ),
+    "a policy file that could change this membership could not be read": (
+        "no se pudo leer un archivo de directiva que podría cambiar esta pertenencia"
+    ),
+    "Restricted Groups and Group Policy Preferences both set this group, and which one applies last was not established": (
+        "tanto Grupos restringidos como las Preferencias de directiva de grupo configuran este grupo, y no se determinó cuál se aplica en último lugar"
+    ),
+    "a Group Policy Preference deletes and recreates this group": (
+        "una Preferencia de directiva de grupo elimina y vuelve a crear este grupo"
+    ),
+    "a policy linked to a site could change it": (
+        "una directiva vinculada a un sitio podría cambiarlo"
+    ),
+    "the sign-in rights of these computers could not be settled": (
+        "no se pudieron determinar los derechos de inicio de sesión de estos equipos"
     ),
     "ADscan could not observe the patch level of the issuing certification authority. To confirm it, check that the authority has the November 2024 security update for CVE-2024-49019 installed.": (
         "ADscan no pudo observar el nivel de parches de la entidad de certificación emisora. "

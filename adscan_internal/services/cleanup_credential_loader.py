@@ -1,13 +1,16 @@
 """Where the client cleanup account comes from, and how the operator manages it.
 
-Sources, one store (:mod:`cleanup_credential_store`):
+Sources, one store (:mod:`cleanup_credential_store`), first match wins:
 
-* ``adscan ci`` and the Enterprise worker: the scan configuration's
+* ``ci``, ``execute`` and ``doctor`` flags: ``--cleanup-username`` /
+  ``--cleanup-password`` / ``--cleanup-domain`` (``adscan_core.cleanup_account_cli``);
+  without ``--cleanup-password`` the secret comes from ``ADSCAN_CLEANUP_SECRET``.
+* The scan configuration (``adscan ci`` and the Enterprise worker): its
   ``cleanup_credential`` section names the principal and the ``ADSCAN_*``
   environment variable that holds the secret (the web keeps the secret
   write-only and the worker passes it in that variable, never in a file).
-* Any run without that section: ``ADSCAN_CLEANUP_USERNAME`` +
-  ``ADSCAN_CLEANUP_SECRET`` (+ optional ``ADSCAN_CLEANUP_DOMAIN``).
+* ``ADSCAN_CLEANUP_USERNAME`` + ``ADSCAN_CLEANUP_SECRET`` (+ optional
+  ``ADSCAN_CLEANUP_DOMAIN``), ahead of the scan configuration section.
 * The workspace: an account the operator saved, from the ``start`` question
   (asked once per workspace, default No) or the ``cleanup_credential`` command.
   A run that passes no account for a domain uses the saved one, and says so.
@@ -19,10 +22,13 @@ seam, which only moves the store's own serialization).
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from adscan_core import telemetry
+from adscan_core.cleanup_account_cli import CleanupAccountArguments
 from adscan_core.rich_output import mark_sensitive, print_exception, print_info, print_warning
 from adscan_internal.services import cleanup_credential_store as _store
 
@@ -79,8 +85,15 @@ def _save_workspace(shell: Any) -> bool:
         return False
 
 
-def load_cleanup_credential_for_run(shell: Any) -> bool:
-    """Load the account a non-interactive run references, or fall back to the saved one.
+def load_cleanup_credential_for_run(
+    shell: Any, *, arguments: Optional[CleanupAccountArguments] = None
+) -> bool:
+    """Load the account a non-interactive run passes, or fall back to the saved one.
+
+    Precedence: the command-line flags (``arguments``), then ``ADSCAN_CLEANUP_*``,
+    then the scan configuration's ``cleanup_credential`` section. Flags that name
+    no account are reported and never fall back to another source, so a typo
+    cannot silently swap the account the operator asked for.
 
     Call once the workspace is open, so the saved account has been restored.
     Never raises.
@@ -91,10 +104,20 @@ def load_cleanup_credential_for_run(shell: Any) -> bool:
         reference: Optional[_store.CleanupCredentialReference] = getattr(
             getattr(shell, "scan_config", None), "cleanup_credential", None
         )
-        if reference is not None:
+        if arguments is not None and arguments.given:
+            if arguments.username:
+                loaded = _store.load_from_arguments(
+                    username=arguments.username, secret=arguments.secret, domain=arguments.domain
+                )
+            else:
+                print_warning(
+                    "--cleanup-password and --cleanup-domain need --cleanup-username; "
+                    "no cleanup account was loaded from the command line."
+                )
+        elif _store.load_from_environment():
+            loaded = True
+        elif reference is not None:
             loaded = _store.load_from_reference(reference)
-        else:
-            loaded = _store.load_from_environment()
     except Exception as exc:  # noqa: BLE001 - a cleanup account never blocks a scan
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -221,12 +244,12 @@ def _announce_saved(domain: str) -> None:
 def ask_for_cleanup_account(shell: Any, *, default_username: str = "") -> Optional[tuple[str, str]]:
     from adscan_core.output import prompt_ask  # noqa: PLC0415
 
-    username = prompt_ask(
+    username = _prompt_events.ask_as("cleanup_credential_loader.cleanup_account.cleanup_account_samaccountname", prompt_ask)(
         "Cleanup account (sAMAccountName)", default=default_username or None, shell=shell
     ).strip()
     if not username:
         return None
-    secret = prompt_ask("Cleanup account password or NT hash", password=True, shell=shell)
+    secret = _prompt_events.ask_as("cleanup_credential_loader.cleanup_account.cleanup_account_password_nt", prompt_ask)("Cleanup account password or NT hash", password=True, shell=shell)
     if not secret:
         print_warning("No secret entered; the cleanup account was not saved.")
         return None
@@ -297,7 +320,7 @@ def offer_cleanup_credential_prompt(shell: Any, *, domain: str) -> bool:
         )
         # What a "No" costs under the active policy, before the question.
         _print_cleanup_dependent_notice(shell)
-        if not confirm_ask("Provide a cleanup-only account now?", default=False):
+        if not _prompt_events.ask_as("cleanup_credential_loader.offer_cleanup_credential_prompt", confirm_ask)("Provide a cleanup-only account now?", default=False):
             _store.record_prompt_declined()
             _save_workspace(shell)
             print_info(

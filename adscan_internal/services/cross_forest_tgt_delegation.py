@@ -22,7 +22,6 @@ Design: docs/superpowers/specs/2026-08-03-kerberos-coercion-capture-module.md
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from adscan_core import telemetry
 from adscan_core.rich_output import (
@@ -196,15 +195,18 @@ async def execute_cross_org_tgt_delegation(
     # Persist the forwarded TGT as a ccache and DCSync the trusting forest AS that
     # principal (a trusting-forest DC machine account => replication rights),
     # through the DCSync SSOT (which carries the SAM/LSA/DPAPI fallback + ask).
-    from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
-
-    # In memory on the appliance (workspace sealing); the same path elsewhere.
-    ccache_path = ticket_file_path(
-        Path(workspace_dir) / f"crossorg_{dtgt.client_name.rstrip('$')}_tgt.ccache"
+    from adscan_core.workspace_runtime_files import (  # noqa: PLC0415
+        domain_ticket_file_path,
+        write_ticket_file,
     )
+
     try:
-        Path(ccache_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(ccache_path).write_bytes(dtgt.ccache_bytes)
+        # The trusting domain's kerberos/tickets directory: in memory on the
+        # appliance (workspace sealing), never at the workspace root; 0600.
+        ccache_path = domain_ticket_file_path(
+            workspace_dir, trusting_domain, f"crossorg_{dtgt.client_name.rstrip('$')}_tgt.ccache"
+        )
+        write_ticket_file(ccache_path, dtgt.ccache_bytes)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

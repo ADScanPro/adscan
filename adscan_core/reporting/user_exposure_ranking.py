@@ -28,6 +28,7 @@ LITE build and the web backend alike.
 
 from __future__ import annotations
 
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
 from typing import Any, Iterable, Mapping
 
 from adscan_core.reporting.i18n.formatting import format_int
@@ -37,7 +38,7 @@ from adscan_core.reporting.principal_display import humanize_principal_for_prose
 #: Path display statuses that count as PROVEN (ADscan actually executed the
 #: route end to end). Mirrors the proven-token set used across the reporting
 #: layer; kept local so this module stays dependency-free.
-_PROVEN_STATUSES = frozenset({"exploited", "domain_compromised", "success"})
+_PROVEN_STATUSES = FULLY_EXECUTED_PATH_STATUSES
 
 
 def _path_is_proven(path: Mapping[str, Any]) -> bool:

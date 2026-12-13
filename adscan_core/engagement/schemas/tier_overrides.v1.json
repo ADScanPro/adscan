@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.tier_overrides/1",
+  "title": "ADscan client tier overrides v1",
+  "description": "tier_overrides.json (workspace root): the Privilege Tier a client assigned to a user, group or computer, read by the engine at the tier-finalisation step of the attack graph so findings, severity, ordering and the report honour it. Written by one writer (write_tier_overrides in adscan_core/tier_override.py; the platform's worker writes it into the scan's workspace before each scan, and removes it when no override is set). An override never lowers a deterministic Tier 0 verdict and never re-tiers a broad identity (Everyone, Authenticated Users, Domain Users, Domain Computers); the engine applies that guard and reports a refused override. Version marker: schema_version, '1.<minor>'. Declared objects may gain fields within a major; do not reject unknown keys. Carries no secret.",
+  "type": "object",
+  "required": ["schema_version", "overrides"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "generated_at": {"type": "string", "maxLength": 64},
+    "overrides": {"type": "array", "items": {"$ref": "#/$defs/override"}}
+  },
+  "$defs": {
+    "override": {
+      "type": "object",
+      "required": ["object_type", "domain", "name", "tier"],
+      "properties": {
+        "object_type": {"enum": ["user", "computer", "group"]},
+        "domain": {"type": "string", "$comment": "The object's domain, lower-case DNS name."},
+        "name": {"type": "string", "minLength": 1, "$comment": "sAMAccountName (a computer with or without the trailing $), or the group name."},
+        "object_sid": {"type": "string", "$comment": "The object's SID when known; matched first."},
+        "tier": {"enum": ["tier0_direct", "tier0_escalation_capable", "tier1", "tier2"]},
+        "reason": {"type": "string", "$comment": "Why the client assigned this tier, as they wrote it."},
+        "set_by": {"type": "string", "$comment": "Who set it (the platform user)."},
+        "set_at": {"type": "string", "maxLength": 64, "$comment": "When it was set (ISO 8601)."}
+      }
+    }
+  }
+}

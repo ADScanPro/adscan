@@ -6,6 +6,8 @@ circular dependencies and duplicate code.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import argparse
 import hashlib
 import inspect
@@ -128,7 +130,7 @@ def _resolve_workspace(args: argparse.Namespace) -> Path | None:
     try:
         from questionary import select  # type: ignore[import-untyped]
 
-        choice = select(
+        choice = _prompt_events.ask_as("common.resolve_workspace", select)(
             "Pick a workspace to deliver:",
             choices=[p.name for p in candidates],
         ).ask()
@@ -204,6 +206,7 @@ _COMMAND_DOMAIN_CONTEXT_POLICIES: dict[str, DomainContextPolicy] = {
     "clear": "exempt",
     "clear_all": "exempt",
     "revert_interrupted": "exempt",
+    "recover": "exempt",
     "recover_passwords": "exempt",
     "rerun_recovered_routes": "exempt",
     "clear_auths": "exempt",
@@ -1351,7 +1354,7 @@ def ensure_initialized_domain_context_for_command(
 
     from rich.prompt import Confirm
 
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("common.ensure_initialized_domain_context_for_command", Confirm.ask)(
         f"Do you want to run `{recommended_start_command}` now?",
         default=True,
     ):

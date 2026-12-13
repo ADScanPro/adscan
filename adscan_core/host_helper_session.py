@@ -4,7 +4,7 @@ Why this exists
 ---------------
 Every ``adscan ci`` / ``adscan start`` started from a terminal starts its own
 privileged host-helper through ``sudo`` (the helper steps the host clock for
-PKINIT and mounts CIFS shares, ``adscan_launcher/host_privileged_helper.py``).
+PKINIT, ``adscan_launcher/host_privileged_helper.py``).
 A run launched from the PRO web console has no terminal to prompt in, so
 ``adscan web up`` starts ONE helper for the session (one ``sudo`` prompt, in
 the operator's terminal), every run the console launches during that session
@@ -121,8 +121,8 @@ def session_mode_from_env(environ: dict[str, str] | None = None) -> SessionMode:
 
 
 #: Operations a session helper serves to a scan (signed with the scan token).
-#: The host clock (PKINIT needs the physical step), its NTP service, and the
-#: CIFS share mount the share review can fall back to. The per-run helper's
+#: The host clock (PKINIT needs the physical step) and its NTP service. Shares
+#: are read in-process through the share reader, so no mount is served. The per-run helper's
 #: desktop operations (opening files, the RDP client, the file picker, workspace
 #: import) and its Docker listing are deliberately absent: a run launched from
 #: the console has no desktop, and nothing generic ("run a command") exists.
@@ -138,8 +138,6 @@ SESSION_SCAN_OPS: frozenset[str] = frozenset(
         "net_time_query",
         "net_time_zone_query",
         "set_system_time",
-        "cifs_mount_share",
-        "cifs_unmount_share",
     }
 )
 

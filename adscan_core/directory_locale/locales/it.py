@@ -14,6 +14,7 @@ from adscan_core.directory_locale.model import (
     DirectoryLocale,
     LanguageEvidence,
     account,
+    concept,
     password,
 )
 from adscan_core.directory_locale.scripts import LATIN
@@ -29,6 +30,17 @@ LOCALE = DirectoryLocale(
         password("parola d'accesso"),
         password("parola d’accesso"),
         account("nome utente"),
+    ),
+    concepts=(
+        concept("pin", "codice pin", sources=(_sources.WIKTIONARY_PIN,)),
+        concept("secret_key", "chiave", sources=(_sources.WIKTIONARY_KEY,)),
+        concept(
+            "credentials",
+            "credenziali",
+            sources=(_sources.WIKTIONARY_USERNAME_CREDENTIALS,),
+        ),
+        concept("access_code", "codice di accesso", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("passphrase", "passphrase", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
     ),
     legacy_encodings=("cp1252", "latin_1"),
     scanner_rule="IT Parola Chiave Inline",
@@ -129,5 +141,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_PASSWORD,
         _sources.WIKTIONARY_USERNAME,
         _sources.SCANNER_RULES,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

@@ -32,7 +32,6 @@ import os
 import re
 import signal
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 from hashlib import sha256
@@ -377,164 +376,6 @@ def _unique_destination_path(dst: Path) -> Path:
     raise HostHelperError("Could not find an available destination filename")
 
 
-def _validate_cifs_mount_root(value: str) -> Path:
-    """Validate CIFS mount root under invoking user's workspaces tree."""
-    if not isinstance(value, str) or not value.strip():
-        raise HostHelperError("Missing mount_root")
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        raise HostHelperError("mount_root must be absolute")
-    resolved = _translate_container_workspace_path(path)
-    workspaces_root = (_invoker_adscan_root_dir() / "workspaces").resolve(strict=False)
-    _safe_resolve_within(workspaces_root, resolved)
-    return resolved
-
-
-def _cifs_mount_metadata_dir(mount_root: Path) -> Path:
-    """Return metadata directory used to track CIFS mount identity."""
-    return mount_root / ".adscan_mount_metadata"
-
-
-def _cifs_mount_metadata_path(mount_root: Path, host: str, share: str) -> Path:
-    """Return sidecar metadata path for one CIFS mountpoint."""
-    safe_host = re.sub(r"[^A-Za-z0-9._-]+", "_", host).strip("._-") or "host"
-    safe_share = re.sub(r"[^A-Za-z0-9$._-]+", "_", share).strip("._-") or "share"
-    return _cifs_mount_metadata_dir(mount_root) / f"{safe_host}__{safe_share}.json"
-
-
-def _read_cifs_mount_metadata(metadata_path: Path) -> dict[str, Any] | None:
-    """Load persisted CIFS mount metadata if present."""
-    if not metadata_path.exists():
-        return None
-    try:
-        raw = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return raw if isinstance(raw, dict) else None
-
-
-def _write_cifs_mount_metadata(
-    *,
-    metadata_path: Path,
-    host: str,
-    share: str,
-    username: str,
-    domain: str,
-    read_only: bool,
-) -> None:
-    """Persist CIFS mount identity metadata next to the mount root."""
-    metadata_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_version": 1,
-        "host": host,
-        "share": share,
-        "username": username,
-        "domain": domain,
-        "read_only": bool(read_only),
-        "updated_at": int(time.time()),
-    }
-    metadata_path.write_text(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-
-def _remove_cifs_mount_metadata(metadata_path: Path) -> None:
-    """Delete stale CIFS mount metadata sidecar, best effort."""
-    try:
-        metadata_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def _cifs_mount_identity_matches(
-    metadata: dict[str, Any] | None,
-    *,
-    username: str,
-    domain: str,
-    read_only: bool,
-) -> bool:
-    """Return whether cached CIFS metadata matches requested auth context."""
-    if not isinstance(metadata, dict):
-        return False
-    return (
-        str(metadata.get("username", "") or "") == username
-        and str(metadata.get("domain", "") or "") == domain
-        and bool(metadata.get("read_only", True)) is bool(read_only)
-    )
-
-
-def _validate_cifs_share_name(value: str) -> str:
-    """Validate SMB share name for CIFS operations."""
-    text = str(value or "").strip()
-    if not text or not _SAFE_SHARE_RE.match(text):
-        raise HostHelperError("Invalid share")
-    return text
-
-
-def _validate_cifs_username(value: str) -> str:
-    """Validate username used for CIFS mount auth."""
-    text = str(value or "").strip()
-    if not text or len(text) > 256:
-        raise HostHelperError("Invalid username")
-    return text
-
-
-def _validate_cifs_password(value: str) -> str:
-    """Validate password used for CIFS mount auth."""
-    text = str(value or "")
-    if len(text) > 4096:
-        raise HostHelperError("Password too long")
-    return text
-
-
-def _validate_cifs_domain(value: str | None) -> str:
-    """Validate optional domain for CIFS mount auth."""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    if not _SAFE_DOMAIN_RE.match(text):
-        raise HostHelperError("Invalid domain")
-    return text
-
-
-def _build_cifs_mount_args(
-    *,
-    host: str,
-    share: str,
-    mount_point: Path,
-    credentials_file: Path,
-    read_only: bool,
-) -> list[str]:
-    """Build argv for CIFS mount command."""
-    options = [
-        f"credentials={credentials_file}",
-        "vers=3.0",
-        "iocharset=utf8",
-        "noperm",
-    ]
-    if read_only:
-        options.append("ro")
-    else:
-        options.append("rw")
-    options_arg = ",".join(options)
-    mount_cifs_bin = shutil_which("mount.cifs")
-    if mount_cifs_bin:
-        return [mount_cifs_bin, f"//{host}/{share}", str(mount_point), "-o", options_arg]
-    mount_bin = shutil_which("mount")
-    if mount_bin:
-        return [
-            mount_bin,
-            "-t",
-            "cifs",
-            f"//{host}/{share}",
-            str(mount_point),
-            "-o",
-            options_arg,
-        ]
-    raise HostHelperError("mount/mount.cifs not found")
-
-
 def _run_cmd(
     argv: list[str], *, timeout: int = _DEFAULT_TIMEOUT_SECONDS
 ) -> HostHelperResponse:
@@ -572,10 +413,16 @@ def _run_cmd(
 
 
 # Host time-sync state as it was before ADscan first turned it off, so the exit
-# path restores THAT instead of forcing it on. Kept on tmpfs (/run): it survives
-# a helper restart within a session and is gone after a reboot. Values:
-# "yes" / "no" (from ``timedatectl show -p NTP --value``) or "unknown".
-_NTP_PRIOR_STATE_FILE = Path("/run/adscan-host-helper/ntp-prior-state")
+# path restores THAT instead of forcing it on. The record lives on disk, not
+# tmpfs: the NTP setting itself survives a reboot, so the memory of what it was
+# must too. Without that, a session that ended without its restore (killed
+# container, power-off) left a host with NTP off for good, because the next
+# session read "off", recorded "off" and restored to "off". The file exists only
+# while ADscan has disabled NTP and not yet restored it. Line 1 is the state
+# before ADscan: "yes" / "no" (``timedatectl show -p NTP --value``) or
+# "unknown"; line 2 is the marker.
+_NTP_PRIOR_STATE_FILE = Path("/var/lib/adscan-host-helper/ntp-prior-state")
+_NTP_PENDING_MARKER = "adscan-disabled-ntp-not-restored"
 
 
 def _read_host_ntp_state() -> str:
@@ -595,12 +442,21 @@ def _read_host_ntp_state() -> str:
 
 
 def _record_host_ntp_prior_state() -> None:
-    """Remember the pre-ADscan NTP state once (first disable of the session)."""
+    """Remember the pre-ADscan NTP state once, until it is restored.
+
+    A record already on disk means an earlier session disabled NTP and never
+    restored it, so the current "off" is ADscan's own doing: the recorded state
+    stays and is never overwritten with it.
+    """
     try:
         if _NTP_PRIOR_STATE_FILE.exists():
             return
         _NTP_PRIOR_STATE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _NTP_PRIOR_STATE_FILE.write_text(_read_host_ntp_state(), encoding="utf-8")
+        tmp = _NTP_PRIOR_STATE_FILE.with_name(_NTP_PRIOR_STATE_FILE.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{_read_host_ntp_state()}\n{_NTP_PENDING_MARKER}\n")
+        os.replace(tmp, _NTP_PRIOR_STATE_FILE)
     except OSError:
         pass
 
@@ -611,27 +467,38 @@ def _restore_host_ntp_prior_state() -> HostHelperResponse:
     Nothing recorded means ADscan never turned it off: leave it alone. A host
     whose time sync was already off before ADscan (the delivered appliance, an
     administrator's deliberate choice) stays off. Only "yes", or a state that
-    could not be read, re-enables it, which is the previous behaviour.
+    could not be read, re-enables it, which is the previous behaviour. The
+    record is removed only once the restore went through, so a failed restore
+    is retried by the next session instead of being forgotten.
     """
     try:
-        prior = _NTP_PRIOR_STATE_FILE.read_text(encoding="utf-8").strip()
+        raw = _NTP_PRIOR_STATE_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
         return HostHelperResponse(
             True, 0, None, None, "host time sync was not changed; nothing to restore"
         )
     except OSError:
-        prior = "unknown"
-    try:
-        _NTP_PRIOR_STATE_FILE.unlink()
-    except OSError:
-        pass
+        raw = "unknown"
+    lines = raw.strip().splitlines()
+    prior = lines[0].strip() if lines else "unknown"
     if prior == "no":
+        _clear_ntp_prior_record()
         return HostHelperResponse(
             True, 0, None, None, "host time sync was off before ADscan; left off"
         )
     if not shutil_which("timedatectl"):
         return HostHelperResponse(False, 127, None, None, "timedatectl not found")
-    return _run_cmd(["timedatectl", "set-ntp", "true"], timeout=30)
+    resp = _run_cmd(["timedatectl", "set-ntp", "true"], timeout=30)
+    if resp.ok:
+        _clear_ntp_prior_record()
+    return resp
+
+
+def _clear_ntp_prior_record() -> None:
+    try:
+        _NTP_PRIOR_STATE_FILE.unlink()
+    except OSError:
+        pass
 
 
 # Wall-clock restore after a scan stepped the host clock to a DC (decision D5,
@@ -1133,279 +1000,6 @@ def _handle_request(req: dict[str, Any]) -> HostHelperResponse:
         else:
             argv = [opener, str(host_path)]
         return _run_detached_as_invoker(argv, env=_build_invoker_env())
-
-    if op == "cifs_mount_share":
-        host = req.get("host")
-        share = req.get("share")
-        mount_root = req.get("mount_root")
-        username = req.get("username")
-        password = req.get("password")
-        domain = req.get("domain")
-        read_only = req.get("read_only", True)
-        if (
-            not isinstance(host, str)
-            or not isinstance(share, str)
-            or not isinstance(mount_root, str)
-            or not isinstance(username, str)
-            or not isinstance(password, str)
-            or not isinstance(read_only, bool)
-        ):
-            return HostHelperResponse(
-                False, None, None, None, "Invalid cifs_mount_share payload"
-            )
-
-        try:
-            validated_host = _validate_host_or_ipv4(host)
-            validated_share = _validate_cifs_share_name(share)
-            validated_mount_root = _validate_cifs_mount_root(mount_root)
-            validated_username = _validate_cifs_username(username)
-            validated_password = _validate_cifs_password(password)
-            validated_domain = _validate_cifs_domain(domain if isinstance(domain, str) else "")
-        except HostHelperError as exc:
-            return HostHelperResponse(False, None, None, None, str(exc))
-
-        mount_point = (
-            validated_mount_root / validated_host / validated_share
-        ).resolve(strict=False)
-        metadata_path = _cifs_mount_metadata_path(
-            validated_mount_root,
-            validated_host,
-            validated_share,
-        )
-        try:
-            _safe_resolve_within(validated_mount_root, mount_point)
-        except HostHelperError as exc:
-            return HostHelperResponse(False, None, None, None, str(exc))
-
-        mount_point.mkdir(parents=True, exist_ok=True)
-        remounted_due_to_identity_change = False
-        if os.path.ismount(mount_point):
-            metadata = _read_cifs_mount_metadata(metadata_path)
-            if _cifs_mount_identity_matches(
-                metadata,
-                username=validated_username,
-                domain=validated_domain,
-                read_only=read_only,
-            ):
-                stdout = json.dumps(
-                    {
-                        "mount_point": str(mount_point),
-                        "already_mounted": True,
-                        "mounted_by_helper": False,
-                        "reuse_status": "reused_same_identity",
-                        "remounted_due_to_identity_change": False,
-                    },
-                    ensure_ascii=False,
-                )
-                return HostHelperResponse(
-                    True,
-                    0,
-                    stdout,
-                    None,
-                    "CIFS share already mounted",
-                )
-
-            umount_bin = shutil_which("umount")
-            if not umount_bin:
-                return HostHelperResponse(
-                    False,
-                    127,
-                    None,
-                    None,
-                    "umount not found for CIFS remount",
-                )
-            unmount_result = _run_cmd([umount_bin, "-l", str(mount_point)], timeout=120)
-            if not unmount_result.ok:
-                return HostHelperResponse(
-                    False,
-                    unmount_result.returncode,
-                    unmount_result.stdout,
-                    unmount_result.stderr,
-                    "Failed to unmount stale CIFS share before remount",
-                )
-            _remove_cifs_mount_metadata(metadata_path)
-            remounted_due_to_identity_change = True
-
-        if os.path.ismount(mount_point):
-            stdout = json.dumps(
-                {
-                    "mount_point": str(mount_point),
-                    "already_mounted": True,
-                    "mounted_by_helper": False,
-                    "reuse_status": "reused_existing_mount",
-                    "remounted_due_to_identity_change": False,
-                },
-                ensure_ascii=False,
-            )
-            return HostHelperResponse(
-                True,
-                0,
-                stdout,
-                None,
-                "CIFS share already mounted",
-            )
-
-        credentials_file: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(  # noqa: PTH123
-                mode="w",
-                prefix="adscan_cifs_",
-                suffix=".cred",
-                delete=False,
-                encoding="utf-8",
-            ) as handle:
-                credentials_file = Path(handle.name)
-                handle.write(f"username={validated_username}\n")
-                handle.write(f"password={validated_password}\n")
-                if validated_domain:
-                    handle.write(f"domain={validated_domain}\n")
-            os.chmod(credentials_file, 0o600)
-
-            argv = _build_cifs_mount_args(
-                host=validated_host,
-                share=validated_share,
-                mount_point=mount_point,
-                credentials_file=credentials_file,
-                read_only=read_only,
-            )
-            result = _run_cmd(argv, timeout=120)
-            if not result.ok:
-                return result
-            try:
-                _write_cifs_mount_metadata(
-                    metadata_path=metadata_path,
-                    host=validated_host,
-                    share=validated_share,
-                    username=validated_username,
-                    domain=validated_domain,
-                    read_only=read_only,
-                )
-            except Exception as exc:
-                umount_bin = shutil_which("umount")
-                if umount_bin:
-                    _run_cmd([umount_bin, "-l", str(mount_point)], timeout=120)
-                _remove_cifs_mount_metadata(metadata_path)
-                return HostHelperResponse(
-                    False,
-                    None,
-                    None,
-                    str(exc),
-                    "Mounted CIFS share but failed to persist metadata",
-                )
-
-            stdout = json.dumps(
-                {
-                    "mount_point": str(mount_point),
-                    "already_mounted": False,
-                    "mounted_by_helper": True,
-                    "reuse_status": (
-                        "remounted_due_to_identity_change"
-                        if remounted_due_to_identity_change
-                        else "mounted_new"
-                    ),
-                    "remounted_due_to_identity_change": remounted_due_to_identity_change,
-                },
-                ensure_ascii=False,
-            )
-            return HostHelperResponse(
-                True,
-                0,
-                stdout,
-                result.stderr,
-                "CIFS share mounted",
-            )
-        finally:
-            if credentials_file is not None:
-                try:
-                    credentials_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-    if op == "cifs_unmount_share":
-        mount_point = req.get("mount_point")
-        lazy = req.get("lazy", False)
-        if not isinstance(mount_point, str) or not isinstance(lazy, bool):
-            return HostHelperResponse(
-                False, None, None, None, "Invalid cifs_unmount_share payload"
-            )
-        try:
-            validated_mount_point = Path(mount_point).expanduser().resolve(strict=False)
-            validated_root = _validate_cifs_mount_root(str(validated_mount_point.parent.parent))
-            _safe_resolve_within(validated_root, validated_mount_point)
-        except HostHelperError as exc:
-            return HostHelperResponse(False, None, None, None, str(exc))
-
-        if not validated_mount_point.exists():
-            stdout = json.dumps(
-                {
-                    "mount_point": str(validated_mount_point),
-                    "was_mounted": False,
-                    "unmounted": False,
-                },
-                ensure_ascii=False,
-            )
-            return HostHelperResponse(
-                True,
-                0,
-                stdout,
-                None,
-                "Mount path does not exist",
-            )
-
-        if not os.path.ismount(validated_mount_point):
-            metadata_path = _cifs_mount_metadata_path(
-                validated_root,
-                validated_mount_point.parent.name,
-                validated_mount_point.name,
-            )
-            _remove_cifs_mount_metadata(metadata_path)
-            stdout = json.dumps(
-                {
-                    "mount_point": str(validated_mount_point),
-                    "was_mounted": False,
-                    "unmounted": False,
-                },
-                ensure_ascii=False,
-            )
-            return HostHelperResponse(
-                True,
-                0,
-                stdout,
-                None,
-                "Path is not a mountpoint",
-            )
-
-        umount_bin = shutil_which("umount")
-        if not umount_bin:
-            return HostHelperResponse(False, 127, None, None, "umount not found")
-        argv = [umount_bin]
-        if lazy:
-            argv.append("-l")
-        argv.append(str(validated_mount_point))
-        result = _run_cmd(argv, timeout=60)
-        if not result.ok:
-            return result
-        metadata_path = _cifs_mount_metadata_path(
-            validated_root,
-            validated_mount_point.parent.name,
-            validated_mount_point.name,
-        )
-        _remove_cifs_mount_metadata(metadata_path)
-        stdout = json.dumps(
-            {
-                "mount_point": str(validated_mount_point),
-                "was_mounted": True,
-                "unmounted": True,
-            },
-            ensure_ascii=False,
-        )
-        return HostHelperResponse(
-            True,
-            0,
-            stdout,
-            result.stderr,
-            "CIFS share unmounted",
-        )
 
     if op == "import_file_to_workspace":
         workspace = req.get("workspace")

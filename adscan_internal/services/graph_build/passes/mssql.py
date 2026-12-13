@@ -202,6 +202,7 @@ def emit_mssql_access_edges(
         upsert_edge,
         upsert_nodes,
     )
+    from adscan_core.graph_suppression import demoted_relation  # noqa: PLC0415
     from adscan_internal.services.collector.mssql_collector import _principal_evidence  # noqa: PLC0415
 
     if not authorization.connected or not fqdn:
@@ -236,6 +237,17 @@ def emit_mssql_access_edges(
                 node_kinds = [node_kinds]
             fact.is_group = any(str(kind).strip().lower() == "group" for kind in node_kinds)
         relation = "SQLAdmin" if fact.effective_sysadmin else "SQLAccess"
+        # A remediation simulation may drop the sysadmin role from this login:
+        # the login still connects, as an ordinary login (graph_suppression).
+        demoted = demoted_relation(
+            relation,
+            from_id=from_id,
+            to_id=to_id,
+            from_label=str(principal_node.get("label") or ""),
+            to_label=str(comp_record.get("label") or ""),
+        )
+        lost_sysadmin = demoted != relation
+        relation = demoted
         notes: dict[str, Any] = {
             "source": "mssql_collector",
             "ip": authorization.instance.host,
@@ -252,7 +264,11 @@ def emit_mssql_access_edges(
         # Whether this principal reaches OS command execution on the instance
         # (xp_cmdshell): the per-ARRIVAL verdict the engine admits the
         # XpCmdshell self-loop on, and the coverage gap / positive control read.
-        if getattr(fact, "xp_cmdshell_reach", ""):
+        if getattr(fact, "xp_cmdshell_reach", "") and not (
+            lost_sysadmin and getattr(fact, "xp_cmdshell_reach_reason", "") == "sysadmin"
+        ):
+            # A login whose only way to xp_cmdshell was the sysadmin role carries no
+            # reach once the simulation drops the role.
             from adscan_core.reporting.mssql_rce_reach import (  # noqa: PLC0415
                 MssqlRceReach,
                 reach_notes,

@@ -46,6 +46,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core.reporting.endpoint_defense import (
     OUTCOME_COMPLETED,
     OUTCOME_INCOMPLETE,
@@ -609,9 +610,7 @@ def _count_computers(workspace_dir: str, domain_key: str) -> int:
     :mod:`adscan_core.reporting.endpoint_defense`); it is there so the client
     can see how much of the estate the examined hosts represent.
     """
-    path = os.path.join(
-        workspace_dir, "domains", domain_key, "inventory", "computers.json"
-    )
+    path = str(inventory_file_in_dir(os.path.join(workspace_dir, "domains", domain_key), "computers.json"))
     if not os.path.exists(path):
         return 0
     try:

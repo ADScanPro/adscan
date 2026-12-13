@@ -12,6 +12,7 @@ from adscan_core.directory_locale.model import (
     DirectoryLocale,
     LanguageEvidence,
     account,
+    concept,
     password,
 )
 from adscan_core.directory_locale.scripts import LATIN
@@ -25,6 +26,18 @@ LOCALE = DirectoryLocale(
         password("wachtwoord", joins_left=True),
         password("wachtwoorden", joins_left=True),
         account("gebruikersnaam"),
+    ),
+    concepts=(
+        concept("secret_key", "sleutel", sources=(_sources.WIKTIONARY_KEY,)),
+        concept(
+            "credentials",
+            "inloggegevens",
+            "aanmeldgegevens",
+            sources=(_sources.WIKTIONARY_USERNAME_CREDENTIALS,),
+        ),
+        concept("access_code", "toegangscode", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("passphrase", "wachtwoordzin", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("pin", "pincode", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
     ),
     legacy_encodings=("cp1252",),
     password_pack=PACK,
@@ -103,5 +116,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_PASSWORD,
         _sources.WIKTIONARY_USERNAME,
         _sources.PYTHON_CODECS,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

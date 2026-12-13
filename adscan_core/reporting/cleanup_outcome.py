@@ -205,7 +205,9 @@ _SCHEDULED_BY_WORDS: dict[str, str] = {
     SCHEDULED_BY_CLEANUP_ACCOUNT: gettext_noop("the cleanup account"),
     SCHEDULED_BY_PRIVILEGED_ACCOUNT: gettext_noop("a privileged account verified during the run"),
 }
-#: What the account reads as when the record does not say (written before 1.6).
+#: What the account reads as when the record does not say: a record written
+#: before 1.6, or a revert scheduled before the run held an account able to do
+#: it (the end-of-run pass picks the account then).
 _SCHEDULED_BY_UNKNOWN = gettext_noop("the best credential available then")
 
 #: The change kind whose undo is a revocation rather than a revert.

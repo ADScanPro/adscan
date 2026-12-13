@@ -74,7 +74,7 @@ class ShareFileFindingActionService(BaseService):
         print_warning("PFX is password protected")
         if self._file2john_callback:
             filename = Path(source_path).name
-            hash_file = f"domains/{domain}/smb/manspider/{filename}.hash"
+            hash_file = f"domains/{domain}/smb/share_artifacts/{filename}.hash"
             self._file2john_callback(domain, source_path, hash_file, "pfx")
         return False
 
@@ -271,13 +271,13 @@ class ShareFileFindingActionService(BaseService):
             vault_text = str(getattr(finding, "secret", "") or "").strip()
             if not vault_text:
                 continue
-            vault_file = f"domains/{domain}/smb/manspider/{filename}_vault_{idx}.txt"
+            vault_file = f"domains/{domain}/smb/share_artifacts/{filename}_vault_{idx}.txt"
             os.makedirs(os.path.dirname(vault_file), exist_ok=True)
             with open(vault_file, "w", encoding="utf-8") as vault_handle:
                 vault_handle.write(vault_text)
             vault_files.append(vault_file)
         if vault_files and self._file2john_callback:
-            hash_file = f"domains/{domain}/smb/manspider/{filename}.ansible.hash"
+            hash_file = f"domains/{domain}/smb/share_artifacts/{filename}.ansible.hash"
             self._file2john_callback(domain, vault_files, hash_file, "ansible")
         return len(vault_files)
 

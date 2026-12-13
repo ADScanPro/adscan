@@ -24,6 +24,13 @@ MESSAGES: dict[str, Message] = {
     "partly proven": "部分證實",
     "attempted, not completed": "已嘗試，未完成",
     "not walked end to end": "未完整走完",
+    'later steps proven on another route': "後續步驟已在另一條路徑上證實",
+    'ADscan recovered the password of {names}. The later steps of this route were proven on another route and not run again here.': {
+        "other": "ADscan 已取得 {names} 的密碼。這條路徑的後續步驟已在另一條路徑上證實，未在此再次執行。",
+    },
+    'Through {names}, the later steps of this route were proven on another route and not run again here.': {
+        "other": "經由 {names}，這條路徑的後續步驟已在另一條路徑上證實，未在此再次執行。",
+    },
     "{lead}: {names}.": "{lead}：{names}。",
     "{n} more": "另有 {n} 個",
     "{n} account can open this route once its password is recovered.": {

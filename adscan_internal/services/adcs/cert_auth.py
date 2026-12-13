@@ -300,11 +300,14 @@ async def _do_authenticate_with_cert(
     # Save ccache
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = (cred.username or "cert").replace("\\", "_").replace("/", "_")
-    from adscan_core.workspace_runtime_files import ticket_file_path  # noqa: PLC0415
+    from adscan_core.workspace_runtime_files import (  # noqa: PLC0415
+        ticket_file_path,
+        write_ticket_file,
+    )
 
-    # In memory on the appliance (workspace sealing); the same path elsewhere.
+    # In memory on the appliance (workspace sealing); the same path elsewhere; 0600.
     ccache_path = Path(ticket_file_path(output_dir / f"{safe_name}.ccache"))
-    kcomm.ccache.to_file(str(ccache_path))
+    write_ticket_file(ccache_path, kcomm.ccache.to_bytes())
 
     # Attempt UnPAC-the-hash (best-effort, non-fatal). Skipped when posture
     # reports NTLM is disabled (HIGH): on such domains the PAC carries no NTLM

@@ -6,6 +6,9 @@ separate from the LDAP service layer.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core.scan_policy import settings as policy_settings
 
 from collections.abc import Callable
@@ -86,12 +89,10 @@ from adscan_internal.services.linkedin_username_discovery_service import (
     LinkedInUsernameDiscoveryService,
 )
 from adscan_internal.services.enumeration.ldap import LDAPAnonymousUserRecord
-from adscan_internal.services.credsweeper_service import (
-    CREDSWEEPER_RULES_PROFILE_LDAP_DESCRIPTION,
-)
-from adscan_internal.services.credsweeper_library_service import (
-    CredSweeperLibraryService,
-    InMemoryCredSweeperTarget,
+from adscan_internal.services.secret_review_service import (
+    SECRET_REVIEW_PROFILE_LDAP_DESCRIPTION,
+    SecretReviewService,
+    TextTarget,
 )
 from adscan_internal.services.attack_graph_service import (
     CredentialSourceStep,
@@ -122,7 +123,6 @@ class LdapShell(Protocol):
     current_workspace_dir: str | None
     domains_data: dict
     netexec_path: str | None
-    credsweeper_path: str | None
     auto: bool
     kerberos_dir: str
     console: object
@@ -223,7 +223,6 @@ class LdapShell(Protocol):
 
     def ask_for_smb_descriptions(self, domain: str) -> None: ...
 
-    credsweeper_path: str | None
 
     base_dn: str | None
 
@@ -1248,7 +1247,7 @@ def extract_base_dn(shell: LdapShell, domain: str) -> str:
 def ask_for_ldap_computers(shell: LdapShell, target_domain: str) -> None:
     """Prompt to enumerate LDAP computers for a domain and run the action if confirmed."""
     marked_target_domain = mark_sensitive(target_domain, "domain")
-    answer = Confirm.ask(
+    answer = _prompt_events.ask_as("ldap.ldap_computers", Confirm.ask)(
         f"Do you want to enumerate LDAP computers for the domain {marked_target_domain}?"
     )
     if answer:
@@ -1418,7 +1417,7 @@ def _choose_username_pattern(
     marked_domain = mark_sensitive(domain, "domain")
     if selector and not getattr(shell, "auto", False):
         if recommended_pattern:
-            if Confirm.ask(
+            if _prompt_events.ask_as("ldap.choose_username_pattern.recommended_username_format", Confirm.ask)(
                 (
                     f"Use the recommended username format "
                     f"'{USERNAME_PATTERN_LABELS.get(recommended_pattern, recommended_pattern)}' "
@@ -1432,7 +1431,7 @@ def _choose_username_pattern(
             default_idx = 0
             if recommended_pattern and recommended_pattern in pattern_keys:
                 default_idx = pattern_keys.index(recommended_pattern)
-            idx = selector(
+            idx = _prompt_events.ask_as("ldap.choose_username_pattern.anonymous_ldap_exposed_cn", selector)(
                 (
                     f"Anonymous LDAP exposed CN-only users in {marked_domain}. "
                     "Select the username format to validate via Kerberos:"
@@ -1448,7 +1447,7 @@ def _choose_username_pattern(
                 unresolved_records,
                 pattern_key=chosen_pattern,
             )
-            if Confirm.ask(
+            if _prompt_events.ask_as("ldap.choose_username_pattern.inferred_username_format_kerberos", Confirm.ask)(
                 "Use this inferred username format for Kerberos validation?",
                 default=True,
             ):
@@ -2835,11 +2834,20 @@ def _run_native_ldap_query_attribute_values(
     - Optionally fallback to NTLM if Kerberos does not return usable data.
     - Retry transient failures and optional empty result-sets with backoff.
     """
+    from adscan_core.offline_analysis import (  # noqa: PLC0415
+        GAP_DIRECTORY_QUERY,
+        note_offline_gap,
+        offline_analysis_active,
+    )
     from adscan_internal.services.ldap_query_service import (
         query_shell_ldap_attribute_values,
     )
 
     if domain not in shell.domains_data:
+        return None
+    if offline_analysis_active(shell):
+        # An offline analysis contacts no host: no query, no retry, no wait.
+        note_offline_gap(GAP_DIRECTORY_QUERY)
         return None
 
     attempts = max(1, int(retries))
@@ -3460,7 +3468,7 @@ def get_domain_admins(shell: LdapShell, domain: str) -> list[str]:
         ]
         candidate_users = sorted(set(candidate_users), key=str.lower)
         if not candidate_users:
-            manual = Prompt.ask(
+            manual = _prompt_events.ask_as("ldap.get_domain_admins.specify_domain_admin_username", Prompt.ask)(
                 f"Specify a Domain Admin username for {marked_domain} (leave blank to skip)",
                 default="",
             ).strip()
@@ -3475,14 +3483,14 @@ def get_domain_admins(shell: LdapShell, domain: str) -> list[str]:
 
         if hasattr(shell, "_questionary_select"):
             options = [*candidate_users, "Enter manually", "Skip"]
-            selected_idx = shell._questionary_select(
+            selected_idx = _prompt_events.ask_as("ldap.get_domain_admins.select_domain_admin_account", shell._questionary_select)(
                 f"Select a Domain Admin account for {marked_domain}:", options
             )
             if selected_idx is None:
                 return []
             choice = options[selected_idx]
             if choice == "Enter manually":
-                manual = Prompt.ask(
+                manual = _prompt_events.ask_as("ldap.get_domain_admins.specify_domain_admin_username_2", Prompt.ask)(
                     f"Specify a Domain Admin username for {marked_domain} (leave blank to skip)",
                     default="",
                 ).strip()
@@ -3503,7 +3511,7 @@ def get_domain_admins(shell: LdapShell, domain: str) -> list[str]:
             )
             return [selected]
 
-        manual = Prompt.ask(
+        manual = _prompt_events.ask_as("ldap.get_domain_admins.specify_domain_admin_username_3", Prompt.ask)(
             f"Specify a Domain Admin username for {marked_domain} (leave blank to skip)",
             default="",
         ).strip()
@@ -3786,7 +3794,7 @@ def _offer_post_kerberos_enum_next_step(
         border_style=BRAND_COLORS["info"],
     )
 
-    choice_idx = shell._questionary_select(
+    choice_idx = _prompt_events.ask_as("ldap.offer_post_kerberos_enum_next_step", shell._questionary_select)(
         f"What next for {marked_domain}?",
         options,
         default_idx=0,
@@ -4087,7 +4095,7 @@ def _prompt_for_repeated_kerberos_wordlist_if_needed(
         "Run this exact list again",
         "Go back and choose another wordlist strategy",
     ]
-    choice_idx = shell._questionary_select(
+    choice_idx = _prompt_events.ask_as("ldap.repeated_kerberos_wordlist_if_needed", shell._questionary_select)(
         f"This exact Kerberos username list was already tested for {marked_domain}.",
         options,
         default_idx=0,
@@ -4242,7 +4250,7 @@ def _select_kerberos_wordlist_strategy(
     default_idx = handlers.index(recommended_handler)
 
     while True:
-        choice_idx = shell._questionary_select(
+        choice_idx = _prompt_events.ask_as("ldap.select_kerberos_wordlist_strategy.select_strategy", shell._questionary_select)(
             "Select a strategy", options, default_idx=default_idx
         )
         if choice_idx is None:
@@ -4258,7 +4266,7 @@ def _select_kerberos_wordlist_strategy(
                 # default No. Non-interactive mode auto-resolves to No and loops
                 # back to the menu (which now defaults to Skip), so a CI run can
                 # never re-enter the doomed probe.
-                rerun = shell._questionary_confirm(
+                rerun = _prompt_events.ask_as("ldap.select_kerberos_wordlist_strategy.automatic_detection_already_ran", shell._questionary_confirm)(
                     "Automatic detection already ran this session and found 0 "
                     "valid users. Re-run it anyway?",
                     default=False,
@@ -4439,7 +4447,7 @@ def _kerberos_auto_detect_then_build(
             "Use my own wordlist",
             "Skip Kerberos enumeration",
         ]
-        fallback_idx = shell._questionary_select(
+        fallback_idx = _prompt_events.ask_as("ldap.kerberos_auto_detect_then_build.no_users_found_continue", shell._questionary_select)(
             "No users found. How do you want to continue?",
             fallback_options,
             default_idx=0,
@@ -4485,7 +4493,7 @@ def _kerberos_auto_detect_then_build(
             dominant, sample_value="John Smith"
         ).split("(")[0].strip()
         stat_path = wordlist_service.get_statistically_likely_wordlist_path(dominant)
-        if stat_path is not None and shell._questionary_confirm(
+        if stat_path is not None and _prompt_events.ask_as("ldap.kerberos_auto_detect_then_build.confirmed_users_match_naming", shell._questionary_confirm)(
             f"Confirmed users match the '{pattern_label}' naming pattern. "
             "Widen the net with the matching statistically-likely list?",
             default=True,
@@ -4630,7 +4638,7 @@ def _prompt_custom_kerberos_username_wordlist(
         wordlist = ""
         if in_container_runtime:
             wordlist = (
-                select_host_file_via_gui(
+                _prompt_events.ask_as("ldap.prompt_custom_kerberos_username_wordlist.select_kerberos_username_wordlist", select_host_file_via_gui)(
                     shell,
                     title=f"Select the Kerberos username wordlist for domain {domain}",
                     initial_dir=str(get_effective_user_home()),
@@ -4645,7 +4653,7 @@ def _prompt_custom_kerberos_username_wordlist(
 
         if not wordlist:
             wordlist = (
-                Prompt.ask(
+                _prompt_events.ask_as("ldap.prompt_custom_kerberos_username_wordlist.specify_path_custom_username", Prompt.ask)(
                     f"Specify the path of the custom username wordlist for domain {marked_domain}:"
                 )
                 or ""
@@ -4673,7 +4681,7 @@ def _prompt_custom_kerberos_username_wordlist(
             "Re-enter the wordlist path (Recommended)",
             "Skip Kerberos user enumeration",
         ]
-        choice_idx = shell._questionary_select(
+        choice_idx = _prompt_events.ask_as("ldap.prompt_custom_kerberos_username_wordlist.kerberos_username_wordlist_not", shell._questionary_select)(
             "Kerberos username wordlist not found. How do you want to proceed?",
             options,
             default_idx=0,
@@ -4721,7 +4729,7 @@ def _prompt_kerberos_username_pattern(shell: LdapShell, domain: str) -> str | No
         options.append(label)
         option_map[label] = pattern_key
 
-    idx = shell._questionary_select(
+    idx = _prompt_events.ask_as("ldap.prompt_kerberos_username_pattern", shell._questionary_select)(
         f"Select the username format used in {sample_domain}",
         options,
         default_idx=0,
@@ -4741,7 +4749,7 @@ def _collect_name_pairs_interactive(
         "Use a file with 'Firstname Lastname' entries",
         "Enter names interactively",
     ]
-    choice = shell._questionary_select(
+    choice = _prompt_events.ask_as("ldap.collect_name_pairs_interactive", shell._questionary_select)(
         f"Select how to provide employee names for {mark_sensitive(domain, 'domain')}",
         options,
     )
@@ -4797,7 +4805,7 @@ def _prompt_linkedin_ready(shell: LdapShell) -> bool:
         border_style="cyan",
         expand=False,
     )
-    return Confirm.ask(
+    return _prompt_events.ask_as("ldap.prompt_linkedin_ready", Confirm.ask)(
         "Have you completed the LinkedIn login in the browser?", default=True
     )
 
@@ -4808,7 +4816,7 @@ def _prompt_validated_linkedin_company_slug(shell: LdapShell) -> str | None:
     while True:
         company_slug = (
             (
-                Prompt.ask(
+                _prompt_events.ask_as("ldap.prompt_validated_linkedin_company_slug.specify_linkedin_company_slug", Prompt.ask)(
                     "Specify the LinkedIn company slug "
                     "(for https://www.linkedin.com/company/<slug>/)",
                     default="",
@@ -4843,7 +4851,7 @@ def _prompt_validated_linkedin_company_slug(shell: LdapShell) -> str | None:
             "Re-enter the LinkedIn company slug (Recommended)",
             "Skip LinkedIn employee discovery",
         ]
-        choice_idx = shell._questionary_select(
+        choice_idx = _prompt_events.ask_as("ldap.prompt_validated_linkedin_company_slug.linkedin_company_slug_validation", shell._questionary_select)(
             "LinkedIn company slug validation failed. How do you want to proceed?",
             options,
             default_idx=0,
@@ -4906,7 +4914,7 @@ def _load_statistically_likely_candidates_with_cap(
         f"would take {full_eta}."
     )
 
-    choice_idx = shell._questionary_select(
+    choice_idx = _prompt_events.ask_as("ldap.load_statistically_likely_candidates_with_cap", shell._questionary_select)(
         "How do you want to proceed?",
         [
             f"Use the {default_cap:,} most likely candidates (~{capped_eta}) — Recommended",
@@ -4977,7 +4985,7 @@ def _build_focused_kerberos_wordlist_for_pattern(
         ]
         default_sources = [f"Statistically likely usernames{stat_count_hint}"]
 
-    selected_sources = shell._questionary_checkbox(
+    selected_sources = _prompt_events.ask_as("ldap.build_focused_kerberos_wordlist_for_pattern", shell._questionary_checkbox)(
         f"Select username sources for {marked_domain}",
         source_options,
         default_values=default_sources,
@@ -5305,7 +5313,7 @@ def run_ldap_descriptions(
 
     Backwards-compatible artefacts:
       * ``domains/<domain>/ldap/descriptions.log`` text dump (parsed by
-        downstream credsweeper analysis)
+        downstream secret review)
       * ``domains/<domain>/ldap/descriptions.json`` structured findings
 
     What reaches the client report is decided by verification, not by the
@@ -5492,7 +5500,7 @@ def run_ldap_descriptions(
     descriptions_json = os.path.join(ldap_dir, "descriptions.json")
 
     # Description-only view drives the text dump and the Rich display; the
-    # full per-field map (``cred_fields``) drives the CredSweeper analysis.
+    # full per-field map (``cred_fields``) drives the secret review.
     user_descriptions: dict[str, str] = _descriptions_only_view(cred_fields)
     json_records: list[dict[str, object]] = []
 
@@ -6066,14 +6074,14 @@ def _find_user_for_password_from_line(
     return None
 
 
-def _extract_password_candidates_from_credsweeper_findings(
+def _extract_password_candidates_from_secret_review_findings(
     findings: dict[str, list[tuple[str, Optional[float], str, int, str]]],
     user_descriptions: dict[str, str],
 ) -> list[dict[str, object]]:
-    """Map CredSweeper findings back to LDAP users and return candidate secrets.
+    """Map secret review findings back to LDAP users and return candidate secrets.
 
     Args:
-        findings: CredSweeper findings grouped by rule name.
+        findings: Secret review findings grouped by rule name.
         user_descriptions: Mapping of usernames -> descriptions.
 
     Returns:
@@ -6238,9 +6246,7 @@ def _load_computer_hostnames_from_inventory(
         else getattr(shell, "current_workspace_dir", "")
     )
     domains_dir = getattr(shell, "domains_dir", "domains")
-    inventory_path = domain_subpath(
-        workspace_cwd, domains_dir, domain, "inventory", "computers.json"
-    )
+    inventory_path = str(inventory_file_in_dir(domain_subpath(workspace_cwd, domains_dir, domain), "computers.json"))
     if not os.path.exists(inventory_path):
         return None
 
@@ -6311,9 +6317,7 @@ def _load_user_snapshot_from_inventory(
         else getattr(shell, "current_workspace_dir", "")
     )
     domains_dir = getattr(shell, "domains_dir", "domains")
-    inventory_path = domain_subpath(
-        workspace_cwd, domains_dir, domain, "inventory", "users.json"
-    )
+    inventory_path = str(inventory_file_in_dir(domain_subpath(workspace_cwd, domains_dir, domain), "users.json"))
     if not os.path.exists(inventory_path):
         return {}, {}
 
@@ -6363,7 +6367,7 @@ def _credential_fields_from_live_rows(
     Mirrors :func:`_load_credential_fields_from_inventory` so both the
     inventory-backed and live-query sources feed the analysis identically. Only
     the four canonical credential-bearing fields are carried; ``comment`` stays
-    out of CredSweeper scope (it never held a migrated NetExec module).
+    out of the secret review's scope (it never held a migrated NetExec module).
     """
     cred_fields: dict[str, dict[str, str]] = {}
     for row in rows:
@@ -6567,15 +6571,14 @@ def _analyze_descriptions_for_passwords(
     *,
     anonymous: bool = False,
 ) -> list[AttributeSecretOutcome]:
-    """Analyze credential-bearing LDAP fields with CredSweeper (in-memory).
+    """Review credential-bearing LDAP fields for secrets (in memory).
 
     Sweeps all four migrated fields per user — ``description``,
     ``unixUserPassword``, ``userPassword`` and ``info`` — not just
     ``description`` (closing the prior gap where only ``description`` was
-    analysed on the live path while the collector swept all four). Mirrors the
-    CredSweeper settings used elsewhere so every flow behaves identically:
-    ldap_description rules, ml_threshold=0.0, no_filters=True, doc=True. The
-    library avoids the CLI subprocess and credsweeper_path dependency entirely.
+    analysed on the live path while the collector swept all four). Every flow
+    reviews them the same way: the share secret engine with the
+    ``ldap_description`` profile, document rules and the custom rules on.
 
     Every candidate this finds is routed through ``add_credential``, which is
     the only place a ``(principal, secret)`` pair is actually authenticated.
@@ -6617,7 +6620,7 @@ def _analyze_descriptions_for_passwords(
     if not gate_harvested_secret_verification(shell, "userdescription", domain=domain):
         return []
 
-    targets: list[InMemoryCredSweeperTarget] = []
+    targets: list[TextTarget] = []
     # file_path → (samaccountname, field_label)
     path_index: dict[str, tuple[str, str]] = {}
 
@@ -6628,7 +6631,7 @@ def _analyze_descriptions_for_passwords(
                 continue
             key = f"ldap/{sam}/{field_label}"
             targets.append(
-                InMemoryCredSweeperTarget(
+                TextTarget(
                     content=value.encode("utf-8", errors="replace"),
                     file_path=key,
                     file_type=".txt",
@@ -6647,12 +6650,10 @@ def _analyze_descriptions_for_passwords(
     outcomes: list[AttributeSecretOutcome] = []
 
     try:
-        raw = CredSweeperLibraryService().analyze_targets_with_options(
+        raw = SecretReviewService().analyze_texts(
             targets,
-            rules_profile=CREDSWEEPER_RULES_PROFILE_LDAP_DESCRIPTION,
+            rules_profile=SECRET_REVIEW_PROFILE_LDAP_DESCRIPTION,
             include_custom_rules=True,
-            ml_threshold="0.0",
-            no_filters=True,
             doc=True,
         )
 
@@ -6784,7 +6785,7 @@ def _analyze_descriptions_for_passwords(
             iter_candidate_review(evidences, interactive=interactive_review),
         ):
             field_label = str(item["field"])
-            selection = shell._questionary_select(
+            selection = _prompt_events.ask_as("ldap.analyze_descriptions_for_passwords", shell._questionary_select)(
                 prompt,
                 [
                     "Ignore (false positive)",
@@ -6808,6 +6809,7 @@ def _analyze_descriptions_for_passwords(
                     username=username_norm,
                     anonymous=anonymous,
                     secret=value_norm,
+                    field=field_label,
                 ),
                 credential_origin="userdescription",
             )
@@ -6909,10 +6911,20 @@ def _record_credential_in_ldap_attribute_finding(
 
 
 def _build_user_description_source_steps(
-    *, username: str, anonymous: bool, secret: str | None = None
+    *,
+    username: str,
+    anonymous: bool,
+    secret: str | None = None,
+    field: str = "description",
 ) -> list[CredentialSourceStep]:
-    """Build credential provenance for a password recovered from LDAP descriptions."""
+    """Build credential provenance for a password recovered from LDAP descriptions.
+
+    ``field`` is the attribute the value was read from (``description``,
+    ``info`` ...): the step records it so the account is named with the
+    attribute to clear (``affected_assets_struct.build_step_asset_entities``).
+    """
     username_clean = str(username or "").strip().lower()
+    field_clean = str(field or "").strip() or "description"
     auth_mechanism = "ldap_anonymous_bind" if anonymous else "ldap_authenticated_bind"
     return [
         CredentialSourceStep(
@@ -6928,6 +6940,7 @@ def _build_user_description_source_steps(
             notes={
                 "source": "ldap_descriptions",
                 "source_username": username_clean,
+                "field": field_clean,
                 "source_protocol": "ldap",
                 "auth_mechanism": auth_mechanism,
                 **(

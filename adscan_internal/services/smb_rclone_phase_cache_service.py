@@ -80,8 +80,15 @@ class SMBRclonePhaseCacheService(BaseService):
         shares: list[str],
         extensions: tuple[str, ...],
         max_file_size_bytes: int | None = None,
+        oversize_out: list[dict[str, Any]] | None = None,
     ) -> list[SMBRclonePhaseCacheEntry]:
-        """Resolve remote candidate entries with stable metadata from one aggregate map."""
+        """Resolve remote candidate entries with stable metadata from one aggregate map.
+
+        ``oversize_out``, when given, receives one entry per candidate left out
+        because it is above ``max_file_size_bytes`` (host, share, remote path,
+        size), so the review can declare what it did not read instead of
+        dropping it in silence.
+        """
         if not aggregate_map_path or not os.path.exists(aggregate_map_path):
             return []
         aggregate = read_json_file(aggregate_map_path)
@@ -143,6 +150,15 @@ class SMBRclonePhaseCacheService(BaseService):
                         and max_file_size_bytes > 0
                         and _parse_size_to_bytes(size_text) > max_file_size_bytes
                     ):
+                        if oversize_out is not None:
+                            oversize_out.append(
+                                {
+                                    "host": host_name,
+                                    "share": share_name,
+                                    "remote_path": normalized_path,
+                                    "size": _parse_size_to_bytes(size_text),
+                                }
+                            )
                         continue
                     dedup_key = (
                         host_name.casefold(),

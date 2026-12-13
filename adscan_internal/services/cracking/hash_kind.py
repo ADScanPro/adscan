@@ -41,6 +41,23 @@ class HashKind(Enum):
     KERBEROAST_AES = "kerberoast_aes"
     ASREP_AES = "asrep_aes"
     TIMEROAST = "timeroast"
+    # Password-protected Office documents (``office2john`` extracts the hash).
+    OFFICE_2007 = "office_2007"
+    OFFICE_2010 = "office_2010"
+    OFFICE_2013 = "office_2013"
+    OLD_OFFICE_MD5 = "old_office_md5"
+    OLD_OFFICE_SHA1 = "old_office_sha1"
+    # Other protected files (``services/cracking/artifact_hash_extract.py``).
+    KEEPASS = "keepass"
+    KEEPASS_KDBX4 = "keepass_kdbx4"
+    PDF_R2 = "pdf_r2"
+    PDF_R3 = "pdf_r3"
+    PDF_R5 = "pdf_r5"
+    PDF_R6 = "pdf_r6"
+    PKZIP = "pkzip"
+    PKZIP_STORED = "pkzip_stored"
+    WINZIP = "winzip"
+    ANSIBLE_VAULT = "ansible_vault"
 
 
 # Canonical hashcat ``-m`` mode per kind. For AES roast kinds this is the AES128
@@ -56,6 +73,21 @@ _HASHCAT_MODE: dict[HashKind, str] = {
     # 32100, not 19800: hashcat's 19800/19900 are the Kerberos PRE-AUTH modes.
     HashKind.ASREP_AES: "32100",
     HashKind.TIMEROAST: "31300",
+    HashKind.OFFICE_2007: "9400",
+    HashKind.OFFICE_2010: "9500",
+    HashKind.OFFICE_2013: "9600",
+    HashKind.OLD_OFFICE_MD5: "9700",
+    HashKind.OLD_OFFICE_SHA1: "9800",
+    HashKind.KEEPASS: "13400",
+    HashKind.KEEPASS_KDBX4: "34300",
+    HashKind.PDF_R2: "10400",
+    HashKind.PDF_R3: "10500",
+    HashKind.PDF_R5: "10600",
+    HashKind.PDF_R6: "10700",
+    HashKind.PKZIP: "17200",
+    HashKind.PKZIP_STORED: "17210",
+    HashKind.WINZIP: "13600",
+    HashKind.ANSIBLE_VAULT: "16900",
 }
 
 # John the Ripper ``--format`` per kind. A kind absent from this map has no John
@@ -73,6 +105,23 @@ _JOHN_FORMAT: dict[HashKind, str] = {
     # ticket; the AES TGS format is ``krb5tgs-sha1`` (etype 17/18).
     HashKind.KERBEROAST_AES: "krb5tgs-sha1",
     HashKind.ASREP_AES: "krb5asrep",
+    # John jumbo loads every OOXML version with ``office`` and both legacy RC4
+    # variants with ``oldoffice`` (the ``$office$`` / ``$oldoffice$`` tokens).
+    HashKind.OFFICE_2007: "office",
+    HashKind.OFFICE_2010: "office",
+    HashKind.OFFICE_2013: "office",
+    HashKind.OLD_OFFICE_MD5: "oldoffice",
+    HashKind.OLD_OFFICE_SHA1: "oldoffice",
+    HashKind.KEEPASS: "keepass",
+    HashKind.KEEPASS_KDBX4: "keepass",
+    HashKind.PDF_R2: "pdf",
+    HashKind.PDF_R3: "pdf",
+    HashKind.PDF_R5: "pdf",
+    HashKind.PDF_R6: "pdf",
+    HashKind.PKZIP: "pkzip",
+    HashKind.PKZIP_STORED: "pkzip",
+    HashKind.WINZIP: "zip",
+    HashKind.ANSIBLE_VAULT: "ansible",
 }
 
 # Reverse index: canonical hashcat mode -> kind. Built from ``_HASHCAT_MODE`` so

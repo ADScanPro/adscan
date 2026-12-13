@@ -11,6 +11,8 @@ The service layer (adscan_internal.spraying) performs the tool execution and bas
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.domain_auth_state import is_authenticated_state
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
@@ -455,7 +457,7 @@ def handle_validated_domain_hits_followup(
     if len(normalized_hits) == 1:
         only_hit = normalized_hits[0]
         if hasattr(shell, "_questionary_select"):
-            choice_idx = shell._questionary_select(
+            choice_idx = _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.no_attack_paths_found", shell._questionary_select)(
                 "No attack paths found. Enumerate this user now?",
                 ["Enumerate user", "Skip"],
                 default_idx=0,
@@ -467,12 +469,12 @@ def handle_validated_domain_hits_followup(
                 "Do you want to enumerate this user now "
                 f"({mark_sensitive(str(only_hit.get('username') or ''), 'user')})?"
             )
-            if Confirm.ask(prompt, default=True):
+            if _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.confirm_ask", Confirm.ask)(prompt, default=True):
                 selection = [only_hit]
     else:
         options = ["All users", "Select one user", "Select multiple users", "Skip"]
         if hasattr(shell, "_questionary_select"):
-            choice_idx = shell._questionary_select(
+            choice_idx = _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.no_attack_paths_found_2", shell._questionary_select)(
                 "No attack paths found. Choose users to enumerate now:",
                 options,
                 default_idx=0,
@@ -480,7 +482,7 @@ def handle_validated_domain_hits_followup(
         else:
             choice_idx = (
                 0
-                if Confirm.ask(
+                if _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.no_attack_paths_found_3", Confirm.ask)(
                     "No attack paths found. Enumerate all users now?",
                     default=False,
                 )
@@ -494,7 +496,7 @@ def handle_validated_domain_hits_followup(
                 str(hit.get("username") or "") for hit in normalized_hits
             ] + ["Cancel"]
             if hasattr(shell, "_questionary_select"):
-                idx = shell._questionary_select(
+                idx = _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.select_user_enumerate", shell._questionary_select)(
                     "Select a user to enumerate:",
                     user_options,
                     default_idx=0,
@@ -506,7 +508,7 @@ def handle_validated_domain_hits_followup(
                 str(hit.get("username") or "") for hit in normalized_hits
             ]
             if hasattr(shell, "_questionary_checkbox"):
-                selected_values = shell._questionary_checkbox(
+                selected_values = _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.select_users_enumerate", shell._questionary_checkbox)(
                     "Select users to enumerate:",
                     user_options,
                 )
@@ -532,7 +534,7 @@ def handle_validated_domain_hits_followup(
                     str(hit.get("username") or "") for hit in normalized_hits
                 ] + ["Cancel"]
                 if hasattr(shell, "_questionary_select"):
-                    idx = shell._questionary_select(
+                    idx = _prompt_events.ask_as("spraying.handle_validated_domain_hits_followup.select_user_enumerate_2", shell._questionary_select)(
                         "Select a user to enumerate:",
                         user_options,
                         default_idx=0,
@@ -1096,7 +1098,7 @@ def maybe_offer_ctf_pre2k_followup(
         )
         return
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("spraying.maybe_offer_ctf_pre2k_followup", Confirm.ask)(
         "Do you want to run only the computer pre2k check now?",
         default=True,
     ):
@@ -1889,6 +1891,26 @@ def _persist_and_record_spray_hits(
         return artifact_steps_by_candidate[candidate]
 
     hits_sorted = sorted(hits, key=lambda item: str(item.get("username", "")).lower())
+
+    # A sign-in that authenticated with a value the share review found proves
+    # that secret: its finding record turns "confirmed" and the finding takes
+    # the band a proven domain credential earns (share_secret_types). Matched
+    # by the masked reference, never by reading a value back. Best-effort.
+    try:
+        from adscan_internal.cli.creds import confirm_share_secret_sign_ins  # noqa: PLC0415
+
+        confirm_share_secret_sign_ins(
+            shell,
+            domain,
+            [
+                (str(hit.get("username") or ""), str(hit.get("password") or ""))
+                for hit in hits_sorted
+                if hit.get("username") and hit.get("password")
+            ],
+        )
+    except Exception as _exc:  # noqa: BLE001 - a finding update never fails a spray
+        telemetry.capture_exception(_exc)
+        print_exception(exception=_exc)
 
     # Tell every step window open on the shell which accounts THIS spray
     # recovered (``services/step_credential_products``). This is the spray's
@@ -2911,6 +2933,7 @@ def blank_already_attempted(
     return {str(u).casefold() for (u, _p) in found}
 
 
+@_prompt_events.names_prompt
 def confirm_with_history_check(
     shell: SprayShell,
     *,
@@ -3688,7 +3711,7 @@ def maybe_gate_replica_spraying(shell: SprayShell, domain: str) -> bool:
         )
         shown.add(domain)
 
-    proceed = confirm_ask(
+    proceed = _prompt_events.ask_as("spraying.maybe_gate_replica_spraying", confirm_ask)(
         "Proceed with conservative spraying against the replica?",
         default=False,
     )
@@ -4718,7 +4741,7 @@ def print_spraying_eligibility(
             f"lockout. One failed spray will lock at least one account."
         )
         try:
-            confirmation = Prompt.ask(
+            confirmation = _prompt_events.ask_as("spraying.print_spraying_eligibility.type_domain_name_bold", Prompt.ask)(
                 f"Type the domain name [bold]{domain}[/bold] to proceed, "
                 f"or press Enter to abort",
                 default="",
@@ -4853,7 +4876,7 @@ def print_spraying_eligibility(
             )
             return True
         return bool(
-            Confirm.ask(
+            _prompt_events.ask_as("spraying.print_spraying_eligibility.account_s_were_held", Confirm.ask)(
                 f"{len(non_locked_excluded)} account(s) were held back for safety "
                 "(near lockout). Continue with the eligible users only?",
                 default=True,
@@ -4991,7 +5014,7 @@ def _select_values_with_limit(
         return list(values[:max_selectable])
 
     while True:
-        selected_values = checkbox(
+        selected_values = _prompt_events.ask_as("spraying.select_values_with_limit", checkbox)(
             title,
             options,
             default_values=default_values,
@@ -5667,7 +5690,7 @@ def _show_lockout_policy_prompt(
         expand=False,
     )
     return bool(
-        Confirm.ask(
+        _prompt_events.ask_as("spraying.show_lockout_policy_prompt", Confirm.ask)(
             prompt_text,
             default=default_confirm,
         )
@@ -5948,7 +5971,7 @@ def ask_for_spraying(shell: SprayShell, domain: str) -> None:
     # to the default WITHOUT calling Confirm.ask and makes the operator-declines
     # path unreachable. Migrating this prompt to the helper is a separate change
     # with its own effect on ci; the only thing this one changes is the DEFAULT.
-    wants_spraying = Confirm.ask(
+    wants_spraying = _prompt_events.ask_as("spraying.spraying", Confirm.ask)(
         f"Do you want to perform password spraying on domain {marked_domain} using a {marked_auth_1} session?",
         default=decision.confirm_default,
     )
@@ -6111,7 +6134,7 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
     if not _ensure_spraying_clock_sync(shell, domain, source="do_spraying"):
         return
 
-    current_row = shell._questionary_select(
+    current_row = _prompt_events.ask_as("spraying.do_spraying.select_type_spraying_domain", shell._questionary_select)(
         f"Select a type of spraying from domain {domain}:",
         options,
         default_idx=default_idx,
@@ -6156,7 +6179,7 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
         user_as_pass = False
     elif selected_option == _SPRAYING_OPTION_CUSTOM_PASSWORD:
         _print_custom_password_guidance(shell)
-        spray_password = Prompt.ask("Enter the password for spraying")
+        spray_password = _prompt_events.ask_as("spraying.do_spraying.enter_password_spraying", Prompt.ask)("Enter the password for spraying")
         spray_category = "password"
         user_as_pass = False
     elif selected_option == _SPRAYING_OPTION_MONTH_SEASON:
@@ -6225,7 +6248,7 @@ def do_spraying(shell: SprayShell, domain: str) -> None:
             _proposed_combos = None
             _mode_label = None
         if _proposed_combos is not None and _mode_label is not None:
-            _accepted = confirm_with_history_check(
+            _accepted = _prompt_events.ask_as("spraying.do_spraying.confirm_with_history_check", confirm_with_history_check)(
                 shell,
                 domain=domain,
                 proposed_combos=_proposed_combos,
@@ -6462,7 +6485,7 @@ def spraying_with_password(
         )
         return all_hits
     _swp_combos = [(u, password) for u in eligibility.eligible_users]
-    _swp_accepted = confirm_with_history_check(
+    _swp_accepted = _prompt_events.ask_as("spraying.spraying_with_password", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=_swp_combos,
@@ -6686,12 +6709,12 @@ def spraying_with_month_season(
         month, year = current_month, current_year
         if interactive:
             try:
-                raw_year = Prompt.ask(
+                raw_year = _prompt_events.ask_as("spraying.spraying_with_month_season.year_append_leave_blank", Prompt.ask)(
                     "Year to append (leave blank for current)",
                     default=str(current_year),
                 )
                 year = int(str(raw_year).strip() or current_year)
-                raw_month = Prompt.ask(
+                raw_month = _prompt_events.ask_as("spraying.spraying_with_month_season.month_number_1_12", Prompt.ask)(
                     "Month number 1-12 (leave blank for current)",
                     default=str(current_month),
                 )
@@ -6714,7 +6737,7 @@ def spraying_with_month_season(
         print_warning("No month/season spray combos were generated.")
         return
 
-    accepted = confirm_with_history_check(
+    accepted = _prompt_events.ask_as("spraying.spraying_with_month_season.confirm_with_history_check", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=combos,
@@ -6830,7 +6853,7 @@ def spraying_with_context(
         print_warning("No per-account context spray combos were generated.")
         return
 
-    accepted = confirm_with_history_check(
+    accepted = _prompt_events.ask_as("spraying.spraying_with_context", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=combos,
@@ -7556,7 +7579,7 @@ def _maybe_execute_adaptive_year_password_spraying(
         border_style="cyan",
         expand=False,
     )
-    use_adaptive = Confirm.ask(
+    use_adaptive = _prompt_events.ask_as("spraying.maybe_execute_adaptive_year_password_spraying.run_pwdlastset_adaptive_kerbrute", Confirm.ask)(
         (
             "Run pwdLastSet-adaptive Kerbrute bruteforce follow-up for the "
             "unmatched users?"
@@ -7573,7 +7596,7 @@ def _maybe_execute_adaptive_year_password_spraying(
         for c in combos
         if getattr(c, "username", None) and getattr(c, "password", None)
     ]
-    _accepted_adaptive = confirm_with_history_check(
+    _accepted_adaptive = _prompt_events.ask_as("spraying.maybe_execute_adaptive_year_password_spraying.confirm_with_history_check", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=_adaptive_combos_for_history,
@@ -7799,7 +7822,7 @@ def _prompt_variation_spray(
     )
     import datetime as _dt  # noqa: PLC0415
 
-    accepted = Confirm.ask(
+    accepted = _prompt_events.ask_as("spraying.prompt_variation_spray.run_lockout_free_variation", Confirm.ask)(
         "Run lockout-free variation spray? (replaces single-password spray)",
         default=True,
     )
@@ -7812,7 +7835,7 @@ def _prompt_variation_spray(
         "Tier 3 — ~80 variations/user",
     ]
     tier_default_idx = max(0, min(2, prefs.max_tier_default - 1))
-    selected_tier_idx = questionary_select_index(
+    selected_tier_idx = _prompt_events.ask_as("spraying.prompt_variation_spray.maximum_tier_include", questionary_select_index)(
         title="Maximum tier to include",
         options=tier_options,
         default_idx=tier_default_idx,
@@ -7821,7 +7844,7 @@ def _prompt_variation_spray(
         selected_tier_idx = tier_default_idx
     max_tier = selected_tier_idx + 1
 
-    budget = IntPrompt.ask(
+    budget = _prompt_events.ask_as("spraying.prompt_variation_spray.budget_max_authentications", IntPrompt.ask)(
         "Budget (max authentications)",
         default=prefs.budget,
     )
@@ -7843,11 +7866,11 @@ def _prompt_variation_spray(
     changed = max_tier != prefs.max_tier_default or budget != prefs.budget
     updated_prefs: SprayVariationPreferences | None = None
     if changed:
-        save_default = Confirm.ask(
+        save_default = _prompt_events.ask_as("spraying.prompt_variation_spray.save_default_future_runs", Confirm.ask)(
             "Save as your default for future runs?", default=False
         )
         if save_default:
-            never_ask = Confirm.ask(
+            never_ask = _prompt_events.ask_as("spraying.prompt_variation_spray.skip_prompt_entirely_future", Confirm.ask)(
                 "Skip this prompt entirely on future runs and just use saved values?",
                 default=False,
             )
@@ -7859,7 +7882,7 @@ def _prompt_variation_spray(
 
     if max_tier != preview_plan.max_tier or budget != preview_plan.budget:
         _render_variation_spray_panel(final_plan, base_password)
-        proceed = Confirm.ask("Proceed with these settings?", default=True)
+        proceed = _prompt_events.ask_as("spraying.prompt_variation_spray.proceed_settings", Confirm.ask)("Proceed with these settings?", default=True)
         if not proceed:
             return False, None, None
 
@@ -8094,7 +8117,7 @@ def _maybe_execute_lockout_free_variation_spraying(
         for c in final_plan.combos
         if c.username and c.password
     ]
-    _accepted_variation = confirm_with_history_check(
+    _accepted_variation = _prompt_events.ask_as("spraying.maybe_execute_lockout_free_variation_spraying", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=_variation_combos_for_history,
@@ -8411,7 +8434,7 @@ def spraying_with_username_as_password(
         _uap_mode = "useraspass_upper"
         _uap_combos = [(u, u.capitalize()) for u in eligibility.eligible_users]
         _uap_label = "Username as password (uppercase)"
-    _uap_accepted = confirm_with_history_check(
+    _uap_accepted = _prompt_events.ask_as("spraying.spraying_with_username_as_password", confirm_with_history_check)(
         shell,
         domain=domain,
         proposed_combos=_uap_combos,
@@ -9079,7 +9102,7 @@ def spraying_with_passwords(
                 border_style="cyan",
                 expand=False,
             )
-            use_batch = Confirm.ask(
+            use_batch = _prompt_events.ask_as("spraying.spraying_with_passwords.run_selected_passwords_one", Confirm.ask)(
                 "Run selected passwords as one Kerbrute bruteforce batch?",
                 default=no_lockout_enforced,
             )
@@ -9090,7 +9113,7 @@ def spraying_with_passwords(
                     for combo in batch_plan.combos
                     if combo.username and combo.password
                 ]
-                _batch_accepted = confirm_with_history_check(
+                _batch_accepted = _prompt_events.ask_as("spraying.spraying_with_passwords.confirm_with_history_check", confirm_with_history_check)(
                     shell,
                     domain=domain,
                     proposed_combos=_batch_history_combos,
@@ -9179,7 +9202,7 @@ def spraying_with_passwords(
             f"{mark_sensitive(domain, 'domain')}: {marked_password}"
         )
         _seq_combos = [(u, password) for u in eligibility.eligible_users]
-        _seq_accepted = confirm_with_history_check(
+        _seq_accepted = _prompt_events.ask_as("spraying.spraying_with_passwords.confirm_with_history_check_2", confirm_with_history_check)(
             shell,
             domain=domain,
             proposed_combos=_seq_combos,
@@ -11285,7 +11308,7 @@ def _run_pre2k_step(shell: "SprayShell", domain: str, *, interactive: bool) -> N
                 "[spray] pre2k already attempted in this workspace — skipping Step 1 (ci, covered)."
             )
             return
-        if not confirm_ask(
+        if not _prompt_events.ask_as("spraying.run_pre2k_step.pre2k_computer_account_spray", confirm_ask)(
             "Pre2k computer-account spray was already attempted in this workspace — run it again?",
             default=False,
         ):
@@ -11312,7 +11335,7 @@ def _run_pre2k_step(shell: "SprayShell", domain: str, *, interactive: bool) -> N
     except Exception as exc:  # noqa: BLE001 — panel must never block the spray
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
-    if interactive and not confirm_ask(
+    if interactive and not _prompt_events.ask_as("spraying.run_pre2k_step.run_pre2k_computer_account", confirm_ask)(
         "Run the pre2k computer-account spray now?", default=True
     ):
         print_info("Pre2k computer-account spray skipped by operator.")
@@ -11323,7 +11346,7 @@ def _run_pre2k_step(shell: "SprayShell", domain: str, *, interactive: bool) -> N
 def _select_useraspass_transform(shell: "SprayShell", *, interactive: bool) -> "str | None":
     """Sub-selector for the username-as-password mode. ci default = lowercase."""
     options = ["Normal (as-is)", "lowercase", "uppercase (capitalize)"]
-    idx = shell._questionary_select(
+    idx = _prompt_events.ask_as("spraying.select_useraspass_transform", shell._questionary_select)(
         "Username-as-password mode:", options, default_idx=1
     )
     if idx is None:
@@ -11340,7 +11363,7 @@ def _select_month_season_kind(shell: "SprayShell") -> str:
     default (Month) under ``adscan ci`` via the centralized helper.
     """
     options = ["Month + year (e.g. March2026)", "Season + year (e.g. Verano2026)", "Both"]
-    idx = shell._questionary_select(
+    idx = _prompt_events.ask_as("spraying.select_month_season_kind", shell._questionary_select)(
         "Month/season pattern:", options, default_idx=0
     )
     if idx is None:
@@ -11396,7 +11419,7 @@ def _resolve_month_season_languages(shell: "SprayShell", domain: str, profile: A
     labels = {entry.code: entry.label for entry in profile.entries}
     options = ["In this order: " + ", ".join(labels.get(code, code) for code in ordered)]
     options += [f"{labels.get(code, code)} only" for code in ordered]
-    idx = shell._questionary_select(
+    idx = _prompt_events.ask_as("spraying.resolve_month_season_languages", shell._questionary_select)(
         "Month and season words: which languages, one word per account?",
         options,
         default_idx=0,
@@ -11420,7 +11443,7 @@ def _select_owned_passwords(
         f"{mark_sensitive(owner, 'user')} → {mark_sensitive(pwd, 'password')}"
         for (owner, pwd) in owned
     ]
-    selected = questionary_checkbox_values(
+    selected = _prompt_events.ask_as("spraying.select_owned_passwords", questionary_checkbox_values)(
         title="Select owned credentials to spray:",
         options=labels,
         default_values=labels,
@@ -11491,7 +11514,7 @@ def _interactive_select_spray(
     keys.append("__done__")
     labels.append("Done (finish spraying)")
 
-    idx = shell._questionary_select(
+    idx = _prompt_events.ask_as("spraying.interactive_select_spray", shell._questionary_select)(
         f"Select a spray to run on {domain}:", labels, default_idx=0
     )
     if idx is None:
@@ -11559,7 +11582,7 @@ def _dispatch_spray_choice(
     elif choice == "blank":
         spraying_with_blank_password(shell, domain)
     elif choice == "custom":
-        pwd = Prompt.ask("Enter the password to spray")
+        pwd = _prompt_events.ask_as("spraying.dispatch_spray_choice", Prompt.ask)("Enter the password to spray")
         if pwd:
             spraying_with_password(
                 shell, domain, pwd, check_id=_SPRAY_CHOICE_CHECKS["custom"]
@@ -11645,7 +11668,7 @@ def _spray_mined_base_word(shell: "SprayShell", domain: str) -> None:
     # (env-structural provenance) are already ordered first by the generator.
     shortlist = candidates[:20]
     labels = list(shortlist) + ["Type a custom base word"]
-    idx = shell._questionary_select(  # noqa: SLF001
+    idx = _prompt_events.ask_as("spraying.spray_mined_base_word.select_environment_mined_base", shell._questionary_select)(  # noqa: SLF001
         f"Select an environment-mined base word to spray on {domain}:",
         labels,
         default_idx=0,
@@ -11653,7 +11676,7 @@ def _spray_mined_base_word(shell: "SprayShell", domain: str) -> None:
     if idx is None:
         return
     if idx == len(labels) - 1:
-        base_word = Prompt.ask("Enter the base word to spray")
+        base_word = _prompt_events.ask_as("spraying.spray_mined_base_word.enter_base_word_spray", Prompt.ask)("Enter the base word to spray")
     else:
         base_word = shortlist[idx] if 0 <= idx < len(shortlist) else ""
     base_word = str(base_word or "").strip()

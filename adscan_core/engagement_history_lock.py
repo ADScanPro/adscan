@@ -58,6 +58,7 @@ from adscan_core.workspace_retention import ENGAGEMENT_HISTORY_LOCK_FILENAME
 HOLDER_SCAN = "scan"
 HOLDER_RECHECK = "re-check"
 HOLDER_PLATFORM_SCAN = "platform scan"
+HOLDER_PASSWORD_RECOVERY = "password recovery"
 
 _registry_lock = threading.Lock()
 _held: dict[str, "_Hold"] = {}
@@ -267,6 +268,7 @@ __all__ = [
     "ENGAGEMENT_HISTORY_LOCK_FILENAME",
     "EngagementHistoryBusy",
     "EngagementHistoryClaim",
+    "HOLDER_PASSWORD_RECOVERY",
     "HOLDER_PLATFORM_SCAN",
     "HOLDER_RECHECK",
     "HOLDER_SCAN",

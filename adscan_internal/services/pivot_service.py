@@ -8,6 +8,8 @@ post-route verification remain shared.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from adscan_internal.services.ledger_guard import ledger_or_warn
@@ -285,7 +287,7 @@ def _prompt_http_staging_recovery_action() -> str:
     """Prompt for the next action when HTTP staging ports are unavailable."""
 
     return str(
-        Prompt.ask(
+        _prompt_events.ask_as("pivot.prompt_http_staging_recovery_action", Prompt.ask)(
             "HTTP staging recovery action",
             choices=["retry", "custom", "skip"],
             default="retry",
@@ -332,7 +334,7 @@ def _resolve_http_staging_bind_addr_with_recovery(
                 continue
             while True:
                 custom_addr = str(
-                    Prompt.ask(
+                    _prompt_events.ask_as("pivot.resolve_http_staging_bind_addr_with_recovery", Prompt.ask)(
                         "Enter the HTTP staging bind address",
                         default="0.0.0.0:8443",
                     )
@@ -821,7 +823,7 @@ def _prompt_ligolo_listen_recovery_action() -> str:
     """Prompt for the next action when Ligolo default egress ports are unavailable."""
 
     return str(
-        Prompt.ask(
+        _prompt_events.ask_as("pivot.prompt_ligolo_listen_recovery_action", Prompt.ask)(
             "Ligolo proxy recovery action",
             choices=["retry", "custom", "skip"],
             default="retry",
@@ -858,7 +860,7 @@ def _resolve_ligolo_listen_addr_with_recovery(
                 continue
             while True:
                 custom_addr = str(
-                    Prompt.ask(
+                    _prompt_events.ask_as("pivot.resolve_ligolo_listen_addr_with_recovery", Prompt.ask)(
                         "Enter the Ligolo proxy listen address",
                         default="0.0.0.0:8443",
                     )
@@ -884,7 +886,7 @@ def _prompt_ligolo_api_recovery_action() -> str:
     """Prompt for the next action when Ligolo API ports are unavailable."""
 
     return str(
-        Prompt.ask(
+        _prompt_events.ask_as("pivot.prompt_ligolo_api_recovery_action", Prompt.ask)(
             "Ligolo API recovery action",
             choices=["retry", "custom", "skip"],
             default="retry",
@@ -925,7 +927,7 @@ def _resolve_ligolo_api_laddr_with_recovery(
                 continue
             while True:
                 custom_addr = str(
-                    Prompt.ask(
+                    _prompt_events.ask_as("pivot.resolve_ligolo_api_laddr_with_recovery", Prompt.ask)(
                         "Enter the Ligolo API bind address",
                         default="127.0.0.1:11611",
                     )

@@ -149,7 +149,7 @@ def install_system_packages(
         # Special-case libmagic1: install separately to debug failures better.
         if "libmagic1" in unique_packages_to_install:
             try:
-                deps.print_info("Installing libmagic1 (required for manspider)...")
+                deps.print_info("Installing libmagic1 (required for python-magic)...")
                 deps.run_command(
                     ["apt-get", "install", "-y"] + config.apt_target + ["libmagic1"],
                     check=True,
@@ -160,8 +160,7 @@ def install_system_packages(
             except subprocess.CalledProcessError as exc:  # noqa: BLE001
                 deps.telemetry_capture_exception(exc)
                 deps.print_warning(
-                    "Failed to install libmagic1. manspider may fail to start "
-                    "(import magic)."
+                    "Failed to install libmagic1. python-magic may fail to import."
                 )
                 deps.print_exception(show_locals=False, exception=exc)
             finally:
@@ -1080,7 +1079,7 @@ def install_git_tools(
     """Install external tools (git clones, curls).
 
     This helper mirrors the legacy logic from ``handle_install`` for installing
-    external tools like netexec, credsweeper, etc. All I/O and side effects are
+    external tools like pypykatz. All I/O and side effects are
     provided via the injected dependencies to keep the function testable and to
     avoid circular imports with ``adscan.py``.
     """

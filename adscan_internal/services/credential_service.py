@@ -329,6 +329,30 @@ class PasswordChangeResult:
     raw_output: Optional[str] = None
 
 
+_NTLM_FALLBACK_LABELS = {
+    "ntlm-ldap": "NTLM over LDAP",
+    "ntlm-smb": "NTLM over SMB",
+}
+
+
+def ntlm_fallback_success_line(result: Any) -> Optional[str]:
+    """Return the operator line for a credential an NTLM fallback VALIDATED.
+
+    Only a VALID verdict from an NTLM fallback (the KDC being unreachable) earns
+    the line. A refusal, a lockout or an error returns ``None``: the caller's own
+    failure line is then the single honest outcome.
+    """
+    if getattr(result, "status", None) is not CredentialStatus.VALID:
+        return None
+    label = _NTLM_FALLBACK_LABELS.get(getattr(result, "protocol_used", None))
+    if label is None:
+        return None
+    return (
+        "Kerberos KDC was unreachable; credential validated via "
+        f"[bold]{label}[/bold] (no TGT minted)."
+    )
+
+
 def _lockout_skip_result(
     exc: BaseException,
     *,
@@ -353,6 +377,129 @@ def _lockout_skip_result(
         verdict_is_definitive=False,
         skipped_for_lockout=True,
     )
+
+
+#: How long a verification waits for a domain controller whose Kerberos service
+#: answered that it is not available yet (``KDC_ERR_SVC_UNAVAILABLE``: it is still
+#: starting), and how often it asks again. Each retry is an AS-REQ the KDC does
+#: not judge, so it costs the account nothing.
+KDC_NOT_READY_WAIT_SECONDS = 180.0
+KDC_NOT_READY_POLL_SECONDS = 15.0
+#: After a wait ran to its maximum for a realm, later verifications in the same
+#: session do not wait again for this long; they report the state at once.
+KDC_NOT_READY_REWAIT_AFTER_SECONDS = 600.0
+_KDC_WAIT_GAVE_UP: dict[str, float] = {}
+
+DC_NOT_READY_MESSAGE = (
+    "Could not verify the credential: the domain controller is not ready yet. Its "
+    "Kerberos service answered that it is not available (KDC_ERR_SVC_UNAVAILABLE), "
+    "which a domain controller does for a few minutes after it starts, and a "
+    "refusal it gives meanwhile is not a verdict on the password. The credential "
+    "was not judged and is kept. Run the scan again once the domain controller "
+    "has finished starting; if this persists, check that the Kerberos Key "
+    "Distribution Center service is running on it."
+)
+
+
+def _dc_not_ready_result(
+    *, username: str, domain: str, credential_type: str, protocol_used: str = "kerberos"
+) -> "CredentialVerificationResult":
+    """The no-verdict result for a domain controller that said it is not ready."""
+    return CredentialVerificationResult(
+        status=CredentialStatus.ERROR,
+        username=username,
+        domain=domain,
+        credential_type=credential_type,
+        error_message=DC_NOT_READY_MESSAGE,
+        protocol_used=protocol_used,
+        verdict_is_definitive=False,
+    )
+
+
+def _dc_reported_not_ready(exc: BaseException, domain: str) -> bool:
+    """Whether the domain controller, not the network, said it cannot judge yet.
+
+    The KDC's own ``KDC_ERR_SVC_UNAVAILABLE`` in the chain, or the same answer
+    recorded for the realm a moment ago by any transport (the lockout guard's
+    rule 10).
+    """
+    from adscan_core import auth_attempt_guard  # noqa: PLC0415
+    from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+        is_kdc_service_unavailable,
+    )
+
+    try:
+        if is_kdc_service_unavailable(exc):
+            return True
+        return auth_attempt_guard.realm_service_not_ready(domain)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _get_tgt_waiting_for_kdc(cfg: Any, *, domain: str) -> bytes:
+    """Request a TGT; when the KDC says it is not ready yet, wait for it, bounded.
+
+    Any answer other than ``KDC_ERR_SVC_UNAVAILABLE`` (a TGT, a credential
+    verdict, a clock or etype error) is returned or raised exactly as
+    ``get_tgt`` gives it, so the caller's classification is unchanged. When the
+    KDC still is not ready at the maximum (or the operator skips the wait), the
+    last ``KDC_ERR_SVC_UNAVAILABLE`` is raised and the caller reports that the
+    domain controller is not ready, never a verdict on the credential.
+    """
+    import time  # noqa: PLC0415
+
+    from adscan_internal.services import kerberos_transport as kt  # noqa: PLC0415
+    from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+        is_kdc_service_unavailable,
+    )
+
+    try:
+        return await kt.get_tgt(cfg)
+    except kt.KerberosTransportError as first_exc:
+        if not is_kdc_service_unavailable(first_exc):
+            raise
+        realm_key = str(domain or "").strip().lower()
+        gave_up_at = _KDC_WAIT_GAVE_UP.get(realm_key)
+        if (
+            gave_up_at is not None
+            and time.monotonic() - gave_up_at < KDC_NOT_READY_REWAIT_AFTER_SECONDS
+        ):
+            raise
+        last_exc: BaseException = first_exc
+
+    from adscan_core.scan_control.visible_wait import visible_wait  # noqa: PLC0415
+
+    with visible_wait(
+        f"Waiting for the domain controller of {domain} to finish starting: its "
+        "Kerberos service answered that it is not available yet, so the credential "
+        "cannot be checked.",
+        cap_seconds=KDC_NOT_READY_WAIT_SECONDS,
+        step_id="dc_not_ready_wait",
+        label="Waiting for the domain controller to finish starting",
+        domain=domain,
+        record_gap=False,
+    ) as wait:
+        while wait.remaining() > 0:
+            if not await wait.asleep(KDC_NOT_READY_POLL_SECONDS):
+                break
+            try:
+                ccache = await kt.get_tgt(cfg)
+            except kt.KerberosTransportError as exc:
+                if not is_kdc_service_unavailable(exc):
+                    wait.observed("The domain controller answered")
+                    raise
+                last_exc = exc
+                continue
+            except BaseException:
+                wait.observed("The domain controller answered")
+                raise
+            wait.observed("The domain controller is ready")
+            _KDC_WAIT_GAVE_UP.pop(realm_key, None)
+            return ccache
+        else:
+            wait.gave_up("The domain controller is still not ready.")
+    _KDC_WAIT_GAVE_UP[realm_key] = time.monotonic()
+    raise last_exc
 
 
 class CredentialService(BaseService):
@@ -580,7 +727,7 @@ class CredentialService(BaseService):
                     credential_type=credential_type,
                     posture_snapshot=posture_snapshot,
                 )
-                if ntlm_result is not None and ntlm_result.is_valid:
+                if ntlm_result is not None and ntlm_result.is_valid():
                     print_info_debug(
                         "machine-account-preauth-diag "
                         f"ntlm=confirmed protocol={ntlm_result.protocol_used}"
@@ -618,8 +765,44 @@ class CredentialService(BaseService):
                 ),
             )
 
+        async def _recover_without_kerberos_verdict(
+            exc: BaseException,
+        ) -> "CredentialVerificationResult":
+            """Kerberos reached no verdict: one NTLM bind, read for what it can prove.
+
+            When the domain controller itself said it is not ready
+            (``KDC_ERR_SVC_UNAVAILABLE``, now or a moment ago for this realm),
+            an NTLM acceptance still proves the credential, but an NTLM refusal
+            does not: a starting domain controller refuses sign-ins it never
+            checked. The result is then "could not verify", never INVALID.
+            """
+            dc_not_ready = _dc_reported_not_ready(exc, domain)
+            ntlm_result = await self._verify_via_ntlm(
+                domain=domain,
+                target_ip=kdc_ip,
+                username=username,
+                credential=credential,
+                credential_type=credential_type,
+                posture_snapshot=posture_snapshot,
+                dc_not_ready=dc_not_ready,
+            )
+            if ntlm_result is not None:
+                return ntlm_result
+            if dc_not_ready:
+                return _dc_not_ready_result(
+                    username=username, domain=domain, credential_type=credential_type
+                )
+            # NTLM was disabled, not applicable, or also unreachable. Keep the
+            # precise KDC diagnosis ("filtered" vs "closed" vs reachable-but-
+            # failing) — it is the correct verdict when no transport could
+            # validate the credential.
+            diagnosis = await _diagnose_kdc_unreachable(
+                kdc_ip=kdc_ip, original_error=str(exc)
+            )
+            return _fail(CredentialStatus.ERROR, diagnosis)
+
         try:
-            ccache = await get_tgt(cfg)
+            ccache = await _get_tgt_waiting_for_kdc(cfg, domain=domain)
             return _ok(ccache)
 
         except KerberosAttemptRefused as exc:
@@ -632,7 +815,7 @@ class CredentialService(BaseService):
             from dataclasses import replace as _dc_replace
             cfg_aes = _dc_replace(cfg, etypes=[18, 17])
             try:
-                ccache = await get_tgt(cfg_aes)
+                ccache = await _get_tgt_waiting_for_kdc(cfg_aes, domain=domain)
                 return _ok(ccache)
             except KerberosAttemptRefused as exc:
                 return _skipped(exc)
@@ -647,20 +830,7 @@ class CredentialService(BaseService):
             except KerberosTransportError as exc:
                 # No-verdict transport failure on the AES retry — same recovery
                 # as the outer branch: try NTLM (LDAP then SMB) before giving up.
-                ntlm_result = await self._verify_via_ntlm(
-                    domain=domain,
-                    target_ip=kdc_ip,
-                    username=username,
-                    credential=credential,
-                    credential_type=credential_type,
-                    posture_snapshot=posture_snapshot,
-                )
-                if ntlm_result is not None:
-                    return ntlm_result
-                diagnosis = await _diagnose_kdc_unreachable(
-                    kdc_ip=kdc_ip, original_error=str(exc)
-                )
-                return _fail(CredentialStatus.ERROR, diagnosis)
+                return await _recover_without_kerberos_verdict(exc)
 
         except KerberosPrincipalError:
             # The KDC positively reported the principal does not exist.
@@ -701,25 +871,7 @@ class CredentialService(BaseService):
             # deleted NetExec fallback, which fired on every failure). When the
             # secret is NTLM-native and a non-Kerberos auth port is reachable,
             # one NTLM bind validates it without the KDC.
-            ntlm_result = await self._verify_via_ntlm(
-                domain=domain,
-                target_ip=kdc_ip,
-                username=username,
-                credential=credential,
-                credential_type=credential_type,
-                posture_snapshot=posture_snapshot,
-            )
-            if ntlm_result is not None:
-                return ntlm_result
-
-            # NTLM was disabled, not applicable, or also unreachable. Keep the
-            # precise KDC diagnosis ("filtered" vs "closed" vs reachable-but-
-            # failing) — it is the correct verdict when no transport could
-            # validate the credential.
-            diagnosis = await _diagnose_kdc_unreachable(
-                kdc_ip=kdc_ip, original_error=str(exc)
-            )
-            return _fail(CredentialStatus.ERROR, diagnosis)
+            return await _recover_without_kerberos_verdict(exc)
 
         except Exception as exc:  # noqa: BLE001
             skipped = _lockout_skip_result(
@@ -743,6 +895,7 @@ class CredentialService(BaseService):
         credential: str,
         credential_type: str,
         posture_snapshot: Any = None,
+        dc_not_ready: bool = False,
     ) -> "Optional[CredentialVerificationResult]":
         """Validate an NTLM-native credential via a single NTLM bind.
 
@@ -801,11 +954,12 @@ class CredentialService(BaseService):
             nt_hash=nt_hash,
             credential_type=credential_type,
             posture_snapshot=posture_snapshot,
+            dc_not_ready=dc_not_ready,
         )
         if ldap_result is not None:
-            return ldap_result
+            return self._unless_dc_not_ready(ldap_result, dc_not_ready=dc_not_ready)
 
-        return await self._verify_via_ntlm_smb(
+        smb_result = await self._verify_via_ntlm_smb(
             domain=domain,
             target_ip=target_ip,
             username=username,
@@ -813,6 +967,33 @@ class CredentialService(BaseService):
             nt_hash=nt_hash,
             credential_type=credential_type,
             posture_snapshot=posture_snapshot,
+        )
+        if smb_result is None:
+            return None
+        return self._unless_dc_not_ready(smb_result, dc_not_ready=dc_not_ready)
+
+    @staticmethod
+    def _unless_dc_not_ready(
+        result: "CredentialVerificationResult", *, dc_not_ready: bool
+    ) -> "CredentialVerificationResult":
+        """A refusal from a domain controller that said it is not ready is no verdict.
+
+        An acceptance still proves the credential and a lockout-guard skip stays a
+        skip; any other outcome becomes "could not verify: the domain controller
+        is not ready", whatever the bind answered.
+        """
+        if not dc_not_ready or result.is_valid() or result.skipped_for_lockout:
+            return result
+        print_info_debug(
+            f"[verify] NTLM {result.protocol_used} refusal "
+            f"({result.status.value}) disregarded: the domain controller reported "
+            "that it is not ready."
+        )
+        return _dc_not_ready_result(
+            username=result.username,
+            domain=result.domain,
+            credential_type=result.credential_type,
+            protocol_used=result.protocol_used or "kerberos",
         )
 
     @staticmethod
@@ -850,8 +1031,17 @@ class CredentialService(BaseService):
         nt_hash: Optional[str],
         credential_type: str,
         posture_snapshot: Any = None,
+        dc_not_ready: bool = False,
     ) -> "Optional[CredentialVerificationResult]":
-        """Attempt one NTLM LDAP bind. See :meth:`_verify_via_ntlm` for contract."""
+        """Attempt one NTLM LDAP bind. See :meth:`_verify_via_ntlm` for contract.
+
+        A refusal is a verdict only when the bind's own diagnostic names the
+        credential or the account (``data 52e``, ``775``...); a bare
+        ``invalidCredentials`` / ``SEC_E_LOGON_DENIED`` is not, and the SMB
+        backstop decides. When the domain controller said it is not ready, a
+        refusal of any shape ends the fallback with no verdict (the SMB backstop
+        would only send the secret once more to the same starting controller).
+        """
         from adscan_internal.services import ldap_transport_service as _ldap_mod
 
         try:
@@ -909,20 +1099,37 @@ class CredentialService(BaseService):
                     "trying SMB backstop."
                 )
                 return None
-            if self._is_ntlm_bind_rejection(exc):
-                print_info_debug(
-                    "[verify] NTLM LDAP bind rejected the credential — "
-                    "definitive INVALID verdict."
-                )
-                return CredentialVerificationResult(
-                    status=CredentialStatus.INVALID,
+            if dc_not_ready and self._is_ntlm_bind_refusal_shape(exc):
+                return _dc_not_ready_result(
                     username=username,
                     domain=domain,
                     credential_type=credential_type,
-                    error_message="Invalid credentials (validated via NTLM/LDAP)",
+                    protocol_used="ntlm-ldap",
+                )
+            if self._is_ntlm_bind_rejection(exc):
+                status, message = self._ntlm_bind_rejection_status(exc)
+                print_info_debug(
+                    "[verify] NTLM LDAP bind rejected the credential with a "
+                    f"credential sub-status: definitive {status.value} verdict."
+                )
+                return CredentialVerificationResult(
+                    status=status,
+                    username=username,
+                    domain=domain,
+                    credential_type=credential_type,
+                    error_message=message,
                     protocol_used="ntlm-ldap",
                     verdict_is_definitive=True,
                 )
+            if self._is_ntlm_bind_refusal_shape(exc):
+                # A bare refusal without the sub-status that names the
+                # credential: NTLM disabled by policy and a starting domain
+                # controller answer exactly this. Not a verdict; SMB decides.
+                print_info_debug(
+                    "[verify] NTLM LDAP bind refused without a credential "
+                    "sub-status; not a verdict, trying SMB backstop."
+                )
+                return None
             # Anything we cannot classify (e.g. strongerAuthRequired / channel
             # binding) is not a credential verdict — fall through to SMB.
             telemetry.capture_exception(exc)
@@ -1075,15 +1282,13 @@ class CredentialService(BaseService):
         return None
 
     @staticmethod
-    def _is_ntlm_bind_rejection(exc: BaseException) -> bool:
-        """Return whether an LDAP exception is a definitive NTLM credential rejection.
+    def _is_ntlm_bind_refusal_shape(exc: BaseException) -> bool:
+        """Whether an LDAP exception is SHAPED like a credential refusal.
 
-        A completed bind that the DC rejected with ``invalidCredentials`` /
-        ``SEC_E_LOGON_DENIED`` (the badldap shapes for a bad NTLM password) is a
-        real verdict. ``strongerAuthRequired`` / ``SEC_E_BAD_BINDINGS`` are
-        signing/channel-binding policy, NOT a credential verdict, so they are
-        excluded — those mean "this transport could not carry the bind", which
-        is inconclusive, not INVALID.
+        ``invalidCredentials`` / ``SEC_E_LOGON_DENIED``, excluding the signing
+        and channel-binding policy answers (``strongerAuthRequired`` /
+        ``SEC_E_BAD_BINDINGS``), which mean the transport could not carry the
+        bind. A shape, not a verdict: see :meth:`_is_ntlm_bind_rejection`.
         """
         text = " ".join(
             f"{type(c).__name__}: {c}".lower()
@@ -1092,6 +1297,52 @@ class CredentialService(BaseService):
         if "strongerauthrequired" in text or "sec_e_bad_bindings" in text:
             return False
         return "invalidcredentials" in text or "sec_e_logon_denied" in text
+
+    @staticmethod
+    def _is_ntlm_bind_rejection(exc: BaseException) -> bool:
+        """Whether the DC's bind diagnostic names the credential or the account.
+
+        The verdict is the lockout guard's classifier over the bind's raw
+        diagnostic (``ldap_bind_credential_rejection``): ``data 52e`` is a wrong
+        secret, ``533``/``775``/``701``/``532``/``773`` the account's state. A
+        bare ``invalidCredentials`` / ``SEC_E_LOGON_DENIED`` is not a verdict.
+        """
+        from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+            ldap_bind_credential_rejection,
+        )
+
+        if not CredentialService._is_ntlm_bind_refusal_shape(exc):
+            return False
+        return ldap_bind_credential_rejection(exc) is not None
+
+    @staticmethod
+    def _ntlm_bind_rejection_status(
+        exc: BaseException,
+    ) -> "tuple[CredentialStatus, str]":
+        """The status a credential-naming bind refusal proves, with its message."""
+        from adscan_core.auth_outcome import AuthOutcome  # noqa: PLC0415
+        from adscan_internal.services.auth_error_classification import (  # noqa: PLC0415
+            ldap_bind_credential_verdict,
+        )
+
+        verdict = ldap_bind_credential_verdict(exc)
+        if verdict.outcome is AuthOutcome.ACCOUNT_STATE:
+            reason = verdict.reason or ""
+            if "locked" in reason:
+                return CredentialStatus.ACCOUNT_LOCKED, "Account locked out"
+            if "disabled" in reason:
+                return CredentialStatus.ACCOUNT_DISABLED, "Account disabled"
+            if "change its password" in reason:
+                return (
+                    CredentialStatus.PASSWORD_MUST_CHANGE,
+                    "Password must be changed before logon",
+                )
+            if "expired" in reason:
+                return CredentialStatus.ACCOUNT_RESTRICTION, "Account expired"
+        return (
+            CredentialStatus.INVALID,
+            "Invalid credentials (validated via NTLM/LDAP)",
+        )
 
     async def _ldap_get_account_status(
         self,

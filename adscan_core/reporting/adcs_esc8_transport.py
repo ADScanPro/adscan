@@ -40,6 +40,13 @@ ESC8_TRANSPORT_KEY = "esc8_transport"
 
 _SCHEME_LABELS: dict[str, str] = {"http": "HTTP", "https": "HTTPS"}
 
+#: Which authentication protocol the coerced DC's authentication was relayed
+#: over. NTLM is the classic ESC8 avenue; Kerberos is used when the target has
+#: NTLM disabled (the DNS-prefix / opaque-blob relay). Both reach the SAME
+#: certsrv endpoint, so this is a property of HOW the authentication was carried,
+#: orthogonal to the HTTP/HTTPS scheme it was carried TO.
+_RELAY_AUTH_LABELS: dict[str, str] = {"ntlm": "NTLM", "kerberos": "Kerberos"}
+
 
 def _norm_scheme(scheme: Any) -> str:
     """Normalize a relayed-scheme value to ``"http"`` / ``"https"`` / ``""``."""
@@ -48,12 +55,20 @@ def _norm_scheme(scheme: Any) -> str:
     return name if name in _SCHEME_LABELS else ""
 
 
+def _norm_relay_auth(relay_auth: Any) -> str:
+    """Normalize a relay-auth value to ``"ntlm"`` / ``"kerberos"`` / ``""``."""
+
+    name = str(relay_auth or "").strip().lower()
+    return name if name in _RELAY_AUTH_LABELS else ""
+
+
 def build_esc8_transport(
     *,
     observed_scheme: Any = "",
     http_available: Any = None,
     https_available: Any = None,
     epa_enforced: Any = None,
+    relay_auth: Any = "",
 ) -> dict[str, Any]:
     """Build the ``esc8_transport`` block for one ESC8 finding.
 
@@ -70,6 +85,10 @@ def build_esc8_transport(
         epa_enforced: The observed EPA state on the HTTPS enrollment site
             (``WebEnrollmentProbeResult.epa_enforced``): ``True`` enforced,
             ``False`` not enforced, ``None`` not determined.
+        relay_auth: Which authentication protocol the coerced authentication was
+            relayed over (``"ntlm"`` / ``"kerberos"``), chosen from the domain's
+            detected NTLM posture. Empty when no relay ran (aborted before
+            coercion / a theoretical edge).
 
     Returns:
         The block to stamp on the ESC8 edge evidence / notes. ``observed`` is
@@ -87,6 +106,7 @@ def build_esc8_transport(
         "http_available": http,
         "https_available": https,
         "epa_enforced": epa,
+        "relay_auth": _norm_relay_auth(relay_auth),
     }
 
 
@@ -100,6 +120,25 @@ def _available_label(http: Any, https: Any) -> str:
         return "HTTP"
     if https is True:
         return "HTTPS"
+    return ""
+
+
+def _relay_auth_summary(relay_auth: str) -> str:
+    """One client sentence naming the protocol the authentication was relayed over.
+
+    States WHY Kerberos was used (NTLM disabled on the target), because that is
+    the observation a reader needs: the classic ESC8 avenue is NTLM, and a
+    Kerberos relay signals the target already blocks NTLM but the certsrv
+    endpoint still accepts a relayed Kerberos authentication.
+    """
+
+    if relay_auth == "kerberos":
+        return _(
+            "The coerced authentication was relayed over Kerberos, because NTLM "
+            "is disabled on the target."
+        )
+    if relay_auth == "ntlm":
+        return _("The coerced authentication was relayed over NTLM.")
     return ""
 
 
@@ -198,6 +237,7 @@ def esc8_transport_view(block: Any) -> dict[str, Any]:
             "observed_scheme": "",
             "available": "",
             "epa": "",
+            "relay_auth": "",
             "summary": "",
             "remediation_lines": [],
         }
@@ -208,6 +248,7 @@ def esc8_transport_view(block: Any) -> dict[str, Any]:
     https = None if https is None else bool(https)
     epa = block.get("epa_enforced")
     epa = None if epa is None else bool(epa)
+    relay_auth = _norm_relay_auth(block.get("relay_auth"))
 
     observed = bool(block.get("observed")) or bool(scheme)
     scheme_label = _SCHEME_LABELS.get(scheme, "")
@@ -260,11 +301,21 @@ def esc8_transport_view(block: Any) -> dict[str, Any]:
                 available=available,
             )
 
+    # The relay-auth sentence leads the summary: which protocol carried the
+    # coerced authentication is the first thing a reader needs, and a Kerberos
+    # relay is the signal that the target blocks NTLM yet certsrv still accepts
+    # the relayed Kerberos authentication. It rides the SAME ``summary`` field
+    # the report and the web panel already render, so no surface needs a new
+    # field to show it.
+    relay_auth_sentence = _relay_auth_summary(relay_auth)
+    summary = " ".join(part for part in (relay_auth_sentence, summary) if part)
+
     return {
-        "has_observation": observed or bool(available),
+        "has_observation": observed or bool(available) or bool(relay_auth),
         "observed_scheme": scheme_label,
         "available": available,
         "epa": epa_label,
+        "relay_auth": _RELAY_AUTH_LABELS.get(relay_auth, ""),
         "summary": summary,
         "remediation_lines": _remediation_lines(scheme, http, https, epa),
     }

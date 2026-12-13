@@ -6,7 +6,7 @@ one of three ways on a given OS:
 * ``NATIVE`` — implemented in-process in pure Python (e.g. mass DNS resolution
   via dnspython), so it is always available regardless of what is on disk.
 * ``EMBEDDED_BINARY`` — a bundled or installed helper executable (hashcat, john,
-  rclone, chromium via Playwright, …); available iff the binary is found.
+  chromium via Playwright, …); available iff the binary is found.
 * ``DEGRADE`` — deliberately not shipped on this OS; the capability is
   unavailable and the report says so honestly, with the native alternative the
   operator uses instead.
@@ -98,9 +98,10 @@ _TOOL_REGISTRY: dict[str, ToolCapability] = {
     ),
     "share_mapping": ToolCapability(
         key="share_mapping",
-        title="Share mapping and file transfer",
-        strategy_by_os={"posix": Strategy.EMBEDDED_BINARY, "windows": Strategy.EMBEDDED_BINARY},
-        binary_name="rclone",
+        title="Share mapping, review and file transfer",
+        strategy_by_os={"posix": Strategy.NATIVE, "windows": Strategy.NATIVE},
+        binary_name=None,
+        native_note="the in-process aiosmb share reader (services/share_reader.py)",
     ),
     "report_pdf": ToolCapability(
         key="report_pdf",
@@ -113,13 +114,6 @@ _TOOL_REGISTRY: dict[str, ToolCapability] = {
         title="Mass DNS resolution",
         strategy_by_os={"posix": Strategy.NATIVE, "windows": Strategy.NATIVE},
         binary_name=None,
-    ),
-    "share_spider": ToolCapability(
-        key="share_spider",
-        title="Share spidering",
-        strategy_by_os={"posix": Strategy.EMBEDDED_BINARY, "windows": Strategy.DEGRADE},
-        binary_name="manspider",
-        native_note="rclone is the primary path; manspider is the fallback, not shipped on Windows v1",
     ),
     "vm_forensics": ToolCapability(
         key="vm_forensics",
@@ -163,7 +157,7 @@ def resolve_bundled_tool(binary_name: str) -> Path | None:
     The bundled tools are each nested differently under ``tools/``:
 
     * ``tools/<name>[.exe]``                        (flat — kept for the future),
-    * ``tools/<name>/<name>[.exe]``                 (kerbrute, rclone),
+    * ``tools/<name>/<name>[.exe]``                 (kerbrute),
     * ``tools/<name>/<versioned>/<name>[.exe]``     (hashcat),
     * ``tools/<name>/<versioned>/run/<name>[.exe]`` (john).
 
@@ -171,7 +165,7 @@ def resolve_bundled_tool(binary_name: str) -> Path | None:
     ``tools/<name>/`` (depth ``<= _BUNDLED_SEARCH_MAX_DEPTH``). Only a real FILE
     matches — the ``tools/<name>`` directory itself never counts. This is the
     single source of truth every consumer (``resolve_john_path``, hashcat and
-    rclone discovery) should call so PAL availability and the per-tool resolvers
+    kerbrute discovery) should call so PAL availability and the per-tool resolvers
     can never disagree.
 
     Returns the resolved path, or ``None`` when no bundled binary exists.

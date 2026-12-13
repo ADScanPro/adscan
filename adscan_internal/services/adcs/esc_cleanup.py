@@ -1,7 +1,7 @@
 """Rollback context manager and ledger helpers for ESC exploitation."""
 from __future__ import annotations
 
-from adscan_internal.services.ledger_guard import ledger_or_warn
+from adscan_internal.services.ledger_guard import active_ledger, ledger_or_warn
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -225,7 +225,15 @@ def register_issued_certificate(
         reverter = _scheduled_certificate_reverter(
             shell, domain=domain, serial=serial, ca_name=ca_name, ca_host=ca_host
         )
-        if reverter:
+        # No account the run holds can revoke it yet, but the end-of-run pass
+        # still tries with whatever the run holds by then (a privileged
+        # credential recovered later), so it is scheduled with its account left
+        # unrecorded. It is announced as manual only if that attempt does not
+        # happen (``settle_scheduled_reverts``).
+        scheduled = bool(reverter) or _certificate_revocation_will_be_attempted(
+            shell, domain=domain, serial=serial, ca_name=ca_name, ca_host=ca_host
+        )
+        if scheduled:
             ledger.mark_revert_scheduled(
                 change_id,
                 remediation_command=remediation_command,
@@ -245,6 +253,69 @@ def register_issued_certificate(
     return change_id
 
 
+def _issued_certificate_entry(*, domain: str, serial, ca_name, ca_host) -> dict[str, Any]:
+    """The ledger shape the end-of-run pass judges an issued certificate by."""
+    return {
+        "kind": _tax.KIND_ISSUED_CERTIFICATE,
+        "domain": domain,
+        "revert_status": _tax.STATUS_MANUAL_REQUIRED,
+        "manual_reason": _tax.MANUAL_REASON_NOT_ATTEMPTED,
+        "detail": {"serial": serial, "ca_name": ca_name, "ca_host": ca_host},
+    }
+
+
+def _certificate_revocation_will_be_attempted(
+    shell: Any,
+    *,
+    domain: str,
+    serial: Optional[str],
+    ca_name: Optional[str],
+    ca_host: Optional[str],
+) -> bool:
+    """Whether the end-of-run pass will try to revoke this certificate at all."""
+    from adscan_internal.services.final_revert_pass import (  # noqa: PLC0415
+        revert_will_be_attempted,
+    )
+
+    return revert_will_be_attempted(
+        shell,
+        _issued_certificate_entry(
+            domain=domain, serial=serial, ca_name=ca_name, ca_host=ca_host
+        ),
+    )
+
+
+def issued_certificate_cleanup_line(shell: Any, change_id: Optional[str]) -> str:
+    """What happens to an issued certificate, read from its ledger record.
+
+    The operator line an issuance panel prints. It states what the ledger
+    recorded at registration (the same decision the end-of-run pass applies),
+    never a fixed "manual": a revocation scheduled for the end of the run says
+    so, and only a certificate nothing in this run will try to revoke reads as a
+    manual step for the client.
+    """
+    from adscan_core.reporting.cleanup_outcome import (  # noqa: PLC0415
+        REVERT_SCHEDULED_BY_KEY,
+        is_revert_scheduled,
+        scheduled_reverter_words,
+    )
+
+    ledger = active_ledger(shell)
+    entry = None
+    if change_id and ledger is not None:
+        getter = getattr(ledger, "get_change", None)
+        entry = getter(change_id) if callable(getter) else None
+    if not isinstance(entry, dict):
+        return "Not recorded as an environment change; revoke it on the CA by hand"
+    if is_revert_scheduled(entry):
+        who = scheduled_reverter_words(entry.get(REVERT_SCHEDULED_BY_KEY))
+        return (
+            f"Recorded as an environment change: revoked at the end of the run by {who}, "
+            "or left to the client as a manual step if no account can revoke it then"
+        )
+    return "Recorded as an environment change: revocation is a manual step for the client"
+
+
 def _scheduled_certificate_reverter(
     shell: Any,
     *,
@@ -258,13 +329,9 @@ def _scheduled_certificate_reverter(
 
     return scheduled_reverter(
         shell,
-        {
-            "kind": _tax.KIND_ISSUED_CERTIFICATE,
-            "domain": domain,
-            "revert_status": _tax.STATUS_MANUAL_REQUIRED,
-            "manual_reason": _tax.MANUAL_REASON_NOT_ATTEMPTED,
-            "detail": {"serial": serial, "ca_name": ca_name, "ca_host": ca_host},
-        },
+        _issued_certificate_entry(
+            domain=domain, serial=serial, ca_name=ca_name, ca_host=ca_host
+        ),
     )
 
 
@@ -285,6 +352,111 @@ def _issued_certificate_object_label(
     if request_id is not None:
         parts.append(f"Request ID {request_id}")
     return " · ".join(parts)
+
+
+def plan_relay_dns_record(
+    shell: Any,
+    *,
+    domain: str,
+    technique: str,
+    fqdn: str,
+    exec_username: str,
+    exec_password: str,
+    zone: Optional[str] = None,
+) -> Any:
+    """Write-ahead record of the ADIDNS A record a relay alias is about to create.
+
+    The Kerberos ESC8 relay writes a short-lived ADIDNS A record (the DNS-prefix
+    alias the coerced DC resolves to the scanner). It goes through the shared
+    write-ahead protocol (``services/write_intent``): the record is persisted
+    BEFORE the write, so a session killed between the write and the RAII
+    teardown still leaves a record carrying the removal command stamped here,
+    and the next session resolves it. The caller confirms it with
+    ``applied()`` once the record exists (``not_applied()`` when the directory
+    refused it), and :func:`settle_relay_dns_record` settles it from the
+    teardown's confirming re-read.
+
+    Returns the :class:`~adscan_internal.services.write_intent.WriteIntent`.
+    Raises ``WriteIntentNotPersisted`` when the record cannot be made durable:
+    the write must not run then.
+    """
+    from adscan_internal.services.write_intent import WriteIntent  # noqa: PLC0415
+
+    record_zone = zone or domain
+    intent = WriteIntent(
+        shell,
+        kind=_tax.KIND_DNS_RECORD_ADDED,
+        domain=domain,
+        target_domain=domain,
+        target=f"ADIDNS A record {fqdn}",
+        exec_username=exec_username,
+        exec_password=exec_password,
+        method=technique,
+        # The RAII scope removes the record itself; nothing to queue for exit.
+        queue_cleanup=False,
+    )
+    intent.plan(fqdn=fqdn, zone=record_zone)
+    ledger = active_ledger(shell)
+    if ledger is not None and intent.change_id:
+        try:
+            ledger.set_revert_metadata(
+                intent.change_id,
+                remediation_command=_tax.dns_record_added_remediation(
+                    fqdn=fqdn, zone=record_zone
+                ),
+                remediation_object_dn=fqdn,
+            )
+        except Exception as exc:  # noqa: BLE001 - the record exists; metadata is best effort
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return intent
+
+
+def settle_relay_dns_record(
+    shell: Any,
+    change_id: Optional[str],
+    *,
+    deleted: bool,
+    fqdn: str,
+    node_dn: str = "",
+    reverter: str = "",
+) -> None:
+    """Settle the relay DNS-record ledger entry from the teardown's outcome.
+
+    Called from the ADIDNS RAII scope's ``on_revert`` with ``deleted`` True only
+    when the directory accepted the delete AND the scope's re-read found the
+    dnsNode gone (``adidns.adidns_a_record_scope``). So a confirmed delete
+    settles ``reverted_confirmed`` with the dnsNode-absence re-read as its
+    verification; an unconfirmed one leaves the record for the cleanup report
+    naming the exact record to remove by hand. Never raises.
+
+    The record is created and removed inside the ADIDNS RAII scope as the
+    credential that wrote it, so there is no revert-credential precedence to
+    run; the settlement is confirmed by the scope's own re-read and recorded
+    here (allow-listed in ``test_revert_settlement_seams`` for that reason).
+    """
+    if not change_id:
+        return
+    ledger = active_ledger(shell)
+    if ledger is None:
+        return
+    try:
+        if deleted:
+            ledger.mark_reverted_confirmed(
+                change_id,
+                verification_method="adidns_dnsnode_absence_reread",
+                min_credential_principal=reverter or None,
+            )
+        else:
+            ledger.mark_manual_required(
+                change_id,
+                reason=_tax.MANUAL_REASON_REVERT_FAILED,
+                remediation_command=_tax.dns_record_added_remediation(fqdn=fqdn),
+                remediation_object_dn=node_dn or fqdn,
+            )
+    except Exception as exc:
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def register_ca_private_key_exfiltrated(

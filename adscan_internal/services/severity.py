@@ -283,10 +283,11 @@ def _grade_auth_to_tier0(
     not warrant the same alarm:
 
     * ``FULL`` (``AdminTo`` → LSASS/SYSTEM) — keep ``base``.
+    * ``CONDITIONAL_EXEC`` (``SQLAdmin`` — command execution as the SQL service
+      account by design, SYSTEM through SeImpersonate) — keep ``base``; ranked
+      above a session since 2026-12-07.
     * ``SESSION`` (``CanRDP`` / ``CanPSRemote`` / ``ExecuteDCOM``) — keep
       ``base``; a shell on the host is still a real foothold.
-    * ``CONDITIONAL_EXEC`` (``SQLAdmin`` — host exec only via an extra step) —
-      drop one band.
     * ``LOW`` (``SQLAccess`` — DB session, usually no host code-exec) — drop two
       bands.
     * ``NOT_APPLICABLE`` (auth edge with no mapped strength) — keep ``base``;
@@ -298,10 +299,14 @@ def _grade_auth_to_tier0(
     """
     if is_direct:
         return base
-    if strength in (ControlStrength.FULL, ControlStrength.SESSION, ControlStrength.NOT_APPLICABLE):
+    if strength in (
+        ControlStrength.FULL,
+        ControlStrength.CONDITIONAL_EXEC,
+        ControlStrength.SESSION,
+        ControlStrength.NOT_APPLICABLE,
+    ):
         return base
-    drop = 1 if strength is ControlStrength.CONDITIONAL_EXEC else 2
-    return _lower_severity(base, drop)
+    return _lower_severity(base, 2)
 
 
 # Downward-only severity band ladder (Tier 0 auth-edge refinement). INFO /

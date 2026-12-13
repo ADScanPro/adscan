@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import shlex
 from typing import Any, Protocol
 from rich.prompt import Prompt
@@ -329,7 +331,7 @@ def run_ligolo_command(shell: LigoloShell, args: str) -> None:
                     f"{item.pivot_username} -> {item.pivot_host}"
                     for item in candidates
                 ]
-                selected_idx = shell._questionary_select(  # type: ignore[attr-defined]
+                selected_idx = _prompt_events.ask_as("ligolo.run_ligolo_command.select_previous_pivot_relaunch", shell._questionary_select)(  # type: ignore[attr-defined]
                     "Select a previous pivot to relaunch:",
                     labels,
                 )
@@ -374,7 +376,7 @@ def run_ligolo_command(shell: LigoloShell, args: str) -> None:
                     print_error("[-] Failed to determine a default ligolo-ng API address.")
                     print_exception(show_locals=False, exception=exc)
                     action_choice = str(
-                        Prompt.ask(
+                        _prompt_events.ask_as("ligolo.run_ligolo_command.ligolo_api_recovery_action", Prompt.ask)(
                             "Ligolo API recovery action",
                             choices=["retry", "custom", "skip"],
                             default="retry",
@@ -387,7 +389,7 @@ def run_ligolo_command(shell: LigoloShell, args: str) -> None:
                     if action_choice == "retry":
                         continue
                     api_laddr = str(
-                        Prompt.ask(
+                        _prompt_events.ask_as("ligolo.run_ligolo_command.enter_ligolo_api_bind", Prompt.ask)(
                             "Enter the Ligolo API bind address",
                             default=DEFAULT_LIGOLO_PROXY_API_ADDR,
                         )

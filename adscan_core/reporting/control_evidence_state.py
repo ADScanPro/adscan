@@ -216,6 +216,40 @@ def _as_int(value: object) -> int:
         return 0
 
 
+def evidence_overview_fields(counts: Mapping[str, Any]) -> dict[str, Any]:
+    """The at-a-glance summary a framework's control register opens with.
+
+    Projects :func:`framework_evidence_counts` / :func:`evidence_counts_from_scorecard`
+    output into the stacked-bar segments over the measures related to the AD
+    checks, and the "not tested" pair over the framework's WHOLE transcribed
+    universe when it has one (``framework_universe.universe_counts``), so a full
+    bar over three measures never reads as full coverage (DESIGN.md 9.4). A
+    framework with no transcribed universe falls back to its related measures as
+    the total and its not-assessed state as the not-tested count (``total_scoped``).
+    No state or count is derived here; this module is the SSOT.
+    """
+    related = _as_int(counts.get("related_measures"))
+    segments = [
+        {"state": state, "count": _as_int(counts.get(state))}
+        for state in EVIDENCE_STATES
+        if _as_int(counts.get(state)) > 0
+    ]
+    has_universe = "universe_total" in counts
+    if has_universe:
+        not_tested = _as_int(counts.get("universe_not_assessed"))
+        not_tested_total = _as_int(counts.get("universe_total"))
+    else:
+        not_tested = _as_int(counts.get(EVIDENCE_NOT_ASSESSED))
+        not_tested_total = related
+    return {
+        "bar_segments": segments,
+        "related_measures": related,
+        "not_tested_n": not_tested,
+        "not_tested_total": not_tested_total,
+        "has_universe": has_universe,
+    }
+
+
 # ── Guard: what no render may say about a framework ─────────────────────────
 def _framework_alternation() -> str:
     """The frameworks' keys and short names, from the registry SSOT, as a regex."""
@@ -405,6 +439,7 @@ __all__ = [
     "RELATED_MEASURES_LABEL",
     "UNIVERSE_COUNT_KEYS",
     "evidence_counts_from_scorecard",
+    "evidence_overview_fields",
     "evidence_state",
     "evidence_state_label",
     "evidence_state_labels",

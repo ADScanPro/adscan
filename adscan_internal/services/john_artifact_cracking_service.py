@@ -13,7 +13,7 @@ import subprocess
 from adscan_core.pal import tools as pal_tools
 from adscan_core.pal.paths import bin_dir, tools_dir
 from adscan_core.pal.platform import is_windows
-from adscan_internal import print_info_debug, print_warning, print_warning_debug
+from adscan_internal import print_info_debug, print_warning
 from adscan_internal.rich_output import mark_sensitive
 from adscan_internal.services.base_service import BaseService
 from adscan_internal.services.cracking.john_hex_wordlist import build_hex_sidecar
@@ -142,106 +142,6 @@ class JohnArtifactCrackingService(BaseService):
             if normalized and os.path.exists(normalized):
                 return os.path.realpath(normalized)
         return None
-
-    @staticmethod
-    def resolve_converter_path(converter_name: str) -> str | None:
-        """Resolve one ``*2john`` converter path from official and legacy locations."""
-        normalized_name = str(converter_name or "").strip()
-        if not normalized_name:
-            return None
-
-        bin_root = bin_dir()
-        john_run = tools_dir() / "john" / "run"
-        candidates = [
-            shutil.which(normalized_name),
-            shutil.which(f"{normalized_name}.py"),
-            shutil.which(f"{normalized_name}.pl"),
-            str(bin_root / normalized_name),
-            str(bin_root / f"{normalized_name}.py"),
-            str(bin_root / f"{normalized_name}.pl"),
-            str(john_run / normalized_name),
-            str(john_run / f"{normalized_name}.py"),
-            str(john_run / f"{normalized_name}.pl"),
-        ]
-
-        if normalized_name == "keepass2john":
-            candidates.extend(
-                [
-                    str(tools_dir() / "keepass2john" / "keepass2john.py"),
-                    "reference/keepass2john/keepass2john.py",
-                ]
-            )
-
-        for candidate in candidates:
-            normalized = str(candidate or "").strip()
-            if normalized and os.path.exists(normalized):
-                return normalized
-        return None
-
-    def extract_hash_with_script(
-        self,
-        *,
-        script_path: str,
-        input_paths: list[str],
-        hash_file: str,
-        python_executable: str | None = None,
-        timeout: int = 300,
-    ) -> bool:
-        """Run one external converter script and persist the resulting John hash."""
-        if not self._command_executor:
-            return False
-        normalized_inputs = [
-            str(path or "").strip() for path in input_paths if str(path or "").strip()
-        ]
-        if not script_path or not normalized_inputs or not hash_file:
-            return False
-
-        os.makedirs(os.path.dirname(hash_file) or ".", exist_ok=True)
-        files_str = " ".join(_shell_quote(path) for path in normalized_inputs)
-        command = self._build_converter_command(
-            converter_path=script_path,
-            files_str=files_str,
-            hash_file=hash_file,
-            python_executable=python_executable,
-        )
-        print_info_debug(
-            "John artifact converter command: "
-            f"script={mark_sensitive(script_path, 'path')} "
-            f"hash_file={mark_sensitive(hash_file, 'path')} "
-            f"inputs={len(normalized_inputs)}"
-        )
-        completed = self._command_executor(
-            command,
-            timeout=timeout,
-            use_clean_env=True,
-        )
-        self.normalize_hash_file(hash_file)
-        if completed is None:
-            return False
-        if os.path.exists(hash_file) and os.path.getsize(hash_file) > 0:
-            return True
-        print_warning_debug(
-            "John artifact converter produced no hash output: "
-            f"script={mark_sensitive(script_path, 'path')} rc={completed.returncode}"
-        )
-        return False
-
-    @staticmethod
-    def _build_converter_command(
-        *,
-        converter_path: str,
-        files_str: str,
-        hash_file: str,
-        python_executable: str | None = None,
-    ) -> str:
-        """Build one converter command line that persists output through ``tee``."""
-        normalized_converter = str(converter_path or "").strip()
-        normalized_python = str(python_executable or "python3").strip() or "python3"
-        if normalized_converter.endswith(".py"):
-            runner = f"{_shell_quote(normalized_python)} {_shell_quote(normalized_converter)}"
-        else:
-            runner = _shell_quote(normalized_converter)
-        return f"{runner} {files_str} | tee {_shell_quote(hash_file)}"
 
     def crack_hash(
         self,

@@ -252,6 +252,20 @@ FORCE_GPO_REFRESH_ON = "on"
 FORCE_GPO_REFRESH_OFF = "off"
 
 
+# The AD CS ESC8 (web-enrollment relay) step relays the coerced DC's
+# authentication to the CA over NTLM by default, and over Kerberos when the
+# target has NTLM disabled. The Kerberos variant uses the CredMarshalTargetInfo
+# DNS-prefix trick, which writes a short-lived ADIDNS record in the client's DNS
+# (removed after, recorded in the change ledger as ``dns_record_added``). The
+# NTLM variant writes no DNS record. This setting lets a policy refuse the
+# Kerberos variant while still allowing the NTLM one, so an environment that
+# forbids any DNS write still proves the NTLM ESC8 path. Read by the ESC8
+# executor through :func:`esc8_kerberos_relay_allowed`.
+ESC8_KERBEROS_RELAY = "esc8_kerberos_relay"
+ESC8_KERBEROS_RELAY_ALLOW = "allow"
+ESC8_KERBEROS_RELAY_REFUSE = "refuse"
+
+
 # ── Setting placement (where a setting lives in the editor and disclosure) ────
 # Every setting is placed at the lowest level it belongs to (design
 # 2026-11-27-scan-policy-editor-settings-by-family-and-inline-scope, Decision 1):
@@ -276,6 +290,9 @@ PLACEMENT_STEP_DCSYNC = "step:dcsync"
 PLACEMENT_STEP_GPO_WRITE = "step:grouppolicyabuse"
 #: AD CS ESC5, whose execution copies the CA private key (``CA_KEY_BACKUP``).
 PLACEMENT_STEP_CA_KEY_BACKUP = "step:adcsesc5"
+#: AD CS ESC8 (web-enrollment relay), whose Kerberos variant writes a DNS record
+#: (``ESC8_KERBEROS_RELAY`` governs whether that variant may run).
+PLACEMENT_STEP_ESC8 = "step:adcsesc8"
 #: Kerberos delegation and trusts (RBCD and S4U both mint a computer account, so
 #: the machine-account lifecycle is a family setting, not a per-step one).
 PLACEMENT_FAMILY_DELEGATION_TRUSTS = "family:delegation_trusts"
@@ -466,6 +483,12 @@ class PolicySetting:
             ``step:<check_id>`` (a parameter of one check, shown only when it is
             enabled) or ``family:<family_id>`` (shared by a family, shown when
             any of its checks is enabled). See :func:`placement_kind`.
+        editor_hidden: A retired setting kept only so a policy saved with it
+            still loads and still behaves as saved. The editor, the CLI
+            walkthrough and the disclosure leave it out unless the policy
+            explicitly stores a value other than its default (then it is shown,
+            so the operator can see and reset what the policy does). See
+            :meth:`offered`.
     """
 
     key: str
@@ -485,6 +508,24 @@ class PolicySetting:
     group: str = ""
     default_note: str = ""
     placement: str = PLACEMENT_GLOBAL
+    editor_hidden: bool = False
+
+    def offered(
+        self, explicit: Mapping[str, Any] | None, environment: str | None, base: str | None = None
+    ) -> bool:
+        """Whether the editor, the CLI walkthrough and the disclosure show this setting.
+
+        Always, unless it is :attr:`editor_hidden`; a hidden one only when the
+        policy's ``explicit`` block stores a value other than the default it
+        would inherit (an older saved policy keeps showing what it does).
+        """
+        if not self.editor_hidden:
+            return True
+        block = migrate_legacy_settings(explicit) if isinstance(explicit, Mapping) else {}
+        raw = str(block.get(self.key) or "").strip().lower()
+        if not raw or not self.allows(raw, environment, base):
+            return False
+        return self.normalize(raw) != self.normalize(self.default_for(environment, base))
 
     def _tokens(self, value: Any) -> list[str] | None:
         """A ``multi`` value's choices, or ``None`` when it is not a valid set."""
@@ -1231,6 +1272,37 @@ SETTINGS: tuple[PolicySetting, ...] = (
         placement=PLACEMENT_STEP_GPO_WRITE,
     ),
     PolicySetting(
+        key=ESC8_KERBEROS_RELAY,
+        label="AD CS ESC8 relay over Kerberos",
+        description=(
+            "When the AD CS web-enrollment relay step (ESC8) runs against a target with "
+            "NTLM disabled, ADscan can relay the coerced authentication over Kerberos "
+            "instead. This variant writes a short-lived DNS record in the domain (the "
+            "name the coerced host authenticates to) and removes it afterwards. The NTLM "
+            "variant writes no DNS record. Refusing this keeps the NTLM ESC8 path; where "
+            "NTLM is disabled and this is refused, ESC8 reports as not run, with the "
+            "reason, rather than relaying over NTLM that would fail."
+        ),
+        choices=(
+            (
+                ESC8_KERBEROS_RELAY_ALLOW,
+                "Allow the Kerberos variant",
+                "Relay over Kerberos when NTLM is disabled, writing and then removing a "
+                "short-lived DNS record.",
+            ),
+            (
+                ESC8_KERBEROS_RELAY_REFUSE,
+                "NTLM relay only",
+                "Never write the DNS record the Kerberos variant needs; prove only the "
+                "NTLM ESC8 path.",
+            ),
+        ),
+        lab_default=ESC8_KERBEROS_RELAY_ALLOW,
+        real_default=ESC8_KERBEROS_RELAY_ALLOW,
+        base_defaults={"production_sensitive": ESC8_KERBEROS_RELAY_REFUSE},
+        placement=PLACEMENT_STEP_ESC8,
+    ),
+    PolicySetting(
         key=BACKGROUND_CRACK_WAIT,
         label="Wait for background password cracks",
         description=(
@@ -1278,6 +1350,11 @@ SETTINGS: tuple[PolicySetting, ...] = (
         lab_default="0",
         real_default="0",
         base_defaults={"production_sensitive": "0"},
+        # Spec 2026-12-09 section 16(2): a scan never waits for password
+        # recovery; the report is written at scan end and a new version is
+        # issued when recovery settles. The setting is retired from the editors
+        # and read only for a policy saved with it (back-compatible).
+        editor_hidden=True,
     ),
     *_account_effect_settings(),
 )
@@ -1728,6 +1805,20 @@ def force_gpo_refresh_enabled(shell: Any) -> bool:
         return False
 
 
+def esc8_kerberos_relay_allowed(shell: Any) -> bool:
+    """Whether the active policy allows the ESC8 relay to use Kerberos.
+
+    The Kerberos variant writes a short-lived DNS record, so a
+    production-sensitive policy refuses it while keeping the NTLM ESC8 path.
+    Never raises: an unreadable shell reads as the real-environment default
+    (allow), the same value :func:`policy_setting` falls back to.
+    """
+    try:
+        return policy_setting(shell, ESC8_KERBEROS_RELAY) == ESC8_KERBEROS_RELAY_ALLOW
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def background_crack_wait_minutes(shell: Any) -> int:
     """Minutes an unattended scan waits at its end for running background cracks.
 
@@ -1829,7 +1920,7 @@ def settings_lines(definition: Any, *, environment: str | None = None) -> list[s
     return [
         f"{s.label}: {_setting_display(s, values, attended=attended, explicit_block=explicit_block, env=env)}"
         for s in SETTINGS
-        if s.applies(values)
+        if s.applies(values) and s.offered(explicit, env, _definition_base(definition))
     ]
 
 
@@ -1900,7 +1991,7 @@ def settings_disclosure(
 
     entries: list[SettingDisclosureEntry] = []
     for s in SETTINGS:
-        if not s.applies(values):
+        if not s.applies(values) or not s.offered(explicit, env, _definition_base(definition)):
             continue
         owner_label, owner_enabled = _owner(s.placement)
         entries.append(
@@ -2044,6 +2135,9 @@ def settings_catalog() -> list[dict[str, Any]]:
             "placement_kind": placement_kind(s.placement),
             "placement_owner": placement_owner_id(s.placement),
             "placement_owner_label": _placement_owner_label(s.placement),
+            # A retired setting: the editor shows it only when the policy
+            # stores a value other than its default (see PolicySetting.offered).
+            "hidden": s.editor_hidden,
         }
         for s in SETTINGS
     ]
@@ -2110,6 +2204,10 @@ __all__ = (
     "settings_coupling_error",
     "DOWNLOADED_FILES",
     "DOWNLOADED_FILE_EXPIRY",
+    "ESC8_KERBEROS_RELAY",
+    "ESC8_KERBEROS_RELAY_ALLOW",
+    "ESC8_KERBEROS_RELAY_REFUSE",
+    "esc8_kerberos_relay_allowed",
     "FORCE_GPO_REFRESH",
     "FORCE_GPO_REFRESH_OFF",
     "FORCE_GPO_REFRESH_ON",
@@ -2170,6 +2268,7 @@ __all__ = (
     "PLACEMENT_STEP_DCSYNC",
     "PLACEMENT_STEP_GPO_WRITE",
     "PLACEMENT_STEP_CA_KEY_BACKUP",
+    "PLACEMENT_STEP_ESC8",
     "PLACEMENT_FAMILY_DELEGATION_TRUSTS",
     "PLACEMENT_FAMILY_COERCION_RELAY",
     "SettingDisclosureEntry",

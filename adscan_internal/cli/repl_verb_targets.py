@@ -214,6 +214,16 @@ REPL_VERB_TARGETS: dict[str, VerbTargets] = {
     ),
     "posture": VerbTargets(grammars=(("=probe", AXIS_DOMAIN),)),
     "cleanup_credential": VerbTargets(grammars=(("=set", AXIS_DOMAIN),)),
+    # ``tier set <object> <tier>`` / ``tier clear <object>`` name a directory
+    # object (user, computer or group) and its domain through ``--domain``.
+    "tier": VerbTargets(
+        grammars=(
+            ("=set", AXIS_ACCOUNT, "_tier"),
+            ("=clear", AXIS_ACCOUNT),
+            ("=list",),
+        ),
+        flags=frozenset({AXIS_DOMAIN}),
+    ),
 }
 
 _LOCAL = "works on the workspace's own files; nothing is contacted"
@@ -242,6 +252,7 @@ REPL_VERBS_WITHOUT_TARGET: dict[str, str] = {
     "cat": _LOCAL,
     "clear_all": _LOCAL,
     # Offline: continues cracking hash lists the workspace already holds.
+    "recover": _LOCAL,
     "recover_passwords": _LOCAL,
     "rerun_recovered_routes": (
         "activates recovered credentials through the scan-end activation seam; "

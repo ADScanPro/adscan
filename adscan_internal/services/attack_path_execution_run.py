@@ -92,6 +92,7 @@ from adscan_core.reporting.execution_failure_explanations import (
     is_attempted_step_status,
     resolve_step_failure_reason,
 )
+from adscan_core import prompt_events as _prompt_events
 from adscan_core.path_offer import display_label, route_path_id
 from adscan_core.reporting.principal_display import declares_node_identities
 from adscan_core.sensitive import strip_sensitive_markers
@@ -103,6 +104,12 @@ from adscan_core.theme import (
 )
 from adscan_internal import print_exception, print_info, print_info_debug, telemetry
 from adscan_internal.rich_output import mark_sensitive, print_panel
+
+#: The question asked before each attack step runs (``adscan_core/prompt_events.py``).
+#: One id for the question whichever channel asks it (the shell or Rich).
+STEP_PROMPT_ID = "attack_path.step_gate"
+#: The question asked before a change made inside an approved step.
+CHANGE_PROMPT_ID = "attack_path.change_gate"
 
 _ACTIVE_RUN_ATTR = "_attack_path_execution_run"
 
@@ -1331,7 +1338,7 @@ class AttackPathExecutionRun:
         the debug log, as a sanitized signature.
         """
         notes = state.status_notes
-        status = state.status if is_attempted_step_status(state.status) else "attempted"
+        status = state.status if is_attempted_step_status(state.status, state.status_notes) else "attempted"
         reason = resolve_step_failure_reason(
             status,
             notes,
@@ -1394,7 +1401,7 @@ class AttackPathExecutionRun:
 
     def _persist_reason_code(self, step: PlanStep, state: "_StepState", code: str) -> None:
         """Write a cause the run observed onto the step's edge, best-effort."""
-        if not is_attempted_step_status(state.status):
+        if not is_attempted_step_status(state.status, state.status_notes):
             return
         if normalize_reason_code(state.status_notes.get("reason_code")) == code:
             return
@@ -1483,7 +1490,9 @@ class AttackPathExecutionRun:
         confirm = getattr(self.shell, "_questionary_confirm", None)
         if callable(confirm):
             try:
-                resolved = confirm(prompt, default=False, timeout_result=False, context=context)
+                resolved = _prompt_events.ask_as(STEP_PROMPT_ID, confirm)(
+                    prompt, default=False, timeout_result=False, context=context
+                )
                 if isinstance(resolved, bool):
                     return resolved
             except TypeError:
@@ -1494,7 +1503,7 @@ class AttackPathExecutionRun:
             return False
         from rich.prompt import Confirm  # noqa: PLC0415
 
-        return bool(Confirm.ask(prompt, default=False))
+        return bool(_prompt_events.ask_as(STEP_PROMPT_ID, Confirm.ask)(prompt, default=False))
 
     def confirm_environment_change(self, prompt: str, *, change_kind: str) -> bool | None:
         """Ask the operator to approve one change made INSIDE the current step.
@@ -1538,7 +1547,9 @@ class AttackPathExecutionRun:
         confirm = getattr(self.shell, "_questionary_confirm", None)
         if callable(confirm):
             try:
-                resolved = confirm(prompt, default=False, timeout_result=False, context=context)
+                resolved = _prompt_events.ask_as(CHANGE_PROMPT_ID, confirm)(
+                    prompt, default=False, timeout_result=False, context=context
+                )
                 if isinstance(resolved, bool):
                     return resolved
             except TypeError:
@@ -1550,7 +1561,7 @@ class AttackPathExecutionRun:
             return False
         from rich.prompt import Confirm  # noqa: PLC0415
 
-        return bool(Confirm.ask(prompt, default=False))
+        return bool(_prompt_events.ask_as(CHANGE_PROMPT_ID, Confirm.ask)(prompt, default=False))
 
     def _domain_compromised(self) -> bool:
         domains_data = getattr(self.shell, "domains_data", None)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from collections import Counter
 from typing import Any, Literal
@@ -202,7 +204,7 @@ def select_confirmed_service_access_followup_targets(
         return confirmed_findings, False
 
     options = [finding.host for finding in confirmed_findings]
-    selected_hosts = selector(
+    selected_hosts = _prompt_events.ask_as("service_access_results.select_confirmed_service_access_followup_targets", selector)(
         f"Select confirmed {service.upper()} hosts to access:",
         options,
         default_values=options,

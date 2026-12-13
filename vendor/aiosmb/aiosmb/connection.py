@@ -29,6 +29,7 @@ from aiosmb.wintypes.dtyp.constrcuted_security.guid import *
 from aiosmb.wintypes.fscc.structures.fileinfoclass import FileInfoClass
 from aiosmb.wintypes.fscc.structures.FileFullDirectoryInformation import FileFullDirectoryInformationList
 from aiosmb.wintypes.fscc.FileAttributes import FileAttributes
+from aiosmb.wintypes.access_mask import FileAccessMask
 
 from winacl.dtyp.security_descriptor import SECURITY_DESCRIPTOR
 from winacl.functions.constants import SE_OBJECT_TYPE
@@ -43,6 +44,35 @@ from unicrypto.kdf import KDF_CounterMode
 from aiosmb.protocol.compression.lznt1 import compress as lznt1_compress
 from aiosmb.protocol.compression.lznt1 import decompress as lznt1_decompress
 from asysocks.unicomm.client import UniClient
+
+try:
+	# OpenSSL's AES-CMAC (``cryptography`` is an aiosmb dependency). unicrypto's
+	# AES_CMAC is pure Python: it was a fifth of the CPU of a signed share read.
+	from cryptography.hazmat.primitives.cmac import CMAC as _OpenSSLCMAC
+	from cryptography.hazmat.primitives.ciphers import algorithms as _cmac_algorithms
+except Exception:  # pragma: no cover - fall back to the pure-Python implementation
+	_OpenSSLCMAC = None
+
+
+def _aes_cmac(key: bytes, data: bytes) -> bytes:
+	"""AES-CMAC of ``data`` (SMB 3.x signing), native when available."""
+	if _OpenSSLCMAC is not None:
+		mac = _OpenSSLCMAC(_cmac_algorithms.AES(key))
+		mac.update(data)
+		return mac.finalize()
+	return AES_CMAC(key, data, len(data))
+
+
+class _PaddedMessage:
+	"""A compounded request as it is signed: its bytes plus the 8-byte alignment padding."""
+	def __init__(self, msg, padding):
+		self.msg = msg
+		self.header = msg.header
+		self.padding = padding
+
+	def to_bytes(self):
+		return self.msg.to_bytes() + b'\x00' * self.padding
+
 
 class SMBConnectionStatus(enum.Enum):
 	NEGOTIATING = 'NEGOTIATING'
@@ -354,35 +384,42 @@ class SMBConnection:
 					else:
 						raise Exception('Server sent chained compression, but its not implemented here')
 					
+				received = []
 				if msg_data[0] == 0xFE:
-					#version2
-					msg = SMB2Message.from_bytes(msg_data)
+					#version2. A compounded reply carries several responses in one
+					#frame, chained by NextCommand (MS-SMB2 3.2.5.1.9): split it.
+					offset = 0
+					while True:
+						next_command = int.from_bytes(msg_data[offset+20:offset+24], byteorder='little', signed=False)
+						chunk = msg_data[offset:offset+next_command] if next_command else msg_data[offset:]
+						received.append((SMB2Message.from_bytes(chunk), chunk))
+						if not next_command or offset + next_command >= len(msg_data):
+							break
+						offset += next_command
 
 				if msg_data[0] == 0xFF:
 					#version1
-					msg = SMBMessage.from_bytes(msg_data)
-					
+					received.append((SMBMessage.from_bytes(msg_data), msg_data))
 
-				#logger.log(1, '__handle_smb_in got new message with Id %s' % msg.header.MessageId)
-				#print(msg)
-				
-				if msg.header.Status == NTStatus.PENDING:
-					if msg.header.MessageId in self.messageIdToOplock:
-						self.messageIdToOplock[msg.header.MessageId].release()
-					self.pending_table[msg.header.MessageId] = SMBPendingMsg(msg.header.MessageId, self.OutstandingResponses, self.OutstandingResponsesEvent, timeout = self.target.PendingTimeout, max_renewal=self.target.PendingMaxRenewal)
-					await self.pending_table[msg.header.MessageId].run()
-					continue
+				for msg, msg_data in received:
+					#logger.log(1, '__handle_smb_in got new message with Id %s' % msg.header.MessageId)
+					if msg.header.Status == NTStatus.PENDING:
+						if msg.header.MessageId in self.messageIdToOplock:
+							self.messageIdToOplock[msg.header.MessageId].release()
+						self.pending_table[msg.header.MessageId] = SMBPendingMsg(msg.header.MessageId, self.OutstandingResponses, self.OutstandingResponsesEvent, timeout = self.target.PendingTimeout, max_renewal=self.target.PendingMaxRenewal)
+						await self.pending_table[msg.header.MessageId].run()
+						continue
 
-				if msg.header.MessageId in self.pending_table:
-					await self.pending_table[msg.header.MessageId].stop()
-					del self.pending_table[msg.header.MessageId]
+					if msg.header.MessageId in self.pending_table:
+						await self.pending_table[msg.header.MessageId].stop()
+						del self.pending_table[msg.header.MessageId]
 
-				self.OutstandingResponses[msg.header.MessageId] = (msg, msg_data)
-				if msg.header.MessageId in self.OutstandingResponsesEvent:
-					self.OutstandingResponsesEvent[msg.header.MessageId].set()
-				else:
-					#here we are loosing messages, the functionality for "SHARING_VIOLATION" should be implemented
-					continue
+					self.OutstandingResponses[msg.header.MessageId] = (msg, msg_data)
+					if msg.header.MessageId in self.OutstandingResponsesEvent:
+						self.OutstandingResponsesEvent[msg.header.MessageId].set()
+					else:
+						#here we are loosing messages, the functionality for "SHARING_VIOLATION" should be implemented
+						continue
 
 		except asyncio.CancelledError:
 			#the SMB connection is terminating
@@ -999,9 +1036,12 @@ class SMBConnection:
 			return False, e
 		
 		
-	async def recvSMB(self, message_id) -> Coroutine[SMB2Message, bytes, Exception]:
+	async def recvSMB(self, message_id, window_reserved = False) -> Coroutine[SMB2Message, bytes, Exception]:
 		"""
 		Returns an SMB message from the outstandingresponse dict, OR waits until the expected message_id appears.
+		``window_reserved``: the request already took its whole CreditCharge from the
+		sequence window when it was sent (a compound member), so the reply must not
+		advance the window again.
 		"""
 		try:
 			if message_id not in self.OutstandingResponses:
@@ -1013,7 +1053,7 @@ class SMBConnection:
 				# this indicates and exception, so the msg_data is the exception
 				raise msg_data
 			
-			if self.status != SMBConnectionStatus.NEGOTIATING:
+			if self.status != SMBConnectionStatus.NEGOTIATING and not window_reserved:
 				if self.selected_dialect != NegotiateDialects.SMB202:
 					self.SequenceWindow += (msg.header.CreditCharge - 1)
 
@@ -1036,7 +1076,7 @@ class SMBConnection:
 		else:
 			if self.SigningKey:
 				msg_data = msg.to_bytes()
-				signature = AES_CMAC(self.SigningKey, msg_data, len(msg_data))
+				signature = _aes_cmac(self.SigningKey, msg_data)
 				msg.header.Signature = signature
 				
 				#for future ref
@@ -1189,6 +1229,221 @@ class SMBConnection:
 		except Exception as e:
 			return None, e
 
+
+	async def send_compound(self, msgs):
+		"""
+		Sends related SMB2 requests as ONE compounded frame (MS-SMB2 3.2.4.1.4).
+		Every request after the first carries SMB2_FLAGS_RELATED_OPERATIONS, so it
+		acts on the FileId the previous one opened (pass 0xFF..FF as FileId).
+		Each request is signed on its own, over its 8-byte padded bytes; the whole
+		frame is encrypted once. Returns the message ids, in order.
+
+		One operation in flight per connection still holds: the caller awaits
+		every reply (recvSMB) before sending anything else on this connection.
+		"""
+		try:
+			if self.status != SMBConnectionStatus.RUNNING:
+				raise Exception('Compounding is only used on an established session')
+			if self.CompressionId is not None and self.EncryptionKey is not None:
+				raise NotImplementedError('Compounding with transport compression is not implemented')
+			self.activity_at = datetime.datetime.utcnow()
+			message_ids = []
+			for position, msg in enumerate(msgs):
+				if not msg.header.CreditCharge:
+					msg.header.CreditCharge = 1
+				# A request charged N credits consumes N message ids (MS-SMB2 3.2.4.1.5):
+				# the next member's id starts after all of them.
+				msg.header.MessageId = self.SequenceWindow
+				self.SequenceWindow += msg.header.CreditCharge
+				msg.header.SessionId = self.SessionId
+				msg.header.CreditReq = 127
+				if position > 0:
+					msg.header.Flags |= SMB2HeaderFlag.SMB2_FLAGS_RELATED_OPERATIONS
+				message_ids.append(msg.header.MessageId)
+			parts = []
+			for position, msg in enumerate(msgs):
+				last = position == len(msgs) - 1
+				msg.header.NextCommand = 0
+				raw_length = len(msg.to_bytes())
+				padding = 0 if last else (-raw_length) % 8
+				msg.header.NextCommand = 0 if last else raw_length + padding
+				if self.signing_required is True:
+					self.sign_message(_PaddedMessage(msg, padding))
+				parts.append(msg.to_bytes() + b'\x00' * padding)
+			data = b''.join(parts)
+			if self.encryption_required is True and self.EncryptionKey is not None:
+				data = self.encrypt_message(data).to_bytes()
+			for message_id in message_ids:
+				self.OutstandingResponsesEvent[message_id] = asyncio.Event()
+			await self.network_connection.write(data)
+			return message_ids, None
+		except Exception as e:
+			return None, e
+
+	async def list_directory_compound(self, tree_id, path, output_buffer_length = 65536):
+		"""
+		Lists one directory in ONE round trip: CREATE + QUERY_DIRECTORY +
+		QUERY_DIRECTORY + CLOSE, compounded. The classic open / query / query /
+		close sequence costs four round trips per directory, which is what makes
+		a deep share slow over a VPN.
+
+		Returns (entries, complete, error). ``complete`` is True when the second
+		query answered NO_MORE_FILES, so ``entries`` is the whole directory.
+		When the directory needed more than two buffers ``complete`` is False and
+		the caller lists it the classic way. The handle never outlives the call.
+		"""
+		try:
+			if self.session_closed or self.status == SMBConnectionStatus.CLOSED:
+				raise SMBConnectionTerminated()
+			if tree_id not in self.TreeConnectTable_id:
+				raise Exception('Unknown Tree ID! %s' % tree_id)
+			related_file_id = (1 << 128) - 1
+
+			create = CREATE_REQ()
+			create.RequestedOplockLevel = OplockLevel.SMB2_OPLOCK_LEVEL_NONE
+			create.ImpersonationLevel = ImpersonationLevel.Impersonation
+			create.DesiredAccess = FileAccessMask.FILE_READ_DATA
+			create.FileAttributes = 0
+			create.ShareAccess = ShareAccess.FILE_SHARE_READ
+			create.CreateDisposition = CreateDisposition.FILE_OPEN
+			create.CreateOptions = CreateOptions.FILE_DIRECTORY_FILE | CreateOptions.FILE_SYNCHRONOUS_IO_NONALERT
+			create.Name = path
+			create.CreateContext = None
+
+			msgs = []
+			header = SMB2Header_SYNC()
+			header.Command = SMB2Command.CREATE
+			header.TreeId = tree_id
+			msgs.append(SMB2Message(header, create))
+			for _ in range(2):
+				query = QUERY_DIRECTORY_REQ()
+				query.FileInformationClass = FileInfoClass.FileFullDirectoryInformation
+				query.Flags = 0
+				query.FileIndex = 0
+				query.FileId = related_file_id
+				query.FileName = '*'
+				query.OutputBufferLength = output_buffer_length
+				header = SMB2Header_SYNC()
+				header.Command = SMB2Command.QUERY_DIRECTORY
+				header.TreeId = tree_id
+				msgs.append(SMB2Message(header, query))
+			close = CLOSE_REQ()
+			close.Flags = CloseFlag.NONE
+			close.FileId = related_file_id
+			header = SMB2Header_SYNC()
+			header.Command = SMB2Command.CLOSE
+			header.TreeId = tree_id
+			msgs.append(SMB2Message(header, close))
+
+			message_ids, err = await self.send_compound(msgs)
+			if err is not None:
+				raise err
+			replies = []
+			first_error = None
+			for message_id in message_ids:
+				rply, _, err = await self.recvSMB(message_id, window_reserved = True)
+				if err is not None and first_error is None:
+					first_error = err
+				replies.append(rply)
+			if first_error is not None:
+				raise first_error
+
+			create_reply, first_query, second_query, _close_reply = replies
+			if create_reply.header.Status != NTStatus.SUCCESS:
+				raise SMBException('%s' % create_reply.header.Status.name, create_reply.header.Status)
+			entries = []
+			for query_reply in (first_query, second_query):
+				status = query_reply.header.Status
+				if status == NTStatus.NO_MORE_FILES:
+					return entries, True, None
+				if status != NTStatus.SUCCESS:
+					raise SMBException('%s' % status.name, status)
+				entries.extend(FileFullDirectoryInformationList.from_bytes(query_reply.command.Data))
+			return entries, False, None
+		except Exception as e:
+			return None, False, e
+
+	async def read_file_compound(self, tree_id, path, length):
+		"""
+		Reads the first ``length`` bytes of a file in ONE round trip: CREATE +
+		READ + CLOSE, compounded (MS-SMB2 3.2.4.1.4). A small file costs one
+		round trip instead of three, which is what decides the speed of a share
+		review over a VPN, where almost every candidate file is small.
+
+		Returns (data, end_of_file, error). ``end_of_file`` is the size the
+		server reported on open; when it is larger than ``len(data)`` the caller
+		reads the rest the classic way. The handle never outlives the call.
+		"""
+		try:
+			if self.session_closed or self.status == SMBConnectionStatus.CLOSED:
+				raise SMBConnectionTerminated()
+			if tree_id not in self.TreeConnectTable_id:
+				raise Exception('Unknown Tree ID! %s' % tree_id)
+			related_file_id = (1 << 128) - 1
+			length = max(1, int(length))
+
+			create = CREATE_REQ()
+			create.RequestedOplockLevel = OplockLevel.SMB2_OPLOCK_LEVEL_NONE
+			create.ImpersonationLevel = ImpersonationLevel.Impersonation
+			create.DesiredAccess = FileAccessMask.FILE_READ_DATA
+			create.FileAttributes = 0
+			create.ShareAccess = ShareAccess.FILE_SHARE_READ
+			create.CreateDisposition = CreateDisposition.FILE_OPEN
+			create.CreateOptions = CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_SYNCHRONOUS_IO_NONALERT
+			create.Name = path
+			create.CreateContext = None
+			header = SMB2Header_SYNC()
+			header.Command = SMB2Command.CREATE
+			header.TreeId = tree_id
+			msgs = [SMB2Message(header, create)]
+
+			read = READ_REQ()
+			read.Length = length
+			read.Offset = 0
+			read.FileId = related_file_id
+			read.MinimumCount = 0
+			read.RemainingBytes = 0
+			header = SMB2Header_SYNC()
+			header.Command = SMB2Command.READ
+			header.TreeId = tree_id
+			if self.selected_dialect != NegotiateDialects.SMB202 and self.SupportsMultiCredit:
+				header.CreditCharge = 1 + (length - 1) // 65536
+			else:
+				read.Length = min(65536, length)
+			msgs.append(SMB2Message(header, read))
+
+			close = CLOSE_REQ()
+			close.Flags = CloseFlag.NONE
+			close.FileId = related_file_id
+			header = SMB2Header_SYNC()
+			header.Command = SMB2Command.CLOSE
+			header.TreeId = tree_id
+			msgs.append(SMB2Message(header, close))
+
+			message_ids, err = await self.send_compound(msgs)
+			if err is not None:
+				raise err
+			replies = []
+			first_error = None
+			for message_id in message_ids:
+				rply, _, err = await self.recvSMB(message_id, window_reserved = True)
+				if err is not None and first_error is None:
+					first_error = err
+				replies.append(rply)
+			if first_error is not None:
+				raise first_error
+			create_reply, read_reply, _close_reply = replies
+			if create_reply.header.Status != NTStatus.SUCCESS:
+				raise SMBException('%s' % create_reply.header.Status.name, create_reply.header.Status)
+			end_of_file = int(create_reply.command.EndofFile)
+			status = read_reply.header.Status
+			if status in (NTStatus.SUCCESS, NTStatus.BUFFER_OVERFLOW):
+				return read_reply.command.Buffer, end_of_file, None
+			if status == NTStatus.END_OF_FILE:
+				return b'', end_of_file, None
+			raise SMBException('SMB READ Error!', status)
+		except Exception as e:
+			return None, None, e
 		
 	async def tree_connect(self, share_name:str):
 		"""

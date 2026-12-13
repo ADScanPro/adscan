@@ -40,6 +40,36 @@
         "at": {"type": "string"}
       }
     },
+    "object_reach": {
+      "type": "object",
+      "$comment": "From 2.4: what each object of this graph can compromise, derived from the graph itself on every build (Compromise Reach ladder, best first: domain_breaker, tier0_control, tier0_foothold, privileged_escalator, compromise_enabler). Graph reachability over the same relations the route search follows, not a validated route: executions are on the edges and in attack_paths_snapshot.json. epoch is the structural fingerprint of the graph it was derived on; a reader holding a graph whose fingerprint differs derives it again. objects lists only the objects that reach at least one class (an absent object reaches none), keyed by node id; distance gives, per class reached, the fewest steps (group membership and follow-up steps count none). summary counts the objects reaching each class.",
+      "properties": {
+        "version": {"type": "integer", "minimum": 1},
+        "epoch": {"type": "string"},
+        "classes": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "objects": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["class", "distance"],
+            "properties": {
+              "class": {"type": "string", "enum": ["domain_breaker", "tier0_control", "tier0_foothold", "privileged_escalator", "compromise_enabler", "none"]},
+              "distance": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+            }
+          }
+        }
+      }
+    },
+    "tier_overrides": {
+      "type": "object",
+      "$comment": "From 2.3: the client's Privilege-Tier corrections (tier_overrides.json) and what the build did with each: applied (the node's privilege_tier is the client's, basis client_override, the engine's own verdict kept in the node property privilege_tier_override), refused (refused_reason broad_identity, builtin_locked, control_locked, group_floor or locked_tier0), an applied one may carry warnings (lowered_admin_reported) and, for a group, its effect on the nested accounts (raised, lowered, kept); a member a group override reached carries via_group in privilege_tier_override or unmatched (no object of this domain matched). Absent when the workspace has no override.",
+      "properties": {
+        "applied": {"type": "array", "items": {"$ref": "#/$defs/tier_override_outcome"}},
+        "refused": {"type": "array", "items": {"$ref": "#/$defs/tier_override_outcome"}},
+        "unmatched": {"type": "array", "items": {"$ref": "#/$defs/tier_override_outcome"}}
+      }
+    },
     "nodes": {
       "type": "object",
       "$comment": "Keyed by node id, the same value as the node's id field.",
@@ -48,6 +78,24 @@
     "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
   },
   "$defs": {
+    "tier_override_outcome": {
+      "type": "object",
+      "required": ["object_type", "name", "tier"],
+      "properties": {
+        "object_type": {"type": "string"},
+        "domain": {"type": "string"},
+        "name": {"type": "string"},
+        "label": {"type": "string"},
+        "object_sid": {"type": "string"},
+        "tier": {"type": "string"},
+        "engine_tier": {"type": "string"},
+        "engine_basis": {"type": "string"},
+        "set_by": {"type": "string"},
+        "set_at": {"type": "string"},
+        "reason": {"type": "string"},
+        "refused_reason": {"type": "string"}
+      }
+    },
     "timestamp": {"type": "string", "minLength": 10, "maxLength": 64},
     "nullable_string": {"type": ["string", "null"]},
     "collection_stage": {
@@ -68,7 +116,7 @@
         "id": {"type": "string", "minLength": 1},
         "label": {"type": "string", "$comment": "The name a person reads. A GPO (kind GPO) is labelled with its display name and the first 8 characters of its policy GUID, 'Default Domain Policy (31B2F340)', or the full GUID when two GPOs would share a label. A GPO whose display name could not be read keeps its {GUID} label. Since 2.1; earlier files label a GPO with its {GUID}."},
         "name": {"type": "string"},
-        "kind": {"type": "string", "minLength": 1, "$comment": "Directory object class: User, Group, Computer, Domain, GPO, OU, Container, CertTemplate, EnterpriseCA, RootCA, AIACA, NTAuthStore, ... (open vocabulary)."},
+        "kind": {"type": "string", "minLength": 1, "$comment": "Directory object class: User, Group, Computer, Domain, GPO, OU, Container, CertTemplate, EnterpriseCA, RootCA, AIACA, NTAuthStore, ... (open vocabulary). Since 2.5, ComputerScope: the member computers a Group Policy grant covers and no route continues from, one node per grant scope, a terminal; properties.scope_host_count is how many."},
         "objectId": {"$ref": "#/$defs/nullable_string"},
         "properties": {"type": "object", "$comment": "Opaque. A GPO carries gpo_guid (its policy GUID, upper case, no braces: the GPMC Unique ID and Get-GPO -Guid value) and displayname when the directory returned one (since 2.1)."},
         "highvalue": {"type": "boolean"},
@@ -97,7 +145,7 @@
         "edge_type": {"type": "string"},
         "category": {"$ref": "#/$defs/nullable_string"},
         "vuln_key": {"$ref": "#/$defs/nullable_string"},
-        "notes": {"type": "object", "$comment": "Opaque. Since 2.2 an AD CS escalation edge (relation ADCSESC*) carries adcs_instances: one entry per certificate template on each live authority that publishes it ({template, template_object_id, template_dn, ca, ca_host, reach}) or, for an authority escalation, per authority ({template: \"\", ca, ca_object_id, ca_host, reach}); reach is reachable, unreachable, orphaned or not_contacted. An executed edge also records the authority the run went through (ca_used_for_run, ca_host_used_for_run) beside template_used_for_run. The state of each instance (executed, attempted, confirmed_by_configuration, data_gap, not_run, hygiene) is derived from the edge status and these fields when the file is read (adscan_core.reporting.adcs_step_instances), never stored."},
+        "notes": {"type": "object", "$comment": "Opaque. Since 2.2 an AD CS escalation edge (relation ADCSESC*) carries adcs_instances: one entry per certificate template on each live authority that publishes it ({template, template_object_id, template_dn, ca, ca_host, reach}) or, for an authority escalation, per authority ({template: \"\", ca, ca_object_id, ca_host, reach}); reach is reachable, unreachable, orphaned or not_contacted. An executed edge also records the authority the run went through (ca_used_for_run, ca_host_used_for_run) beside template_used_for_run. The state of each instance (executed, attempted, confirmed_by_configuration, data_gap, not_run, hygiene) is derived from the edge status and these fields when the file is read (adscan_core.reporting.adcs_step_instances), never stored. Since 2.6 a UserDescription edge (a credential read from an account attribute) carries field: the attribute the value was read from (description, info, ...)."},
         "evidence": {"type": "object"},
         "first_seen": {"$ref": "#/$defs/timestamp"},
         "last_seen": {"$ref": "#/$defs/timestamp"},

@@ -110,6 +110,7 @@ _ROUTE_COLLAPSE: dict[str, Message] = {
 _TIER_BASIS: dict[str, Message] = {
     "tier confidence\x04deterministic": "determinista",
     "tier confidence\x04inferred": "inferido",
+    "tier confidence\x04assigned by your team": "asignado por su equipo",
     "{confidence}: {reason}": "{reason} ({confidence})",
     "control-plane group membership": "pertenencia a un grupo del plano de control",
     "holds control over a Tier 0 asset": "controla un activo de Tier 0",
@@ -119,7 +120,18 @@ _TIER_BASIS: dict[str, Message] = {
         "host de sesiones multiusuario en el que usuarios estándar inician sesión de forma interactiva"
     ),
     "service identity that runs a Tier 1 application": "identidad de servicio que ejecuta una aplicación de Tier 1",
+    "administers a server of this tier": "administra un servidor de este Tier",
+    "Tier 0 by control of {host}, not by group membership": "Tier 0 por control de {host}, no por pertenencia a un grupo",
+    "Tier 0 by control of {host}, through membership of {group}": "Tier 0 por control de {host}, a través de la pertenencia a {group}",
+    "member of a group that administers a server of this tier": "miembro de un grupo que administra un servidor de este Tier",
     "member server by its server-role services": "servidor miembro por sus servicios de rol de servidor",
+    "your team corrected the tier ADscan inferred": "su equipo corrigió el tier que ADscan infirió",
+    'Tier 0 read directly from your directory; a correction cannot move it.': 'Tier 0 leído directamente de su directorio; una corrección no puede moverlo.',
+    'Every account or computer of the domain belongs to it, so its tier cannot be re-assigned.': 'Todas las cuentas o equipos del dominio pertenecen a él, por lo que su tier no se puede reasignar.',
+    'A built-in Tier 0 object of Active Directory; its tier cannot be lowered.': 'Un objeto Tier 0 integrado de Active Directory; su tier no se puede bajar.',
+    'It holds this tier through a group it belongs to; remove it from that group to change its tier.': 'Tiene este tier por un grupo al que pertenece. Para cambiarlo, sáquelo de ese grupo.',
+    'It administers or controls a Tier 0 asset; remove that access to change its tier.': 'Administra o controla un activo Tier 0. Para cambiar su tier, retire ese acceso.',
+    'No object of this name was found in the directory read by this scan.': 'No se encontró ningún objeto con este nombre en el directorio leído por este análisis.',
     "domain controller or control-plane role": "controlador de dominio o rol del plano de control",
     "member server": "servidor miembro",
 }
@@ -181,6 +193,9 @@ _LIFECYCLE: dict[str, Message] = {
     ),
     "No step of the route could be re-checked in the latest scan.": (
         "No se pudo volver a comprobar ningún paso de la ruta en el último análisis."
+    ),
+    "This finding has an updated identifier. It replaces a finding ADscan retired. The weakness is the same, and it keeps the date it was first seen.": (
+        "Aparece con un identificador nuevo porque sustituye a otro hallazgo que ADscan retiró. Es la misma debilidad y conserva la fecha de primera detección."
     ),
     "The route could not be tied to a recorded step.": "No se pudo vincular la ruta a un paso registrado.",
     (
@@ -397,6 +412,7 @@ _OPERATOR_STOP: dict[str, Message] = {
     "candidates": "candidatos",
     "attempts": "intentos",
     "accounts": "cuentas",
+    "documents": "documentos",
     "the step": "el paso",
     "a step": "un paso",
     "the {label}": "el paso «{label}»",
@@ -490,6 +506,9 @@ _TIME_TO_COMPROMISE: dict[str, Message] = {
     ): (
         "Medido desde el inicio de este análisis hasta el compromiso demostrado del dominio, desde la posición "
         "de red en la que se realizó esta evaluación."
+    ),
+    "Measured from the start of this scan to proven domain compromise.": (
+        "Medido desde el inicio de este análisis hasta el compromiso demostrado del dominio."
     ),
     "From scan start, holding no credentials": "Desde el inicio del análisis, sin ninguna credencial",
     "From the start of this scan": "Desde el inicio de este análisis",
@@ -774,6 +793,50 @@ _UNAUTHENTICATED_REACH: dict[str, Message] = {
     ): (
         "Cambie la contraseña de todas las cuentas cuya autenticación se capturó, y exija frases de contraseña "
         "lo bastante largas para que una respuesta NetNTLM capturada no se pueda crackear offline."
+    ),
+    (
+        "This account does not require Kerberos pre-authentication, so a domain controller answers a logon "
+        "request for it from anyone who can reach its Kerberos service, with no account and no password. Part "
+        "of that answer is encrypted with the account's password and can be cracked offline. Only the "
+        "account's name is needed, and account names can often be listed or guessed without signing in."
+    ): (
+        "Esta cuenta no exige la preautenticación de Kerberos, así que un controlador de dominio responde a una "
+        "petición de inicio de sesión para ella a cualquiera que llegue a su servicio Kerberos, sin cuenta y "
+        "sin contraseña. Parte de esa respuesta va cifrada con la contraseña de la cuenta y se puede crackear "
+        "offline. Solo hace falta el nombre de la cuenta, y los nombres de cuenta a menudo se pueden listar o "
+        "adivinar sin iniciar sesión."
+    ),
+    (
+        "This path to domain compromise starts with no credential. Anyone who can reach a domain controller "
+        "on the network and knows this account's name can begin it, holding no account of their own. ADscan "
+        "read the setting that allows it from the directory, and with that setting the domain controller "
+        "answers the request for anyone."
+    ): (
+        "Esta ruta hasta el compromiso del dominio empieza sin ninguna credencial. Cualquiera que llegue por la "
+        "red a un controlador de dominio y conozca el nombre de esta cuenta puede iniciarla, sin tener ninguna "
+        "cuenta propia. ADscan leyó del directorio la configuración que lo permite, y con esa configuración el "
+        "controlador de dominio responde a la petición de cualquiera."
+    ),
+    "Reachable from any host that can reach a domain controller, with no account": (
+        "Accesible desde cualquier equipo que llegue a un controlador de dominio, sin ninguna cuenta"
+    ),
+    (
+        "Require Kerberos pre-authentication on the account (Set-ADAccountControl with -DoesNotRequirePreAuth "
+        "$false), then list any account that still lacks it with Get-ADUser -Filter 'DoesNotRequirePreAuth "
+        "-eq $true'."
+    ): (
+        "Exija la preautenticación de Kerberos en la cuenta (Set-ADAccountControl con -DoesNotRequirePreAuth "
+        "$false) y después liste las cuentas que aún no la tengan con Get-ADUser -Filter 'DoesNotRequirePreAuth "
+        "-eq $true'."
+    ),
+    (
+        "Where an application needs pre-authentication left off, give the account a long random password (25 "
+        "characters or more) so the answer cannot be cracked offline, and watch event 4768 with "
+        "pre-authentication type 0 on the domain controllers."
+    ): (
+        "Si una aplicación necesita que la preautenticación siga desactivada, asigne a la cuenta una contraseña "
+        "aleatoria larga (25 caracteres o más) para que la respuesta no se pueda crackear offline, y vigile el "
+        "evento 4768 con tipo de preautenticación 0 en los controladores de dominio."
     ),
     "Reachable over an unauthenticated SMB null session": (
         "Accesible mediante una sesión nula de SMB sin autenticar"
@@ -1310,6 +1373,51 @@ _REACH_CLAIM: dict[str, Message] = {
 #: ``resource_coverage``: a stage that stopped before it finished. Each stage
 #: label is the subject of its sentence.
 _RESOURCE_COVERAGE: dict[str, Message] = {
+    "The reading of documents copied from network shares": (
+        "La lectura de los documentos copiados de los recursos compartidos de red"
+    ),
+    "{n} protected with a password": {
+        "one": "{n} protegido con contraseña",
+        "other": "{n} protegidos con contraseña",
+    },
+    "{n} damaged or incomplete": {
+        "one": "{n} dañado o incompleto",
+        "other": "{n} dañados o incompletos",
+    },
+    "{n} larger than the size the review reads": {
+        "one": "{n} de mayor tamaño que el que lee la revisión",
+        "other": "{n} de mayor tamaño que el que lee la revisión",
+    },
+    "The review of file contents on network shares could not read {n} of {total} documents: {kinds}.": {
+        "one": (
+            "La revisión del contenido de los archivos de los recursos compartidos de red "
+            "no pudo leer {n} de {total} documentos: {kinds}."
+        ),
+        "other": (
+            "La revisión del contenido de los archivos de los recursos compartidos de red "
+            "no pudo leer {n} de {total} documentos: {kinds}."
+        ),
+    },
+    "The review of file contents on network shares could not read {n} document: {kinds}.": {
+        "one": (
+            "La revisión del contenido de los archivos de los recursos compartidos de red "
+            "no pudo leer {n} documento: {kinds}."
+        ),
+        "other": (
+            "La revisión del contenido de los archivos de los recursos compartidos de red "
+            "no pudo leer {n} documentos: {kinds}."
+        ),
+    },
+    "Its contents were not evaluated, so this assessment does not show whether it holds further exposure.": {
+        "one": (
+            "Su contenido no se evaluó, así que esta evaluación no muestra si contiene "
+            "más exposición."
+        ),
+        "other": (
+            "Su contenido no se evaluó, así que esta evaluación no muestra si contienen "
+            "más exposición."
+        ),
+    },
     "Directory collection": "La recopilación del directorio",
     "Building the relationship graph": "La construcción del grafo de relaciones",
     "Exporting the relationship graph": "La exportación del grafo de relaciones",
@@ -1781,30 +1889,6 @@ _SEVERITY_METHODOLOGY: dict[str, Message] = {
         "lee de lo que ejecutó la evaluación y no de lo que permite la configuración."
     ),
     "Password recovered": "Contraseña recuperada",
-    (
-        "For a step that roasts an account, whether that account's own ticket was cracked. The step carries "
-        "the account's grade. A Tier 0 account is High until its password is recovered and Critical once it "
-        "is, any other account Medium and then High, the same grade the finding gives that account."
-    ): (
-        "En un paso que hace roasting sobre una cuenta, si se crackeó el ticket de esa cuenta. El paso lleva "
-        "la calificación de la cuenta. Una cuenta de Tier 0 es Alta hasta que se recupera su contraseña y "
-        "Crítica una vez recuperada, y cualquier otra cuenta es Media y después Alta, la misma calificación "
-        "que el hallazgo da a esa cuenta."
-    ),
-    (
-        "A step that lands on a Tier 0 asset from an account that is not already privileged is Critical: it "
-        "crosses the containment boundary."
-    ): (
-        "Un paso que llega a un activo de Tier 0 desde una cuenta que todavía no tiene privilegios es Crítico, "
-        "porque cruza el perímetro de contención."
-    ),
-    (
-        "A step between two accounts that already control the domain is Informational. It describes how "
-        "Active Directory is built rather than a weakness anyone introduced."
-    ): (
-        "Un paso entre dos cuentas que ya controlan el dominio es Informativo. Describe cómo está construido "
-        "Active Directory, no una debilidad que alguien haya introducido."
-    ),
     "Category": "Categoría",
     (
         "Whether the finding is a working exploit, a primitive that enables an attack chain, or a control that "
@@ -1839,13 +1923,7 @@ _SEVERITY_METHODOLOGY: dict[str, Message] = {
         "calificación resultante es la que agrupa todos los recuentos del informe, así que la cifra con la que "
         "se le pide planificar es la misma que suma el informe."
     ),
-    (
-        "The observation can only raise a grade, never lower one. Where the two differ, the card carries the "
-        "baseline band beside the grade the finding is rated and counted at."
-    ): (
-        "La observación solo puede elevar una calificación, nunca reducirla. Cuando las dos difieren, la ficha "
-        "muestra la banda de referencia junto a la calificación con la que se valora y se cuenta el hallazgo."
-    ),
+    'The observation can only raise a grade, never lower one. Where the two differ, the card carries the catalog baseline band beside the grade the finding is rated and counted at. A finding graded by the per-instance model shows its band alone, with no baseline and no score beside it.': 'La observación solo puede subir una calificación, nunca bajarla. Cuando ambas difieren, la tarjeta muestra la banda base del catálogo junto a la calificación con la que se valora y se cuenta el hallazgo. Un hallazgo calificado por el modelo por instancia muestra solo su banda, sin base y sin puntuación al lado.',
     (
         "An absent control is capped at High even on a Tier 0 account, because the finding records a control "
         "nobody turned on rather than an exploited one."
@@ -1855,24 +1933,6 @@ _SEVERITY_METHODOLOGY: dict[str, Message] = {
     ),
     "A primitive reaches Critical only once the chain it enables was confirmed to have somewhere to go.": (
         "Una primitiva solo llega a Crítica cuando se confirma que la cadena que permite tiene a dónde llegar."
-    ),
-    (
-        "A roasting finding is graded account by account, on each account's own tier and on whether its own "
-        "password was recovered. A Tier 0 account is High until then and Critical after, any other account "
-        "Medium and then High. The finding takes its highest account, so recovering an ordinary account's "
-        "password never makes an uncracked Tier 0 account Critical."
-    ): (
-        "Un hallazgo de roasting se califica cuenta por cuenta, según el tier de cada cuenta y según si se "
-        "recuperó su contraseña. Una cuenta de Tier 0 es Alta hasta entonces y Crítica después, y cualquier "
-        "otra cuenta Media y después Alta. El hallazgo toma su cuenta más alta, así que recuperar la contraseña "
-        "de una cuenta ordinaria nunca convierte en Crítica una cuenta de Tier 0 que no se ha crackeado."
-    ),
-    (
-        "AS-REP roasting scores above Kerberoasting in every one of those cases, inside the same band, because "
-        "it needs no credential at all, only an account name."
-    ): (
-        "AS-REP roasting puntúa por encima de Kerberoasting en todos esos casos, dentro de la misma banda, "
-        "porque no necesita ninguna credencial, solo un nombre de cuenta."
     ),
     "Why no CVSS column appears": "Por qué no aparece una columna CVSS",
     (
@@ -1994,29 +2054,9 @@ _SEVERITY_METHODOLOGY: dict[str, Message] = {
         "la fuente. Cuando un hallazgo se refiere a uno, el informe nombra el CVE para que se pueda consultar "
         "su puntuación oficial en NVD."
     ),
-    "The bands a score falls in": "Las bandas en las que cae una puntuación",
-    (
-        "The attack-step grade and the finding grade, set out below, are both reported on this 0 to 10 scale "
-        "and these bands, so a number anywhere in this report can be placed without looking it up."
-    ): (
-        "La calificación de los pasos de ataque y la de los hallazgos, descritas a continuación, se expresan en "
-        "esta escala de 0 a 10 y con estas bandas, así que cualquier cifra de este informe se puede situar sin "
-        "consultarla."
-    ),
-    "How an attack step is graded": "Cómo se califica un paso de ataque",
-    (
-        "Five inputs decide the grade, and the same inputs always produce the same rating. The inputs and the "
-        "rules below determine which band a step lands in; the per-technique baseline figures behind them are "
-        "available to your auditor on request."
-    ): (
-        "Cinco entradas deciden la calificación, y las mismas entradas siempre producen la misma valoración. "
-        "Las entradas y las reglas siguientes determinan en qué banda cae un paso. Las cifras de referencia por "
-        "técnica que hay detrás están a disposición de su auditor si las solicita."
-    ),
+    "What the weights do, and what the rules do": "Qué hacen los pesos y qué hacen las reglas",
+    "Why some grades moved since your last report": "Por qué algunas severidades cambiaron desde su último informe",
     "How a finding is graded": "Cómo se califica un hallazgo",
-    "Three inputs. Two are the same in every assessment, and the third is what this directory supplies.": (
-        "Tres entradas. Dos son iguales en todas las evaluaciones, y la tercera es lo que aporta este directorio."
-    ),
 }
 
 
@@ -2895,6 +2935,45 @@ _FILE_EVIDENCE: dict[str, Message] = {
     "The file holds a value shaped like a credential.": (
         "El fichero contiene un valor con forma de credencial."
     ),
+    "a username beside the secret": "un nombre de usuario junto al secreto",
+    "the profile path it sits in": "la ruta de perfil donde se encuentra",
+    "the file or folder name": "el nombre del fichero o de la carpeta",
+    "the file's NTFS owner": "el propietario NTFS del fichero",
+    "a matching service account": "una cuenta de servicio coincidente",
+    "the file": "el fichero",
+    (
+        "Owner confirmed: {account}, a SQL login on {host} "
+        "(a targeted sign-in authenticated)."
+    ): (
+        "Propietario confirmado: {account}, un inicio de sesión SQL en {host} "
+        "(un inicio de sesión dirigido se autenticó)."
+    ),
+    (
+        "Owner confirmed: {account}, a SQL login (a targeted sign-in "
+        "authenticated)."
+    ): (
+        "Propietario confirmado: {account}, un inicio de sesión SQL "
+        "(un inicio de sesión dirigido se autenticó)."
+    ),
+    "Owner confirmed: {account} (a targeted sign-in authenticated).": (
+        "Propietario confirmado: {account} (un inicio de sesión dirigido se autenticó)."
+    ),
+    "Owner suggested by {source}, not confirmed: {account}.": (
+        "Propietario sugerido por {source}, sin confirmar: {account}."
+    ),
+    "This value is very likely a password chosen by a person.": (
+        "Es muy probable que el valor sea una contraseña elegida por alguien."
+    ),
+    "This value may be a password chosen by a person.": (
+        "Es posible que el valor sea una contraseña elegida por alguien."
+    ),
+    (
+        "This value is unlikely to be a password chosen by a person, though ADscan still lists it "
+        "because a low rating does not prove it harmless."
+    ): (
+        "Es poco probable que el valor sea una contraseña elegida por alguien, "
+        "pero aparece por si lo es."
+    ),
     " on {host}, line {line}": " en {host}, línea {line}",
     " on {host}": " en {host}",
     ", line {line}": ", línea {line}",
@@ -3338,4 +3417,35 @@ MESSAGES: dict[str, Message] = {
     'Minimum password length of {value} in the default domain policy': 'Longitud mínima de la contraseña de {value} en la directiva de dominio predeterminada',
     'Password complexity required in the default domain policy': 'Complejidad de contraseña exigida en la directiva de dominio predeterminada',
     'Account lockout threshold of {value} in the default domain policy': 'Umbral de bloqueo de cuenta de {value} en la directiva de dominio predeterminada',
+    "{n} account reaches full domain compromise through steps not yet listed as a full route: {names}.": {"one": "{n} cuenta llega al compromiso total del dominio mediante pasos que aún no figuran como una ruta completa: {names}.", "other": "{n} cuentas llegan al compromiso total del dominio mediante pasos que aún no figuran como una ruta completa: {names}."},
+    "{n} account reaches full domain compromise through steps not yet listed as a full route.": {"one": "{n} cuenta llega al compromiso total del dominio mediante pasos que aún no figuran como una ruta completa.", "other": "{n} cuentas llegan al compromiso total del dominio mediante pasos que aún no figuran como una ruta completa."},
+    # Share secrets: type, status, confidence band, grade and action (share_secret_types).
+    'Domain account password': 'Contraseña de cuenta de dominio',
+    'Password, account not identified': 'Contraseña, cuenta no identificada',
+    'SQL or local login': 'Inicio de sesión SQL o local',
+    'Service or application password': 'Contraseña de servicio o aplicación',
+    'API key or token': 'Clave de API o token',
+    'Private key or certificate': 'Clave privada o certificado',
+    'Connection string': 'Cadena de conexión',
+    'Password hash': 'Hash de contraseña',
+    'File that stores credentials': 'Archivo que almacena credenciales',
+    'Credential': 'Credencial',
+    'Confirmed': 'Confirmado',
+    'Owner suggested': 'Propietario sugerido',
+    'Unconfirmed': 'Sin confirmar',
+    'High confidence': 'Confianza alta',
+    'Medium confidence': 'Confianza media',
+    'Low confidence': 'Confianza baja',
+    'How confidence is graded: ADscan rates each value with a model calibrated on public and fabricated data and reports the rating as high, medium or low, never as a percentage, because a decimal would read as more precise than the rating is. A low rating does not clear a value, so every value found is listed.': 'Cómo se califica la confianza. ADscan califica cada valor con un modelo calibrado con datos públicos y datos de prueba generados. Reporta la calificación como alta, media o baja, nunca como porcentaje, porque un decimal parecería más preciso de lo que es la calificación. Una calificación baja no descarta un valor, por lo que se lista cada valor encontrado.',
+    'Proven domain credential': 'Credencial de dominio demostrada',
+    'Hygiene': 'Higiene',
+    "Change this account's password, then delete the value from the file. The assessment signed in with it.": 'Cambie la contraseña de esta cuenta y luego elimine el valor del archivo. La evaluación inició sesión con este valor.',
+    'Delete the value from the file, revoke the key or token where it was issued, and keep its replacement in a secrets vault.': 'Elimine el valor del archivo, revoque la clave o el token donde se emitió y guarde su reemplazo en un almacén de secretos.',
+    'Remove the key from the share, replace the key or certificate, and revoke the old one.': 'Retire la clave del recurso compartido, reemplace la clave o el certificado y revoque el anterior.',
+    'Delete the value from the file and change the password the hash was made from.': 'Elimine el valor del archivo y cambie la contraseña con la que se generó el hash.',
+    'Move the file out of the share and change the passwords it stores.': 'Mueva el archivo fuera del recurso compartido y cambie las contraseñas que almacena.',
+    'Delete the value from the file, change the password on the system it opens, and keep it in a password vault.': 'Elimine el valor del archivo, cambie la contraseña en el sistema al que da acceso y guárdela en un almacén de contraseñas.',
+    'Owner confirmed: {account} (a sign-in with this value authenticated).': 'El propietario confirmado es {account} (se autenticó un inicio de sesión con este valor).',
+    'Type: {kind}. Status: {status}. {confidence}.': 'Tipo, {kind}. Estado, {status}. {confidence}.',
+    'Type: {kind}. Status: {status}.': 'Tipo, {kind}. Estado, {status}.',
 }

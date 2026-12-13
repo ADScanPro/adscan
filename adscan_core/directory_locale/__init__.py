@@ -28,6 +28,7 @@ from __future__ import annotations
 from adscan_core.directory_locale.model import (
     ACCOUNT,
     PASSWORD,
+    ConceptVocabulary,
     CredentialLabel,
     DirectoryLocale,
     LabelKind,
@@ -49,6 +50,7 @@ __all__ = [
     "ACCOUNT",
     "LOCALE_MODULES",
     "PASSWORD",
+    "ConceptVocabulary",
     "CredentialLabel",
     "DirectoryLocale",
     "LabelKind",

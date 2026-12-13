@@ -33,6 +33,13 @@ from __future__ import annotations
 from typing import Mapping
 
 from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, pgettext, pgettext_noop
+from adscan_core.reporting.step_evidence import (
+    EVIDENCE_LABELS,
+    FAILED_STATUSES,
+    PROVEN_STATUSES,
+    evidence_label,
+    step_evidence,
+)
 
 #: Translation contexts of the maps whose words agree in gender with a noun
 #: the label leaves implicit ("esfuerzo" is masculine, "complejidad" feminine).
@@ -101,27 +108,27 @@ CATEGORY_LABELS: dict[str, str] = {
     "collection": gettext_noop("Collection"),
 }
 
-#: One step's state in this assessment. Mirrors the step-status vocabulary of
-#: the Nomenclature Standard: ``partial`` is its own term, ``blocked`` without a
-#: safety marker is an attempt (never a claim that a control stopped it), and a
-#: not-assessed step is a coverage gap, not a clean result.
+#: One step's state in this assessment, derived from the step evidence SSOT
+#: (``adscan_core.reporting.step_evidence``): every proven token reads
+#: "Proven", every failed token "Failed" (a bare ``blocked`` included: ADscan
+#: never attributes a non-execution to a control), every mapped-and-not-run
+#: token "Pending confirmation". Kept as a map for the readers that list it.
 STEP_STATUS_LABELS: dict[str, str] = {
-    "theoretical": gettext_noop("Mapped, not executed"),
-    "success": gettext_noop("Executed"),
-    "succeeded": gettext_noop("Executed"),
-    "exploited": gettext_noop("Executed"),
-    "domain_compromised": gettext_noop("Executed"),
-    "partial": gettext_noop("Partially validated"),
-    "attempted": gettext_noop("Attempted"),
-    "failed": gettext_noop("Attempted"),
-    "error": gettext_noop("Attempted"),
-    "blocked": gettext_noop("Attempted"),
-    "closed_by_configuration": gettext_noop("Closed by configuration"),
-    "not_vulnerable": gettext_noop("Not vulnerable"),
-    "structural": gettext_noop("Structural"),
-    "unsupported": gettext_noop("Not assessed"),
-    "unavailable": gettext_noop("Not assessed"),
-    "not_assessed": gettext_noop("Not assessed"),
+    token: EVIDENCE_LABELS[step_evidence(token)]
+    for token in (
+        *sorted(PROVEN_STATUSES),
+        *sorted(FAILED_STATUSES),
+        "blocked",
+        "theoretical",
+        "discovered",
+        "partial",
+        "closed_by_configuration",
+        "not_vulnerable",
+        "structural",
+        "unsupported",
+        "unavailable",
+        "not_assessed",
+    )
 }
 
 
@@ -173,8 +180,15 @@ def category_label(value: object) -> str:
     return label_for(CATEGORY_LABELS, value)
 
 
-def step_status_label(value: object) -> str:
-    return label_for(STEP_STATUS_LABELS, value)
+def step_status_label(value: object, details: object = None) -> str:
+    """The client label of one step's status, from the step evidence SSOT.
+
+    ``details`` decides a bare ``blocked`` (failed) from a safety abstention.
+    An empty value yields ``""``; an unknown token reads "Pending confirmation".
+    """
+    if not str(value or "").strip():
+        return ""
+    return evidence_label(step_evidence(value, details))
 
 
 __all__ = [

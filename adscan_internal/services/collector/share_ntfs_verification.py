@@ -38,7 +38,7 @@ pure-logic helpers above remain importable in environments without winacl.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from adscan_core.reporting.share_access_mask import (  # noqa: F401  (re-exported)
     effective_mask_has_read,
@@ -328,7 +328,8 @@ def is_closure_confident(
     if kind == "group":
         return False
     # Users / Computers (or unknown) can be evaluated against their own SID
-    # plus the well-known groups the evaluator always injects.
+    # plus the well-known populations every signed-in account carries
+    # (principal_access_token).
     return True
 
 
@@ -405,6 +406,79 @@ def hunt_gate_decision(
     return (True, True)
 
 
+#: Well-known SIDs the access token of a principal implies by construction.
+_SID_EVERYONE = "S-1-1-0"
+_SID_ANONYMOUS = "S-1-5-7"
+_SID_AUTHENTICATED_USERS = "S-1-5-11"
+_SID_BUILTIN_USERS = "S-1-5-32-545"
+_SID_BUILTIN_GUESTS = "S-1-5-32-546"
+_AUTHENTICATED_TOKEN = frozenset(
+    {_SID_EVERYONE, _SID_AUTHENTICATED_USERS, _SID_BUILTIN_USERS}
+)
+
+
+def _implied_token_sids(sid: str) -> frozenset[str]:
+    """Well-known groups EVERY member of ``sid`` carries in its logon token.
+
+    The grant a principal "has" on a DACL is what holds for each of its members,
+    so its evaluation token is its own SID, its group closure and only the
+    well-known populations all of its members belong to:
+
+    * Everyone and Anonymous imply nothing: a grant to Authenticated Users does
+      NOT reach every member of Everyone (anonymous and guest sessions are not
+      authenticated users), so Everyone must never be credited with it.
+    * Guests (and Domain Guests) imply only Everyone.
+    * Authenticated Users and BUILTIN\\Users imply Everyone, Authenticated Users
+      and BUILTIN\\Users (Authenticated Users is a default member of Users).
+    * Any other principal (a user, a computer, a concrete group) signs in with a
+      credential, so it carries Everyone, Authenticated Users and Users.
+
+    This replaces the evaluator's fixed injection of Everyone, Authenticated
+    Users, Users AND Guests into every token, which credited Everyone with the
+    Authenticated Users ACE (a NETLOGON read projected onto anonymous callers)
+    and gave a share's Everyone row the Full Control of its Authenticated Users
+    row.
+    """
+    s = str(sid or "").strip().upper()
+    if s in (_SID_EVERYONE, _SID_ANONYMOUS):
+        return frozenset()
+    if s == _SID_BUILTIN_GUESTS or (s.startswith("S-1-5-21-") and s.endswith("-514")):
+        return frozenset({_SID_EVERYONE})
+    return _AUTHENTICATED_TOKEN
+
+
+def principal_access_token(sid: str, group_sids: Iterable[str]) -> list[str]:
+    """The SID set a DACL is evaluated against for ``sid`` (single source of truth).
+
+    Own SID, its directory group closure and the well-known populations every
+    member of it carries (:func:`_implied_token_sids`). Used by the
+    per-principal share ∩ NTFS evaluation and by the single-layer raw-mask read,
+    so both layers grade a principal with the same token.
+    """
+    s = str(sid or "").strip().upper()
+    token: set[str] = {s} if s else set()
+    token.update(str(g).strip().upper() for g in group_sids if str(g).strip())
+    token.update(_implied_token_sids(s))
+    return sorted(token)
+
+
+def _evaluate_descriptor_mask(sd: Any, sid: str, token: list[str]) -> int:
+    """Access mask the DACL of ``sd`` grants a caller holding ``token``.
+
+    Mirrors the vendored evaluator's handling of the two degenerate DACLs (no
+    DACL grants everything, an empty DACL grants nothing) and asks winacl for
+    MAXIMUM_ALLOWED against the explicit token, with no group injected.
+    """
+    from winacl.functions.rights_calc import EvaluateSidAgainstDescriptor  # noqa: PLC0415
+
+    if sd.Dacl is None:
+        return 0x001F01FF  # FILE_ALL_ACCESS
+    if len(sd.Dacl.aces) == 0:
+        return 0
+    _granted, rights = EvaluateSidAgainstDescriptor(sd, sid, 0x02000000, list(token))
+    return int(rights or 0)
+
+
 def compute_effective_file_masks(
     share_sd_bytes: Optional[bytes],
     ntfs_sd_bytes: Optional[bytes],
@@ -425,15 +499,16 @@ def compute_effective_file_masks(
     headline effective access is shown next to the values it was derived from,
     making an NTFS-restricted share grant legible rather than a bare number.
 
-    This is the only place that imports winacl; it reuses the offline evaluator
-    wrapped at ``vendor/aiosmb/.../utils/faccess.py`` so the intersection
-    semantics match the live ``smbclient`` path exactly.
+    Both layers are evaluated against the same token,
+    :func:`principal_access_token`: the principal's own SID, its closure and only
+    the well-known populations every one of its members holds. A broad
+    population is therefore never credited with a grant made to a narrower one
+    (Everyone with the Authenticated Users ACE).
     """
     if not share_sd_bytes or not ntfs_sd_bytes:
         return None
     try:
-        from winacl.dtyp.security_descriptor import SECURITY_DESCRIPTOR
-        from aiosmb.commons.utils.faccess import faccess_basic_check
+        from winacl.dtyp.security_descriptor import SECURITY_DESCRIPTOR  # noqa: PLC0415
     except Exception:
         return None
 
@@ -446,13 +521,11 @@ def compute_effective_file_masks(
     sid_u = str(principal_sid or "").strip().upper()
     if not sid_u:
         return None
-    groups = [str(g).strip().upper() for g in group_sids if str(g).strip()]
+    token = principal_access_token(sid_u, group_sids)
 
     try:
-        # faccess_basic_check mutates the groups list it receives, so pass a
-        # fresh copy for each evaluation.
-        share_mask = int(faccess_basic_check(share_sd, sid_u, list(groups)))
-        ntfs_mask = int(faccess_basic_check(ntfs_sd, sid_u, list(groups)))
+        share_mask = _evaluate_descriptor_mask(share_sd, sid_u, token)
+        ntfs_mask = _evaluate_descriptor_mask(ntfs_sd, sid_u, token)
     except Exception:
         return None
 
@@ -511,8 +584,7 @@ def _mask_for_principal(
     Matches by the principal's own SID or any of its group SIDs — the raw,
     un-intersected share-level (or NTFS-level) grant for that principal.
     """
-    candidates = {str(principal_sid or "").strip().upper()}
-    candidates.update(str(g or "").strip().upper() for g in group_sids)
+    candidates = set(principal_access_token(principal_sid, group_sids))
     candidates.discard("")
     mask = 0
     for sid, ace_mask in aces:
@@ -615,6 +687,7 @@ __all__ = [
     "hunt_gate_decision",
     "compute_effective_file_mask",
     "compute_effective_file_masks",
+    "principal_access_token",
     "ShareAccessResult",
     "resolve_share_access",
 ]

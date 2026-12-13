@@ -39,6 +39,7 @@ from adscan_core.reporting.attack_step_reason_codes import (
 )
 from adscan_core.reporting.i18n.runtime import gettext, gettext_noop
 from adscan_core.reporting.step_outcome_note import step_outcome_note
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, is_failed_step
 from adscan_core.reporting.i18n.formatting import join_sentences
 
 
@@ -1269,7 +1270,11 @@ def failure_view(*sources: Any, reason_code: Any = None) -> dict[str, str]:
 #: layer folds all of them into ``attempted``. Two are deliberately absent:
 #: ``partial`` (a partially validated step proved something) and ``aborted``
 #: (abandoned after an earlier step failed, so this step itself never ran).
-ATTEMPTED_STEP_STATUSES: frozenset[str] = frozenset({"attempted", "failed", "error"})
+#: The step-status tokens of a run-and-did-not-complete step: the failed set of
+#: the step evidence SSOT (``post_ex_failed`` included). A bare ``blocked`` with
+#: no safety marker is failed too; that is decided with the notes by
+#: :func:`is_attempted_step_status`.
+ATTEMPTED_STEP_STATUSES: frozenset[str] = FAILED_STATUSES
 
 #: Note keys where an attack-step branch records why it stopped. The resolver
 #: reads only these, never the whole notes dict: an edge also carries titles,
@@ -1292,10 +1297,14 @@ FAILURE_NOTE_KEYS: tuple[str, ...] = (
 _ROASTING_RELATIONS = frozenset({"kerberoasting", "asreproasting", "timeroasting"})
 
 
-def is_attempted_step_status(status: Any) -> bool:
-    """Return whether ``status`` is a run-and-did-not-complete step status."""
+def is_attempted_step_status(status: Any, notes: Any = None) -> bool:
+    """Return whether the step ran and did not complete (step evidence ``failed``).
 
-    return str(status or "").strip().lower() in ATTEMPTED_STEP_STATUSES
+    ``notes`` decides a bare ``blocked``: failed without the safety marker, a
+    safety abstention with it.
+    """
+
+    return is_failed_step(status, notes)
 
 
 @dataclass(frozen=True)
@@ -1392,7 +1401,7 @@ def resolve_step_failure_reason(
     host); they are masked out of ``cause_signature``.
     """
 
-    if not is_attempted_step_status(status):
+    if not is_attempted_step_status(status, notes):
         return None
     notes = notes if isinstance(notes, dict) else {}
     explicit = normalize_reason_code(notes.get("reason_code"))
@@ -1474,7 +1483,7 @@ def stamp_failure_reason_code(
     Returns the input unchanged when there is nothing to stamp.
     """
 
-    if not is_attempted_step_status(status):
+    if not is_attempted_step_status(status, notes):
         return notes
     current = notes if isinstance(notes, dict) else {}
     if normalize_reason_code(current.get("reason_code")):

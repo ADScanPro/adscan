@@ -122,36 +122,6 @@ class ShareFileAnalysisPipelineService(BaseService):
             extraction_mode="vm_disk_sparse",
         )
 
-    def analyze_vm_disk_local(
-        self,
-        *,
-        source_path: str,
-        local_path: str,
-        vm_service: Any = None,
-    ) -> ShareFilePipelineAnalysisResult | None:
-        """Extract credentials from a VM disk already present on the LOCAL filesystem.
-
-        For the CIFS-mounted-share backend the artifact is a local path, so dissect
-        opens it directly — this also handles split/snapshot-chain VMware disks
-        (all sibling files are visible under the mount) and the CIFS layer reads
-        sparsely over SMB underneath. Returns ``None`` when ``source_path`` is not a
-        VM disk image (caller uses the bytes path).
-        """
-        from adscan_internal.services.vm_artifact_service import (
-            VMArtifactService,
-            classify_vm_artifact,
-        )
-
-        if classify_vm_artifact(source_path) != "disk":
-            return None
-        service = vm_service or VMArtifactService()
-        extraction = service.extract_from_disk_source(source_path=local_path)
-        return self._vm_extraction_to_result(
-            extraction=extraction,
-            source_path=source_path,
-            extraction_mode="vm_disk_local",
-        )
-
     @staticmethod
     def _vm_extraction_to_result(
         *,
@@ -193,12 +163,18 @@ class ShareFileAnalysisPipelineService(BaseService):
         max_bytes: int,
         triage_service: Any,
         ai_service: Any,
+        zip_file_object: Any = None,
     ) -> ShareFilePipelineAnalysisResult:
-        """Run deterministic analyzers and optional AI analysis for one file."""
+        """Run deterministic analyzers and optional AI analysis for one file.
+
+        ``zip_file_object``: the whole archive, seekable, for the deterministic ZIP
+        analysis when ``file_bytes`` holds only a prefix of it.
+        """
         deterministic = self._analyzer.analyze(
             source_path=source_path,
             file_bytes=file_bytes,
             truncated=truncated,
+            zip_file_object=zip_file_object,
         )
         if deterministic.handled and not deterministic.continue_with_ai:
             return ShareFilePipelineAnalysisResult(

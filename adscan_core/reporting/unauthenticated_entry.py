@@ -24,6 +24,13 @@ REACHED_VIA_GUEST_SESSION = "guest_session"
 #: response was cracked offline into the account's password. No account and no ACL
 #: are involved, so this origin never carries an ``authorized_by_acl`` read-set.
 REACHED_VIA_BROADCAST_POISONING = "broadcast_poisoning"
+#: The entry is reached with nothing but network access to a domain controller's
+#: Kerberos service: a technique whose request the KDC answers with no credential
+#: at all. AS-REP roasting is the case: an AS-REQ for an account that does not
+#: require Kerberos pre-authentication returns material encrypted with the
+#: account's password to anyone who names the account. Not a session and not a
+#: capture, so it carries no read-set and no bind; the step runs its own technique.
+REACHED_VIA_NETWORK_ACCESS = "network_access"
 
 
 #: The node ``kind`` token of the synthetic ``Unauthenticated`` entry node that the
@@ -43,6 +50,7 @@ UNAUTHENTICATED_ENTRY_LABELS: dict[str, str] = {
     REACHED_VIA_NULL_SESSION: "Unauthenticated (null session)",
     REACHED_VIA_GUEST_SESSION: "Unauthenticated (guest session)",
     REACHED_VIA_BROADCAST_POISONING: "Unauthenticated (network segment)",
+    REACHED_VIA_NETWORK_ACCESS: "Unauthenticated (network access)",
 }
 #: Default entry label (the conservative null-session wording) for an unknown token.
 UNAUTHENTICATED_ENTRY_LABEL_DEFAULT = UNAUTHENTICATED_ENTRY_LABELS[REACHED_VIA_NULL_SESSION]
@@ -68,7 +76,8 @@ def is_unauthenticated_entry_label(label: Any) -> bool:
     """Return whether ``label`` is a synthetic ``Unauthenticated`` entry label.
 
     Matches ONLY the exact labels the engine MINTS for the step-0 node
-    (``Unauthenticated (null session)`` / ``(guest session)``) — never a real
+    (``Unauthenticated (null session)`` / ``(guest session)`` /
+    ``(network segment)`` / ``(network access)``) — never a real
     directory principal — so the "never treat a real principal as the synthetic
     entry" honesty invariant holds on every surface that recognizes it.
     """

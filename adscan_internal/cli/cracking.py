@@ -13,12 +13,14 @@ results; this module:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.domain_auth_state import is_authenticated_state
 from adscan_core.scan_control import scan_control
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Iterable, Mapping, Protocol, Sequence
 from pathlib import Path
 import os
 import re
@@ -888,7 +890,7 @@ def choose_cracking_wordlist(
     selection: str | None = None
 
     if hasattr(shell, "_questionary_select"):
-        idx = shell._questionary_select(
+        idx = _prompt_events.ask_as("cracking.choose_cracking_wordlist.select_cracking_wordlist", shell._questionary_select)(
             f"Select the cracking wordlist for {hash_type}", options, default_idx=0
         )
         if idx is None:
@@ -898,7 +900,7 @@ def choose_cracking_wordlist(
         else:
             selection = None
     else:
-        selected_label = prompt_questionary_select(
+        selected_label = _prompt_events.ask_as("cracking.choose_cracking_wordlist.select_cracking_wordlist_2", prompt_questionary_select)(
             title=f"Select the cracking wordlist for {hash_type}",
             options=options,
         )
@@ -987,7 +989,7 @@ def _prompt_custom_wordlist_path(shell: CrackingShell, *, default_wordlist: str)
     if not custom_path:
         try:
             custom_path = (
-                Prompt.ask("Enter the full path of the wordlist", default="") or ""
+                _prompt_events.ask_as("cracking.prompt_custom_wordlist_path", Prompt.ask)("Enter the full path of the wordlist", default="") or ""
             ).strip()
         except EOFError:
             print_warning(
@@ -1139,7 +1141,12 @@ def _crack_time_lane_view(
     modes = [spec.mode for spec in cte.ESTIMATE_MODES]
     if str(mode) not in modes:
         modes.append(str(mode))
-    view = cte.crack_time_view(cte.load_estimate_set(), wordlist_profile=profile, modes=modes)
+    view = cte.crack_time_view(
+        cte.load_estimate_set(),
+        wordlist_profile=profile,
+        modes=modes,
+        host_gpu=cte.load_host_gpu_observation(),
+    )
     jobs: dict[str, Any] = {}
     for level in _EFFORT_SELECTOR_LEVELS:
         if calibration is None:
@@ -1205,8 +1212,13 @@ def choose_cracking_effort(
     inline_budgets: "Mapping[str, float] | None" = None,
     cap_reference_mode: str | None = None,
     hash_count: int | None = None,
+    level: str | None = None,
 ) -> EffortSelection:
     """Interactive effort selector, for any lane that cracks an effort ladder.
+
+    ``level`` preselects the effort (``fast`` / ``balanced`` / ``thorough``) with
+    no prompt: a lane that runs mid-scan and takes the policy's effort (the
+    share-document lane) still gets the same selection, routing included.
 
     Presents fast / balanced / thorough with live per-tier time estimates for
     ``mode`` on THIS hardware (plus an "Other / custom wordlist" escape hatch).
@@ -1299,6 +1311,9 @@ def choose_cracking_effort(
             provisional=est.provisional,
         )
 
+    if level in _EFFORT_SELECTOR_LEVELS:
+        return _selection_for(str(level))
+
     if bool(getattr(shell, "auto", False)) or is_non_interactive(shell=shell):
         print_info_debug(
             "[cracking] Non-interactive/auto mode; using default cracking effort: balanced."
@@ -1357,7 +1372,7 @@ def choose_cracking_effort(
         message_lines.append(f"{idx}) {label}")
     print_instruction("\n".join(message_lines) + "\n")
 
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("cracking.choose_cracking_effort", questionary_select_index)(
         title=f"Select the cracking effort for {hash_type}",
         options=options,
         default_idx=_EFFORT_SELECTOR_DEFAULT_IDX,
@@ -1464,28 +1479,103 @@ def _capture_origin_for_hash_type(
 
 
 def _stamp_roast_hand_off(
-    shell: CrackingShell, *, hash_type: str, domain: str, hash_file: str
+    shell: CrackingShell,
+    *,
+    hash_type: str,
+    domain: str,
+    hash_file: str,
+    users: Iterable[str] | None = None,
 ) -> None:
     """A roast hash handed to a background crack: the roast ran, its crack is pending.
 
     The edge reads ``attempted`` (ADscan executed the roast and holds the hash)
-    with no failure reason; the background job's outcome settles it when it
-    finishes, through the crack-outcome seam. Best-effort.
+    with the cause ``crack_pending`` (no pass has finished yet); the background
+    job's outcome settles it when it finishes, through the crack-outcome seam.
+    Best-effort.
     """
+    if hash_type not in _GRAPH_TRACKED_ROAST_HASH_TYPES:
+        return
+    try:
+        from adscan_core.reporting.attack_step_reason_codes import ReasonCode  # noqa: PLC0415
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            update_roast_entry_edge_status,
+        )
+
+        for user in users if users is not None else _extract_hash_users(hash_file):
+            update_roast_entry_edge_status(
+                shell,
+                domain,
+                roast_type=hash_type,
+                status="attempted",
+                username=user,
+                reason_code=ReasonCode.CRACK_PENDING.value,
+            )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _stamp_roast_crack_not_run(
+    shell: CrackingShell, *, hash_type: str, domain: str, hash_file: str, reason_code: str
+) -> None:
+    """A captured roast hash no recovery pass will run against: say why on its step.
+
+    The roast ran and ADscan holds the hash, so the step reads ``attempted`` and
+    carries the cause (no engine on the assessment host, or the operator chose
+    to skip it), never the generic "password not recovered". Recorded in the
+    credential testing state too, so a later outcome write states the same
+    cause. Best-effort.
+    """
+    _stamp_roast_users_crack_not_run(
+        shell,
+        hash_type=hash_type,
+        domain=domain,
+        users=_extract_hash_users(hash_file),
+        reason_code=reason_code,
+    )
+
+
+def _stamp_roast_users_crack_not_run(
+    shell: CrackingShell, *, hash_type: str, domain: str, users: Sequence[str], reason_code: str
+) -> None:
+    """:func:`_stamp_roast_crack_not_run` for accounts the caller already holds."""
     if hash_type not in _GRAPH_TRACKED_ROAST_HASH_TYPES:
         return
     try:
         from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
             update_roast_entry_edge_status,
         )
+        from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+            record_crack_not_run,
+        )
 
-        for user in _extract_hash_users(hash_file):
+        users = [str(user) for user in users if str(user or "").strip()]
+        record_crack_not_run(shell, domain, users, reason_code)
+        for user in users:
             update_roast_entry_edge_status(
-                shell, domain, roast_type=hash_type, status="attempted", username=user
+                shell,
+                domain,
+                roast_type=hash_type,
+                status="attempted",
+                username=user,
+                reason_code=reason_code,
             )
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
+
+
+def mark_roast_crack_skipped_by_operator(
+    shell: CrackingShell, *, hash_type: str, domain: str, users: Sequence[str]
+) -> None:
+    """The operator chose not to crack these captured roast hashes: record why."""
+    _stamp_roast_users_crack_not_run(
+        shell,
+        hash_type=hash_type,
+        domain=domain,
+        users=users,
+        reason_code="crack_skipped_by_operator",
+    )
 
 
 def _maybe_dispatch_audit_effort(
@@ -1521,6 +1611,84 @@ def _maybe_dispatch_audit_effort(
     if bool(getattr(shell, "auto", False)) or is_non_interactive(shell=shell):
         return None
 
+    return dispatch_cracking_effort(
+        shell,
+        hash_type=hash_type,
+        hashcat_mode=hashcat_mode,
+        domain=domain,
+        hash_file=hash_file,
+        wordlists_dir=wordlists_dir,
+        capture_origin=capture_origin,
+    )
+
+
+def _hash_file_not_held_by_recovery(
+    shell: CrackingShell,
+    *,
+    hash_type: str,
+    domain: str,
+    hash_file: str,
+    hashcat_mode: str,
+    capture_origin: str = "",
+) -> str | None:
+    """The part of ``hash_file`` no password recovery job is already cracking.
+
+    Accounts whose hash the recovery service already holds in an open job (an
+    earlier scan handed it over) are joined to that job, so their recovery
+    reaches this scan, and taken out of the crack: nothing is cracked twice.
+    Returns the file to crack (``hash_file`` itself when nothing is held), or
+    ``None`` when every account is held and there is nothing left to crack.
+    """
+    from adscan_internal.services.password_recovery import routing  # noqa: PLC0415
+
+    split = routing.split_hash_file_by_open_jobs(
+        shell,
+        domain=domain or "",
+        hash_file=hash_file,
+        mode=str(hashcat_mode),
+        capture_origin=capture_origin,
+    )
+    if not split.held_accounts:
+        return hash_file
+    _stamp_roast_hand_off(
+        shell, hash_type=hash_type, domain=domain, hash_file=hash_file, users=split.held_accounts
+    )
+    held = len(split.held_accounts)
+    if split.remaining_file is None:
+        print_info(
+            f"Password recovery is already cracking these {held} account(s); "
+            "this scan joins it instead of cracking them again."
+        )
+        return None
+    print_info(
+        f"Password recovery is already cracking {held} of these accounts; "
+        "this scan joins it for those and cracks the rest."
+    )
+    return split.remaining_file
+
+
+def dispatch_cracking_effort(
+    shell: CrackingShell,
+    *,
+    hash_type: str,
+    hashcat_mode: str,
+    domain: str,
+    hash_file: str,
+    wordlists_dir: str,
+    capture_origin: str = "",
+    level: str | None = None,
+    user: str | None = None,
+) -> _EffortDispatch:
+    """Choose the effort and route the crack: ``fast`` inline, deeper tiers to a background job.
+
+    The one foreground/background rule every crack lane follows. ``level``
+    preselects the effort (no prompt); omitted, the operator picks it
+    (:func:`choose_cracking_effort`). ``balanced`` and ``thorough`` hand the hash
+    file to the background cracking job; when that hand-off is declined or fails
+    the caller runs the tier inline, capped by ``_EFFORT_INLINE_RUNTIME_CAP``.
+    ``user`` names the job's scope when the file holds no account (a document
+    label); omitted, it is the file's first principal.
+    """
     selection = choose_cracking_effort(
         shell,
         hash_type=hash_type,
@@ -1530,6 +1698,7 @@ def _maybe_dispatch_audit_effort(
         # Every mode this lane reaches except NT is SALTED, so the estimate is
         # only right if it knows how many hashes the file holds.
         hash_count=_count_hashes_in_file(hash_file),
+        level=level,
     )
 
     if selection.kind != "background":
@@ -1543,7 +1712,7 @@ def _maybe_dispatch_audit_effort(
     # etype-resolved mode here (the roast mixed-etype split ran upstream in
     # ``run_cracking``), so the roast hash file it points at is single-mode.
     version = _ntlm_version_for_hash_type(hash_type)  # None for roast
-    user = _primary_user_for_hash_file(hash_file, hashcat_mode, domain)
+    user = user or _primary_user_for_hash_file(hash_file, hashcat_mode, domain)
     job_id = None
     try:
         job_id = _ensure_enqueue_cracking_job()(
@@ -2341,6 +2510,13 @@ _HASHCAT_USERNAME_RULES: dict[str, dict[str, object]] = {
     "32100": {"needs_prepend": True, "extractor": _extract_asrep_username},
     "32200": {"needs_prepend": True, "extractor": _extract_asrep_username},
     "31300": {"needs_prepend": False, "extractor": None},
+    # Office documents: the share review writes ``<label>:<token>`` itself
+    # (services/cracking/office_hash_shapes.py), so the field is already there.
+    "9400": {"needs_prepend": False, "extractor": None},
+    "9500": {"needs_prepend": False, "extractor": None},
+    "9600": {"needs_prepend": False, "extractor": None},
+    "9700": {"needs_prepend": False, "extractor": None},
+    "9800": {"needs_prepend": False, "extractor": None},
     "5500": {"needs_prepend": True, "extractor": _extract_netntlm_username},
     "5600": {"needs_prepend": True, "extractor": _extract_netntlm_username},
     # NT hash (mode 1000) — a bare 32-hex string that carries no principal of
@@ -2522,7 +2698,7 @@ def _preflight_fix_crack_hashfile(
                 from adscan_core.rich_output import prompt_ask
 
                 marked_hash = mark_sensitive(stripped[:24] + "…", "hash")
-                answer = prompt_ask(
+                answer = _prompt_events.ask_as("cracking.preflight_fix_crack_hashfile", prompt_ask)(
                     f"Username for hash {marked_hash} (blank = "
                     f"'{_HASHCAT_UNKNOWN_USERNAME}')",
                     default=_HASHCAT_UNKNOWN_USERNAME,
@@ -3434,6 +3610,18 @@ def run_cracking(
     hashcat_mode, hash_description = _resolve_hashcat_mode_and_description(
         hash_type, mode_override=mode_override
     )
+    if hashcat_mode != "Unknown":
+        not_held = _hash_file_not_held_by_recovery(
+            shell,
+            hash_type=hash_type,
+            domain=domain,
+            hash_file=hash_file,
+            hashcat_mode=hashcat_mode,
+            capture_origin=capture_origin,
+        )
+        if not_held is None:
+            return
+        hash_file = not_held
     backend_selection = (
         _select_hashcat_backend(shell)
         if hashcat_mode != "Unknown"
@@ -3489,6 +3677,13 @@ def run_cracking(
             "hashcat -I output (first 40 lines):\n"
             + "\n".join(backend_selection.probe_output.splitlines()[:40])
         )
+        _stamp_roast_crack_not_run(
+            shell,
+            hash_type=hash_type,
+            domain=domain,
+            hash_file=hash_file,
+            reason_code="crack_engine_unavailable",
+        )
         return
 
     # Interactive audit path: offer the benchmark-driven effort selector. A
@@ -3536,7 +3731,7 @@ def run_cracking(
         # _is_targeted_custom_wordlist made that branch unreachable for the
         # standard bundled wordlist, leaving an AES-roast base-wordlist crack with
         # NEITHER rules NOR a runtime cap (parity gap, fixed here). Only skip when
-        # the caller already passed explicit rules/runtime (e.g. credsweeper).
+        # the caller already passed explicit rules/runtime (e.g. a scanner).
         if rules_path is None and runtime_seconds is None and hashcat_mode != "Unknown":
             rules_path, runtime_seconds = select_rules_for_crack(
                 hashcat_mode, wordlist_is_custom=_is_targeted_custom_wordlist(wordlist)
@@ -3683,7 +3878,13 @@ def run_cracking(
                     update_roast_entry_edge_status,
                 )
 
+                from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
+                    clear_crack_not_run,
+                )
+
                 users = _extract_hash_users(hash_file)
+                # A pass is starting: these hashes are no longer "not run".
+                clear_crack_not_run(shell, domain, users)
                 for user in users:
                     update_roast_entry_edge_status(
                         shell,
@@ -3886,6 +4087,97 @@ def run_cracking(
         )
         _crack_with_wordlist(wordlist, rules_path, runtime_seconds)
         _pass_done("wordlist")
+        _continue_unattended_crack_in_background(
+            shell,
+            hash_type=hash_type,
+            hashcat_mode=hashcat_mode,
+            domain=domain,
+            hash_file=hash_file,
+            capture_origin=capture_origin,
+            failed=failed,
+        )
+
+
+def _continue_unattended_crack_in_background(
+    shell: CrackingShell,
+    *,
+    hash_type: str,
+    hashcat_mode: str,
+    domain: str,
+    hash_file: str,
+    capture_origin: str,
+    failed: bool,
+) -> str | None:
+    """Hand the accounts an unattended inline crack did not recover to a background job.
+
+    The inline passes (reuse, targeted list, default wordlist) are the fast tier
+    of an unattended real-world crack and keep running in the scan flow. With a
+    ``balanced`` or ``thorough`` policy, the accounts they left unrecovered go to
+    ONE background job at that effort, which drops the passes the credential
+    ledger already records as run (spec 2026-12-09, section 3.2). The attack
+    step then reads ``crack_pending``, and what the job leaves untried at the
+    end of the session stays in the workspace's recovery job store.
+
+    Returns the job id, or ``None`` when nothing is handed over: an interactive
+    run (its effort selector decides), the lab wordlist profile, a ``fast``
+    policy, a retry, an unknown mode, or every account already recovered.
+    """
+    if failed or not hashcat_mode or hashcat_mode == "Unknown":
+        return None
+    if not (bool(getattr(shell, "auto", False)) or is_non_interactive(shell=shell)):
+        return None
+    if (
+        policy_settings.policy_setting(shell, policy_settings.CRACKING_WORDLIST)
+        != policy_settings.CRACKING_WORDLIST_REAL_WORLD
+    ):
+        return None
+    effort = str(policy_settings.policy_setting(shell, policy_settings.CRACKING_EFFORT) or "").strip().lower()
+    if effort not in (policy_settings.CRACKING_EFFORT_BALANCED, policy_settings.CRACKING_EFFORT_THOROUGH):
+        return None
+    try:
+        held = {
+            str(user).strip().casefold()
+            for user in (
+                ((getattr(shell, "domains_data", None) or {}).get(domain) or {}).get("credentials") or {}
+            )
+        }
+        with open(hash_file, encoding="utf-8", errors="replace") as handle:
+            remaining = [
+                line.strip()
+                for line in handle
+                if line.strip()
+                and ":" in line
+                and line.split(":", 1)[0].strip().casefold() not in held
+            ]
+        if not remaining:
+            return None
+        continuation = f"{hash_file}.continuation"
+        with open(continuation, "w", encoding="utf-8") as handle:
+            handle.write("".join(f"{line}\n" for line in remaining))
+        user = remaining[0].split(":", 1)[0].strip()
+        job_id = _ensure_enqueue_cracking_job()(
+            shell,
+            domain=domain or "",
+            user=user,
+            mode=str(hashcat_mode),
+            ntlm_version=_ntlm_version_for_hash_type(hash_type),
+            hash_file=continuation,
+            effort=effort,
+            capture_origin=capture_origin
+            or _capture_origin_for_hash_type(shell, hash_type, domain, user),
+        )
+    except Exception as exc:  # noqa: BLE001 - the inline result stands
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+    if not job_id:
+        return None
+    _stamp_roast_hand_off(shell, hash_type=hash_type, domain=domain, hash_file=continuation)
+    print_info(
+        f"Password recovery continues in the background at {effort} effort for "
+        f"{len(remaining)} account(s) the quick pass did not recover."
+    )
+    return job_id
 
 
 def _unattended_targeted_wordlist(
@@ -3998,7 +4290,7 @@ def ask_for_cracking(
         return
 
     marked_domain = mark_sensitive(domain, "domain")
-    if Confirm.ask(
+    if _prompt_events.ask_as("cracking.cracking", Confirm.ask)(
         f"Do you want to attempt to crack the {hash_type} hashes for domain {marked_domain}?",
         default=True,
     ):
@@ -6168,7 +6460,7 @@ def execute_cracking(
             _non_interactive = _is_non_interactive(shell)
             if hash_type == "asreproast":
                 marked_domain = mark_sensitive(domain, "domain")
-                if not _non_interactive and Confirm.ask(
+                if not _non_interactive and _prompt_events.ask_as("cracking.execute_cracking.crack_asreproast_hashes_domain", Confirm.ask)(
                     f"Do you want to crack the asreproast hashes for domain {marked_domain} with another wordlist?",
                     default=False,
                 ):
@@ -6180,14 +6472,14 @@ def execute_cracking(
                 shell.ask_for_kerberoast_preauth(domain, shell.username or "")
             if hash_type == "kerberoast":
                 marked_domain = mark_sensitive(domain, "domain")
-                if not _non_interactive and Confirm.ask(
+                if not _non_interactive and _prompt_events.ask_as("cracking.execute_cracking.crack_kerberoast_hashes_domain", Confirm.ask)(
                     f"Do you want to crack the kerberoast hashes for domain {marked_domain} with another wordlist?",
                     default=False,
                 ):
                     shell.cracking("kerberoast", domain, hash, failed=True)
             if hash_type == "timeroast":
                 marked_domain = mark_sensitive(domain, "domain")
-                if not _non_interactive and Confirm.ask(
+                if not _non_interactive and _prompt_events.ask_as("cracking.execute_cracking.crack_timeroast_hashes_domain", Confirm.ask)(
                     f"Do you want to crack the timeroast hashes for domain {marked_domain} with another wordlist?",
                     default=False,
                 ):
@@ -6205,6 +6497,7 @@ __all__ = [
     "CrackingShell",
     "HashCrackingShell",
     "ask_for_cracking",
+    "dispatch_cracking_effort",
     "choose_cracking_wordlist",
     "format_chosen_wordlist_line",
     "run_cracking",

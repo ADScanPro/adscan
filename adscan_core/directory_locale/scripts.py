@@ -67,4 +67,31 @@ DEVANAGARI = Script(
     mark_ranges=(r"\u0900-\u0903", r"\u093A-\u093C", r"\u093E-\u094F", r"\u0951-\u0957", r"\u0962-\u0963"),
 )
 
-__all__ = ["ARABIC", "CYRILLIC", "DEVANAGARI", "HAN", "HANGUL", "KANA", "LATIN"]
+#: Greek and Coptic plus Greek Extended (polytonic forms). Greek is a cased
+#: script written with spaces; upper case drops the accents, which the Greek
+#: locale covers with unaccented label variants.
+GREEK = Script(name="Greek", letter_ranges=(r"\u0386", r"\u0388-\u03FF", r"\u1F00-\u1FFF"))
+
+#: Hebrew letters (with the Yiddish ligatures), its points and cantillation
+#: marks, and the bidirectional controls right-to-left text carries around a
+#: left-to-right password, exactly as for Arabic. The maqaf and sof pasuq are
+#: punctuation, not marks.
+HEBREW = Script(
+    name="Hebrew",
+    letter_ranges=(r"\u05D0-\u05EA", r"\u05EF-\u05F2"),
+    mark_ranges=(r"\u0591-\u05BD", r"\u05BF", r"\u05C1-\u05C2", r"\u05C4-\u05C5", r"\u05C7"),
+    ignorable_ranges=(r"\u200E", r"\u200F", r"\u202A-\u202E", r"\u2066-\u2069"),
+)
+
+#: Thai consonants, vowels, digits and signs. Thai writes no space between
+#: words, so it glues to Latin like Han: a label needs no word boundary and a
+#: value stops at the first Thai letter. Its above and below vowels and tone
+#: marks are combining marks ``\\w`` does not count.
+THAI = Script(
+    name="Thai",
+    letter_ranges=(r"\u0E01-\u0E30", r"\u0E32-\u0E33", r"\u0E3F-\u0E46", r"\u0E4F-\u0E5B"),
+    mark_ranges=(r"\u0E31", r"\u0E34-\u0E3A", r"\u0E47-\u0E4E"),
+    glues_to_latin=True,
+)
+
+__all__ = ["ARABIC", "CYRILLIC", "DEVANAGARI", "GREEK", "HAN", "HANGUL", "HEBREW", "KANA", "LATIN", "THAI"]

@@ -42,6 +42,7 @@ from adscan_core.reporting.unauthenticated_entry import (  # noqa: F401 - re-exp
     REACHED_VIA_NULL_SESSION,
     REACHED_VIA_GUEST_SESSION,
     REACHED_VIA_BROADCAST_POISONING,
+    REACHED_VIA_NETWORK_ACCESS,
     UNAUTHENTICATED_ENTRY_KIND,
     UNAUTHENTICATED_ENTRY_LABELS,
     UNAUTHENTICATED_ENTRY_LABEL_DEFAULT,
@@ -94,6 +95,8 @@ ENTRY_VECTOR_FINDING_KEYS: dict[str, tuple[str, ...]] = {
     REACHED_VIA_GUEST_SESSION: ("smb_guest_shares",),
     REACHED_VIA_NULL_SESSION: ("smb_null_domain",),
     REACHED_VIA_BROADCAST_POISONING: ("llmnr_nbtns_poisoning",),
+    # No entry-vector finding: the entry IS the AS-REP roasting step, an edge
+    # whose own ``vuln_key`` already credits the finding.
 }
 
 
@@ -154,7 +157,7 @@ UNAUTHENTICATED_ENTRY_AFFECTED_SCOPE_PHRASE = gettext_noop("any unauthenticated 
 #: read during the pre-credential phase). A shared contract token so the report
 #: renderers and the web backend read the SAME block without importing the engine
 #: across the tier boundary. The block shape is
-#: ``{"present": bool, "reached_via": "null_session"|"guest_session"}``.
+#: ``{"present": bool, "reached_via": <a REACHED_VIA_* token>}``.
 UNAUTHENTICATED_DOMAIN_BREAKER_KEY = "unauthenticated_domain_breaker"
 
 
@@ -245,6 +248,16 @@ UNAUTHENTICATED_REACH_SO_WHAT_SEGMENT = gettext_noop(
     "exposure, not a potential one."
 )
 
+#: SO-WHAT for an entry reached with nothing but network access to a domain
+#: controller (AS-REP roasting): the account's own setting is the exposure.
+UNAUTHENTICATED_REACH_SO_WHAT_NETWORK_ACCESS = gettext_noop(
+    "This path to domain compromise starts with no credential. Anyone who can "
+    "reach a domain controller on the network and knows this account's name can "
+    "begin it, holding no account of their own. ADscan read the setting that "
+    "allows it from the directory, and with that setting the domain controller "
+    "answers the request for anyone."
+)
+
 #: HOW (the honest mechanism — the differentiator). States that the Anonymous
 #: identity does NOT hold the share permission, and that the read works through
 #: the server's null-session access, so the client is not confused by seeing an
@@ -289,18 +302,31 @@ UNAUTHENTICATED_REACH_HOW_SEGMENT = gettext_noop(
     "request was broadcast."
 )
 
+#: HOW for an entry reached with network access alone: the KDC answers an AS-REQ
+#: for an account that does not require pre-authentication with no credential.
+UNAUTHENTICATED_REACH_HOW_NETWORK_ACCESS = gettext_noop(
+    "This account does not require Kerberos pre-authentication, so a domain "
+    "controller answers a logon request for it from anyone who can reach its "
+    "Kerberos service, with no account and no password. Part of that answer is "
+    "encrypted with the account's password and can be cracked offline. Only the "
+    "account's name is needed, and account names can often be listed or guessed "
+    "without signing in."
+)
+
 #: The HOW sentence keyed by the ``reached_via`` token. Any unknown token falls
 #: back to the null-session sentence (the conservative, long-standing default).
 _REACHED_VIA_HOW: dict[str, str] = {
     REACHED_VIA_NULL_SESSION: UNAUTHENTICATED_REACH_HOW,
     REACHED_VIA_GUEST_SESSION: UNAUTHENTICATED_REACH_HOW_GUEST,
     REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_HOW_SEGMENT,
+    REACHED_VIA_NETWORK_ACCESS: UNAUTHENTICATED_REACH_HOW_NETWORK_ACCESS,
 }
 
 #: The SO-WHAT sentence keyed by ``reached_via``; the share-read sentence is the
 #: default for both pre-authentication sessions.
 _REACHED_VIA_SO_WHAT: dict[str, str] = {
     REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_SO_WHAT_SEGMENT,
+    REACHED_VIA_NETWORK_ACCESS: UNAUTHENTICATED_REACH_SO_WHAT_NETWORK_ACCESS,
 }
 
 #: The affected-asset display for the access VECTOR, keyed by ``reached_via``.
@@ -313,6 +339,9 @@ _REACHED_VIA_VECTOR_DISPLAY: dict[str, str] = {
     REACHED_VIA_GUEST_SESSION: gettext_noop("Reachable over an unauthenticated SMB guest session"),
     REACHED_VIA_BROADCAST_POISONING: gettext_noop(
         "Reachable from a position on the local network segment, with no account"
+    ),
+    REACHED_VIA_NETWORK_ACCESS: gettext_noop(
+        "Reachable from any host that can reach a domain controller, with no account"
     ),
 }
 
@@ -400,8 +429,25 @@ UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT: tuple[str, ...] = (
     ),
 )
 
+#: Remediation checklist for an entry reached with network access alone (an
+#: account that does not require Kerberos pre-authentication).
+UNAUTHENTICATED_REACH_REMEDIATION_NETWORK_ACCESS: tuple[str, ...] = (
+    gettext_noop(
+        "Require Kerberos pre-authentication on the account (Set-ADAccountControl "
+        "with -DoesNotRequirePreAuth $false), then list any account that still lacks "
+        "it with Get-ADUser -Filter 'DoesNotRequirePreAuth -eq $true'."
+    ),
+    gettext_noop(
+        "Where an application needs pre-authentication left off, give the account a "
+        "long random password (25 characters or more) so the answer cannot be "
+        "cracked offline, and watch event 4768 with pre-authentication type 0 on the "
+        "domain controllers."
+    ),
+)
+
 _REACHED_VIA_REMEDIATION: dict[str, tuple[str, ...]] = {
     REACHED_VIA_BROADCAST_POISONING: UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT,
+    REACHED_VIA_NETWORK_ACCESS: UNAUTHENTICATED_REACH_REMEDIATION_NETWORK_ACCESS,
 }
 
 
@@ -472,6 +518,22 @@ def reached_via_from_notes(notes: Any) -> str:
     resolved = _notes_from_mapping(notes)
     token = str(resolved.get(REACHED_VIA_NOTE_KEY) or "").strip()
     return token if token in _REACHED_VIA_HOW else REACHED_VIA_NULL_SESSION
+
+
+def unauthenticated_entry_notes(reached_via: str) -> dict[str, Any]:
+    """Return the edge notes that mark a step as reached with no credential.
+
+    The ONE builder of the pair every reader keys on
+    (:func:`notes_are_unauthenticated_reachable`, :func:`reached_via_from_notes`),
+    for the writers that store an edge sourced at an ``Unauthenticated`` entry
+    node (the AS-REP derivation pass and its runtime recorder). The caller only
+    stamps it on an edge whose no-credential reach is a certainty.
+    """
+
+    return {
+        UNAUTHENTICATED_REACHABLE_NOTE_KEY: True,
+        REACHED_VIA_NOTE_KEY: str(reached_via or "").strip(),
+    }
 
 
 def step_reached_via(step: Any) -> str:
@@ -598,6 +660,10 @@ def unauthenticated_reach_view(reached_via: str = REACHED_VIA_NULL_SESSION) -> d
 __all__ = [
     "REACHED_VIA_BROADCAST_POISONING",
     "REACHED_VIA_GUEST_SESSION",
+    "REACHED_VIA_NETWORK_ACCESS",
+    "UNAUTHENTICATED_REACH_HOW_NETWORK_ACCESS",
+    "UNAUTHENTICATED_REACH_REMEDIATION_NETWORK_ACCESS",
+    "UNAUTHENTICATED_REACH_SO_WHAT_NETWORK_ACCESS",
     "SHARE_READ_REACHED_VIA",
     "UNAUTHENTICATED_REACH_HOW_SEGMENT",
     "UNAUTHENTICATED_REACH_REMEDIATION_SEGMENT",
@@ -624,6 +690,7 @@ __all__ = [
     "UNAUTHENTICATED_REACH_REMEDIATION",
     "UNAUTHENTICATED_REACH_SO_WHAT",
     "notes_are_unauthenticated_reachable",
+    "unauthenticated_entry_notes",
     "path_is_unauthenticated_reachable",
     "unauthenticated_domain_breaker_present",
     "unauthenticated_domain_breaker_reached_via",

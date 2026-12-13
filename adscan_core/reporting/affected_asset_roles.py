@@ -104,6 +104,7 @@ _GROUP_BY_ROLE: dict[str, str] = {
 #: stamps a token this table does not name.
 ROLE_LABEL_DISPLAY: dict[str, str] = {
     "asrep-roastable-target": pgettext_noop("asset role", "AS-REP roastable account"),
+    "access-location": pgettext_noop("asset role", "Host or instance reached"),
     "at-risk": pgettext_noop("asset role", "At risk"),
     "broadcasting-host": pgettext_noop("asset role", "Broadcasting host"),
     "ca-host": pgettext_noop("asset role", "CA host"),
@@ -504,11 +505,24 @@ def role_group_headings(entities: Iterable[Mapping[str, Any]]) -> list[dict[str,
     ]
 
 
-def _dedupe(entities: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[str, str]] = set()
+def _instance_key(entity: Mapping[str, Any]) -> tuple[str, str, str]:
+    """An entity's key as a listed instance: the object and where it is.
+
+    A certificate template on two authorities is ONE object but two instances
+    (``template on CA``), each with its own state, so a list keeps both while
+    a count (:func:`unique_objects`) counts the template once.
+    """
+    location = str(entity.get("location") or "").strip().casefold()
+    return (*_entity_key(entity), location)
+
+
+def _dedupe(
+    entities: Iterable[dict[str, Any]], *, per_instance: bool = True
+) -> list[dict[str, Any]]:
+    seen: set[tuple[str, ...]] = set()
     out: list[dict[str, Any]] = []
     for entity in entities:
-        key = _entity_key(entity)
+        key = _instance_key(entity) if per_instance else _entity_key(entity)
         if key in seen:
             continue
         seen.add(key)
@@ -526,7 +540,8 @@ def unique_objects(entities: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
     Users stands for every account, it is not an affected asset).
     """
     return _dedupe(
-        dict(e) for e in entities if isinstance(e, Mapping) and is_counted_object(e)
+        (dict(e) for e in entities if isinstance(e, Mapping) and is_counted_object(e)),
+        per_instance=False,
     )
 
 

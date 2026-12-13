@@ -62,6 +62,9 @@ _REASON_DETAIL = {
     "scope_mismatch": gettext_noop("That check did not cover this domain in the latest scan."),
     "vantage": gettext_noop("The latest scan had less access than the scan that last observed it."),
     "step_unverified": gettext_noop("No step of the route could be re-checked in the latest scan."),
+    "succeeds_retired_finding": gettext_noop(
+        "This finding has an updated identifier. It replaces a finding ADscan retired. The weakness is the same, and it keeps the date it was first seen."
+    ),
     "no_step_evidence": gettext_noop("The route could not be tied to a recorded step."),
     "object_not_seen": gettext_noop(
         "The object it acts on did not appear in what the latest scan could read, "

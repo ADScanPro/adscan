@@ -19,6 +19,8 @@ without writing anything.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -122,7 +124,7 @@ def _choose_other(shell: Any, workspace_dir: str, current: SavedPolicy) -> Saved
     default = next(
         (i for i, p in enumerate(policies) if p.reference == current.reference), len(options) - 1
     )
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("scan_policy_selector.choose_other", questionary_select_index)(
         title="Choose a scan policy", options=options, default_idx=default, shell=shell
     )
     if idx is None or idx == len(options) - 1:
@@ -233,7 +235,7 @@ def _run(shell: Any, workspace_dir: str) -> SelectorOutcome:
             "Choose another policy",
             "Create a policy from this one",
         ]
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("scan_policy_selector.run", questionary_select_index)(
             title="Scan policy for this scan", options=options, default_idx=ACTION_USE, shell=shell
         )
         if idx is None:

@@ -37,6 +37,8 @@ telemetry recording by the centralized prompt helper.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Sequence
@@ -248,7 +250,7 @@ def decide_provisioning_action(
     if allow_cancel:
         options.append("Cancel")
 
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("privileged_account_provisioning.decide_provisioning_action", questionary_select_index)(
         title=prompt_title,
         options=options,
         default_idx=0,  # safe default: create a fresh account (also the CI answer)

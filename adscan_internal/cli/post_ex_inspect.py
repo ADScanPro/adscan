@@ -25,6 +25,7 @@ from adscan_core.rich_output import (
     print_warning,
 )
 from adscan_internal.rich_output import mark_sensitive
+from adscan_internal.services.compromise_class import reach_stop_for_record
 from adscan_internal.services.path_renderer import (
     TechnicalRenderer,
     _path_compromise_class,
@@ -69,7 +70,9 @@ def _render_path_summary(
 
     projection = project_foothold(path)
     cls_label = renderer.render_class_label(projection.compromise_class)
-    reach_label = renderer.render_reach_label(projection.compromise_class)
+    reach_label = renderer.render_reach_label(
+        projection.compromise_class, stop=reach_stop_for_record(path)
+    )
 
     source = str(path.get("source") or "")
     target = projection.target_label or "?"

@@ -48,7 +48,7 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Optional
 
-from adscan_core.secret_argv import flag_carries_secret
+from adscan_core.secret_argv import flag_carries_secret, split_inline_option
 
 __all__ = [
     "HANDOFF_CONTAINER_DIR",
@@ -229,8 +229,9 @@ def extract_secret_arguments(
             take_next = False
             out.append(_hand_over(item))
             continue
-        if item.startswith("--") and "=" in item:
-            flag, _, value = item.partition("=")
+        inline = split_inline_option(item)
+        if inline is not None:
+            flag, value = inline
             if value and flag_carries_secret(flag):
                 out.append(f"{flag}={_hand_over(value)}")
                 continue
@@ -309,8 +310,9 @@ def read_stdin_secret_arguments(
         if item == "--":
             out.extend(items[index:])
             break
-        if item.startswith("--") and "=" in item:
-            flag, _, value = item.partition("=")
+        inline = split_inline_option(item)
+        if inline is not None:
+            flag, value = inline
             if value == STDIN_SECRET_VALUE and flag_carries_secret(flag):
                 out.append(f"{flag}={_take(flag)}")
                 index += 1
@@ -385,8 +387,9 @@ def find_secret_values_in_argv(argv: Sequence[str]) -> list[str]:
                 found.append(f"env:{name}")
             index += 2
             continue
-        if item.startswith("--") and "=" in item:
-            flag, _, value = item.partition("=")
+        inline = split_inline_option(item)
+        if inline is not None:
+            flag, value = inline
             if value and flag_carries_secret(flag) and parse_secret_reference(value) is None:
                 found.append(f"option:{flag}")
                 index += 1
@@ -709,8 +712,9 @@ def resolve_secret_arguments(
 
     for item in argv:
         item = str(item)
-        if item.startswith("--") and "=" in item:
-            flag, _, value = item.partition("=")
+        inline = split_inline_option(item)
+        if inline is not None:
+            flag, value = inline
             resolved = _resolve(value)
             out.append(item if resolved is value else f"{flag}={resolved}")
             continue

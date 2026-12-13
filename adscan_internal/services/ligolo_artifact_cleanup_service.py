@@ -15,6 +15,8 @@ operator action is required and surfaces the exact remote path.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_internal.services.ledger_guard import ledger_or_warn
 
 from dataclasses import dataclass
@@ -77,7 +79,7 @@ def confirm_ligolo_artifact_deployment(
         "The binary must remain present while the tunnel is active. Abrupt operator shutdowns can leave the file behind "
         "on the target host, so exit ADscan cleanly whenever possible."
     )
-    return confirm_operation(
+    return _prompt_events.ask_as("ligolo_artifact_cleanup.confirm_ligolo_artifact_deployment", confirm_operation)(
         "Ligolo Pivot Deployment",
         description,
         context=context,

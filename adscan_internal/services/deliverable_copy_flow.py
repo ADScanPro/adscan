@@ -13,6 +13,8 @@ web worker): those choose a destination with ``--output`` instead.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -48,12 +50,12 @@ def _ask_destination(shell: Any, root: DeliverablesRoot, workspace: str) -> Opti
     offered instead, so the operator is never left at a dead end.
     """
     default_display = default_destination_display(root, workspace)
-    answer = prompt_ask("Folder", default=default_display, shell=shell)
+    answer = _prompt_events.ask_as("deliverable_copy.ask_destination.folder", prompt_ask)("Folder", default=default_display, shell=shell)
     resolution = resolve_destination(answer or default_display, root)
     if resolution.ok:
         return resolution.io_path
     print_warning(escape(resolution.error))
-    if not confirm_ask(f"Save it in {escape(default_display)} instead?", default=True):
+    if not _prompt_events.ask_as("deliverable_copy.ask_destination.save_instead", confirm_ask)(f"Save it in {escape(default_display)} instead?", default=True):
         return None
     return resolve_destination(default_display, root).io_path
 
@@ -85,7 +87,7 @@ def offer_deliverable_copy(
             "deliverable copy skipped: no deliverables folder is mounted in this container"
         )
         return {}
-    if not confirm_ask(_COPY_QUESTION, default=True):
+    if not _prompt_events.ask_as("deliverable_copy.offer_deliverable_copy", confirm_ask)(_COPY_QUESTION, default=True):
         return {}
     destination = _ask_destination(shell, root, workspace)
     if destination is None:

@@ -7,6 +7,8 @@ behaviour stable for the current CLI.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 import os
 import re
@@ -115,7 +117,7 @@ def ask_for_rdp_access(
             "unattended run."
         )
         return
-    answer = Confirm.ask(
+    answer = _prompt_events.ask_as("rdp.rdp_access", Confirm.ask)(
         f"Do you want to access host {marked_host} via RDP as user {marked_username}?",
         default=False,
     )

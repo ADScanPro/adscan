@@ -16,6 +16,8 @@ two libraries have in common, so neither grows its own copy:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import json
 import os
 from pathlib import Path
@@ -88,7 +90,7 @@ def resolve_save_scope(
         return SCOPE_GLOBAL
     if not attended:
         return SCOPE_WORKSPACE
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("library_common.resolve_save_scope", questionary_select_index)(
         title=f"Where should this {noun} be saved?",
         options=["This workspace only", "All workspaces"],
         default_idx=0,

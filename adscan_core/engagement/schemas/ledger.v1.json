@@ -45,7 +45,7 @@
           "object_id": {"$ref": "#/$defs/nstr"},
           "label": {"type": "string"},
           "legacy_alias": {"type": "string"},
-          "status": {"enum": ["open", "reopened", "remediated", "object_removed", "accepted", "false_positive"]},
+          "status": {"enum": ["open", "reopened", "remediated", "object_removed", "superseded", "accepted", "false_positive"]},
           "disposition": {"oneOf": [{"enum": ["accepted", "false_positive"]}, {"type": "null"}]},
           "evaluation_state": {"enum": ["evaluated", "not_reevaluated"]},
           "evaluation_reason": {"$ref": "#/$defs/nstr"},
@@ -65,9 +65,9 @@
         "properties": {
           "run_id": {"type": "string"},
           "item_id": {"type": "string"},
-          "transition": {"enum": ["new", "reopened", "remediated", "object_removed"]},
+          "transition": {"enum": ["new", "reopened", "remediated", "object_removed", "superseded"]},
           "old_status": {"$ref": "#/$defs/nstr"},
-          "new_status": {"enum": ["open", "reopened", "remediated", "object_removed"]},
+          "new_status": {"enum": ["open", "reopened", "remediated", "object_removed", "superseded"]},
           "reason": {"$ref": "#/$defs/nstr"},
           "at": {"type": "string"}
         }

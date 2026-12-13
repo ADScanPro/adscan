@@ -60,4 +60,29 @@ def ensure_export_fresh_for_domain_dir(domain_dir: str) -> bool:
     return False
 
 
-__all__ = ("ensure_export_fresh_for_domain_dir",)
+def ensure_sidecars_current_for_domain_dir(domain_dir: str) -> bool:
+    """Bring the sidecars at ``domain_dir`` up to the store of the session holding it.
+
+    Returns whether a live session held that directory. Opens no store: a session
+    that does not hold the domain open, or a busy registry, leaves the file as it
+    is (``graph_runtime.ensure_sidecars_current``).
+    """
+    from adscan_internal.services import graph_runtime  # noqa: PLC0415
+
+    wanted = _key(domain_dir)
+    domain = os.path.basename(os.path.normpath(domain_dir))
+    if not domain:
+        return False
+    for shell in graph_runtime.live_sessions():
+        try:
+            if _key(graph_runtime.domain_dir_for(shell, domain)) != wanted:
+                continue
+            graph_runtime.ensure_sidecars_current(shell, domain)
+            return True
+        except Exception as exc:  # noqa: BLE001 - reported, the next session may own it
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    return False
+
+
+__all__ = ("ensure_export_fresh_for_domain_dir", "ensure_sidecars_current_for_domain_dir")

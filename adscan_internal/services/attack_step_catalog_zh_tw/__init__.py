@@ -29,7 +29,7 @@ from adscan_internal.services.attack_step_catalog_zh_tw import (
 #: Which dict of a chunk module each translatable field belongs in.
 FIELDS_BY_DICT: dict[str, frozenset[str]] = {
     "NARRATIVES": frozenset({"long", "short", "remediation"}),
-    "VERIFICATIONS": frozenset({"verify", "exploit", "references"}),
+    "VERIFICATIONS": frozenset({"verify", "exploit", "references", "gaps"}),
     "ENTRY_FIELDS": frozenset({"description", "remediation_effort"}),
 }
 

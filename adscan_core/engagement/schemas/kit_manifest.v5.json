@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adscanpro.com/schemas/adscan.kit_manifest/5",
+  "title": "ADscan deliverable kit manifest v5",
+  "description": "manifest.json of a deliverable kit: what one `adscan deliver` run produced, where each file is, its SHA-256, whether each document rendered complete, which requested documents were left out and why. Written by one writer (_write_manifest in adscan_internal/cli/deliver.py) twice from the same dict: beside the kit's ZIP as deliverables/<stamp>-manifest.json, where it stays, and at deliverables/manifest.json, the pointer that always describes the latest kit. The Enterprise platform persists it as the kit's file list. Version marker: schema_version, '5.<minor>'. The integer manifest_version is kept for readers written before the marker and carries the same major. Declared objects may gain fields within a major; do not reject unknown keys.",
+  "type": "object",
+  "required": ["schema_version", "manifest_version", "kit_id", "workspace", "generated_at", "language", "selection", "requested", "notices", "zip", "files", "extras", "skipped"],
+  "properties": {
+    "schema_version": {"type": "string", "pattern": "^5\\.[0-9]+$"},
+    "manifest_version": {"const": 5, "$comment": "Legacy integer version, equal to the major of schema_version. Gate on schema_version."},
+    "kit_id": {"type": "string", "minLength": 1, "maxLength": 300, "$comment": "<workspace>-<run stamp>: one per deliver run, shared with kit-integrity.json."},
+    "workspace": {"type": "string", "minLength": 1},
+    "generated_at": {"$ref": "#/$defs/timestamp"},
+    "language": {"type": "string", "minLength": 2, "maxLength": 16, "$comment": "The language the kit was requested in. Each file records the language it actually rendered in."},
+    "selection": {
+      "type": "object",
+      "$comment": "Every selectable document slug, true when it is part of this kit.",
+      "properties": {
+        "executive-report": {"type": "boolean"},
+        "technical-report": {"type": "boolean"},
+        "playbook": {"type": "boolean"},
+        "coverage-matrix": {"type": "boolean"},
+        "password-hygiene": {"type": "boolean"}
+      }
+    },
+    "requested": {
+      "type": "array",
+      "$comment": "The document slugs the operator asked for, legacy aliases resolved, before conditional documents were dropped.",
+      "items": {"$ref": "#/$defs/slug"}
+    },
+    "notices": {
+      "type": "array",
+      "$comment": "Client-facing one-line notices that applied to the selection (a legacy or retired selector). Empty for a current selection.",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "zip": {"type": "string", "minLength": 1, "$comment": "Path of the kit ZIP on the machine that built it."},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["slug", "name", "title", "language", "size", "path", "completeness", "notice", "missing_section"],
+        "properties": {
+          "slug": {"$ref": "#/$defs/slug"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 255},
+          "title": {"type": "string", "minLength": 1},
+          "language": {"type": "string", "minLength": 2, "maxLength": 16},
+          "size": {"type": "integer", "minimum": 0},
+          "path": {"type": "string", "minLength": 1},
+          "completeness": {"enum": ["complete", "incomplete"], "$comment": "A writer always states it; an absent value on a v3+ manifest means a hop dropped it."},
+          "notice": {"type": "string", "$comment": "Client-facing notice for an incomplete document; empty when complete."},
+          "missing_section": {"type": "string", "$comment": "The section an incomplete document lacks; empty when complete."},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "extras": {
+      "type": "array",
+      "$comment": "Companion files: the affected-assets appendix, the HTML twins, the data export, the MITRE files and the integrity files.",
+      "items": {
+        "type": "object",
+        "required": ["name", "size", "path", "arcname"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 255},
+          "size": {"type": "integer", "minimum": 0},
+          "path": {"type": "string", "minLength": 1},
+          "arcname": {
+            "type": "string",
+            "$comment": "Path inside the ZIP; relative, never '..'.",
+            "pattern": "^(?!/)(?!\\.\\.(/|$))(?!.*/\\.\\.(/|$))[^\\u0000-\\u001f]{1,512}$"
+          },
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "$comment": "Requested documents this kit leaves out, each with the client-facing reason and a stable code.",
+      "items": {
+        "type": "object",
+        "required": ["slug", "title", "reason"],
+        "properties": {
+          "slug": {"$ref": "#/$defs/slug"},
+          "title": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1},
+          "reason_code": {"enum": ["no_framework_selected", "no_control_area_mapped", "no_password_population"], "$comment": "Absent when the cause is not classified. New codes arrive in a minor revision."}
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "$comment": "Present when the kit carries kit-integrity.json.",
+      "required": ["manifest", "algorithm", "signature"],
+      "properties": {
+        "manifest": {"const": "kit-integrity.json"},
+        "algorithm": {"const": "sha256"},
+        "signature": {"enum": ["unsigned"], "$comment": "Only 'unsigned' until an electronic seal of the issuing company exists."}
+      }
+    },
+    "zip_sha256": {"$ref": "#/$defs/sha256"}
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "slug": {"enum": ["executive-report", "technical-report", "playbook", "coverage-matrix", "password-hygiene"]}
+  }
+}

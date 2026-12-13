@@ -23,6 +23,8 @@ parses, validates selectors against the registry and renders.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import difflib
 import shlex
 from dataclasses import replace
@@ -592,7 +594,7 @@ def _clear(shell: Any, flags: Iterable[str]) -> None:
     name = policy_display_name(current.definition)
     if _workspace_dir(shell) is None:
         return
-    if "--yes" not in set(flags) and not confirm_ask(
+    if "--yes" not in set(flags) and not _prompt_events.ask_as("scan_policy_cmd.clear", confirm_ask)(
         f"Remove the scan policy '{name}'? Later scans of this workspace will run every check.",
         False,
     ):

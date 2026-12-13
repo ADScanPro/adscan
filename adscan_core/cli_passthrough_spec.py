@@ -123,6 +123,25 @@ def _report_option_passthrough_args() -> tuple[PassthroughArg, ...]:
     )
 
 
+def _cleanup_passthrough_args() -> tuple[PassthroughArg, ...]:
+    """The cleanup-account flags of ``ci``/``execute``/``doctor``, from their SSOT."""
+    from adscan_core.cleanup_account_cli import (  # noqa: PLC0415
+        DOMAIN_DEST,
+        DOMAIN_FLAGS,
+        FLAG_HELP,
+        PASSWORD_DEST,
+        PASSWORD_FLAGS,
+        USERNAME_DEST,
+        USERNAME_FLAGS,
+    )
+
+    return (
+        PassthroughArg(USERNAME_FLAGS, FLAG_HELP[USERNAME_DEST], metavar="USER"),
+        PassthroughArg(PASSWORD_FLAGS, FLAG_HELP[PASSWORD_DEST], metavar="SECRET"),
+        PassthroughArg(DOMAIN_FLAGS, FLAG_HELP[DOMAIN_DEST], metavar="DOMAIN"),
+    )
+
+
 def _scope_passthrough_args() -> tuple[PassthroughArg, ...]:
     """The engagement-scope flags of ``ci``, from the shared scope-flag SSOT."""
     from adscan_core.engagement_scope_cli import (  # noqa: PLC0415
@@ -212,6 +231,7 @@ CI_PASSTHROUGH = PassthroughCommand(
             "Password or NT hash for auth mode. `-` reads it from standard input, so it stays off the command line.",
             metavar="SECRET",
         ),
+        *_cleanup_passthrough_args(),
         PassthroughArg(
             ("--workspace", "-w"),
             "Workspace name (ci-<domain>-<date> if omitted). Kept after the run. An "
@@ -317,6 +337,8 @@ CI_PASSTHROUGH = PassthroughCommand(
         "-p 'S3cr3t!' --generate-report --only report,playbook --frameworks nis2 "
         "--client 'Corp' --branding whitelabel --output ./deliverables",
         "adscan ci auth --policy audit --domain corp.local --dc-ip 10.0.0.1 -u alice "
+        "-p - --cleanup-username svc_cleanup --cleanup-password -",
+        "adscan ci auth --policy audit --domain corp.local --dc-ip 10.0.0.1 -u alice "
         "-p 'S3cr3t!' --scope-allow 10.0.0.0/24 --scope-deny fs01.corp.local,10.0.0.40 "
         "--scope-deny-file ./do-not-touch.txt",
     ),
@@ -349,6 +371,7 @@ EXECUTE_PASSTHROUGH = PassthroughCommand(
         ),
         PassthroughArg(("--username", "-u"), "Auth username (for verbs that authenticate).", metavar="USER"),
         PassthroughArg(("--password", "-p"), "Auth password or hash. `-` reads it from standard input, so it stays off the command line.", metavar="SECRET"),
+        *_cleanup_passthrough_args(),
         PassthroughArg(
             ("--workspace", "-w"),
             "Workspace name (exec-<domain>-<date> if omitted). Kept after the run.",
@@ -373,6 +396,9 @@ EXECUTE_PASSTHROUGH = PassthroughCommand(
         "adscan execute attack_paths -d corp.local -w Lab-Demo -- "
         "alice --terminal-relations forcechangepassword",
         "adscan execute recover_passwords -w Lab-Demo",
+        # The client's tier correction, through the same guard as the console.
+        "adscan execute tier -w Lab-Demo -- set svc_backup tier1 "
+        "--reason 'Administers the backup servers by design'",
     ),
 )
 
@@ -407,8 +433,10 @@ DOCTOR_PASSTHROUGH = PassthroughCommand(
         PassthroughArg(("--password", "-p"), "Auth password or hash. `-` reads it from standard input, so it stays off the command line.", metavar="SECRET"),
         PassthroughArg(
             ("--cleanup-account-only",),
-            "Check only the cleanup account (ADSCAN_CLEANUP_USERNAME / ADSCAN_CLEANUP_SECRET): one sign-in.",
+            "Check only the cleanup account (--cleanup-username, or ADSCAN_CLEANUP_USERNAME "
+            "and ADSCAN_CLEANUP_SECRET): one sign-in.",
         ),
+        *_cleanup_passthrough_args(),
         PassthroughArg(
             ("--workspace", "-w"),
             "Named workspace to check from (kept). Omitted: a throwaway one, deleted after.",
@@ -423,6 +451,8 @@ DOCTOR_PASSTHROUGH = PassthroughCommand(
         "adscan doctor -d corp.local --dc-ip 10.0.0.1 -u alice -p 'S3cr3t!'",
         "adscan doctor -d corp.local --dc-ip 10.0.0.1 --dns-server 10.0.0.53",
         "adscan doctor -d corp.local --dc-ip 10.0.0.1 -u alice -p 'S3cr3t!' --trusts all",
+        "adscan doctor -d corp.local --dc-ip 10.0.0.1 -u alice -p - --cleanup-account-only "
+        "--cleanup-username svc_cleanup --cleanup-password -",
     ),
 )
 
@@ -492,9 +522,7 @@ POLICY_PASSTHROUGH = PassthroughCommand(
             "A behaviour setting KEY=VALUE (create). Repeatable: objective, "
             "scope_expansion, default_reach, operator_prompts, cracking_wordlist, "
             "cracking_effort, password_language, online_hash_lookup, poisoning, "
-            "writeshare_bait, retest_unchanged_passwords, background_crack_wait "
-            "(minutes, or minutes:continue to keep recovering passwords after a "
-            "platform-run scan).",
+            "writeshare_bait, retest_unchanged_passwords.",
             metavar="KEY=VALUE",
         ),
         PassthroughArg(
@@ -728,6 +756,34 @@ RECHECK_PASSTHROUGH = PassthroughCommand(
 )
 
 
+# ── recover ─────────────────────────────────────────────────────────────────
+# Mirrors adscan_internal/cli/recover.py::add_recover_subparser. Resumes the
+# password recovery a scan left in a workspace (PRO). Writes only inside the
+# workspace, so no file mount.
+RECOVER_PASSTHROUGH = PassthroughCommand(
+    name="recover",
+    summary="Password recovery; arguments forwarded to the ADscan runtime:",
+    args=(
+        PassthroughArg(("--workspace", "-w"), "Workspace name. Required.", metavar="NAME"),
+        PassthroughArg(("--account",), "Only this account. Repeatable.", metavar="NAME"),
+        PassthroughArg(
+            ("--effort",),
+            "Raise the effort of the selected accounts (never lowers it).",
+            choices=("fast", "balanced", "thorough"),
+        ),
+        PassthroughArg(("--resume",), "Include accounts whose recovery was stopped."),
+        PassthroughArg(("--stop",), "Ask a running recovery of this workspace to stop."),
+        PassthroughArg(("--status",), "List the workspace's recovery jobs."),
+    ),
+    examples=(
+        "adscan recover -w Corp-Assessment",
+        "adscan recover -w Corp-Assessment --account svc_sql --effort thorough",
+        "adscan recover -w Corp-Assessment --status",
+        "adscan ci auth ... -w Corp-Assessment && adscan recover -w Corp-Assessment && adscan deliver -w Corp-Assessment",
+    ),
+)
+
+
 # ── remediation ─────────────────────────────────────────────────────────────
 # Mirrors adscan_internal/pro/cli/remediation_simulate.py::add_remediation_subparser.
 # Projects a set of fixes (PRO). Reads and writes only inside the workspace, so
@@ -794,6 +850,7 @@ CONTAINER_PASSTHROUGH_SPECS: dict[str, PassthroughCommand] = {
     RUN_PASSTHROUGH.name: RUN_PASSTHROUGH,
     ENGAGEMENT_PASSTHROUGH.name: ENGAGEMENT_PASSTHROUGH,
     RECHECK_PASSTHROUGH.name: RECHECK_PASSTHROUGH,
+    RECOVER_PASSTHROUGH.name: RECOVER_PASSTHROUGH,
     REMEDIATION_PASSTHROUGH.name: REMEDIATION_PASSTHROUGH,
 }
 

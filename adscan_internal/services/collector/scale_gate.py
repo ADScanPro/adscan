@@ -41,6 +41,8 @@ the same clean service/CLI layering the crash-resume and progress callbacks use.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import math
 import os
 from dataclasses import dataclass
@@ -227,7 +229,7 @@ def _prompt_custom_amount(*, reachable: int, cap: int, shell: Any) -> int:
     entry falls back to the recommended ``cap``.
     """
     default = str(cap)
-    raw = prompt_ask(
+    raw = _prompt_events.ask_as("scale_gate.prompt_custom_amount", prompt_ask)(
         f"How many hosts should ADscan enrich? (1-{reachable:,}, highest-value first)",
         default=default,
         shell=shell,
@@ -325,7 +327,7 @@ def resolve_scale_gate_choice(
         _full_option(reachable_hosts),
         _SKIP_OPTION,
     ]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("scale_gate.resolve_scale_gate_choice", questionary_select_index)(
         title="How should ADscan scope SMB host enrichment?",
         options=options,
         default_idx=0,

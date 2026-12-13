@@ -1502,19 +1502,22 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "hassession": {
         "_src": {
-            "verify": "d1214712ee63",
-            "exploit": "ec12aaf941d7",
+            "verify": "9368612dd02a",
+            "exploit": "6752e5ed421e",
             "references": "2dedc003c7df",
+            "gaps": "5b2790c7d0a4",
         },
         "verify": [
             {
                 "intro": "列出主機上的互動式工作階段，確認有較高層級帳戶已登入。",
+                "fixed_when": "沒有任何較高層級帳戶在該主機上具有互動式工作階段。",
             },
             {
                 "intro": "或者，列舉登入工作階段及其主體。",
             },
             {
                 "intro": "唯讀列舉目前登入該主機的使用者。",
+                "fixed_when": "沒有任何較高層級帳戶登入該主機。",
             },
         ],
         "exploit": [
@@ -1522,17 +1525,17 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "列舉作用中的工作階段，找出哪個特殊權限使用者已登入。",
             },
             {
-                "intro": (
-                    "在主機上具有系統管理員權限時，在該使用者的工作階段下註冊工作以模擬其身分 "
-                    "(透過 SMB 使用工作排程器 RPC)"
-                ),
+                "intro": "在主機上具有系統管理員權限時，在該使用者的工作階段下註冊工作以模擬其身分 (透過 SMB 使用工作排程器 RPC)",
+                "fixed_when": "該主機上不存在可竊取或模擬的較高層級工作階段。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Impersonation",
+                "intro": "在登入限制實施前，專用層級帳戶與跳板機仍允許較高層級工作階段落在此處並遭竊取。請檢查是否存在此類工作階段。",
             },
         ],
+        "gaps": [
+            {"reason": "沒有任何單次工作階段讀取能確認已使用專用層級帳戶與跳板機。請檢查層級模型與登入限制原則，以確認較高層級帳戶不再登入此處。"},
+        ],
+        "references": [{"title": "The Hacker Recipes: Impersonation"}],
     },
     "hasshadowcredentials": {
         "_src": {
@@ -1570,49 +1573,41 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "kerberoasting": {
         "_src": {
-            "verify": "8cbe1a9764dd",
-            "exploit": "9c8b1b483b54",
+            "verify": "8f90eeeb72ff",
+            "exploit": "cf3897079e5a",
             "references": "30d62760e6b3",
         },
         "verify": [
             {
-                "intro": (
-                    "列出 {target} 上註冊的服務主體名稱及其接受的加密類型。servicePrincipalName "
-                    "中有任何值，就表示每個網域使用者都能要求一張以此帳戶金鑰加密的票證。"
-                ),
+                "intro": "列出 {target} 上註冊的服務主體名稱及其接受的加密類型。servicePrincipalName"
+                " 中有任何值，就表示每個網域使用者都能要求一張以此帳戶金鑰加密的票證。",
+                "fixed_when": "該帳戶不暴露可供 Roasting 的服務票證，因為它沒有服務主體名稱，或僅接受搭配強式金鑰的 AES。",
             },
             {
-                "intro": (
-                    "從任何已加入網域的電腦要求該服務的票證，並讀取網域控制站選擇的加密類型。"
-                    "RC4-HMAC 最弱，在離線攻擊中也最快被破解。"
-                ),
+                "intro": "從任何已加入網域的電腦要求該服務的票證，並讀取網域控制站選擇的加密類型。RC4-HMAC 最弱，在離線攻擊中也最快被破解。",
+                "fixed_when": "網域控制站為該服務簽發 AES 票證，而非 RC4。",
             },
             {
-                "intro": (
-                    "以掃描帳戶要求 {target} 的服務票證。輸出內容就是攻擊者會帶到離線環境的雜湊，"
-                    "而要求它不會變更目錄中的任何內容。"
-                ),
+                "intro": "以掃描帳戶要求 {target} 的服務票證。輸出內容就是攻擊者會帶到離線環境的雜湊，而要求它不會變更目錄中的任何內容。",
+                "fixed_when": "要求服務票證不再產生可破解的 RC4 雜湊。",
             },
         ],
         "exploit": [
             {
                 "intro": "將 {target} 的服務票證儲存至檔案。",
+                "fixed_when": "沒有可供 Roasting 而儲存的服務票證。",
             },
             {
-                "intro": (
-                    "在離線環境中破解。模式 13100 為 RC4 票證 ($krb5tgs$23$)，19600 為 "
-                    "AES128 票證 ($krb5tgs$17$)，19700 為 AES256 票證 ($krb5tgs$18$)。"
-                ),
+                "intro": "在離線環境中破解。模式 13100 為 RC4 票證 ($krb5tgs$23$)，19600 為 AES128 票證"
+                " ($krb5tgs$17$)，19700 為 AES256 票證 ($krb5tgs$18$)。",
+                "fixed_when": "還原的票證不再能破解，因為該帳戶使用強式或僅限 AES 的金鑰。",
             },
             {
                 "intro": "從已加入網域的 Windows 主機要求 {target} 的服務票證，並將其印出為可破解的雜湊。",
+                "fixed_when": "要求服務票證不再產生可破解的雜湊。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Kerberoast",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Kerberoast"}],
     },
     "kerberoskeylist": {
         "_src": {
@@ -2076,19 +2071,18 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "readgmsapassword": {
         "_src": {
-            "verify": "3930eb5119e0",
-            "exploit": "634431424abe",
+            "verify": "a68626c0e5da",
+            "exploit": "f523a3b831e3",
             "references": "c96b22cd1283",
         },
         "verify": [
             {
-                "intro": (
-                    "列出允許擷取 {target} 受管理密碼的主體。{source} 直接或透過群組出現在此處，"
-                    "就是此發現事項。"
-                ),
+                "intro": "列出允許擷取 {target} 受管理密碼的主體。{source} 直接或透過群組出現在此處，就是此發現事項。",
+                "fixed_when": "gMSA 上的 PrincipalsAllowedToRetrieveManagedPassword 僅列出執行該 gMSA 的服務主機。",
             },
             {
                 "intro": "以掃描帳戶讀取相同的清單。這是唯讀作業，不會傳回任何密碼。",
+                "fixed_when": "msDS-GroupMSAMembership 屬性不再解析為此主體。",
             },
         ],
         "exploit": [
@@ -2097,13 +2091,10 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "對該主體可讀取的每個受管理帳戶進行相同的擷取。",
+                "fixed_when": "此主體不再能擷取 gMSA 的受管理密碼。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: ReadGMSAPassword",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: ReadGMSAPassword"}],
     },
     "readlapspassword": {
         "_src": {
@@ -2200,37 +2191,30 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "sqladmin": {
         "_src": {
-            "verify": "caab49b69a79",
+            "verify": "2378a2ec1451",
             "exploit": "287267235f70",
             "references": "ff0bfc1160c5",
         },
         "verify": [
             {
-                "intro": (
-                    "列出 SQL sysadmin 伺服器角色的成員，以及對應至 sysadmin 登入的 Windows "
-                    "主體。"
-                ),
+                "intro": "列出 SQL sysadmin 伺服器角色的成員，以及對應至 sysadmin 登入的 Windows 主體。",
+                "fixed_when": "跨層級主體不再位於 SQL sysadmin 角色中，且沒有 sysadmin 登入。",
             },
             {
                 "intro": "確認 xp_cmdshell 的狀態。",
             },
             {
                 "intro": "唯讀檢查該帳戶是否為 SQL sysadmin (不執行任何命令)",
+                "fixed_when": "該主體不再是 SQL Server 的 sysadmin。",
             },
         ],
         "exploit": [
             {
-                "intro": (
-                    "確認 sysadmin 後，啟用並使用 xp_cmdshell 執行作業系統命令。對 sysadmin "
-                    "而言，IS_SRVROLEMEMBER 會傳回 1。"
-                ),
+                "intro": "確認 sysadmin 後，啟用並使用 xp_cmdshell 執行作業系統命令。對 sysadmin 而言，IS_SRVROLEMEMBER"
+                " 會傳回 1。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Mssql",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Mssql"}],
     },
     "synclapspassword": {
         "_src": {
@@ -2265,25 +2249,21 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "unconstraineddelegation": {
         "_src": {
-            "verify": "f78c97bba8e4",
-            "exploit": "e0c626f8b894",
+            "verify": "1c41398a4408",
+            "exploit": "57770af5b9f7",
             "references": "7e3deaf15d37",
         },
         "verify": [
             {
-                "intro": (
-                    "列出網域控制站以外、受信任可進行非限制委派的電腦。每個向其中之一驗證的帳戶，"
-                    "都會在其記憶體中留下可重複使用的票證。"
-                ),
+                "intro": "列出網域控制站以外、受信任可進行非限制委派的電腦。每個向其中之一驗證的帳戶，都會在其記憶體中留下可重複使用的票證。",
+                "fixed_when": "除網域控制站外，沒有任何帳戶被信任可進行非限制委派。",
             },
             {
-                "intro": (
-                    "列出未受委派保護的特殊權限帳戶。Protected Users 的成員，或被標記為敏感的帳戶，"
-                    "永遠不會留下這種票證。"
-                ),
+                "intro": "列出未受委派保護的特殊權限帳戶。Protected Users 的成員，或被標記為敏感的帳戶，永遠不會留下這種票證。",
             },
             {
                 "intro": "以掃描帳戶列出相同的電腦。這是唯讀作業。",
+                "fixed_when": "列舉不再將該帳戶列為受信任可進行非限制委派。",
             },
         ],
         "exploit": [
@@ -2292,13 +2272,13 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "讓網域控制站向 {source} 驗證，使其在那裡留下票證，供監看工具擷取。",
+                "fixed_when": "強制網域控制站驗證後，主機上不再留下可重複使用的票證。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Unconstrained delegation",
+                "intro": "Protected Users、敏感帳戶標記與監控，在移轉期間並不會停用非限制委派旗標，因此來自未受保護帳戶的票證仍可能遭擷取。",
             },
         ],
+        "references": [{"title": "The Hacker Recipes: Unconstrained delegation"}],
     },
     "useraspass": {
         "_src": {

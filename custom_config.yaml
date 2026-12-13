@@ -127,6 +127,9 @@
     # English only. ML model handles English values well; non-English keywords
     # are covered by the STRONG-tier rules below (use_ml: false).
     # Catches: "password VALUE", "and password VALUE" in natural language prose.
+    # The keyword is matched in any case ("Password VALUE", "PASSWORD VALUE"):
+    # a capitalised label at the start of a sentence or a table header was
+    # silently missed while the rest of the English rules ignore case.
     #
     # NO complexity lookahead here — same recall-first reasoning as
     # `DOC Password To` above. Legacy AD with relaxed policies, service
@@ -137,7 +140,7 @@
     # the ML-confidence-aware spray gate — see BACKLOG entry
     # "Plausibility Tier 2.5". DO NOT reintroduce a complexity gate here
     # without revisiting that decision.
-    - (?i:(?:and|or)\s+)?\bpassw?o?r?d\b\s+(?P<quote>["'`]{0,3})(?P<value>[^\s"'{}\[\]<>]{8,80})(?(quote)(?P=quote))
+    - (?i:(?:and|or)\s+)?(?i:\bpassw?o?r?d\b)\s+(?P<quote>["'`]{0,3})(?P<value>[^\s"'{}\[\]<>]{8,80})(?(quote)(?P=quote))
   filter_type: GeneralKeyword
   use_ml: true
   required_substrings:

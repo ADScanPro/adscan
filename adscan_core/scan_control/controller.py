@@ -40,6 +40,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_control.vocabulary import (
     SOURCE_OPERATOR_MENU,
     SOURCE_PLATFORM,
@@ -189,6 +191,8 @@ class StepScope:
     #: The visible wait running inside this step (``what``, ``cap_seconds``,
     #: ``elapsed_seconds``), ``None`` when none is. Rendered by the platform.
     wait: dict[str, Any] | None = field(default=None, repr=False)
+    #: When this step last wrote a ``step_progress`` line (prompt event channel).
+    _progress_event_at: float | None = field(default=None, repr=False)
 
     def should_stop(self) -> bool:
         """Cheap in-loop check: True when this step must stop launching new work.
@@ -216,6 +220,19 @@ class StepScope:
         if total is not None:
             self.total = max(0, int(total))
         self._control._emit_state()
+        self._announce_progress()
+
+    def _announce_progress(self) -> None:
+        """One ``step_progress`` line a second at most, only when the channel is on."""
+        if not _prompt_events.enabled():
+            return
+        now = time.monotonic()
+        if self._progress_event_at is not None and now - self._progress_event_at < 1.0:
+            return
+        self._progress_event_at = now
+        _prompt_events.emit(
+            "step_progress", step_id=self.step_id, done=self.done, total=self.total, unit=self.unit
+        )
 
     def set_wait(
         self, *, what: str, elapsed_seconds: float, cap_seconds: float | None = None
@@ -1082,6 +1099,9 @@ class ScanControl:
                     self._phases_not_run.append(key)
                 # Never checkpointed complete, even before the record is written.
                 self._stopped_phases.add(key)
+            entered_phase, entered_domain = self._phase_id, self._domain
+        if _prompt_events.enabled() and entered_phase:
+            _prompt_events.emit("phase_entered", phase_id=entered_phase, domain=entered_domain)
         if settled is not None and not self._is_finish_request(settled):
             title = _phase_title(ended_phase) or ended_phase
             self._close_request(
@@ -1136,6 +1156,19 @@ class ScanControl:
             )
             self._steps.append(scope)
         self._emit_state()
+        if _prompt_events.enabled():
+            # The driver's signal that Ctrl+C now opens the menu for THIS step.
+            _prompt_events.emit(
+                "step_started",
+                step_id=scope.step_id,
+                label=scope.label,
+                long=scope.long,
+                menu_armed=bool(scope.long and self.interactive()),
+                phase_id=scope.phase_id,
+                domain=scope.domain,
+                unit=scope.unit,
+                total=scope.total,
+            )
         body_raised = True
         try:
             yield scope
@@ -1153,6 +1186,14 @@ class ScanControl:
                     # Honoured (or the step ended first): either way it is spent.
                     spent = self._pending
                     self._pending = None
+            if _prompt_events.enabled():
+                _prompt_events.emit(
+                    "step_ended",
+                    step_id=scope.step_id,
+                    stopped=bool(scope.stopped),
+                    done=scope.done,
+                    total=scope.total,
+                )
             if scope.stopped and scope.record_gap:
                 self._record_step_stop(scope)
             if spent is not None:

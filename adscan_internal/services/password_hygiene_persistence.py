@@ -51,14 +51,96 @@ HYGIENE_TITLE = "Password Hygiene"
 HYGIENE_CATEGORY = "Password Hygiene"
 
 
+def held_classified_hygiene(
+    shell: Any,
+    domain: str,
+    details: Mapping[str, Any],
+    held: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """``details`` with the held classification applied: weak passwords only in the figures.
+
+    Reads the ONE held classification (``credential_testing_state.held_credential_map``)
+    unless ``held`` is handed in, moves every recovered account it reads as not
+    weak (found stored, set by the assessment) out of the figures
+    (``password_hygiene.apply_held_classification``) and re-counts the by-pass
+    table from the weak accounts' passes. Best-effort: on any failure the block
+    is returned as given.
+    """
+    block = dict(details)
+    try:
+        if held is None:
+            from adscan_internal.services.credential_testing_state import held_credential_map
+
+            held = held_credential_map(shell, domain)
+        if not held:
+            return block
+        from adscan_core.reporting.held_credentials import WEAK_METHODS
+        from adscan_core.reporting.password_hygiene import (
+            apply_held_classification,
+            rebase_recovered_by_pass,
+        )
+        from adscan_internal.services.context_crack_attribution import stored_account_password
+
+        tier_for, high_value_for = _tier_resolver(shell, domain, list(held))
+        classified = apply_held_classification(
+            block,
+            held,
+            tier_for=tier_for,
+            high_value_for=high_value_for,
+            secret_for=lambda account: stored_account_password(shell, domain, account),
+        )
+        if classified is not None:
+            block = classified
+        pass_by_account = {
+            name: (
+                str(entry.get("pass") or "")
+                if entry.get("method") == "cracked"
+                else "spray:" + str(entry.get("detail") or "")
+            )
+            for name, entry in held.items()
+            if isinstance(entry, Mapping) and entry.get("method") in WEAK_METHODS
+        }
+        if pass_by_account:
+            rebased = rebase_recovered_by_pass(block, pass_by_account)
+            if rebased is not None:
+                block = rebased
+    except Exception as exc:  # noqa: BLE001 - the figures are written as given
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return block
+
+
+def refresh_hygiene_held_classification(
+    shell: Any, domain: str, held: Mapping[str, Mapping[str, Any]] | None = None
+) -> bool:
+    """Re-apply the held classification to the stored block; write only when it changed."""
+    try:
+        from adscan_core.reporting.technical_report import read_password_hygiene_details
+
+        stored = read_password_hygiene_details(shell, domain)
+        if not isinstance(stored, dict) or not stored:
+            return False
+        classified = held_classified_hygiene(shell, domain, stored, held)
+        if classified == stored:
+            return False
+        return persist_password_hygiene_details(shell, domain, classified, classify=False)
+    except Exception as exc:  # noqa: BLE001 - evidence is never worth a failure
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
+
+
 def persist_password_hygiene_details(
-    shell: Any, domain: str, details: dict[str, Any]
+    shell: Any, domain: str, details: dict[str, Any], *, classify: bool = True
 ) -> bool:
     """Write ``details`` as this domain's password-hygiene control evidence.
 
     The ONE writer. Callers decide WHETHER to write (the absence rule lives with
     them, because only they know whether the block carries figures); this
-    decides WHERE and under what name.
+    decides WHERE and under what name, and applies the held classification
+    (:func:`held_classified_hygiene`) so every write, whatever produced it,
+    counts weak passwords only. ``classify=False`` is for a caller that already
+    applied it.
 
     Returns:
         ``True`` when the write was issued. Best-effort: never raises, because a
@@ -66,6 +148,8 @@ def persist_password_hygiene_details(
     """
     if not domain or not isinstance(details, dict) or not details:
         return False
+    if classify:
+        details = held_classified_hygiene(shell, domain, details)
     try:
         from adscan_core.reporting.password_hygiene import PASSWORD_HYGIENE_KEY
         from adscan_core.reporting.technical_report import record_control_evidence
@@ -498,7 +582,9 @@ __all__ = [
     "HYGIENE_CATEGORY",
     "HYGIENE_TITLE",
     "persist_completed_attempt_hygiene",
+    "held_classified_hygiene",
     "persist_password_hygiene_details",
+    "refresh_hygiene_held_classification",
     "reconcile_password_hygiene_after_recovery",
     "refresh_hygiene_executed_passes",
     "resolve_disabled_extracted_accounts",

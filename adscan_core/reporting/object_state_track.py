@@ -35,7 +35,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
-from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
+from adscan_core.reporting.step_evidence import PROVEN_STATUSES
 from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr
 
 #: The stage a held object is in: the object's own box. Every route that holds
@@ -221,7 +221,7 @@ def state_words_payload() -> list[dict[str, str]]:
 # it, and the report must not draw it as held.
 
 #: Step statuses that mean ADscan executed the step and it succeeded.
-EXECUTED_STEP_STATUSES: frozenset[str] = frozenset(FULLY_EXECUTED_PATH_STATUSES | {"succeeded"})
+EXECUTED_STEP_STATUSES: frozenset[str] = PROVEN_STATUSES
 
 #: Step statuses that carry no proof of their own: a directory fact, or no
 #: recorded outcome. Such a step is as proven as the stage it leaves.

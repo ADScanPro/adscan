@@ -85,6 +85,7 @@ def _run_adcs(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> 
         domain=context.domain,
         result=inputs.result,
         sid_to_graph_id=inputs.sid_to_graph_id,
+        domain_data=context.domain_data,
     )
 
 
@@ -95,7 +96,10 @@ def _run_roasting(graph: Graph, store: GraphStore, context: "GraphBuildContext")
 
     inputs = _inputs(graph, store, context)
     return derive_roasting_edges(
-        graph, result=inputs.result, sid_to_graph_id=inputs.sid_to_graph_id
+        graph,
+        result=inputs.result,
+        sid_to_graph_id=inputs.sid_to_graph_id,
+        domain=context.domain,
     )
 
 
@@ -131,6 +135,20 @@ def _run_privileged_groups(
     )
 
     return derive_privileged_group_edges(graph, domain_data=context.domain_data)
+
+
+def _run_builtin_remote_access(
+    graph: Graph, store: GraphStore, context: "GraphBuildContext"
+) -> int:
+    del context  # reads the graph and the stored GPO security templates
+    from adscan_internal.services.graph_build.passes.builtin_remote_access import (  # noqa: PLC0415
+        derive_builtin_remote_access_edges,
+        gpo_templates_from_store,
+    )
+
+    return derive_builtin_remote_access_edges(
+        graph, gpo_templates=gpo_templates_from_store(store)
+    )
 
 
 def _run_mssql(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> int:
@@ -169,6 +187,20 @@ def _run_gpo_reach(graph: Graph, store: GraphStore, context: "GraphBuildContext"
     )
 
     return derive_gpo_reach_edges(graph)
+
+
+def _run_gpo_local_access(
+    graph: Graph, store: GraphStore, context: "GraphBuildContext"
+) -> int:
+    del context  # reads the graph and the stored GPO security templates
+    from adscan_internal.services.graph_build.passes.gpo_local_access import (  # noqa: PLC0415
+        derive_gpo_local_access_edges,
+        gpo_template_bodies_from_store,
+    )
+
+    return derive_gpo_local_access_edges(
+        graph, gpo_templates=gpo_template_bodies_from_store(store)
+    )
 
 
 def _run_trusts(graph: Graph, store: GraphStore, context: "GraphBuildContext") -> int:
@@ -260,6 +292,14 @@ def registry() -> tuple[RegisteredPass, ...]:
             emits=_privileged_group_emits(),
             _run=_run_privileged_groups,
         ),
+        # The domain's CN=Builtin Remote Management Users is the DCs' own local
+        # group: CanPSRemote to each DC of its domain, never to member hosts.
+        RegisteredPass(
+            name="builtin_remote_access",
+            reads_stages=(STAGE_LDAP_OBJECTS, STAGE_LDAP_RELATIONSHIPS, STAGE_SMB_HOSTS),
+            emits=("CanPSRemote", "CanRDP"),
+            _run=_run_builtin_remote_access,
+        ),
         RegisteredPass(
             name="mssql",
             reads_stages=(STAGE_MSSQL, STAGE_LDAP_OBJECTS),
@@ -301,6 +341,15 @@ def registry() -> tuple[RegisteredPass, ...]:
             reads_stages=(STAGE_TRUSTS, STAGE_LDAP_OBJECTS),
             emits=("CrossOrgTgtDelegation", "RaiseChild"),
             _run=_run_trusts,
+        ),
+        # Local access Group Policy grants on member computers. After every
+        # other rule, so "a route can continue from this computer" (the
+        # expansion test) sees every onward edge the passes above drew.
+        RegisteredPass(
+            name="gpo_local_access",
+            reads_stages=(STAGE_LDAP_OBJECTS, STAGE_LDAP_ACLS, STAGE_LDAP_RELATIONSHIPS, STAGE_SMB_HOSTS),
+            emits=("AdminTo", "CanPSRemote", "CanRDP", "ExecuteDCOM"),
+            _run=_run_gpo_local_access,
         ),
         # LAST: judges every edge the passes above wrote, so an edge onto a
         # deleted object leaves the graph whichever rule produced it.

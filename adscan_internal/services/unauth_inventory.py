@@ -133,14 +133,14 @@ def merge_unauth_users(
 class DescriptionCredential:
     """A credential pattern found inside a user's description / fullName / comment.
 
-    Sourced from CredSweeper running in-memory over the merged user inventory.
+    Sourced from the secret review running in-memory over the merged user inventory.
     The historical AD anti-pattern of writing initial passwords into the
     description field (so help-desk can read them back to users) is still
     common — hardened DCs that withhold ``userAccountControl`` from anonymous
     binds happily return descriptions, so this attack often works where
     AS-REP roasting fails.
 
-    ``rule_name`` is the CredSweeper rule that fired (e.g. ``Password``,
+    ``rule_name`` is the secret review rule that fired (e.g. ``Password``,
     ``Generic Secret``); ``ml_probability`` is the model score (None when
     the rule fired without ML scoring).
     """
@@ -161,23 +161,21 @@ class DescriptionCredential:
 def scan_description_credentials(
     users: list[UnauthUser],
 ) -> list[DescriptionCredential]:
-    """Run CredSweeper in-memory over the description / fullName / comment
+    """Run the secret review in memory over the description / fullName / comment
     fields of the merged inventory.
 
-    Returns an empty list on any CredSweeper failure — credential leaks in
+    Returns an empty list on any review failure — credential leaks in
     descriptions are a bonus, not a hard requirement of the enrichment phase,
-    so we never let a credsweeper crash break the unauth flow.
+    so a failed review never breaks the unauth flow.
     """
-    from adscan_internal.services.credsweeper_library_service import (
-        CredSweeperLibraryService,
-        InMemoryCredSweeperTarget,
-    )
-    from adscan_internal.services.credsweeper_service import (
-        CREDSWEEPER_RULES_PROFILE_LDAP_DESCRIPTION,
+    from adscan_internal.services.secret_review_service import (
+        SECRET_REVIEW_PROFILE_LDAP_DESCRIPTION,
+        SecretReviewService,
+        TextTarget,
     )
     from adscan_core.rich_output import print_warning_debug
 
-    targets: list[InMemoryCredSweeperTarget] = []
+    targets: list[TextTarget] = []
     path_index: dict[str, tuple[str, str]] = {}
     value_index: dict[str, str] = {}
     for u in users:
@@ -187,7 +185,7 @@ def scan_description_credentials(
                 continue
             key = f"unauth/{u.samaccountname}/{field_name}"
             targets.append(
-                InMemoryCredSweeperTarget(
+                TextTarget(
                     content=value.encode("utf-8", errors="replace"),
                     file_path=key,
                     file_type=".txt",
@@ -201,17 +199,10 @@ def scan_description_credentials(
         return []
 
     try:
-        # doc=True: activates target=[doc] rules (DOC_CREDENTIALS, DOC_GET,
-        # DOC Password To/Inline, etc.) alongside target=[code,doc] custom rules.
-        # ByteContentProvider is now used for plain-text even when doc=True
-        # (fixed in credsweeper_library_service._build_provider_for_target) so
-        # DataContentProvider's silent-skip-on-plain-text issue is gone.
-        raw = CredSweeperLibraryService().analyze_targets_with_options(
+        raw = SecretReviewService().analyze_texts(
             targets,
-            rules_profile=CREDSWEEPER_RULES_PROFILE_LDAP_DESCRIPTION,
+            rules_profile=SECRET_REVIEW_PROFILE_LDAP_DESCRIPTION,
             include_custom_rules=True,
-            ml_threshold="0.0",
-            no_filters=True,
             doc=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -220,7 +211,7 @@ def scan_description_credentials(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         print_warning_debug(
-            f"Description credsweeper scan skipped: {type(exc).__name__}: {exc}"
+            f"Description secret review skipped: {type(exc).__name__}: {exc}"
         )
         return []
 

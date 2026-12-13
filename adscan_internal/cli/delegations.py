@@ -32,7 +32,7 @@ from adscan_internal.rich_output import (
     print_exception,
     print_panel,
 )
-from adscan_core.workspace_runtime_files import ticket_file_path
+from adscan_core.workspace_runtime_files import domain_ticket_file_path
 from adscan_core.theme import (
     COLOR_AMBER,
     COLOR_CRIMSON,
@@ -536,9 +536,10 @@ def exploit_delegation_constrained(
 
         # Native S4U: kerbad handles the S4U2Self+S4U2Proxy chain, including
         # protocol-transition branching when TRUSTED_TO_AUTH is set.
-        # In memory on the appliance (workspace sealing); the same path elsewhere.
-        ccache_path = ticket_file_path(
-            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target_host}.{domain}.ccache")
+        # The domain's kerberos/tickets directory: in memory on the appliance
+        # (workspace sealing), never at the workspace root.
+        ccache_path = domain_ticket_file_path(
+            shell._get_workspace_cwd(), domain, f"{target_user}@{target_host}.{domain}.ccache"
         )
         native = _run_s4u_native(
             shell,
@@ -1230,9 +1231,10 @@ def launch_s4proxy(
             print_error("No privileged user found that can be delegated")
             return False
 
-        # In memory on the appliance (workspace sealing); the same path elsewhere.
-        ccache_path = ticket_file_path(
-            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target}.{domain.upper()}.ccache")
+        # The domain's kerberos/tickets directory: in memory on the appliance
+        # (workspace sealing), never at the workspace root.
+        ccache_path = domain_ticket_file_path(
+            shell._get_workspace_cwd(), domain, f"{target_user}@{target}.{domain.upper()}.ccache"
         )
         native = _run_s4u_native(
             shell,
@@ -1412,9 +1414,12 @@ def request_delegated_service_ticket(
         print_success(f"Requesting delegated service ticket for {marked_spn}")
 
         # Native kerbad S4U2Self+S4U2Proxy.
-        # In memory on the appliance (workspace sealing); the same path elsewhere.
-        ccache_path = ticket_file_path(
-            os.path.join(shell._get_workspace_cwd(), f"{target_user}@{target_spn.replace('/', '_')}.{domain.upper()}.ccache")
+        # The domain's kerberos/tickets directory: in memory on the appliance
+        # (workspace sealing), never at the workspace root.
+        ccache_path = domain_ticket_file_path(
+            shell._get_workspace_cwd(),
+            domain,
+            f"{target_user}@{target_spn.replace('/', '_')}.{domain.upper()}.ccache",
         )
         native = _run_s4u_native(
             shell,

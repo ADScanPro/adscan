@@ -78,6 +78,8 @@ MESSAGES: dict[str, Message] = {
     'Technique': '技術',
     'The article replaces Articles 5 to 15 for a closed set of smaller entities and restates the same control objectives at lower intensity. Counting it alongside those articles doubles one subject for a second population; leaving it out leaves those entities with no applicable requirement.': '該條文對一組封閉的小型機構取代第 5 至 15 條，並以較低的強度重申相同的控制目標。將它與那些條文一併計算，會為第二類機構將同一主題重複計算；將它排除，則使這些機構沒有任何適用的要求。',
     'The client declares this measure satisfied by a compensatory measure in its Declaración de Aplicabilidad.': '客戶在其 Declaración de Aplicabilidad 中宣告此措施由補償性措施滿足。',
+    'The coerced authentication was relayed over Kerberos, because NTLM is disabled on the target.': '遭強制的驗證已透過 Kerberos 中繼，因為目標已停用 NTLM。',
+    'The coerced authentication was relayed over NTLM.': '遭強制的驗證已透過 NTLM 中繼。',
     'The contractual provisions themselves.': '合約條款本身。',
     'The declared compliance profile is not one this assessment recognises.': '所宣告的合規性設定檔不是本次評估所認可的設定檔。',
     'The declared compliance profile was published against an earlier version of the ENS.': '所宣告的合規性設定檔是依較早版本的 ENS 發布。',

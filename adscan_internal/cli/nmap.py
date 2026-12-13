@@ -10,6 +10,8 @@ This module centralizes all functionality related to:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 import os
@@ -311,7 +313,7 @@ def _confirm_skip_important_port_scan(
         expand=False,
     )
     return bool(
-        Confirm.ask(
+        _prompt_events.ask_as("nmap.confirm_skip_important_port_scan", Confirm.ask)(
             f"Skip service discovery anyway for domain {marked_domain}? [not recommended]",
             default=False,
         )
@@ -929,7 +931,7 @@ def _run_nmap_port_scan_with_timeout_recovery(
         print_warning("Non-interactive mode detected; skipping retry without timeout.")
         return None
 
-    retry_without_timeout = Confirm.ask(
+    retry_without_timeout = _prompt_events.ask_as("nmap.run_nmap_port_scan_with_timeout_recovery", Confirm.ask)(
         "Do you want to retry the same Nmap scan without timeout?",
         default=False,
     )
@@ -2292,7 +2294,7 @@ def _run_important_port_scan_with_dashboard(
         if is_non_interactive(shell):
             print_warning("Non-interactive mode detected; skipping retry without timeout.")
             return result
-        retry_without_timeout = Confirm.ask(
+        retry_without_timeout = _prompt_events.ask_as("nmap.run_important_port_scan_with_dashboard", Confirm.ask)(
             "Do you want to retry the same Nmap scan without timeout?",
             default=False,
         )
@@ -3667,7 +3669,7 @@ def convert_hostnames_to_ips_and_scan(
         # pre-existing automatic path. Both bypass the confirmation flow.
         if not auto and not auto_run_small_scope:
             should_run_port_scan = bool(
-                Confirm.ask(
+                _prompt_events.ask_as("nmap.convert_hostnames_to_ips_and_scan", Confirm.ask)(
                     prompt_text,
                     default=prompt_default,
                 )

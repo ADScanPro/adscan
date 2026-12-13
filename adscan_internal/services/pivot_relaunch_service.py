@@ -7,6 +7,8 @@ instead of runtime-only state.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -362,9 +364,9 @@ def maybe_offer_previous_pivot_relaunch(
         "[dim](This will run the pivoting branch only, not the full service-enumeration workflow.)[/dim]"
     )
     should_relaunch = (
-        bool(confirmer(prompt, default=False))
+        bool(_prompt_events.ask_as("pivot_relaunch.maybe_offer_previous_pivot_relaunch.confirmer", confirmer)(prompt, default=False))
         if callable(confirmer)
-        else bool(Confirm.ask(prompt, default=False))
+        else bool(_prompt_events.ask_as("pivot_relaunch.maybe_offer_previous_pivot_relaunch.confirm_ask", Confirm.ask)(prompt, default=False))
     )
     if not should_relaunch:
         print_info("Skipping previous pivot relaunch by user choice.")

@@ -31,6 +31,11 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 __all__ = [
+    "REASON_NO_PASSWORD_POPULATION",
+    "REASON_NO_CONTROL_AREA_MAPPED",
+    "REASON_NO_FRAMEWORK_SELECTED",
+    "COVERAGE_NO_FRAMEWORK_REASON",
+    "plan_kit_documents",
     "COVERAGE_NOT_PRODUCED_REASON",
     "PASSWORD_HYGIENE_NOT_PRODUCED_REASON",
     "KIT_PROGRESS_ENV",
@@ -48,6 +53,18 @@ __all__ = [
 COVERAGE_NOT_PRODUCED_REASON = (
     "This assessment mapped no control area, so there is nothing for the coverage report to show."
 )
+#: Why the AD Control Coverage Report is not in a kit when no compliance
+#: framework was selected — there is nothing to map controls against.
+COVERAGE_NO_FRAMEWORK_REASON = (
+    "No compliance framework was selected, so there are no controls for the coverage report to map."
+)
+
+#: Stable machine codes for a not-produced document, carried in the manifest's
+#: skip records beside the client-facing reason so an integrator can branch on
+#: the cause without parsing the prose.
+REASON_NO_FRAMEWORK_SELECTED = "no_framework_selected"
+REASON_NO_CONTROL_AREA_MAPPED = "no_control_area_mapped"
+REASON_NO_PASSWORD_POPULATION = "no_password_population"
 #: Why the AD Password Hygiene Report is not in a kit. The operator line
 #: (``password_hygiene_databinding.password_hygiene_skip_reason``) states the
 #: same cause; a test keeps the two in agreement.
@@ -64,9 +81,72 @@ _DELIVERABLES_DIRNAME = "deliverables"
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
-def kit_skip_record(slug: str, title: str, reason: str) -> dict[str, str]:
-    """One document a kit leaves out: which, and why (client-facing English)."""
-    return {"slug": str(slug), "title": str(title), "reason": str(reason)}
+def kit_skip_record(slug: str, title: str, reason: str, reason_code: str = "") -> dict[str, str]:
+    """One document a kit leaves out: which, why (client-facing English), and a code.
+
+    ``reason_code`` is a stable machine token (``REASON_*``) so an integrator can
+    branch on the cause without parsing the prose; empty when not classified.
+    """
+    record = {"slug": str(slug), "title": str(title), "reason": str(reason)}
+    if reason_code:
+        record["reason_code"] = str(reason_code)
+    return record
+
+
+#: The two conditional kit documents and the facts their production depends on.
+#: ``plan_kit_documents`` is the pure SSOT both the CLI (``adscan deliver``) and
+#: the web (the new-scan form and the kit view) call so a "requested but not
+#: produced" document is decided ONE way and declared, never silently omitted.
+_ALWAYS = ("executive-report", "technical-report", "playbook")
+
+
+def plan_kit_documents(
+    requested: Iterable[str],
+    *,
+    framework_selected: Optional[bool],
+    control_area_mapped: Optional[bool],
+    password_population_read: Optional[bool],
+) -> dict[str, Any]:
+    """Which requested documents a scan can produce, and why not for the rest.
+
+    Each fact is ``True`` / ``False`` / ``None`` (not known yet, e.g. the web
+    form before the scan runs). A document whose fact is ``None`` is planned as
+    pending; a document ruled out by a ``False`` fact is reported not-produced
+    with its reason. ``executive-report``, ``technical-report`` and ``playbook``
+    are always produced when requested.
+
+    Returns ``{"produce": [...slugs...], "not_produced": [...skip records...]}``.
+    """
+    want = [str(s).strip() for s in requested if str(s).strip()]
+    produce: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for slug in want:
+        if slug in _ALWAYS:
+            produce.append(slug)
+        elif slug == "coverage-matrix":
+            if framework_selected is False:
+                skipped.append(
+                    kit_skip_record(slug, "AD Control Coverage Report",
+                                    COVERAGE_NO_FRAMEWORK_REASON, REASON_NO_FRAMEWORK_SELECTED)
+                )
+            elif control_area_mapped is False:
+                skipped.append(
+                    kit_skip_record(slug, "AD Control Coverage Report",
+                                    COVERAGE_NOT_PRODUCED_REASON, REASON_NO_CONTROL_AREA_MAPPED)
+                )
+            else:
+                produce.append(slug)
+        elif slug == "password-hygiene":
+            if password_population_read is False:
+                skipped.append(
+                    kit_skip_record(slug, "AD Password Hygiene Report",
+                                    PASSWORD_HYGIENE_NOT_PRODUCED_REASON, REASON_NO_PASSWORD_POPULATION)
+                )
+            else:
+                produce.append(slug)
+        else:
+            produce.append(slug)
+    return {"produce": produce, "not_produced": skipped}
 
 
 def manifest_skipped(manifest: Any) -> list[dict[str, str]]:

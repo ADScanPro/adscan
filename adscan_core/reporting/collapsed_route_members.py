@@ -46,14 +46,25 @@ backend imports it without the engine.
 
 from __future__ import annotations
 
+import copy
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, PROVEN_STATUSES, is_proven_status
 
 from adscan_core.reporting.i18n.formatting import format_list, join_sentences
 from adscan_core.reporting.i18n.runtime import gettext, tr, trn
 
 __all__ = (
+    "MEMBER_PATHS_FIELD",
+    "MEMBER_PATHS_MAX",
     "ROUTE_MEMBERS_FIELD",
     "ROUTE_MEMBERS_SAMPLE_MAX",
+    "CollapsedRouteAlternatives",
+    "CollapsedRouteMember",
+    "collapsed_route_alternatives",
+    "stash_member_paths",
     "NodeKind",
     "MEMBER_PASSWORD_HELD",
     "build_route_members",
@@ -74,6 +85,13 @@ ROUTE_MEMBERS_FIELD = "route_members"
 #: reaches it in this route did not recover it (read from the recovered set by
 #: :func:`mark_held_route_members`). The step's own status is never changed.
 MEMBER_PASSWORD_HELD = "password_held"
+#: Member flag: the member's route reads walked end to end, but a step after
+#: the pivot was proven on ANOTHER route and not run again on this one (the
+#: already-proven skip, ``route_step_actor.ROUTE_PROVEN_ELSEWHERE_KEY``). The
+#: route keeps its status; the sentence says the route was not walked here
+#: with that account, so the card agrees with the step's own "proven on
+#: another route" line (gate 15.1.0).
+MEMBER_REUSED_PROOF = "reused_proof"
 
 #: The count of such members, beside ``not_recovered`` / ``not_tried``.
 _HELD_COUNT_KEY = "held_elsewhere"
@@ -88,11 +106,11 @@ _MEMBER_OF = "memberof"
 
 #: Route statuses that mean the route was walked end to end (mirrors the engine's
 #: ``_FULLY_EXECUTED_PATH_STATUSES``; ``partial`` is deliberately NOT here).
-_WALKED_STATUSES = frozenset({"exploited", "domain_compromised", "success"})
-_ATTEMPTED_STATUSES = frozenset({"attempted", "failed", "error", "blocked"})
+_WALKED_STATUSES = FULLY_EXECUTED_PATH_STATUSES
+_ATTEMPTED_STATUSES = FAILED_STATUSES | {"blocked"}
 
-_SUCCEEDED_STEP_STATUSES = frozenset({"success", "succeeded", "exploited"})
-_ATTEMPTED_STEP_STATUSES = frozenset({"attempted", "failed", "error", "partial"})
+_SUCCEEDED_STEP_STATUSES = PROVEN_STATUSES
+_ATTEMPTED_STEP_STATUSES = FAILED_STATUSES | {"partial"}
 
 _ROUTE_RANK = {"walked": 0, "partial": 1, "attempted": 2, "theoretical": 3}
 _PIVOT_RANK = {"succeeded": 0, "attempted": 1, "not_run": 2}
@@ -282,6 +300,37 @@ def _privilege_group_after(record: Mapping[str, Any], pivot_index: int) -> str:
     return last_group
 
 
+def _later_steps_proven_elsewhere(record: Mapping[str, Any], pivot_index: int) -> bool:
+    """Whether a step after the pivot is one this route reused from another route.
+
+    Read through the per-route actor SSOT: a record whose steps still carry the
+    per-route map is stamped on a copy first, so the answer is the same before
+    and after the display record is decorated.
+    """
+    from adscan_core.reporting.route_step_actor import (  # noqa: PLC0415
+        ROUTE_ACTORS_KEY,
+        ROUTE_PROVEN_ELSEWHERE_KEY,
+        stamp_route_step_actors,
+    )
+
+    steps = record.get("steps")
+    if not isinstance(steps, list):
+        return False
+    probe: dict[str, Any] = dict(record)
+    if any(
+        isinstance(step, Mapping)
+        and isinstance(step.get("details"), Mapping)
+        and ROUTE_ACTORS_KEY in step["details"]
+        for step in steps
+    ):
+        stamp_route_step_actors(probe)
+    for step in (probe.get("steps") or [])[max(0, pivot_index):]:
+        details = step.get("details") if isinstance(step, Mapping) else None
+        if isinstance(details, Mapping) and ROUTE_PROVEN_ELSEWHERE_KEY in details:
+            return True
+    return False
+
+
 def _member_from_record(
     record: Mapping[str, Any],
     pivot_index: int,
@@ -319,6 +368,8 @@ def _member_from_record(
         "probabilistic": bool(relation) and bool(is_probabilistic(relation)),
         "route_status": _route_bucket(record.get("status")),
         "pivot_status": _pivot_bucket(into.get("status")),
+        MEMBER_REUSED_PROOF: _route_bucket(record.get("status")) == "walked"
+        and _later_steps_proven_elsewhere(record, pivot_index),
         "tier0": tier.startswith("tier0"),
         "group_context": _group_context(record),
         "privilege_group": _privilege_group_after(record, pivot_index),
@@ -339,7 +390,7 @@ def _count_member(counts: dict[str, int], member: Mapping[str, Any]) -> None:
     if route in counts:
         counts[route] += 1
     pivot = str(member.get("pivot_status") or "not_run")
-    if pivot == "succeeded":
+    if is_proven_status(pivot):
         counts["recovered"] += 1
     elif pivot == "attempted":
         counts["not_recovered"] += 1
@@ -506,6 +557,167 @@ def build_route_members(
 
 
 # --------------------------------------------------------------------------- #
+# The members' own routes: what a planner needs to cut a collapsed row         #
+# --------------------------------------------------------------------------- #
+
+#: The ``meta`` key every fold stashes its members' own routes under.
+MEMBER_PATHS_FIELD = "member_paths"
+
+#: How many members' routes a row keeps. Beyond it the row is declared
+#: incomplete (:attr:`CollapsedRouteAlternatives.complete`), never smaller.
+MEMBER_PATHS_MAX = 16
+
+#: The keys of a route kept for one member: enough to name its steps and cut them.
+_MEMBER_PATH_KEYS = ("nodes", "relations", "steps", "source", "target", "length", "status")
+
+
+@dataclass(frozen=True)
+class CollapsedRouteMember:
+    """One interchangeable member of a collapsed row, with its own route when kept."""
+
+    label: str
+    path: Mapping[str, Any] | None = None
+
+    @property
+    def steps(self) -> list[Mapping[str, Any]]:
+        raw = self.path.get("steps") if isinstance(self.path, Mapping) else None
+        return [s for s in raw if isinstance(s, Mapping)] if isinstance(raw, list) else []
+
+
+@dataclass(frozen=True)
+class CollapsedRouteAlternatives:
+    """Who stands behind one listed row, whichever fold made it.
+
+    ``members`` are the interchangeable routes the row stands for (the
+    representative's own route among them), ``total`` how many there are, and
+    ``complete`` whether every one of them carries its route, which is what a
+    reader needs before it may say that cutting the members closes the row.
+    """
+
+    members: tuple[CollapsedRouteMember, ...]
+    total: int
+
+    @property
+    def complete(self) -> bool:
+        return self.total <= len(self.with_paths()) and self.total >= 1
+
+    def with_paths(self) -> tuple[CollapsedRouteMember, ...]:
+        return tuple(m for m in self.members if m.steps)
+
+
+def _member_path_shape(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: copy.deepcopy(record[key]) for key in _MEMBER_PATH_KEYS if key in record}
+
+
+def _record_member_paths(record: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """The member routes a row already carries, from any fold that made it."""
+    out: dict[str, Mapping[str, Any]] = {}
+    meta = record.get("meta") if isinstance(record.get("meta"), Mapping) else {}
+    for key in (MEMBER_PATHS_FIELD, "via_account_paths"):
+        shapes = meta.get(key)
+        if isinstance(shapes, Mapping):
+            for label, shape in shapes.items():
+                if isinstance(shape, Mapping):
+                    out.setdefault(str(label), shape)
+    return out
+
+
+def stash_member_paths(
+    rep: dict[str, Any],
+    members: Sequence[Mapping[str, Any]],
+    *,
+    node_kind: NodeKind | None = None,
+    limit: int = MEMBER_PATHS_MAX,
+) -> None:
+    """Keep, on a folded row, each member's own route keyed by the member.
+
+    Called by every fold that merges interchangeable routes (through
+    ``stamp_collapsed_route_fields``), so :func:`collapsed_route_alternatives`
+    reads one shape whatever fold made the row. A member is the account or
+    computer the routes differ in (the same comparison :func:`build_route_members`
+    makes); a route already folded contributes the member routes it carries.
+    Bounded: a row standing for more members than ``limit`` keeps ``limit`` and
+    is then read as incomplete. Proven routes are kept first.
+    """
+    records = [r for r in members if isinstance(r, Mapping)]
+    if len(records) < 2:
+        return
+    shapes: dict[str, Mapping[str, Any]] = {}
+    single = [r for r in records if not _record_member_paths(r)]
+    common: set[str] | None = None
+    for record in records:
+        labels = {label for _idx, label in _candidates(record, node_kind)}
+        common = labels if common is None else common & labels
+    common = common or set()
+    ranked = sorted(single, key=lambda r: _ROUTE_RANK.get(_route_bucket(r.get("status")), 9))
+    for record in ranked:
+        varying = [label for _idx, label in _candidates(record, node_kind) if label not in common]
+        label = varying[0] if varying else "|".join(str(n) for n in (record.get("nodes") or []))
+        if label and label not in shapes:
+            shapes[label] = _member_path_shape(record)
+    for record in records:
+        for label, shape in _record_member_paths(record).items():
+            shapes.setdefault(label, shape)
+    if not shapes:
+        return
+    meta = dict(rep.get("meta")) if isinstance(rep.get("meta"), Mapping) else {}
+    meta[MEMBER_PATHS_FIELD] = dict(list(shapes.items())[: max(1, limit)])
+    rep["meta"] = meta
+
+
+def collapsed_route_alternatives(record: Mapping[str, Any]) -> CollapsedRouteAlternatives | None:
+    """The interchangeable members of a listed row, whatever fold made it (SSOT).
+
+    Reads every field a fold leaves: the member routes (``meta.member_paths``,
+    the sibling fold's ``meta.via_account_paths``), the member model
+    (``route_members``), the sibling fold's ``via_accounts`` /
+    ``via_accounts_count`` and the origin fold's ``origin_alternatives``. ``None``
+    for a row that stands for one route.
+    """
+    if not isinstance(record, Mapping):
+        return None
+    paths = _record_member_paths(record)
+    labels: list[str] = list(paths)
+
+    def _add(label: Any) -> None:
+        text = str(label or "")
+        if text and text not in labels:
+            labels.append(text)
+
+    totals = [len(paths)]
+    block = record.get(ROUTE_MEMBERS_FIELD)
+    if isinstance(block, Mapping):
+        for member in block.get("members") or ():
+            if isinstance(member, Mapping):
+                _add(member.get("label"))
+        totals.append(route_members_total(record))
+    for label in record.get("via_accounts") or ():
+        _add(label)
+    try:
+        totals.append(int(record.get("via_accounts_count") or 0))
+    except (TypeError, ValueError):
+        pass
+    origins = record.get("origin_alternatives")
+    if isinstance(origins, list) and len(origins) > 1:
+        for origin in origins:
+            if not isinstance(origin, Mapping):
+                continue
+            label = str(origin.get("origin_node") or origin.get("source") or "")
+            _add(label)
+            if label and label not in paths and origin.get("steps"):
+                paths[label] = origin
+        try:
+            totals.append(int(record.get("origin_route_count") or 0))
+        except (TypeError, ValueError):
+            pass
+    total = max([len(labels), *totals])
+    if total < 2:
+        return None
+    members = tuple(CollapsedRouteMember(label=label, path=paths.get(label)) for label in labels)
+    return CollapsedRouteAlternatives(members=members, total=total)
+
+
+# --------------------------------------------------------------------------- #
 # Client sentence                                                              #
 # --------------------------------------------------------------------------- #
 
@@ -567,13 +779,27 @@ def _probabilistic_sentence(block: Mapping[str, Any], total: int, report_domain:
     walked = [m for m in recovered if m.get("route_status") == "walked"]
     not_walked = [m for m in recovered if m.get("route_status") != "walked"]
     walked_count = min(_int(block, "walked"), _int(block, "recovered")) or len(walked)
-    if walked:
+    reused = [m for m in walked if m.get(MEMBER_REUSED_PROOF)]
+    walked_here = [m for m in walked if not m.get(MEMBER_REUSED_PROOF)]
+    walked_here_count = max(0, walked_count - len(reused))
+    if walked_here and walked_here_count:
         parts.append(
             trn(
                 "ADscan recovered the password of {names} and walked the route end to end with it.",
                 "ADscan recovered the passwords of {names} and walked the route end to end with them.",
-                walked_count,
-                names=_names(walked, walked_count, report_domain),
+                walked_here_count,
+                names=_names(walked_here, walked_here_count, report_domain),
+            )
+        )
+    if reused:
+        parts.append(
+            trn(
+                "ADscan recovered the password of {names}. The later steps of this route were "
+                "proven on another route and not run again here.",
+                "ADscan recovered the passwords of {names}. The later steps of this route were "
+                "proven on another route and not run again here.",
+                len(reused),
+                names=_names(reused, len(reused), report_domain),
             )
         )
     other_recovered = max(0, _int(block, "recovered") - walked_count)
@@ -643,7 +869,9 @@ def _probabilistic_sentence(block: Mapping[str, Any], total: int, report_domain:
 
 def _members_not_succeeded(block: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     members = [m for m in (block.get("members") or []) if isinstance(m, Mapping)]
-    return [m for m in members if str(m.get("pivot_status")) != "succeeded"]
+    # ``pivot_status`` is the bucket ``_pivot_bucket`` built from the proven set,
+    # so the shared predicate answers "did the pivot succeed".
+    return [m for m in members if not is_proven_status(m.get("pivot_status"))]
 
 
 def _held_key(value: Any) -> str:
@@ -685,7 +913,7 @@ def mark_held_route_members(records: Iterable[Any], held_accounts: Iterable[str]
             if not isinstance(member, dict) or member.get(MEMBER_PASSWORD_HELD):
                 continue
             pivot = str(member.get("pivot_status") or "not_run")
-            if pivot == "succeeded":
+            if is_proven_status(pivot):
                 continue
             key = _held_key(member.get("samaccountname") or member.get("label"))
             if key not in held:
@@ -741,15 +969,41 @@ def _deterministic_sentence(
         return [tr("{lead}: {names}.", lead=lead, names=_names(members, total, report_domain)), proof]
 
     walked = [m for m in members if m.get("route_status") == "walked"]
-    parts = [
-        trn(
-            "{lead}; ADscan walked it end to end through {names}.",
-            "{lead}; ADscan walked it end to end through {names}.",
-            walked_total,
-            lead=lead,
-            names=_names(walked, walked_total, report_domain),
+    reused = [m for m in walked if m.get(MEMBER_REUSED_PROOF)]
+    walked_here = [m for m in walked if not m.get(MEMBER_REUSED_PROOF)]
+    walked_here_total = max(0, walked_total - len(reused))
+    parts = []
+    if walked_here and walked_here_total:
+        parts.append(
+            trn(
+                "{lead}; ADscan walked it end to end through {names}.",
+                "{lead}; ADscan walked it end to end through {names}.",
+                walked_here_total,
+                lead=lead,
+                names=_names(walked_here, walked_here_total, report_domain),
+            )
         )
-    ]
+    if reused:
+        lead_sentence = (
+            tr("{lead}: {names}.", lead=lead, names=_names(members, total, report_domain))
+            if not parts
+            else ""
+        )
+        parts.extend(
+            p
+            for p in (
+                lead_sentence,
+                trn(
+                    "Through {names}, the later steps of this route were proven on another "
+                    "route and not run again here.",
+                    "Through {names}, the later steps of this route were proven on another "
+                    "route and not run again here.",
+                    len(reused),
+                    names=_names(reused, len(reused), report_domain),
+                ),
+            )
+            if p
+        )
     others = [m for m in members if m.get("route_status") != "walked"]
     others_total = max(0, total - walked_total)
     if others_total:
@@ -846,10 +1100,12 @@ def route_member_outcome(member: Mapping[str, Any], *, probabilistic: bool = Fal
     """The short client label of one member's outcome (a chip beside its name)."""
     route = str(member.get("route_status") or "")
     pivot = str(member.get("pivot_status") or "")
+    if route == "walked" and member.get(MEMBER_REUSED_PROOF):
+        return gettext("later steps proven on another route")
     if route == "walked":
         return gettext("walked end to end")
     if probabilistic:
-        if pivot == "succeeded":
+        if is_proven_status(pivot):
             return gettext("password recovered, route not walked end to end")
         if member.get(MEMBER_PASSWORD_HELD):
             return gettext("password recovered another way, not by this step")

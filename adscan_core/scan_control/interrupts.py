@@ -396,8 +396,30 @@ def _interrupt_main() -> bool:
         return False
 
 
+#: The operator menu's question id (``adscan_core/prompt_events.py``).
+MENU_PROMPT_ID = "scan_control.menu"
+
+
 def _questionary_menu_prompt(title: str, options: list[str]) -> int | None:
-    """Raw-mode select on the menu thread. Ctrl+C raises KeyboardInterrupt."""
+    """Raw-mode select on the menu thread. Ctrl+C raises KeyboardInterrupt.
+
+    It drives questionary directly (raw mode on the menu thread), so it records
+    its own question in the prompt event channel.
+    """
+    from adscan_core import prompt_events  # noqa: PLC0415
+
+    with prompt_events.asking(
+        kind="select", question=title, choices=options, prompt_id=MENU_PROMPT_ID
+    ) as event:
+        index = _questionary_menu_prompt_body(title, options)
+        event.answer(
+            None if index is None else options[index],
+            how=prompt_events.HOW_KEYBOARD if index is not None else prompt_events.HOW_CANCELLED,
+        )
+        return index
+
+
+def _questionary_menu_prompt_body(title: str, options: list[str]) -> int | None:
     try:
         import questionary  # noqa: PLC0415
 
@@ -431,6 +453,9 @@ def _numeric_menu_prompt(title: str, options: list[str]) -> int | None:
     console.print(title)
     for index, option in enumerate(options, start=1):
         console.print(f"  {index}. {option}")
+
+    # No id of its own: this fallback only runs inside the menu's own event
+    # (``_questionary_menu_prompt``), which already recorded the question.
     choice = IntPrompt.ask(
         "Select an option (number)",
         choices=[str(i) for i in range(1, len(options) + 1)],

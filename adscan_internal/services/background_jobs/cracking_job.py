@@ -120,6 +120,12 @@ def _mode_label(mode: str) -> str:
         return "AS-REP"
     if m == _NT_MODE:
         return "NT hash"
+    from adscan_internal.services.cracking.office_hash_shapes import (  # noqa: PLC0415
+        OFFICE_DOCUMENT_MODES,
+    )
+
+    if m in OFFICE_DOCUMENT_MODES:
+        return "Office document"
     return f"mode {m}" if m else "hash"
 
 
@@ -1659,6 +1665,7 @@ class CrackingJobRuntime:
         job out of ``registry.active()`` on it.
         """
         self._terminal_emitted = True
+        self._persist_recovery_to_outbox(result)
         # crack-complete: greppable, --debug-only. Confirms the runtime DID emit a
         # terminal result, its status, and (background) whether a secret rode along
         # — the first checkpoint when diagnosing a "cracked credential vanished".
@@ -1676,6 +1683,29 @@ class CrackingJobRuntime:
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
         self.sink(result)
+
+    def _persist_recovery_to_outbox(self, result: "JobResult") -> None:
+        """Write a background recovery to the workspace outbox before it reaches the bus.
+
+        The bus result lives in memory until the foreground drains it; the
+        outbox entry is on disk, so a session that ends before its drain loses
+        no recovered password (spec 2026-12-09 section 1). The drain applies
+        the entry through the same path and marks it applied. Best-effort and
+        silent: this runs on the worker thread.
+        """
+        detail = result.detail if isinstance(result.detail, dict) else None
+        if not (self.background and detail and detail.get("status") == "cracked" and detail.get("secrets")):
+            return
+        from adscan_internal.services.password_recovery.results import (  # noqa: PLC0415
+            persist_recovery,
+        )
+
+        outbox_id = persist_recovery(
+            self.shell, job_id=str(result.job_id), scope=str(result.scope),
+            summary=str(result.summary), detail=detail,
+        )
+        if outbox_id:
+            detail["outbox_id"] = outbox_id
 
     # ── live in-flight tier tracking (for the in-progress harvest row) ────────
 
@@ -2019,9 +2049,16 @@ def _run_crack_tiers_impl(runtime: "CrackingJobRuntime") -> None:
             if not first_wordlist:
                 first_wordlist = RECOVERED_TIER_NAME
                 first_method = RECOVERED_TIER_NAME
+    from adscan_internal.services.credential_harvest_record import (  # noqa: PLC0415
+        CAPTURE_SHARE_DOCUMENT,
+    )
+
+    # The per-account context pass builds candidates from an account's own
+    # name, services and site; a document's label is none of those.
     context = (
         _run_context_account_pass(runtime)
-        if not (total_hashes and len(all_matches) >= total_hashes)
+        if runtime.capture_origin != CAPTURE_SHARE_DOCUMENT
+        and not (total_hashes and len(all_matches) >= total_hashes)
         else None
     )
     if context is not None:

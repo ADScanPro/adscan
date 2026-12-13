@@ -25,6 +25,7 @@ Stdlib plus :mod:`adscan_core.scan_policy`; never imports ``adscan_internal``.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, PROVEN_STATUSES
 from dataclasses import dataclass
 from typing import Any, Final, Mapping
 
@@ -49,8 +50,8 @@ RERUN_OPERATOR_CHOSE_START: Final[str] = "operator_chose_start"
 RERUN_NEEDED_TO_CONTINUE: Final[str] = "needed_to_continue"
 RERUN_FORCED: Final[str] = "forced"
 
-_SUCCEEDED: Final[frozenset[str]] = frozenset({"success", "succeeded"})
-_ATTEMPTED: Final[frozenset[str]] = frozenset({"attempted", "failed", "error", "partial"})
+_SUCCEEDED: Final[frozenset[str]] = PROVEN_STATUSES
+_ATTEMPTED: Final[frozenset[str]] = FAILED_STATUSES | {"partial"}
 
 _SKIP_HEADLINES: Final[dict[str, str]] = {
     SKIP_ALREADY_VALIDATED: "Already validated, skipped.",

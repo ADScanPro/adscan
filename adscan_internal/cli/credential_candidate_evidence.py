@@ -1,6 +1,6 @@
 """Shared evidence rendering for credential candidates found in text fields.
 
-A credential candidate is a token a detector (CredSweeper, a keyword rule) lifted
+A credential candidate is a token a detector (a secret review rule, a keyword rule) lifted
 out of free-form text: an LDAP ``description``/``info`` attribute, a ``userPassword``
 value, a file a scan read. The token alone is not reviewable. ``Str0ngP4ss!`` could
 be the password of a service account or it could be a ticket code, a host name or a

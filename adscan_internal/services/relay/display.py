@@ -86,8 +86,14 @@ def print_relay_cert_result(
     cert_subject: str | None = None,
     request_id: int | None = None,
     not_after: str | None = None,
+    cleanup_line: str = "",
 ) -> None:
-    """Render a premium result panel for a successfully relayed certificate."""
+    """Render a premium result panel for a successfully relayed certificate.
+
+    ``cleanup_line`` states what happens to the certificate, read from its
+    ledger record (``esc_cleanup.issued_certificate_cleanup_line``); the panel
+    never decides that on its own.
+    """
     from rich.panel import Panel
     from rich.table import Table
     from rich.text import Text
@@ -117,12 +123,9 @@ def print_relay_cert_result(
         "[dim]Use the PFX with PKINIT (adscan pass-the-cert) to obtain NT hash[/]",
     )
     # The certificate lives in the client's CA until it is revoked, so the
-    # operator is told here that it has been recorded for the cleanup report.
-    grid.add_row(
-        "Cleanup",
-        "[dim]Recorded as an environment change — revocation is a manual step "
-        "for the client[/]",
-    )
+    # operator is told here what the ledger recorded for it.
+    if cleanup_line:
+        grid.add_row("Cleanup", Text(cleanup_line, style="dim"))
 
     title = Text("  Certificate Issued (Relay)  ", style="bold white on green")
     panel = Panel(grid, title=title, border_style="green", padding=(1, 2))

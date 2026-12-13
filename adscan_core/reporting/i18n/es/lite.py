@@ -602,7 +602,7 @@ MESSAGES: dict[str, Message] = {
     "Severity": "Severidad",
     "Domain": "Dominio",
     "and %(n)s more": {"one": "y %(n)s más", "other": "y %(n)s más"},
-    "baseline %(band)s %(score)s": "línea base %(band)s %(score)s",
+    'catalog baseline %(band)s': 'base del catálogo %(band)s',
     "No findings were recorded for this scan.": (
         "No se ha registrado ningún hallazgo en este análisis."
     ),

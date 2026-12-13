@@ -29,6 +29,8 @@ Design:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any
 
 from adscan_core.rich_output import (
@@ -121,7 +123,7 @@ def maybe_offer_incomplete_scan_resume(shell: Any) -> bool:
         resume_label = f"Resume from {candidate.incomplete_resume_phase}"
         if not scope_change.same:
             resume_label += " under the current scope"
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("workspace_resume_offer.maybe_offer_incomplete_scan_resume", questionary_select_index)(
             title=f"Incomplete scan for {mark_sensitive(domain, 'domain')}",
             options=[resume_label, "Start a fresh scan", "Not now"],
             # A scope that may hold assets the interrupted scan never assessed:

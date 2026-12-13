@@ -11,6 +11,8 @@ The goal is to reuse this flow from multiple places (e.g. Phase 2 summary,
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
 from adscan_core.scan_policy.execution import REASON_ASSESSMENT_START_CREDENTIAL
@@ -1531,6 +1533,16 @@ def rematerialize_attack_path_snapshots_at_scan_end(shell: Any) -> None:
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
 
+    # 4. How the workspace's weak passwords moved since earlier assessments
+    #    (recovered now, still weak, changed, recovery in progress), for the
+    #    platform's History and the Executive Progress Report. Re-stamped after
+    #    each later recovery is applied (password_recovery.results).
+    from adscan_internal.services.password_recovery_figures_state import (
+        stamp_password_recovery_figures,
+    )
+
+    stamp_password_recovery_figures(shell)
+
 
 #: Shell attribute carrying the compliance frameworks THIS scan selected
 #: (``adscan ci --frameworks``). A scan property, not a render property: the
@@ -2730,6 +2742,7 @@ def _step_engagement_scope(
         to_label=str(details.get("to") or ""),
         details=details,
         affected_hosts=_gpo_change_affected_hosts(step, steps, step_index),
+        relation=str(step.get("action") or ""),
     )
     if not verdict.allowed:
         return verdict
@@ -3157,6 +3170,7 @@ def _pending_step_domain_outside_scope(
                 from_label=str(details.get("from") or ""),
                 to_label=str(details.get("to") or ""),
                 details=details,
+                relation=action,
             )
             out_domain = str(verdict.out_of_scope_domain or "").strip()
             if out_domain:
@@ -3367,6 +3381,7 @@ def _note_scope_refusal_on_unstartable_routes(
                 source_domain=verdict.source.domain,
                 step_status=str(step.get("status") or "theoretical"),
                 asset_verdict=asset,
+                authority_verdict=getattr(verdict, "authority_refusal", None),
             )
             count += 1
         except Exception as exc:  # noqa: BLE001 - a note never breaks the offer
@@ -3462,6 +3477,7 @@ def _refuse_outside_scope_step(
         step_status=str(step.get("status") or "theoretical"),
         event_recorder=_record,
         asset_verdict=getattr(verdict, "asset_refusal", None),
+        authority_verdict=getattr(verdict, "authority_refusal", None),
     )
 
 
@@ -3715,7 +3731,7 @@ def _operator_runs_held_back_write(shell: Any, *, action: str, title: str) -> bo
     try:
         from adscan_internal.rich_output import confirm_ask  # noqa: PLC0415
 
-        return bool(confirm_ask("Make this change anyway?", default=False))
+        return bool(_prompt_events.ask_as("attack_path_execution.operator_runs_held_back_write", confirm_ask)("Make this change anyway?", default=False))
     except Exception as exc:  # noqa: BLE001 - a broken prompt declines
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -4149,16 +4165,30 @@ def offer_attack_path_execution(
     # auto-offered set.
     from adscan_internal.services.relay_status_constants import (  # noqa: PLC0415
         CONFIGURATION_CLOSE_STATUS,
+        configuration_close_sentence,
     )
 
     if (
         str(summary.get("status") or "").strip().lower()
         == CONFIGURATION_CLOSE_STATUS
     ):
-        print_info(
-            "This avenue is closed by the environment's configuration "
-            "(hardening observed) — nothing to execute. Shown for visibility only."
-        )
+        coded_reason = ""
+        for closed_step in summary.get("steps") or []:
+            if (
+                isinstance(closed_step, dict)
+                and str(closed_step.get("status") or "").strip().lower()
+                == CONFIGURATION_CLOSE_STATUS
+            ):
+                coded_reason = configuration_close_sentence(closed_step.get("details"))
+                if coded_reason:
+                    break
+        if coded_reason:
+            print_info(f"{coded_reason} Nothing to execute. Shown for visibility only.")
+        else:
+            print_info(
+                "This avenue is closed by the environment's configuration "
+                "(hardening observed) — nothing to execute. Shown for visibility only."
+            )
         return False
     annotated = annotate_summary_execution_readiness(
         shell,
@@ -5057,10 +5087,14 @@ def _attack_path_step_source_is_actionable_in_domain(
     # configuration/topology is a POSITIVE hardening fact, never executable.
     from adscan_internal.services.relay_status_constants import (  # noqa: PLC0415
         CONFIGURATION_CLOSE_STATUS,
+        configuration_close_sentence,
     )
 
     if str(step.get("status") or "").strip().lower() == CONFIGURATION_CLOSE_STATUS:
-        return False, "closed by configuration (hardening observed)"
+        return False, (
+            configuration_close_sentence(details)
+            or "closed by configuration (hardening observed)"
+        )
 
     # A step sourced at the synthetic Unauthenticated entry is actionable with NO
     # controlled principal: its access was PROVEN over a credential-less SMB bind
@@ -5425,7 +5459,7 @@ def _choose_custom_attack_path_start_step(
         # the cursor lands on something the user can run without overrides.
         default_option_idx = executable_indices.index(first_ready_idx)
 
-    selection = shell._questionary_select(
+    selection = _prompt_events.ask_as("attack_path_execution.choose_custom_attack_path_start_step.choose_custom_start_step", shell._questionary_select)(
         "Choose a custom start step:",
         options,
         default_idx=default_option_idx,
@@ -5465,7 +5499,7 @@ def _choose_custom_attack_path_start_step(
 
     if auto_resolve_target is not None:
         print_warning(f"Step #{chosen_step_idx} is locked: {chosen_reason}.")
-        choice = shell._questionary_select(
+        choice = _prompt_events.ask_as("attack_path_execution.choose_custom_attack_path_start_step.preconditions_not_met", shell._questionary_select)(
             "Preconditions are not met. What do you want to do?",
             [
                 f"Start from Step #{auto_resolve_target} instead (auto-resolve, recommended)",
@@ -5487,7 +5521,7 @@ def _choose_custom_attack_path_start_step(
             "(hardening observed). The next step's prerequisites can only be "
             "granted by the closed step, so there is nothing to start from."
         )
-        choice = shell._questionary_select(
+        choice = _prompt_events.ask_as("attack_path_execution.choose_custom_attack_path_start_step.avenue_closed_by_configuration", shell._questionary_select)(
             "This avenue is closed by configuration. What do you want to do?",
             [
                 f"Run Step #{chosen_step_idx} anyway (override)",
@@ -6428,11 +6462,19 @@ def _resolve_reachable_publishing_ca(
         print_exception(exception=exc)
         return None
 
+    from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        certificate_authority_scope_verdict,
+    )
     from adscan_internal.services.host_address_resolver import (  # noqa: PLC0415
         resolve_host_address,
     )
 
     considered: list[str] = []
+    #: The first publishing CA of a domain the engagement scope keeps out. It is
+    #: never contacted (not even probed); returned unresolved only when no CA
+    #: inside the scope answers, so the issuance seam refuses the step with the
+    #: scope reason instead of reading it as an unreachable authority.
+    outside_scope: tuple[str, str, str | None] | None = None
     for record in records:
         published = record.get("certificate_templates") or []
         if not isinstance(published, (list, tuple)):
@@ -6443,6 +6485,16 @@ def _resolve_reachable_publishing_ca(
         ca_name = str(record.get("name") or "").split("@", 1)[0].strip()
         ca_dns = str(record.get("dns_hostname") or "").strip().rstrip(".")
         if not ca_dns:
+            continue
+        if not certificate_authority_scope_verdict(
+            shell, ca_host=ca_dns, ca_name=ca_name, origin_domain=domain
+        ).in_scope:
+            print_info_debug(
+                "adcs-ca-select: publishing CA outside the engagement scope, not contacted "
+                f"ca={mark_sensitive(ca_name or ca_dns, 'hostname')}"
+            )
+            if outside_scope is None:
+                outside_scope = (ca_name, "", ca_dns)
             continue
         considered.append(ca_dns)
         try:
@@ -6470,6 +6522,8 @@ def _resolve_reachable_publishing_ca(
             f"({mark_sensitive(connect_ip, 'ip')})"
         )
         return (ca_name, connect_ip, ca_dns or None)
+    if outside_scope is not None:
+        return outside_scope
     _print_esc_ca_unresolved_hint(considered)
     return None
 
@@ -6618,6 +6672,12 @@ def _resolve_esc_execution_ca_impl(
     CA/template is known but no reachable CA was found. On ``None`` the caller
     emits the ``unavailable`` data-gap step, never a blind connect to the wrong CA
     and never the misleading "check the template DACL / Web Enrollment" message.
+
+    A CA whose domain the engagement scope keeps out is never resolved or
+    probed: when no CA inside the scope serves the step, it is returned with an
+    EMPTY ``ca_host`` (``(ca_name, "", ca_fqdn)``), so the issuance seam
+    (``_decline_unless_reversal_proven``) refuses the step with the scope reason
+    instead of reporting an unreachable authority.
     """
     # (a) CA-anchored — the finding names a specific vulnerable CA.
     vulnerable_ca = _extract_vulnerable_ca_from_step_details(details)
@@ -6632,9 +6692,18 @@ def _resolve_esc_execution_ca_impl(
         if not ca_dns:
             _print_esc_ca_unresolved_hint([step_ca_name] if step_ca_name else [])
             return None
+        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+            certificate_authority_scope_verdict,
+        )
         from adscan_internal.services.host_address_resolver import (  # noqa: PLC0415
             resolve_connect_and_spn,
         )
+
+        if not certificate_authority_scope_verdict(
+            shell, ca_host=ca_dns, ca_name=step_ca_name, origin_domain=domain
+        ).in_scope:
+            # Never resolved or probed: the issuance seam refuses it for scope.
+            return (step_ca_name or str(domain_data.get("ca") or ""), "", ca_dns)
 
         connect_ip, spn_fqdn = resolve_connect_and_spn(
             shell,
@@ -6659,15 +6728,23 @@ def _resolve_esc_execution_ca_impl(
     # so the template chosen next is one IT publishes.
     details.pop(ESC_CA_PUBLISHED_TEMPLATES_KEY, None)
     template_cns = _extract_vulnerable_templates_from_step_details(details)
+    outside_scope: tuple[str, str, str | None] | None = None
     for template_cn in template_cns:
         target = _resolve_reachable_publishing_ca(shell, domain, template_cn)
         if target is None:
+            continue
+        if not target[1]:
+            # Its only publishing CA is outside the engagement scope: try the
+            # next template, and hand this one to the scope refusal last.
+            outside_scope = outside_scope or target
             continue
         published = _ca_published_template_keys(shell, domain, target[0])
         details[ESC_CA_PUBLISHED_TEMPLATES_KEY] = [template_cn.casefold()] + sorted(
             published - {template_cn.casefold()}
         )
         return target
+    if outside_scope is not None:
+        return outside_scope
     if template_cns:
         return None
 
@@ -6773,7 +6850,7 @@ def _select_adcs_template(
     template = templates[0]
     if len(templates) > 1 and hasattr(shell, "_questionary_select"):
         options = list(templates) + ["Cancel"]
-        idx = shell._questionary_select(
+        idx = _prompt_events.ask_as("attack_path_execution.select_adcs_template", shell._questionary_select)(
             f"Select an ESC{esc_number} {prompt_label} to use:",
             options,
             default_idx=default_idx,
@@ -6927,7 +7004,7 @@ def _prompt_for_manual_adcs_template(
 
     prompt_default = default or ""
     try:
-        response = Prompt.ask(
+        response = _prompt_events.ask_as("attack_path_execution.manual_adcs_template", Prompt.ask)(
             f"Enter an ESC{esc_number} certificate template name (blank to cancel)",
             default=prompt_default,
         )
@@ -7672,7 +7749,7 @@ def _resolve_esc15_route(shell: Any, *, ldaps_viable: bool) -> str:
         "Method A: Schannel / PassTheCert (LDAPS)",
         "Method B: on-behalf-of (enrollment agent + PKINIT)",
     ]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("attack_path_execution.resolve_esc15_route", questionary_select_index)(
         title="ESC15 exploitation route",
         options=options,
         default_idx=0,
@@ -8528,7 +8605,7 @@ def _execute_writelogonscript_force_change_password_strategy(
     selected_password = generated_password
     if not non_interactive:
         selected_password = (
-            Prompt.ask(
+            _prompt_events.ask_as("attack_path_execution.execute_writelogonscript_force_change_password_strategy.password_set", Prompt.ask)(
                 f"Password to set on {next_target_label}",
                 default=generated_password,
             ).strip()
@@ -8670,7 +8747,7 @@ def _execute_writelogonscript_force_change_password_strategy(
                 "blocked",
                 {"reason": "operator_cancelled_disruptive_writelogonscript"},
             )
-        if not _step_approved_with_its_card(shell) and not Confirm.ask(
+        if not _step_approved_with_its_card(shell) and not _prompt_events.ask_as("attack_path_execution.execute_writelogonscript_force_change_password_strategy.proceed_writelogonscript_staging", Confirm.ask)(
             "Proceed with WriteLogonScript staging?", default=False
         ):
             return (
@@ -9110,7 +9187,7 @@ def _watch_writelogonscript_pwd_last_set(
                 f"waiting another {extend_wait_seconds}s for {marked_target_user}@{marked_domain}."
             )
             continue
-        if Confirm.ask(
+        if _prompt_events.ask_as("attack_path_execution.watch_writelogonscript_pwd_last_set", Confirm.ask)(
             f"Keep waiting for {marked_target_user}@{marked_domain} another {extend_wait_seconds}s?",
             default=True,
         ):
@@ -9876,7 +9953,7 @@ def _hassession_av_edr_gate(
         prompt = "AV is active — output may be quarantined. Proceed with exploitation?"
         default = True
 
-    if Confirm.ask(prompt, default=default):
+    if _prompt_events.ask_as("attack_path_execution.hassession_av_edr_gate", Confirm.ask)(prompt, default=default):
         return "proceed"
     print_info("[hassession] Exploitation aborted at AV/EDR gate.")
     return "abort"
@@ -10644,6 +10721,7 @@ def _resolve_unauthenticated_step_bind_kind(
     from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
         REACHED_VIA_BROADCAST_POISONING,
         REACHED_VIA_GUEST_SESSION,
+        REACHED_VIA_NETWORK_ACCESS,
     )
 
     if not is_unauthenticated_entry_label(from_label):
@@ -10690,6 +10768,11 @@ def _resolve_unauthenticated_step_bind_kind(
     if reached_via == REACHED_VIA_BROADCAST_POISONING:
         # A capture the run already made: never re-sent, never mapped to a bind.
         return BIND_KIND_CAPTURE
+    if reached_via == REACHED_VIA_NETWORK_ACCESS:
+        # Network access alone (AS-REP roasting): there is no session read whose
+        # owner credential is carried. The step's own technique branch runs it,
+        # and that technique needs no credential at all.
+        return None
     return BIND_KIND_GUEST if reached_via == REACHED_VIA_GUEST_SESSION else BIND_KIND_NULL
 
 
@@ -13537,7 +13620,7 @@ def _check_hassession_pending_cleanup(shell: Any, *, domain: str) -> None:
 
     from rich.prompt import Confirm
 
-    if Confirm.ask("Execute cleanup now?", default=True):
+    if _prompt_events.ask_as("attack_path_execution.check_hassession_pending_cleanup", Confirm.ask)("Execute cleanup now?", default=True):
         exec_username = str(data.get("exec_username") or "")
         # Resolve the revert credential from the credential store rather than
         # a plaintext secret in the checkpoint: the original executor first,
@@ -14507,7 +14590,7 @@ def _run_stale_snapshot_probe(
     )
 
     try:
-        do_probe = Confirm.ask(
+        do_probe = _prompt_events.ask_as("attack_path_execution.run_stale_snapshot_probe", Confirm.ask)(
             "  [dim]▸[/dim]  Run live connectivity probe?",
             default=True,
             console=get_console(),
@@ -14935,7 +15018,7 @@ def resolve_collapsed_pivot_targets(
             default_values = [proven_labels[0] if proven_labels else representative]
         else:
             default_values = proven_labels if proven_labels else [representative]
-        selected = questionary_checkbox_values(
+        selected = _prompt_events.ask_as("attack_path_execution.resolve_collapsed_pivot_targets.step_reaches_path_through", questionary_checkbox_values)(
             title=(
                 f"This step reaches the path through {total} interchangeable "
                 "accounts. Select which to target — trying several raises the odds "
@@ -14954,7 +15037,7 @@ def resolve_collapsed_pivot_targets(
         return chosen
 
     # Deterministic → one is enough; single-select, default = the representative.
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("attack_path_execution.resolve_collapsed_pivot_targets.step_reaches_path_through_2", questionary_select_index)(
         title=(
             f"This step reaches the path through {total} interchangeable accounts, "
             "but the primitive is guaranteed — pick ONE to target (one destructive "
@@ -15366,7 +15449,7 @@ def _run_kerberos_only_delegation_step(
         return KCD_STEP_NOT_RUN, ""
 
     # 3. Consent for the directory change (policy in unattended runs).
-    if not confirm_directory_change(
+    if not _prompt_events.ask_as("attack_path_execution.run_kerberos_only_delegation_step", confirm_directory_change)(
         shell,
         "This Kerberos-only constrained delegation needs a computer account and a "
         "resource-based delegation entry on the delegating account, both removed at "
@@ -15866,16 +15949,44 @@ def _execute_selected_attack_path_impl(
             asks again as the backstop. A declined step keeps its status and
             carries ``reversal_not_proven``, so the finding is still reported and
             the route stays mapped.
+
+            First, whatever the policy: the CA this step resolved is judged on the
+            engagement scope's authority axis. A CA whose domain the scope keeps
+            out is never asked to issue (the request writes into its database),
+            and the step carries the scope reason, never ``reversal_not_proven``.
             """
             from adscan_internal.services.adcs.reversal_capability import (  # noqa: PLC0415
                 NOT_EXECUTED_REASON as _REVERSAL_NOT_PROVEN,
                 issuance_permitted,
+            )
+            from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+                certificate_authority_scope_verdict,
+                refuse_outside_scope,
             )
 
             try:
                 ca_name, ca_host, ca_fqdn = ca_target
             except (TypeError, ValueError):
                 return False
+            authority = certificate_authority_scope_verdict(
+                shell,
+                ca_host=str(ca_fqdn or ca_host or ca_name or ""),
+                ca_name=str(ca_name or ""),
+                origin_domain=domain,
+            )
+            if str(ca_fqdn or ca_host or ca_name or "").strip() and not authority.in_scope:
+                refuse_outside_scope(
+                    shell,
+                    relation=str(action_key or "").upper(),
+                    out_domain=authority.domain,
+                    surface="attack_path",
+                    path_domain=domain,
+                    from_label=from_label,
+                    to_label=to_label,
+                    source_domain=domain,
+                    authority_verdict=authority,
+                )
+                return True
             if issuance_permitted(
                 shell,
                 domain=domain,
@@ -17060,6 +17171,27 @@ def _execute_selected_attack_path_impl(
                 )
                 print_warning(
                     f"{action} not executed for safety: " + _safety_reason
+                )
+                return execution_started
+            # Backstop for a step closed with certainty by the environment's
+            # topology or configuration (the offer and the start-step selector
+            # already exclude it): nothing can run, so the route stops here and
+            # the step keeps its closed status (no attempt is recorded).
+            from adscan_internal.services.relay_status_constants import (  # noqa: PLC0415
+                CONFIGURATION_CLOSE_STATUS as _CLOSED_STATUS,
+                configuration_close_sentence as _closed_sentence,
+            )
+
+            if str(step.get("status") or "").strip().lower() == _CLOSED_STATUS:
+                _closed_details = (
+                    step.get("details") if isinstance(step.get("details"), dict) else {}
+                )
+                print_info(
+                    f"{action} not executed. "
+                    + (
+                        _closed_sentence(_closed_details)
+                        or "The environment's configuration closes this avenue."
+                    )
                 )
                 return execution_started
             # S2: scan-policy backstop (defense in depth for resumed runs and
@@ -21019,7 +21151,7 @@ def _execute_selected_attack_path_impl(
                     border_style="yellow",
                     expand=False,
                 )
-                if not _step_approved_with_its_card(shell) and not Confirm.ask(
+                if not _step_approved_with_its_card(shell) and not _prompt_events.ask_as("attack_path_execution.execute_selected_attack_path_impl.proceed_esc4_template_modification", Confirm.ask)(
                     "Proceed with ESC4 template modification?",
                     default=True,
                 ):
@@ -21973,15 +22105,8 @@ def _execute_selected_attack_path_impl(
                 domain_data = getattr(shell, "domains_data", {}).get(domain, {})
                 if not isinstance(domain_data, dict):
                     domain_data = {}
-                if not domain_data.get("pdc"):
-                    _mark_blocked_step(
-                        action_name,
-                        from_label,
-                        to_label,
-                        kind="unavailable",
-                        reason="Missing PDC info in domain data",
-                    )
-                    return execution_started
+                # The DC this step coerces is resolved from the step's own
+                # domain below (resolve_relay_step_dc), not from the path domain.
 
                 template = "DomainController"
                 detail_templates = _extract_cert_templates_from_step_details(details)
@@ -22044,7 +22169,16 @@ def _execute_selected_attack_path_impl(
                     except Exception as exc:  # noqa: BLE001
                         telemetry.capture_exception(exc)
                     from adscan_internal.services.adcs.esc_runner import run_esc_sync
+                    from adscan_internal.services.adcs.esc_relay import (
+                        resolve_esc8_relay_use_kerberos,
+                    )
                     from adscan_internal.services.adcs.esc_types import EscConfig
+                    from adscan_internal.services.adcs_relay_transport import (
+                        decide_esc8_relay_transport,
+                    )
+                    from adscan_core.scan_policy.settings import (
+                        esc8_kerberos_relay_allowed,
+                    )
 
                     esc8_auth_domain, esc8_auth_kdc = _resolve_esc_auth_context(
                         shell,
@@ -22052,26 +22186,86 @@ def _execute_selected_attack_path_impl(
                         exec_username=exec_username,
                         raw_principal_label=from_label,
                     )
+                    # ESC8 relays the coerced DC's authentication to the CA. The
+                    # transport is chosen by the shared decision (the SAME one the
+                    # graph pass reads to decide whether a self-relay topology
+                    # closes the step):
+                    #   * self-relay topology (the only DC hosts the CA): the NTLM
+                    #     path cannot work here, so the relay goes straight to
+                    #     Kerberos, or is declined when the policy refuses Kerberos;
+                    #   * otherwise: Kerberos when the target's posture says NTLM is
+                    #     disabled and the policy allows it, else NTLM first with the
+                    #     reactive Kerberos fallback the policy allows (UNKNOWN keeps
+                    #     the NTLM default so the posture system learns, not guesses).
+                    # ESC11 (MS-ICPR over RPC) has no Kerberos variant and stays NTLM.
+                    # The Kerberos variant writes a short-lived DNS record, so a
+                    # Production-sensitive policy can refuse it; a refusal reports the
+                    # step as not run, with the reason (never run over NTLM).
+                    if esc_number == 8:
+                        esc8_self_relay_only = (
+                            True if details.get("self_relay_only") is True else None
+                        )
+                        esc8_transport = decide_esc8_relay_transport(
+                            posture_wants_kerberos=resolve_esc8_relay_use_kerberos(
+                                getattr(shell, "domains_data", {}) or {}, domain=domain
+                            ),
+                            kerberos_allowed=esc8_kerberos_relay_allowed(shell),
+                            self_relay_only=esc8_self_relay_only,
+                        )
+                        if esc8_transport.refused:
+                            _mark_blocked_step(
+                                action_name,
+                                from_label,
+                                to_label,
+                                kind="unavailable",
+                                reason=esc8_transport.refused_reason,
+                            )
+                            return execution_started
+                        esc8_use_kerberos = esc8_transport.use_kerberos
+                        esc8_krb_allowed = esc8_transport.allow_kerberos_fallback
+                    else:
+                        esc8_use_kerberos = False
+                        esc8_krb_allowed = True
+                    from adscan_internal.services.adcs.relay_step_dc import (
+                        resolve_relay_step_dc,
+                    )
+
+                    # The coerced DC is the one of the domain the step acts from,
+                    # never the path domain's by default (forest routes).
+                    esc8_dc = resolve_relay_step_dc(
+                        shell,
+                        from_label=from_label,
+                        to_label=to_label,
+                        path_domain=domain,
+                        exec_username=exec_username,
+                    )
+                    if esc8_dc.dc is None:
+                        _mark_blocked_step(
+                            action_name,
+                            from_label,
+                            to_label,
+                            kind="unavailable",
+                            reason=esc8_dc.reason,
+                        )
+                        return execution_started
                     esc_cfg = EscConfig(
                         esc=esc_number,
                         domain=domain,
                         auth_domain=esc8_auth_domain,
-                        dc_ip=str(domain_data.get("pdc") or ""),
-                        auth_kdc=esc8_auth_kdc or str(domain_data.get("pdc") or ""),
+                        dc_ip=esc8_dc.dc.dc_ip,
+                        auth_kdc=esc8_auth_kdc or esc8_dc.dc.dc_ip,
                         ca_host=ca_host,
                         ca_name=ca_name,
                         template=template,
                         username=exec_username,
                         password=password,
+                        use_kerberos=esc8_use_kerberos,
+                        esc8_allow_kerberos_fallback=esc8_krb_allowed,
                         target_upn=_resolve_target_upn(to_label, domain),
                         workspace_dir=_resolve_workspace_dir(shell, domain),
                         shell=shell,
                         ca_fqdn=ca_fqdn,
-                        dc_fqdn=(
-                            domain_data.get("dc_fqdn")
-                            or domain_data.get("pdc_hostname")
-                            or None
-                        ),
+                        dc_fqdn=esc8_dc.dc.dc_fqdn,
                     )
                     esc8_result = run_esc_sync(esc_cfg)
                     # Carry the observed web-enrollment transport + EPA (stamped by
@@ -22091,6 +22285,12 @@ def _execute_selected_attack_path_impl(
                         _esc8_transport = _esc8_evidence.get(ESC8_TRANSPORT_KEY)
                         if isinstance(_esc8_transport, dict):
                             esc8_notes[ESC8_TRANSPORT_KEY] = _esc8_transport
+                        # Both relay attempts (NTLM then, on an NTLM-blocked
+                        # failure, Kerberos) are recorded on the step so the route
+                        # shows the reactive fallback that proved the path.
+                        _esc8_attempts = _esc8_evidence.get("esc8_relay_attempts")
+                        if isinstance(_esc8_attempts, (list, tuple)) and _esc8_attempts:
+                            esc8_notes["esc8_relay_attempts"] = list(_esc8_attempts)
                     if not esc8_result.success:
                         _handle_failed_adcs_step(
                             action_name,
@@ -23946,7 +24146,7 @@ def _execute_selected_attack_path_impl(
                     if non_interactive:
                         selected_user = plan.account_name
                     else:
-                        selected_user = Prompt.ask(
+                        selected_user = _prompt_events.ask_as("attack_path_execution.execute_selected_attack_path_impl.new_domain_username_create", Prompt.ask)(
                             "New domain username to create",
                             default=plan.account_name,
                         ).strip()
@@ -23962,7 +24162,7 @@ def _execute_selected_attack_path_impl(
                     if non_interactive:
                         selected_password = generated_password
                     else:
-                        selected_password = Prompt.ask(
+                        selected_password = _prompt_events.ask_as("attack_path_execution.execute_selected_attack_path_impl.password_new_domain_user", Prompt.ask)(
                             "Password for the new domain user",
                             default=generated_password,
                         ).strip()
@@ -24031,7 +24231,7 @@ def _execute_selected_attack_path_impl(
                 if (
                     not non_interactive
                     and not _step_approved_with_its_card(shell)
-                    and not Confirm.ask(
+                    and not _prompt_events.ask_as("attack_path_execution.execute_selected_attack_path_impl.execute_scheduledtask_exploitation", Confirm.ask)(
                         "Execute ScheduledTask exploitation now?",
                         default=True,
                     )
@@ -26497,7 +26697,7 @@ def offer_attack_paths_with_non_high_value_fallback(
             )
             broaden_search = False
         else:
-            broaden_search = Confirm.ask(
+            broaden_search = _prompt_events.ask_as("attack_path_execution.offer_attack_paths_with_non_high_value_fallback", Confirm.ask)(
                 "Do you want to broaden the search to non-high-value targets now?",
                 default=False,
             )
@@ -26905,7 +27105,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
     def _confirm_or_default(prompt: str, *, default: bool) -> bool:
         """Return `default` in non-interactive contexts to avoid blocking for input."""
         if hasattr(shell, "_questionary_confirm"):
-            resolved = shell._questionary_confirm(
+            resolved = _prompt_events.ask_as("attack_path_execution.offer_attack_paths_for_execution_summaries_impl.confirm_or_default.questionary_confirm", shell._questionary_confirm)(
                 prompt,
                 default=default,
                 timeout_result=False,
@@ -26923,7 +27123,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 f"domain={marked_domain} prompt={mark_sensitive(prompt, 'detail')} default={default!r}"
             )
             return default
-        return Confirm.ask(prompt, default=default)
+        return _prompt_events.ask_as("attack_path_execution.offer_attack_paths_for_execution_summaries_impl.confirm_or_default.confirm_ask", Confirm.ask)(prompt, default=default)
 
     def _refresh_summaries() -> list[dict[str, Any]]:
         # Recompute after the execution mutated the on-disk graph. No imperative
@@ -27444,7 +27644,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
                 # nobody made.
                 print_info(f"{_skip_label}: {_skip_hint}")
             try:
-                selected_idx = shell._questionary_select(
+                selected_idx = _prompt_events.ask_as("attack_path_execution.offer_attack_paths_for_execution_summaries_impl.questionary_select", shell._questionary_select)(
                     ROUTE_OFFER_PROMPT,
                     options,
                     default_idx=default_idx,
@@ -27484,7 +27684,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
                     },
                 )
             except TypeError:
-                selected_idx = shell._questionary_select(
+                selected_idx = _prompt_events.ask_as("attack_path_execution.offer_attack_paths_for_execution_summaries_impl.questionary_select_2", shell._questionary_select)(
                     ROUTE_OFFER_PROMPT,
                     options,
                     default_idx=default_idx,
@@ -27503,7 +27703,7 @@ def _offer_attack_paths_for_execution_summaries_impl(
                     )
                 )
             )
-            selection = Prompt.ask(
+            selection = _prompt_events.ask_as("attack_path_execution.offer_attack_paths_for_execution_summaries_impl.select_attack_path_index", Prompt.ask)(
                 "Select an attack path index (or 0 to skip)", default=prompt_default
             )
             try:

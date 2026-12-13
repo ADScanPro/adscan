@@ -75,6 +75,37 @@ PASSWORD_HYGIENE: dict[str, Message] = {
             "que este hallazgo no cuenta."
         ),
     },
+    "{n} password was found stored in the environment (a description, a share, a policy file "
+    "or a system secret). That shows it was exposed, not that it was weak, so it is reported "
+    "in the finding for where it was stored and not counted here.": {
+        "one": (
+            "Se encontró {n} contraseña almacenada en el entorno (una descripción, un recurso "
+            "compartido, un archivo de directiva o un secreto del sistema). Eso demuestra que estaba "
+            "expuesta, no que fuera débil, así que se notifica en el hallazgo del lugar donde estaba "
+            "almacenada y no se cuenta aquí."
+        ),
+        "other": (
+            "Se encontraron {n} contraseñas almacenadas en el entorno (una descripción, un recurso "
+            "compartido, un archivo de directiva o un secreto del sistema). Eso demuestra que estaban "
+            "expuestas, no que fueran débiles, así que se notifican en los hallazgos del lugar donde "
+            "estaban almacenadas y no se cuentan aquí."
+        ),
+    },
+    "{n} password was set by the assessment during a step, so it is not counted here.": {
+        "one": "La evaluación estableció {n} contraseña durante un paso, así que no se cuenta aquí.",
+        "other": "La evaluación estableció {n} contraseñas durante un paso, así que no se cuentan aquí.",
+    },
+    "{n} further password is held by a route that shows nothing about its strength, so it is "
+    "not counted here.": {
+        "one": (
+            "Se obtuvo {n} contraseña más por una vía que no dice nada de su solidez, así que no se "
+            "cuenta aquí."
+        ),
+        "other": (
+            "Se obtuvieron {n} contraseñas más por una vía que no dice nada de su solidez, así que "
+            "no se cuentan aquí."
+        ),
+    },
     "Password recovery resolved the password of {recovered} of the {extracted} enabled "
     "account {population}.": {
         "one": (
@@ -209,6 +240,18 @@ PASSWORD_HYGIENE: dict[str, Message] = {
     "{n} day": {"one": "{n} día", "other": "{n} días"},
 }
 PROGRESS: dict[str, Message] = {
+    # ``assessment_progress.re_expressed_note``: a finding that continues a
+    # retired one is not new, but its Tier 1 places were never reported before.
+    "{n} finding re-expressed from a retired finding; its Tier 1 places are newly reported.": {
+        "one": (
+            "{n} hallazgo reformulado a partir de un hallazgo retirado; sus lugares de "
+            "Tier 1 se notifican por primera vez."
+        ),
+        "other": (
+            "{n} hallazgos reformulados a partir de un hallazgo retirado; sus lugares de "
+            "Tier 1 se notifican por primera vez."
+        ),
+    },
     # ── Dates, periods and figures ──────────────────────────────────────────
     # The written-out months come from the language registry; a language
     # abbreviates them its own way, so the abbreviations are messages.
@@ -368,4 +411,25 @@ PROGRESS: dict[str, Message] = {
         "Este informe solo indica cuándo se verificó por última vez el entorno. Las cifras de una "
         "evaluación anterior no se presentan como el estado de este periodo."
     ),
+    "Assessments made before ADscan kept each finding's grade per assessment show their findings at the grade they carry today, which can differ from the grade that assessment reported.": 'Las evaluaciones anteriores a que ADscan guardara la calificación de cada hallazgo por evaluación muestran sus hallazgos con la calificación que tienen hoy, que puede diferir de la que esa evaluación informó.',
+    'First assessment graded by the ADscan attack-step model {version}. Grades before it were set by an earlier method, so a band can move here without anything changing in your directory.': 'Primera evaluación calificada con el modelo de pasos de ataque de ADscan {version}. Las calificaciones anteriores se fijaron con un método previo, así que aquí una banda puede cambiar sin que nada haya cambiado en su directorio.',
+    '{n} finding shows a different grade from the previous assessment because the grading method changed to the ADscan attack-step model {version}, not because your directory did.': {'one': '{n} hallazgo muestra una calificación distinta de la evaluación anterior porque el método de calificación cambió al modelo de pasos de ataque de ADscan {version}, no porque cambiara su directorio.', 'other': '{n} hallazgos muestran una calificación distinta de la evaluación anterior porque el método de calificación cambió al modelo de pasos de ataque de ADscan {version}, no porque cambiara su directorio.'},
+    "Compared with the first assessment of the period, accounts that reach less: {lowered}; that reach more: {raised}; seen for the first time: {entered}.": "Respecto a la primera evaluación del periodo, cuentas que alcanzan menos: {lowered}; que alcanzan más: {raised}; vistas por primera vez: {entered}.",
+    "Accounts took {days} on average to stop reaching full domain compromise ({n} account).": {"one": "Las cuentas tardaron de media {days} en dejar de alcanzar el compromiso total del dominio ({n} cuenta).", "other": "Las cuentas tardaron de media {days} en dejar de alcanzar el compromiso total del dominio ({n} cuentas)."},
+    "Accounts took {days} on average to stop reaching Tier 0 ({n} account).": {"one": "Las cuentas tardaron de media {days} en dejar de alcanzar Tier 0 ({n} cuenta).", "other": "Las cuentas tardaron de media {days} en dejar de alcanzar Tier 0 ({n} cuentas)."},
+    "{n} account the earlier assessment placed on a route was not observed in the last one, so it is not counted as fixed.": {"one": "{n} cuenta que la evaluación anterior situaba en una ruta no se observó en la última, así que no se cuenta como corregida.", "other": "{n} cuentas que la evaluación anterior situaba en una ruta no se observaron en la última, así que no se cuentan como corregidas."},
+    # Weak passwords over time (progress report, spec 2026-12-09 section 8.7).
+    "{n} weak password was changed during this period.": {"one": "Se cambió {n} contraseña débil en este periodo.", "other": "Se cambiaron {n} contraseñas débiles en este periodo."},
+    "{tier}, {n} password with both dates known took {days} from recovery to change.": {"one": "{tier}, {n} contraseña con ambas fechas conocidas tardó {days} desde su recuperación hasta el cambio.", "other": "{tier}, {n} contraseñas con ambas fechas conocidas tardaron {days} de media desde su recuperación hasta el cambio."},
+    "{tier}, {n} password changed with no date to measure.": {"one": "{tier}, {n} contraseña cambiada.", "other": "{tier}, {n} contraseñas cambiadas."},
+    "{tier}, {n} more password was changed with no date to measure and is excluded from the average.": {"one": "{tier}, se cambió {n} contraseña más sin fecha para medir el plazo y queda fuera de la media.", "other": "{tier}, se cambiaron {n} contraseñas más sin fecha para medir el plazo y quedan fuera de la media."},
+    "{n} account changed a recovered password, and its new password is still being tested, so it is not yet counted as changed or weak.": {"one": "{n} cuenta cambió una contraseña recuperada y la nueva sigue en comprobación, por lo que aún no cuenta como cambiada ni débil.", "other": "{n} cuentas cambiaron una contraseña recuperada y las nuevas siguen en comprobación, por lo que aún no cuentan como cambiadas ni débiles."},
+    "{n} weak password could not be re-checked in the last assessment, so it is not counted as changed.": {"one": "{n} contraseña débil no pudo comprobarse de nuevo en la última evaluación, por lo que no cuenta como cambiada.", "other": "{n} contraseñas débiles no pudieron comprobarse de nuevo en la última evaluación, por lo que no cuentan como cambiadas."},
+    "No weak passwords were changed during this period.": "No se cambió ninguna contraseña débil en este periodo.",
+    "Still weak in this assessment": "Siguen siendo débiles en esta evaluación",
+    "Recovered in this assessment": "Recuperadas en esta evaluación",
+    "Recovered earlier and still unchanged": "Recuperadas antes y sin cambiar",
+    "Changed since ADscan recovered them": "Cambiadas desde que ADscan las recuperó",
+    "Changed, new password still being tested": "Cambiadas, nueva contraseña aún en comprobación",
+    "Not re-checked in this assessment": "No comprobadas de nuevo en esta evaluación",
 }

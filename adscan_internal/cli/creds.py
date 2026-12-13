@@ -7,6 +7,8 @@ behaviour stable for the current CLI.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import functools
 import json
 import os
@@ -44,6 +46,7 @@ from adscan_internal.rich_output import mark_sensitive, print_panel
 from adscan_core.outbound_links import cta_url
 from adscan_core.rich_output import confirm_ask
 from adscan_core.sensitive import strip_sensitive_markers
+from adscan_core.reporting.share_secret_types import classify_secret_type, share_secret_finding_band
 from adscan_internal.reporting_compat import handle_optional_report_service_exception
 from adscan_internal.cli.ci_events import emit_event, emit_phase
 from adscan_internal.cli.common import build_lab_event_fields
@@ -108,7 +111,7 @@ GLYPH_ACTIVE = "●"     # ● active
 GLYPH_NEXT = "▸"       # ▸ suggested next action
 GLYPH_BULLET = "•"     # • neutral list bullet
 
-NON_SPRAYABLE_CREDSWEEPER_RULES = {"uuid"}
+NON_SPRAYABLE_SECRET_REVIEW_RULES = {"uuid"}
 UUID_VALUE_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -172,7 +175,7 @@ def credential_verdict_is_verified(verdict: object) -> bool:
 class CredentialPresentationOptions:
     """Shared credential-review presentation options for SMB/WinRM findings."""
 
-    confidence_label: str | None = "ML Confidence"
+    confidence_label: str | None = "Confidence"
     source_column_label: str = "Path(s)"
 
 
@@ -813,7 +816,7 @@ def _prompt_for_domain_user_selection(
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
         try:
-            selected_user_idx = selector(
+            selected_user_idx = _prompt_events.ask_as("creds.domain_user_selection.selector", selector)(
                 f"{prompt_label}:",
                 user_list,
                 default_idx=0,
@@ -841,7 +844,7 @@ def _prompt_for_domain_user_selection(
         if num_users == 0:
             return None
 
-        selected_user_num = IntPrompt.ask(
+        selected_user_num = _prompt_events.ask_as("creds.domain_user_selection.1", IntPrompt.ask)(
             f"{prompt_label} (1-{num_users})",
             choices=[str(i + 1) for i in range(num_users)],
             # A non-interactive run (adscan ci) must not block: the IntPrompt
@@ -951,7 +954,7 @@ def delete_cred(shell: Any, domain: str) -> None:
     checkbox = getattr(shell, "_questionary_checkbox", None)
     if callable(checkbox):
         try:
-            selected_users = checkbox(
+            selected_users = _prompt_events.ask_as("creds.delete_cred", checkbox)(
                 "Select credential(s) to delete:",
                 user_list,
                 default_values=None,
@@ -1461,7 +1464,7 @@ def handle_auth_and_optional_privs(
         and has_non_empty_credential
         and not _is_attack_path_execution_active(shell)
     ):
-        if confirm_ask(
+        if _prompt_events.ask_as("creds.handle_auth_and_optional_privs", confirm_ask)(
             f"{mark_sensitive(_reassess_user, 'user')}'s privileges were already "
             "assessed this session; re-enumerate it (privileges and attack paths)?",
             default=False,
@@ -4569,7 +4572,7 @@ def _purge_failed_domain_credential(
                 "Kept as a spray candidate for this domain: it can still be valid "
                 "for another account."
             )
-        if not confirm_ask(
+        if not _prompt_events.ask_as("creds.purge_failed_domain_credential", confirm_ask)(
             f"Remove this {secret_label} as the stored credential for '{user}'? "
             "Any other material held for the account is kept",
             default=False,
@@ -5300,7 +5303,7 @@ def select_password_for_spraying(
     choices.append("Skip automated spraying")
 
     try:
-        selected_idx = shell._questionary_select(
+        selected_idx = _prompt_events.ask_as("creds.select_password_for_spraying", shell._questionary_select)(
             "Select a password for password spraying (sorted by ML confidence):",
             choices,
             default_idx=0,
@@ -5974,8 +5977,8 @@ def filter_cpassword_credentials(
     return filtered_credentials
 
 
-def normalize_credsweeper_ml_probability(value: Any) -> float | None:
-    """Normalize CredSweeper ML probability values into a bounded float."""
+def normalize_secret_review_score(value: Any) -> float | None:
+    """Normalize a share-secret review confidence score into a bounded float."""
     if value is None:
         return None
     try:
@@ -5989,19 +5992,19 @@ def normalize_credsweeper_ml_probability(value: Any) -> float | None:
     return normalized
 
 
-def is_sprayable_credsweeper_candidate(rule_name: str, cred_tuple: tuple) -> bool:
-    """Return whether one CredSweeper finding is eligible for automated spraying."""
+def is_sprayable_secret_review_candidate(rule_name: str, cred_tuple: tuple) -> bool:
+    """Return whether one share-secret review finding is eligible for automated spraying."""
     if len(cred_tuple) < 2:
         return False
     value = str(cred_tuple[0] or "").strip()
     if not value:
         return False
     normalized_rule = str(rule_name or "").strip().casefold()
-    if normalized_rule in NON_SPRAYABLE_CREDSWEEPER_RULES:
+    if normalized_rule in NON_SPRAYABLE_SECRET_REVIEW_RULES:
         return False
     if UUID_VALUE_RE.fullmatch(value):
         return False
-    if normalize_credsweeper_ml_probability(cred_tuple[1]) is None:
+    if normalize_secret_review_score(cred_tuple[1]) is None:
         return False
     return True
 
@@ -6017,16 +6020,16 @@ def deduplicate_credential_entries_for_spraying(
             continue
         existing = deduplicated.get(value)
         current_rank = (
-            1 if is_sprayable_credsweeper_candidate(rule_name, cred_tuple) else 0,
-            normalize_credsweeper_ml_probability(cred_tuple[1]) or 0.0,
+            1 if is_sprayable_secret_review_candidate(rule_name, cred_tuple) else 0,
+            normalize_secret_review_score(cred_tuple[1]) or 0.0,
         )
         if existing is None:
             deduplicated[value] = (rule_name, cred_tuple)
             continue
         existing_rule, existing_tuple = existing
         existing_rank = (
-            1 if is_sprayable_credsweeper_candidate(existing_rule, existing_tuple) else 0,
-            normalize_credsweeper_ml_probability(existing_tuple[1]) or 0.0,
+            1 if is_sprayable_secret_review_candidate(existing_rule, existing_tuple) else 0,
+            normalize_secret_review_score(existing_tuple[1]) or 0.0,
         )
         if current_rank > existing_rank:
             deduplicated[value] = (rule_name, cred_tuple)
@@ -6264,7 +6267,7 @@ def filter_sprayable_credential_entries(
     sprayable: list[tuple] = []
     skipped = 0
     for rule_name, cred_tuple in credential_entries:
-        if not is_sprayable_credsweeper_candidate(rule_name, cred_tuple):
+        if not is_sprayable_secret_review_candidate(rule_name, cred_tuple):
             skipped += 1
             continue
 
@@ -6641,8 +6644,8 @@ def aggregate_credentials_for_display(
             }
             continue
 
-        current_ml = normalize_credsweeper_ml_probability(ml_prob) or 0.0
-        existing_ml = normalize_credsweeper_ml_probability(existing["ml_prob"]) or 0.0
+        current_ml = normalize_secret_review_score(ml_prob) or 0.0
+        existing_ml = normalize_secret_review_score(existing["ml_prob"]) or 0.0
         existing["occurrence_count"] = int(existing["occurrence_count"]) + 1
         if source_desc and source_desc not in existing["sources"]:
             existing["sources"].append(source_desc)
@@ -6667,7 +6670,7 @@ def aggregate_credentials_for_display(
             for item in aggregated.values()
         ],
         key=lambda item: (
-            normalize_credsweeper_ml_probability(item[1]) or 0.0,
+            normalize_secret_review_score(item[1]) or 0.0,
             item[5],
             str(item[0] or ""),
         ),
@@ -6678,7 +6681,7 @@ def aggregate_credentials_for_display(
 def aggregate_credentials_by_type(
     credentials: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
 ) -> dict[str, list[tuple[Any, Any, Any, Any, Any, int, list[tuple[str, int | None]]]]]:
-    """Aggregate CredSweeper findings by credential type for downstream UX/reporting."""
+    """Aggregate share-secret review findings by credential type for downstream UX/reporting."""
     aggregated: dict[
         str,
         list[tuple[Any, Any, Any, Any, Any, int, list[tuple[str, int | None]]]],
@@ -6868,6 +6871,12 @@ def build_secret_location_records(
     *,
     limit: int = MAX_PERSISTED_SECRET_LOCATIONS,
     readers_for: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    owner_hints: dict[str, Any] | None = None,
+    confirmed_owner_values: set[str] | None = None,
+    sql_confirmed_values: dict[str, Any] | None = None,
+    likelihood_for: Callable[[Any], str | None] | None = None,
+    non_domain_values: dict[str, Any] | None = None,
+    reference_for: Callable[[str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return where each recovered secret actually lives, for the finding details.
 
@@ -6888,6 +6897,19 @@ def build_secret_location_records(
     read that file and on what proof, the same answer the attack step's source
     rests on.
 
+    ``likelihood_for`` maps an entry's score to how likely the value is a password
+    someone typed (``high``/``medium``/``low``, the share secret engine's judge
+    band); the record keeps the highest band any entry for it carried.
+
+    ``non_domain_values`` maps a value to the service its context names (a SQL
+    connection string, an FTP URL; ``NonDomainSecret``), so the record carries
+    ``secret_target_kind`` whether or not a sign-in proved it. ``reference_for``
+    turns a value into its masked reference (``‹secret:<id>›``, keyed by the
+    workspace), the only form of the value a record ever holds: the audited
+    reveal resolves it, and the spray seam finds the records a sign-in proved by
+    it. Each record is stamped with its ``secret_type``
+    (:mod:`adscan_core.reporting.share_secret_types`).
+
     Ordered by host/share/path for a stable report, deduplicated per
     ``(location, line, detector)``, and capped at *limit*.
     """
@@ -6904,12 +6926,15 @@ def build_secret_location_records(
             if origin is None:
                 continue
             key = (origin.location.casefold(), origin.line, str(cred_type))
+            band = likelihood_for(_ml) if likelihood_for is not None else None
             known = seen.get(key)
             if known is not None:
                 _merge_origin_aliases(known, origin)
+                _keep_higher_likelihood(known, band)
                 continue
             record = origin.as_finding_location()
             seen[key] = record
+            _keep_higher_likelihood(record, band)
             principal = _attribute_secret_principal(
                 file_text_cache,
                 file_path=str(file_path or "").strip(),
@@ -6919,6 +6944,50 @@ def build_secret_location_records(
             )
             if principal:
                 record["principal"] = principal
+            # A resolved, directory-verified owner hint (from the attribution
+            # SSOT) records WHICH source pointed at the account and whether a
+            # targeted sign-in PROVED it. A confirmed owner is authoritative and
+            # becomes the record's principal; a suggested-only owner fills the
+            # principal when the adjacent-principal read found none.
+            value_key = str(value or "").strip().casefold()
+            hint_list = (owner_hints or {}).get(value_key)
+            # ``hints`` maps a value to its RANKED list; the top hint is the one
+            # a targeted sign-in tried. Tolerate a bare hint too.
+            hint = (
+                (hint_list[0] if hint_list else None)
+                if isinstance(hint_list, (list, tuple))
+                else hint_list
+            )
+            if hint is not None:
+                confirmed = value_key in (confirmed_owner_values or set())
+                record["owner_hint_source"] = getattr(hint.source, "value", str(hint.source))
+                record["owner_hint_confirmed"] = confirmed
+                if confirmed or not record.get("principal"):
+                    record["principal"] = hint.username
+            # A non-domain SQL login a one-shot SQL-auth PROVED against its
+            # collected instance: record the service it opens, the host and that
+            # it is confirmed. The service goes in ``secret_target_kind``, never
+            # ``secret_kind``: that name belongs to the credential store's
+            # CredentialKind vocabulary (privilege_role), and a location record
+            # is not a credential.
+            nd = (sql_confirmed_values or {}).get(value_key)
+            if nd is not None:
+                record["secret_target_kind"] = getattr(nd, "kind", "mssql")
+                record["secret_target_host"] = getattr(nd, "target_host", None)
+                record["non_domain_confirmed"] = True
+                if getattr(nd, "login", None) and not record.get("principal"):
+                    record["principal"] = nd.login
+            if nd is None:
+                nd_any = (non_domain_values or {}).get(value_key)
+                if nd_any is not None:
+                    record["secret_target_kind"] = getattr(nd_any, "kind", "") or "service"
+                    if getattr(nd_any, "target_host", None):
+                        record["secret_target_host"] = nd_any.target_host
+            if reference_for is not None and value_key:
+                ref = reference_for(str(value).strip())
+                if ref:
+                    record["secret_ref"] = ref
+            record["secret_type"] = classify_secret_type(record)
             if readers_for is not None:
                 readers = readers_for(record)
                 if readers:
@@ -6926,6 +6995,94 @@ def build_secret_location_records(
             records.append(record)
     records.sort(key=lambda item: str(item.get("unc") or item.get("path") or ""))
     return records[:limit]
+
+
+def share_secret_reference_resolver(shell: Any) -> Callable[[str], str]:
+    """Value → its masked reference (``‹secret:<id>›``) under the workspace's key.
+
+    The same key the console transcript's references use, so the one audited
+    reveal (``reveal_secret_references``) resolves a finding's reference as it
+    resolves a transcript's. Outside a workspace the reference still masks and
+    resolves nowhere.
+    """
+    from adscan_core.secret_references import (  # noqa: PLC0415
+        format_reference,
+        reference_key_for_workspace,
+    )
+
+    key = reference_key_for_workspace(getattr(shell, "current_workspace_dir", None) or None)
+
+    def _reference(value: str) -> str:
+        return format_reference(key, value) if value else ""
+
+    return _reference
+
+
+def confirm_share_secret_sign_ins(
+    shell: Any, domain: str, proofs: list[tuple[str, str]]
+) -> int:
+    """Mark the share-found secrets a directory sign-in just proved.
+
+    ``proofs`` is ``[(account, value), ...]`` from a sign-in that authenticated
+    (a spray or an offline match on a value the share review found). Every
+    record of ``smb_share_secrets`` whose masked reference matches a value is
+    stamped ``sign_in_confirmed`` with the account, re-typed, and the finding is
+    re-recorded at the band its secrets now earn. Matching by reference means the
+    value itself is never read back from the finding (it is never there).
+    Best-effort; returns how many records changed.
+    """
+    if not domain or not proofs:
+        return 0
+    from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+        read_technical_finding_details,
+        record_technical_finding,
+    )
+
+    details = read_technical_finding_details(shell, domain, "smb_share_secrets")
+    records = details.get("secret_locations")
+    if not isinstance(records, list) or not records:
+        return 0
+    reference_for = share_secret_reference_resolver(shell)
+    account_by_ref: dict[str, str] = {}
+    for account, value in proofs:
+        ref = reference_for(str(value or "").strip()) if value else ""
+        if ref and account and ref not in account_by_ref:
+            account_by_ref[ref] = str(account).strip()
+    changed = 0
+    for record in records:
+        if not isinstance(record, dict) or record.get("sign_in_confirmed"):
+            continue
+        account = account_by_ref.get(str(record.get("secret_ref") or ""))
+        if not account:
+            continue
+        record["sign_in_confirmed"] = True
+        if not record.get("owner_hint_confirmed"):
+            record["principal"] = account
+        record.pop("secret_type", None)
+        record["secret_type"] = classify_secret_type(record)
+        changed += 1
+    if not changed:
+        return 0
+    principals = sorted({str(r["principal"]) for r in records if isinstance(r, dict) and r.get("principal")})
+    update: dict[str, Any] = {"secret_locations": records}
+    if principals:
+        update["credential_username"] = principals
+        update["username"] = principals[0] if len(principals) == 1 else ""
+    record_technical_finding(
+        shell,
+        domain,
+        key="smb_share_secrets",
+        value=True,
+        details=update,
+        severity=share_secret_finding_band(records),
+    )
+    return changed
+
+
+def _share_secret_likelihood(score: Any) -> str | None:
+    from adscan_internal.services.share_secrets.seam import likelihood_band  # noqa: PLC0415
+
+    return likelihood_band(score)
 
 
 def share_file_readers_resolver(
@@ -6975,6 +7132,18 @@ def _secret_location_key(record: dict[str, Any]) -> tuple[str, Any, str]:
     )
 
 
+_LIKELIHOOD_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def _keep_higher_likelihood(record: dict[str, Any], band: Any) -> None:
+    """Record ``band`` as the record's ``likelihood`` when it is higher than the one it has."""
+    if band not in _LIKELIHOOD_RANK:
+        return
+    current = record.get("likelihood")
+    if current not in _LIKELIHOOD_RANK or _LIKELIHOOD_RANK[band] > _LIKELIHOOD_RANK[current]:
+        record["likelihood"] = band
+
+
 def merge_secret_location_records(
     previous: Any,
     current: list[dict[str, Any]],
@@ -7006,11 +7175,41 @@ def merge_secret_location_records(
             kept = dict(record)
             if known is not None:
                 _carry_location_aliases(kept, known)
+                _keep_higher_likelihood(kept, known.get("likelihood"))
+                _carry_secret_proof(kept, known)
             merged[key] = kept
         else:
             _carry_location_aliases(known, record)
+            _keep_higher_likelihood(known, record.get("likelihood"))
+            _carry_secret_proof(known, record)
     records = sorted(merged.values(), key=lambda item: str(item.get("unc") or item.get("path") or ""))
     return records[:limit], len(records)
+
+
+#: Fields that record a PROOF about the secret: once true on any copy of a
+#: record, a later batch's copy (which never saw the sign-in) keeps them.
+_SECRET_PROOF_FIELDS = ("owner_hint_confirmed", "sign_in_confirmed", "non_domain_confirmed")
+
+
+def _carry_secret_proof(kept: dict[str, Any], other: dict[str, Any]) -> None:
+    """Keep every proof either copy of one record holds, and the account it named."""
+    from adscan_core.reporting.share_secret_types import (  # noqa: PLC0415
+        classify_secret_type,
+        is_directory_sign_in_confirmed,
+    )
+
+    proven_before = is_directory_sign_in_confirmed(kept) or bool(kept.get("non_domain_confirmed"))
+    for field_name in _SECRET_PROOF_FIELDS:
+        if other.get(field_name) and not kept.get(field_name):
+            kept[field_name] = other[field_name]
+            if not proven_before and other.get("principal"):
+                # The proof names its account: it is authoritative.
+                kept["principal"] = other["principal"]
+    if other.get("secret_ref") and not kept.get("secret_ref"):
+        kept["secret_ref"] = other["secret_ref"]
+    if kept.get("secret_type") or other.get("secret_type"):
+        kept.pop("secret_type", None)
+        kept["secret_type"] = classify_secret_type(kept)
 
 
 def _carry_location_aliases(kept: dict[str, Any], other: dict[str, Any]) -> None:
@@ -7371,7 +7570,7 @@ def _select_action_index(
     """Return one selected option index using the shell questionary helper when available."""
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
-        return selector(title, options, default_idx=default_idx)
+        return _prompt_events.ask_as("creds.select_action_index", selector)(title, options, default_idx=default_idx)
     return None
 
 
@@ -7406,6 +7605,7 @@ def _run_ai_follow_up_actions(
     local_smb_candidates: list[tuple[str, str, str]] = []
     local_mssql_candidates: list[tuple[str, str, str]] = []
     spray_candidates: list[str] = []
+    spray_ai_context: dict[str, tuple[str, str]] = {}
     manual_only_notes: list[str] = []
 
     seen_domain: set[tuple[str, str]] = set()
@@ -7447,6 +7647,13 @@ def _run_ai_follow_up_actions(
         if recommended_action == "spray" and not shell.is_hash(secret):
             if secret not in seen_spray:
                 spray_candidates.append(secret)
+                # Keep the AI finding's owner context (a named user, the source
+                # path) so the residual spray can be attributed to a likely owner
+                # and tried against that one account first, like the share funnel.
+                spray_ai_context[secret] = (
+                    username,
+                    str(getattr(finding, "local_source", "") or "").strip(),
+                )
                 seen_spray.add(secret)
             continue
 
@@ -7459,7 +7666,7 @@ def _run_ai_follow_up_actions(
             seen_manual.add(note)
 
     if domain_candidates:
-        if Confirm.ask(
+        if _prompt_events.ask_as("creds.run_ai_follow_up_actions.validate_store_ai_discovered", Confirm.ask)(
             f"Validate and store {len(domain_candidates)} AI-discovered domain credential(s)?",
             default=True,
         ):
@@ -7473,7 +7680,7 @@ def _run_ai_follow_up_actions(
                 )
 
     if local_smb_candidates:
-        if Confirm.ask(
+        if _prompt_events.ask_as("creds.run_ai_follow_up_actions.validate_store_ai_discovered_2", Confirm.ask)(
             f"Validate and store {len(local_smb_candidates)} AI-discovered local SMB credential(s)?",
             default=True,
         ):
@@ -7489,7 +7696,7 @@ def _run_ai_follow_up_actions(
                 )
 
     if local_mssql_candidates:
-        if Confirm.ask(
+        if _prompt_events.ask_as("creds.run_ai_follow_up_actions.validate_store_ai_discovered_3", Confirm.ask)(
             f"Validate and store {len(local_mssql_candidates)} AI-discovered local MSSQL credential(s)?",
             default=True,
         ):
@@ -7505,6 +7712,45 @@ def _run_ai_follow_up_actions(
                 )
 
     if spray_candidates and domain in getattr(shell, "domains", []):
+        # Same funnel as the share findings: attribute each AI secret to its
+        # likely owner and try that ONE account first (through the lockout
+        # guard), then drop a confirmed owner and any non-domain secret from the
+        # blind spray. Best-effort: a failure here never blocks the spray.
+        try:
+            ai_grouped = {
+                "ai_findings/spray": [
+                    (
+                        secret,
+                        1.0,
+                        (f"username = {spray_ai_context.get(secret, ('', ''))[0]}"
+                         if spray_ai_context.get(secret, ("", ""))[0] else ""),
+                        None,
+                        spray_ai_context.get(secret, ("", ""))[1],
+                    )
+                    for secret in spray_candidates
+                ]
+            }
+            ai_targeting = target_share_found_secret_owners(
+                shell, domain=domain, credentials=ai_grouped
+            )
+            ai_handled = set((getattr(ai_targeting, "confirmed", {}) or {}).keys()) | set(
+                (getattr(ai_targeting, "non_domain", {}) or {}).keys()
+            ) | set((getattr(ai_targeting, "sql_confirmed", {}) or {}).keys())
+            if ai_handled:
+                before = len(spray_candidates)
+                spray_candidates = [
+                    s for s in spray_candidates if s.strip().casefold() not in ai_handled
+                ]
+                if before != len(spray_candidates):
+                    print_info_debug(
+                        "Dropped AI secrets handled by targeted owner sign-in from the "
+                        f"blind spray: count={before - len(spray_candidates)}"
+                    )
+        except Exception as exc:  # noqa: BLE001 - owner targeting is best-effort
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        if not spray_candidates:
+            return
         # Sends nothing, so it does not depend on the selection or the answer
         # below: every candidate is compared offline with the credentials held.
         from adscan_internal.cli.spraying import check_candidates_offline  # noqa: PLC0415
@@ -7522,7 +7768,7 @@ def _run_ai_follow_up_actions(
                 selected_secrets = []
             else:
                 selected_secrets = [spray_candidates[choice]]
-        if selected_secrets and Confirm.ask(
+        if selected_secrets and _prompt_events.ask_as("creds.run_ai_follow_up_actions.run_password_spraying_using", Confirm.ask)(
             "Run password spraying using the selected AI-discovered secret?",
             default=False,
         ):
@@ -7538,6 +7784,461 @@ def _run_ai_follow_up_actions(
         )
 
 
+#: sAMAccountName shapes that mark a service account for the service-account
+#: owner hint. Directory membership still decides (the resolver only matches a
+#: name already in the population); this only picks WHICH population accounts a
+#: service-shaped filename / value may point at.
+_SERVICE_ACCOUNT_MARKERS = ("svc", "service", "sql", "mssql", "iis", "web", "backup")
+
+
+def _looks_like_service_account_name(name: str) -> bool:
+    toks = {t for t in re.split(r"[^a-z0-9]+", str(name or "").casefold()) if t}
+    return any(marker in toks or marker in str(name or "").casefold() for marker in _SERVICE_ACCOUNT_MARKERS)
+
+
+def _build_share_owner_resolvers(
+    shell: Any, domain: str
+) -> "tuple[Any, Any, dict[str, str]]":
+    """Return ``(account_resolver, service_account_resolver, owner_sid_to_account)``.
+
+    The account resolver is built over the account-population SSOT (enabled,
+    non-managed users), so a group, machine or gMSA named like a user never
+    resolves. The service resolver matches path/value tokens against the
+    service-shaped accounts of that same population. ``owner_sid_to_account`` maps
+    a population user's object SID (upper-cased) to its sAMAccountName, so an NTFS
+    owner SID read off a file resolves to an account ONLY when it is a population
+    user: a group or well-known SID (``BUILTIN\\Administrators``, Everyone) is
+    absent from the map and so is never an owner hint.
+    """
+    from adscan_internal.services.share_secret_owner_attribution import (  # noqa: PLC0415
+        build_account_resolver,
+        build_spn_service_resolver,
+    )
+
+    accounts: set[str] = set()
+    spn_nodes: list[dict] = []
+    try:
+        from adscan_internal.services.account_population import (  # noqa: PLC0415
+            resolve_account_population,
+        )
+
+        accounts = set(resolve_account_population(shell, domain).accounts)
+    except Exception as exc:  # noqa: BLE001 - best-effort; fall back to known names
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    if not accounts:
+        accounts = known_domain_account_names(shell, domain)
+    try:
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            load_attack_graph,
+        )
+        from adscan_internal.services.graph_queries.inventories import (  # noqa: PLC0415
+            get_account_population_nodes,
+        )
+
+        graph = load_attack_graph(shell, domain)
+        if isinstance(graph, dict):
+            spn_nodes = list(get_account_population_nodes(graph, domain) or [])
+    except Exception as exc:  # noqa: BLE001 - SPN enrichment is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+    account_resolver = build_account_resolver(accounts)
+    # SPN service class / host first (``MSSQLSvc`` → svc_mssql), name pattern as
+    # the fallback (``svc_mssql`` / ``sql_svc`` shapes).
+    spn_resolver = build_spn_service_resolver(spn_nodes, population=accounts)
+    # Object SID (upper) -> sAMAccountName, built ONLY from population user nodes:
+    # a group / well-known / machine SID is not in the population, so it never
+    # resolves to an owner hint.
+    pop_cf = {str(a or "").casefold() for a in accounts}
+    owner_sid_to_account: dict[str, str] = {}
+    for node in spn_nodes:
+        props = node.get("properties") or {}
+        sid = str(
+            node.get("objectid")
+            or node.get("objectId")
+            or props.get("objectsid")
+            or props.get("objectid")
+            or ""
+        ).strip().upper()
+        sam = str(props.get("samaccountname") or node.get("name") or "").strip()
+        key = sam.split("\\")[-1].split("/")[-1].strip()
+        if "@" in key:
+            key = key.split("@", 1)[0].strip()
+        if sid.startswith("S-1-") and key and key.casefold() in pop_cf:
+            owner_sid_to_account.setdefault(sid, key)
+    service_accounts = sorted(a for a in accounts if _looks_like_service_account_name(a))
+
+    def _service_resolver(tokens: list[str]) -> "str | None":
+        wanted = {str(t or "").casefold() for t in tokens if t}
+        if not wanted:
+            return None
+        spn_hit = spn_resolver(list(wanted))
+        if spn_hit:
+            return spn_hit
+        for account in service_accounts:
+            name_tokens = {t for t in re.split(r"[^a-z0-9]+", account.casefold()) if t}
+            if name_tokens & wanted:
+                return account
+        return None
+
+    return account_resolver, _service_resolver, owner_sid_to_account
+
+
+def _share_file_key_for_loot_path(file_path: str) -> str:
+    """The file-identity key for a loot path's share file, or ``""`` when not a share file."""
+    unc = derive_credential_unc_path(str(file_path or "").strip())
+    if not unc:
+        return ""
+    try:
+        from adscan_core.reporting.share_file_identity import (  # noqa: PLC0415
+            share_file_key,
+        )
+
+        return share_file_key(unc)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _capture_share_file_owner_accounts(
+    shell: Any,
+    *,
+    domain: str,
+    credentials: dict,
+    owner_sid_to_account: dict[str, str],
+) -> dict[str, str]:
+    """Owner account per secret-bearing share file, keyed by file identity.
+
+    Reads the NTFS owner SID of each SECRET-BEARING share file (one QueryInfo per
+    such file, grouped one connection per host, one operation in flight) and
+    resolves it to a population account through ``owner_sid_to_account`` (a group
+    / well-known / machine SID is absent from the map, so it never yields a hint).
+    Best-effort: returns ``{}`` on any failure and never blocks the pipeline. A
+    non-share source (a host-local WinRM/MSSQL/loot path) yields no UNC and is
+    skipped.
+    """
+    if not owner_sid_to_account:
+        return {}
+    # Collect the distinct secret-bearing share files, grouped by host.
+    by_host: dict[str, list[str]] = {}
+    seen_unc: set[str] = set()
+    for entries in (credentials or {}).values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, (tuple, list)) or len(entry) < 5:
+                continue
+            unc = derive_credential_unc_path(str(entry[4] or "").strip())
+            if not unc or unc in seen_unc:
+                continue
+            parts = _split_smb_loot_path(str(entry[4] or "").strip())
+            if parts is None:
+                continue
+            seen_unc.add(unc)
+            host = str(parts[0] or "").strip()
+            if host:
+                by_host.setdefault(host, []).append(unc)
+    if not by_host:
+        return {}
+    # Every host is asked of the engagement scope SSOT before any connection: a
+    # share file found on a host outside the scope is never re-opened.
+    try:
+        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+            Contact,
+            require_host_in_scope,
+        )
+        from adscan_internal.services.engagement_scope_targets import (  # noqa: PLC0415
+            prepare_targets_for_scope,
+        )
+
+        # The session learns the whole batch once, then each host is judged.
+        prepare_targets_for_scope(shell, list(by_host), domain=domain or None)
+        by_host = {
+            host: uncs
+            for host, uncs in by_host.items()
+            if require_host_in_scope(
+                shell,
+                host=host,
+                surface="share_secret_owner_capture",
+                what="the owner read of a share file that held a secret",
+                domain=domain,
+                contact=Contact("smb"),
+            )
+        }
+    except Exception as exc:  # noqa: BLE001 - an unanswered scope check contacts nothing
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
+    if not by_host:
+        return {}
+    # Cap the targeted reads so a huge estate never turns this into a sweep.
+    captured: dict[str, str] = {}
+    try:
+        from contextlib import asynccontextmanager  # noqa: PLC0415
+
+        from adscan_internal.cli.dumps import _build_smb_config_from_shell  # noqa: PLC0415
+        from adscan_internal.services.async_bridge import run_async_sync  # noqa: PLC0415
+        from adscan_internal.services.share_secret_owner_capture import (  # noqa: PLC0415
+            capture_secret_file_owner_sids,
+        )
+        from adscan_internal.services.smb_transport import (  # noqa: PLC0415
+            smb_machine_with_fallback,
+        )
+
+        @asynccontextmanager
+        async def _open(host: str):
+            config = _build_smb_config_from_shell(shell, host, domain)
+            async with smb_machine_with_fallback(config) as machine:
+                yield machine
+
+        async def _run() -> dict[str, str]:
+            owners: dict[str, str] = {}
+            for host, uncs in by_host.items():
+                owners.update(
+                    await capture_secret_file_owner_sids(
+                        host=host,
+                        uncs=uncs[:MAX_PERSISTED_SECRET_LOCATIONS],
+                        open_connection=_open,
+                        shell=shell,
+                        domain=domain,
+                    )
+                )
+            return owners
+
+        sid_by_key = run_async_sync(_run())
+        for key, sid in (sid_by_key or {}).items():
+            account = owner_sid_to_account.get(str(sid or "").strip().upper())
+            if account:
+                captured[key] = account
+    except Exception as exc:  # noqa: BLE001 - owner capture is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    return captured
+
+
+def _match_collected_mssql_instance(shell: Any, domain: str, target_host: str) -> Any:
+    """Return the collected MSSQL instance a connection-string host names, or None.
+
+    The host from a connection string may carry a ``tcp:`` prefix, a named
+    instance (``HOST\\SQLEXPRESS``) or be a short name or FQDN. It is matched,
+    alias-aware (short ↔ FQDN ↔ IP), against the instances this domain already
+    discovered. A SQL login is tried ONLY against a host ADscan confirmed runs
+    MSSQL — never fanned out to an arbitrary address from the file.
+    """
+    host = str(target_host or "").strip()
+    if not host:
+        return None
+    if ":" in host and "\\" not in host and host.lower().startswith("tcp:"):
+        host = host.split(":", 1)[1].strip()
+    host = host.split("\\")[0].split(",")[0].strip()
+    if not host:
+        return None
+    try:
+        from adscan_internal.services.collector.mssql_collector import (  # noqa: PLC0415
+            discover_mssql_instances,
+        )
+        from adscan_internal.services.credential_store_service import (  # noqa: PLC0415
+            hosts_match,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        instances = discover_mssql_instances(shell, domain) or []
+    except Exception as exc:  # noqa: BLE001 - discovery is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+    needle = host.casefold()
+    needle_short = needle.split(".")[0]
+    for instance in instances:
+        candidates = [
+            str(getattr(instance, "host", "") or ""),
+            str(getattr(instance, "fqdn", "") or ""),
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            cand_cf = cand.casefold()
+            if cand_cf == needle or cand_cf.split(".")[0] == needle_short:
+                return instance
+            try:
+                if hosts_match(cand, host):
+                    return instance
+            except Exception:  # noqa: BLE001 - alias match is best-effort
+                pass
+    return None
+
+
+def target_share_found_secret_owners(
+    shell: Any,
+    *,
+    domain: str,
+    credentials: dict,
+) -> Any:
+    """Try each share-found secret against its likely owner before any spray.
+
+    Builds the directory resolvers, binds the lockout guard and the
+    ``add_credential`` sign-in seam, and runs the attribution SSOT's
+    orchestrator. A proven owner is already stored by ``add_credential`` (origin
+    ``passwordinshare`` → EXPOSED); the caller drops that value from the blind
+    spray. The sign-ins obey the ``step:passwordspray`` scan-policy switch (the
+    same one that gates the share-found spray): with it off, hints are still
+    computed for the report but nothing is signed in with.
+    """
+    from adscan_core import auth_attempt_guard  # noqa: PLC0415
+    from adscan_internal.services.password_plausibility import (  # noqa: PLC0415
+        is_plausible_password,
+    )
+    from adscan_internal.services.scan_policy_enforcement import (  # noqa: PLC0415
+        check_excluded,
+        refuse,
+    )
+    from adscan_internal.services.share_secret_owner_attribution import (  # noqa: PLC0415
+        target_share_secret_owners,
+    )
+
+    account_resolver, service_resolver, owner_sid_to_account = _build_share_owner_resolvers(
+        shell, domain
+    )
+    policy_allows_signin = not check_excluded(shell, "step:passwordspray")
+    if not policy_allows_signin:
+        # The skip-notice SSOT explains the switch once and records it; the
+        # owner hints are still computed for the report below.
+        refuse(shell, "step:passwordspray", surface="spray")
+    # NTFS owner (hop 1): read the owner SID of each SECRET-BEARING share file
+    # (one QueryInfo per such file, not per listed file) and resolve it to a
+    # population account. A group / well-known / machine SID is absent from the
+    # map, so it is never an owner hint. Best-effort and SMB-only: a non-share
+    # source (WinRM/MSSQL/loot host path) has no UNC and is skipped.
+    captured_owner_account = _capture_share_file_owner_accounts(
+        shell, domain=domain, credentials=credentials, owner_sid_to_account=owner_sid_to_account
+    )
+
+    def _ntfs_owner_for(file_path: str) -> "str | None":
+        if not captured_owner_account:
+            return None
+        key = _share_file_key_for_loot_path(file_path)
+        return captured_owner_account.get(key) if key else None
+    # The domain's detected username format RANKS filename name-forms (it does
+    # not restrict them): a share written with an older convention still
+    # resolves, just below the current format. Persisted as a single pattern key.
+    preferred_pattern_keys: "frozenset[str] | None" = None
+    try:
+        fmt = (shell.domains_data.get(domain, {}) or {}).get("kerberos_username_format")
+        if isinstance(fmt, str) and fmt.strip():
+            preferred_pattern_keys = frozenset({fmt.strip()})
+    except Exception:  # noqa: BLE001 - the format is a ranking hint, never required
+        preferred_pattern_keys = None
+
+    def _headroom(owner: str) -> "int | None":
+        try:
+            return auth_attempt_guard.remaining_failures(domain, owner)
+        except Exception:  # noqa: BLE001 - unknown headroom falls through to the transport guard
+            return None
+
+    def _prefetch(owners: list[str]) -> None:
+        try:
+            auth_attempt_guard.prefetch_live_headroom(domain, owners)
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
+    def _signin(owner: str, secret: str) -> bool:
+        # One targeted sign-in through the normal credential funnel. On success
+        # add_credential stores + chains the credential with its EXPOSED origin;
+        # the lockout guard inside the transport is the authoritative gate, and a
+        # withheld attempt returns a non-verified verdict (the secret falls back
+        # to the blind spray). ``live_counter_checked_by_caller`` is never set.
+        verdict = shell.add_credential(
+            domain,
+            owner,
+            secret,
+            credential_origin="passwordinshare",
+            prompt_for_user_privs_after=True,
+        )
+        return credential_verdict_is_verified(verdict)
+
+    def _sql_signin(login: str, secret: str, target_host: str) -> bool:
+        # ONE guarded SQL-auth attempt against a COLLECTED MSSQL instance. The
+        # host must already be a discovered instance (never an arbitrary address
+        # from the file). SQL authentication is forced with ``domain=""``
+        # (``useWindowsAuth=bool(domain)`` in the backend) — a SQL login is not a
+        # Windows account. The probe runs through the native backend's
+        # per-account-per-host lockout guard. On success the login is stored as a
+        # local MSSQL credential (origin ``passwordinshare``) so the existing
+        # MSSQL steps can use it.
+        instance = _match_collected_mssql_instance(shell, domain, target_host)
+        if instance is None:
+            return False
+        try:
+            from adscan_internal.services.async_bridge import (  # noqa: PLC0415
+                run_async_sync,
+            )
+            from adscan_internal.services.host_address_resolver import (  # noqa: PLC0415
+                resolve_connect_and_spn,
+            )
+            from adscan_internal.services.mssql_access_probe_service import (  # noqa: PLC0415
+                run_mssql_access_probe_sweep,
+            )
+
+            kdc_ip: str | None = None
+            try:
+                kdc_ip = resolve_dc_ip((shell.domains_data.get(domain, {}) or {}))
+            except Exception:  # noqa: BLE001
+                kdc_ip = None
+            inst_host = str(getattr(instance, "fqdn", "") or getattr(instance, "host", ""))
+            connect_host, spn_host = resolve_connect_and_spn(
+                shell, host=inst_host, domain=domain, resolver_ip=kdc_ip,
+                service="mssql", probe_port=int(getattr(instance, "port", 1433) or 1433),
+            )
+            findings = run_async_sync(
+                run_mssql_access_probe_sweep(
+                    domain="",  # SQL authentication, not Windows auth
+                    username=login,
+                    secret=secret,
+                    targets=[connect_host],
+                    target_hostnames={connect_host: spn_host},
+                    port=int(getattr(instance, "port", 1433) or 1433),
+                    use_kerberos=False,
+                    kdc_host=kdc_ip,
+                    shell=shell,
+                )
+            )
+            finding = findings[0] if findings else None
+            if not (finding and finding.is_confirmed):
+                return False
+            store_host = str(getattr(instance, "host", "") or connect_host)
+            shell.add_credential(
+                domain,
+                login,
+                secret,
+                host=store_host,
+                service="mssql",
+                scope="local",
+                credential_origin="passwordinshare",
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - a SQL probe is never worth a crash
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            return False
+
+    return target_share_secret_owners(
+        credentials,
+        account_resolver=account_resolver,
+        service_account_resolver=service_resolver,
+        file_reader=lambda path: _read_full_file_text(path) or "",
+        is_plausible=lambda value: bool(is_plausible_password(value).plausible),
+        policy_allows_signin=policy_allows_signin,
+        headroom=_headroom,
+        signin=_signin,
+        prefetch_headroom=_prefetch,
+        sql_signin=_sql_signin,
+        preferred_pattern_keys=preferred_pattern_keys,
+        ntfs_owner_for=_ntfs_owner_for,
+    )
+
+
 def handle_found_credentials(
     shell: Any,
     credentials: dict,
@@ -7547,10 +8248,10 @@ def handle_found_credentials(
     source_shares: list[str] | None = None,
     auth_username: str | None = None,
     source_artifact: str | None = None,
-    analysis_origin: str = "credsweeper",
+    analysis_origin: str = "secret_review",
     ai_findings: list[Any] | None = None,
 ) -> None:
-    """Handle all credentials found by CredSweeper, display them with Rich,
+    """Handle all credentials found by the share-secret review, display them with Rich,
     save them to files, and offer password spraying for all credential types.
 
     Args:
@@ -7580,21 +8281,42 @@ def handle_found_credentials(
     elif share_values:
         access_vector = "smb"
     spray_source_label = (
-        "CredSweeper artifact findings"
+        "Artifact secret review findings"
         if provenance_origin == "artifact_filesystem"
-        else "CredSweeper share findings"
+        else "Share secret review findings"
     )
 
     # Display all credentials with Rich
-    origin = str(analysis_origin or "credsweeper").strip().lower()
+    origin = str(analysis_origin or "secret_review").strip().lower()
     presentation = CredentialPresentationOptions(
-        confidence_label="ML Confidence" if origin == "credsweeper" else None,
+        confidence_label="Confidence" if origin == "secret_review" else None,
         source_column_label="Path(s)",
     )
 
     print_success("Credentials discovered:")
     display_credentials_with_rich(shell, credentials, presentation=presentation)
     aggregated_credentials = aggregate_credentials_by_type(credentials)
+
+    # Attribute each share-found secret to its likely owner and try that ONE
+    # account first (through the lockout guard), before any blind spray. A proven
+    # owner is stored with its EXPOSED origin and dropped from the spray; the
+    # hints feed the finding's "owner suggested by <source>" text either way. A
+    # non-domain secret (a SQL login, FTP) is recorded and never sprayed at the
+    # domain. Best-effort: a failure here never blocks the credential pipeline.
+    owner_targeting: Any = None
+    try:
+        if domain in getattr(shell, "domains", []):
+            owner_targeting = target_share_found_secret_owners(
+                shell, domain=domain, credentials=credentials
+            )
+    except Exception as exc:  # noqa: BLE001 - owner targeting is best-effort
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+    owner_hints_by_value = dict(getattr(owner_targeting, "hints", {}) or {})
+    confirmed_owner_values = set((getattr(owner_targeting, "confirmed", {}) or {}).keys())
+    non_domain_secrets = dict(getattr(owner_targeting, "non_domain", {}) or {})
+    non_domain_secret_values = set(non_domain_secrets.keys())
+    sql_confirmed_values = dict(getattr(owner_targeting, "sql_confirmed", {}) or {})
 
     # Save credentials to files
     saved_files = save_credentials_to_files(credentials, base_dir="smb/spidering")
@@ -7633,6 +8355,12 @@ def handle_found_credentials(
             build_secret_location_records(
                 credentials,
                 readers_for=share_file_readers_resolver(shell, domain, auth_username=auth_username),
+                owner_hints=owner_hints_by_value,
+                confirmed_owner_values=confirmed_owner_values,
+                sql_confirmed_values=sql_confirmed_values,
+                likelihood_for=_share_secret_likelihood,
+                non_domain_values=non_domain_secrets,
+                reference_for=share_secret_reference_resolver(shell),
             ),
         )
         previous_types = previous.get("credential_types")
@@ -7676,6 +8404,9 @@ def handle_found_credentials(
             value=True,
             details=finding_details,
             evidence=evidence_entries or None,
+            # Severity follows the secrets' status: the catalog band once a
+            # sign-in proved a domain credential, the hygiene band otherwise.
+            severity=share_secret_finding_band(secret_locations),
         )
     except Exception as exc:  # pragma: no cover
         if not handle_optional_report_service_exception(
@@ -7772,6 +8503,25 @@ def handle_found_credentials(
             "Excluded non-sprayable credential candidates from automated spraying: "
             f"count={skipped_non_sprayable}"
         )
+
+    # Drop the secrets a targeted owner sign-in already CONFIRMED (stored with
+    # their owner — no need to spray them at the domain) and the ones classified
+    # as NON-DOMAIN (a SQL/FTP login that must never be sprayed at the domain).
+    owner_handled_values = confirmed_owner_values | non_domain_secret_values
+    if owner_handled_values:
+        before = len(sprayable_credentials)
+        sprayable_credentials = [
+            entry
+            for entry in sprayable_credentials
+            if str(entry[0] or "").strip().casefold() not in owner_handled_values
+        ]
+        dropped = before - len(sprayable_credentials)
+        if dropped:
+            print_info_debug(
+                "Owner-targeted / non-domain secrets excluded from the blind spray: "
+                f"count={dropped} (confirmed={len(confirmed_owner_values)}, "
+                f"non_domain={len(non_domain_secret_values)})"
+            )
 
     # Handle all credentials for password spraying
     if sprayable_credentials:

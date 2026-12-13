@@ -7,6 +7,8 @@ import cycles into `adscan.py`.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass, replace
@@ -243,7 +245,7 @@ def select_domain_from_rows(
     show_domain_candidates_table(rows=rows, title=title)
     options = [row[0] for row in rows]
     if hasattr(shell, "_questionary_select"):
-        selected_idx = shell._questionary_select(
+        selected_idx = _prompt_events.ask_as("dns.select_domain_from_rows", shell._questionary_select)(
             prompt,
             options,
             default_idx=0,
@@ -1847,7 +1849,7 @@ def _offer_split_dns_server_prompt(
         padding=(1, 2),
     )
     answer = (
-        prompt_ask(
+        _prompt_events.ask_as("dns.offer_split_dns_server_prompt", prompt_ask)(
             Text(
                 f"DNS server IP for {marked_domain} "
                 "[Enter to skip if the DC is also DNS]",
@@ -2217,7 +2219,7 @@ def preflight_domain_pdc_interactive(
                 "result": "interactive_parent_domain_available",
             },
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.domain_validation_continue", Confirm.ask)(
             Text(
                 f"Use {marked_parent} as the domain for validation and continue?",
                 style="cyan",
@@ -2227,7 +2229,7 @@ def preflight_domain_pdc_interactive(
             domain = parent_domain
             marked_domain = marked_parent
         else:
-            if Confirm.ask(
+            if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.re_enter_domain_dc", Confirm.ask)(
                 Text("Re-enter the domain and DC/PDC IP?", style="cyan"),
                 default=True,
             ):
@@ -2329,7 +2331,7 @@ def preflight_domain_pdc_interactive(
             _should_offer_fingerprint_retry(fingerprint_evidence)
             and fingerprint_evidence
             and fingerprint_evidence.domain != validation.selected_domain
-            and Confirm.ask(
+            and _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.retry_validation_same_dc", Confirm.ask)(
                 Text(
                     f"Retry validation with {mark_sensitive(fingerprint_evidence.domain, 'domain')} "
                     "for this same DC/DNS IP? (recommended)",
@@ -2368,7 +2370,7 @@ def preflight_domain_pdc_interactive(
             # Route through the centralized prompt helper so the offer stays
             # non-interactive-safe (auto-resolves to the policy default on EOF /
             # in `adscan ci`) instead of hanging on a raw Confirm.ask.
-            if confirm_ask(
+            if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.confirm_ask_4", confirm_ask)(
                 best_effort_policy.prompt,
                 default=best_effort_policy.default,
             ):
@@ -2393,7 +2395,7 @@ def preflight_domain_pdc_interactive(
                         fingerprint_evidence.hostname if fingerprint_evidence else None
                     ),
                 )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.re_enter_domain_dc_2", Confirm.ask)(
             Text("Re-enter the domain and DC/PDC IP?", style="cyan"),
             default=True,
         ):
@@ -2426,7 +2428,7 @@ def preflight_domain_pdc_interactive(
             border_style="green",
             padding=(1, 2),
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.dc_pdc_target", Confirm.ask)(
             Text(f"Use {marked_candidate} as the DC/PDC target?", style="cyan"),
             default=True,
         ):
@@ -2437,7 +2439,7 @@ def preflight_domain_pdc_interactive(
             return PdcPreflightResult(
                 action="use", domain=domain, pdc_ip=candidate_ip
             )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.re_enter_domain_dc_3", Confirm.ask)(
             Text("Re-enter the domain and DC/PDC IP?", style="cyan"),
             default=True,
         ):
@@ -2516,12 +2518,12 @@ def preflight_domain_pdc_interactive(
             border_style="yellow",
             padding=(1, 2),
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.re_enter_domain_dc_4", Confirm.ask)(
             Text("Re-enter the domain and DC/PDC IP?", style="cyan"),
             default=True,
         ):
             return PdcPreflightResult(action="reenter", domain=domain)
-        if candidate_is_dc and Confirm.ask(
+        if candidate_is_dc and _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.anyway_best_effort_dns", Confirm.ask)(
             Text(
                 f"Use {marked_candidate} anyway (best effort, DNS may be unstable)?",
                 style="cyan",
@@ -2542,12 +2544,12 @@ def preflight_domain_pdc_interactive(
             border_style="yellow",
             padding=(1, 2),
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.dc_pdc_target_2", Confirm.ask)(
             Text(f"Use {marked_candidate} as the DC/PDC target?", style="cyan"),
             default=True,
         ):
             return PdcPreflightResult(action="use", domain=domain, pdc_ip=candidate_ip)
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.re_enter_domain_dc_5", Confirm.ask)(
             Text("Re-enter the domain and DC/PDC IP?", style="cyan"),
             default=True,
         ):
@@ -2659,7 +2661,7 @@ def preflight_domain_pdc_interactive(
     options.append(option_reenter)
     options.append(option_fallback)
 
-    selected_idx = questionary_select_index(
+    selected_idx = _prompt_events.ask_as("dns.preflight_domain_pdc_interactive.dc_scan", questionary_select_index)(
         title="Which DC should ADscan use for this scan?",
         options=options,
         default_idx=0,
@@ -2833,7 +2835,7 @@ def prompt_pdc_ip_interactive(
             if domain
             else "Enter a DC/DNS IP address (e.g., 10.10.10.100)"
         )
-        ip_input = Prompt.ask(
+        ip_input = _prompt_events.ask_as("dns.prompt_pdc_ip_interactive", Prompt.ask)(
             Text(prompt_text or default_prompt, style="cyan"),
             default=default_ip or "",
         ).strip()
@@ -2858,7 +2860,7 @@ def prompt_known_domain_and_pdc_interactive(
     """Prompt for domain + DC/PDC IP and run preflight validation."""
     while True:
         domain_input = (
-            Prompt.ask(
+            _prompt_events.ask_as("dns.prompt_known_domain_and_pdc_interactive.enter_domain_name_e", Prompt.ask)(
                 Text("Enter the domain name (e.g., contoso.local)", style="cyan")
             )
             .strip()
@@ -2880,7 +2882,7 @@ def prompt_known_domain_and_pdc_interactive(
                 "The domain name should be a DNS name like [yellow]contoso.local[/yellow], "
                 f"not an IP like {marked_ip}."
             )
-            if confirm_ask(
+            if _prompt_events.ask_as("dns.prompt_known_domain_and_pdc_interactive.dc_dns_ip_just", confirm_ask)(
                 f"Use {domain_input} as the DC/DNS IP and just enter the domain name?",
                 default=True,
             ):
@@ -2908,7 +2910,7 @@ def prompt_known_domain_and_pdc_interactive(
         if continue_to_reprompt and carried_dc_ip is not None:
             # Re-prompt for the FQDN, then pre-fill the carried IP at the DC prompt.
             domain_input = (
-                Prompt.ask(
+                _prompt_events.ask_as("dns.prompt_known_domain_and_pdc_interactive.enter_domain_name_e_2", Prompt.ask)(
                     Text("Enter the domain name (e.g., contoso.local)", style="cyan")
                 )
                 .strip()
@@ -2953,7 +2955,7 @@ def prompt_known_domain_and_pdc_interactive(
         if decision.action == "reenter":
             continue
 
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.prompt_known_domain_and_pdc_interactive.domain_discovery_instead", Confirm.ask)(
             Text("Use domain discovery instead?", style="cyan"),
             default=True,
         ):
@@ -3026,11 +3028,11 @@ def offer_a_record_fallback(
         selector = getattr(shell, "_questionary_select", None)
         if callable(selector):
             try:
-                idx = selector(
+                idx = _prompt_events.ask_as("dns.offer_a_record_fallback.multiple_records_found_choose", selector)(
                     "Multiple A records found. Choose a DC/DNS candidate:", options, 0
                 )
             except TypeError:
-                idx = selector(
+                idx = _prompt_events.ask_as("dns.offer_a_record_fallback.multiple_records_found_choose_2", selector)(
                     "Multiple A records found. Choose a DC/DNS candidate:", options
                 )
         if idx is None:
@@ -3042,7 +3044,7 @@ def offer_a_record_fallback(
                 padding=(1, 2),
             )
             choices = [str(i + 1) for i in range(len(options))]
-            selected = Prompt.ask(
+            selected = _prompt_events.ask_as("dns.offer_a_record_fallback.select_candidate", Prompt.ask)(
                 Text("Select candidate", style="cyan"),
                 choices=choices,
                 default="1",
@@ -3081,7 +3083,7 @@ def offer_a_record_fallback(
         return None
 
     if confirm:
-        if Confirm.ask(
+        if _prompt_events.ask_as("dns.offer_a_record_fallback.dc_pdc_target", Confirm.ask)(
             Text(f"Use {marked_ip} as the DC/PDC target?", style="cyan"),
             default=False,
         ):
@@ -3407,7 +3409,7 @@ def check_dns(shell: DNSShell, domain: str, ip: str | None = None) -> bool:
                 if shell.domains_data
                 else None
             )
-            dc_ip = Prompt.ask("DC IP address", default=default_pdc or "")
+            dc_ip = _prompt_events.ask_as("dns.check_dns", Prompt.ask)("DC IP address", default=default_pdc or "")
             if not dc_ip.strip():
                 print_error("DC IP address cannot be empty.")
                 continue
@@ -4018,7 +4020,7 @@ def finalize_domain_context(
             padding=(1, 2),
         )
         hostname_input = (
-            Prompt.ask(
+            _prompt_events.ask_as("dns.finalize_domain_context", Prompt.ask)(
                 "PDC hostname (e.g., winterfell)", default=""
             )
             .strip()

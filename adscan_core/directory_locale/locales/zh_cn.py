@@ -11,12 +11,7 @@ so one codec reads both.
 from __future__ import annotations
 
 from adscan_core.directory_locale.locales import _east_asian, _sources
-from adscan_core.directory_locale.model import (
-    DirectoryLocale,
-    LanguageEvidence,
-    account,
-    password,
-)
+from adscan_core.directory_locale.model import DirectoryLocale, LanguageEvidence, account, concept, password
 from adscan_core.directory_locale.scripts import HAN
 from adscan_core.password_locales.data.zh_tw import (
     SIMPLIFIED_MARKERS,
@@ -37,6 +32,13 @@ LOCALE = DirectoryLocale(
         account("用户名"),
         account("账号"),
         account("账户"),
+    ),
+    concepts=(
+        concept("access_code", "访问代码", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("credentials", "凭据", "登录信息", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("passphrase", "通行短语", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("pin", "pin码", "pin 码", "个人标识号", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("secret_key", "密钥", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
     ),
     legacy_encodings=("gb18030",),
     colon_marks=_east_asian.COLON_MARKS,
@@ -63,5 +65,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_USERNAME,
         _sources.PYTHON_CODECS,
         _sources.PRODUCTION_DETECTOR,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

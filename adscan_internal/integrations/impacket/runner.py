@@ -63,6 +63,7 @@ from adscan_internal.subprocess_env import (
 )
 from adscan_internal.text_utils import normalize_cli_output
 from adscan_core.rich_output import print_exception
+from adscan_core.workspace_runtime_files import write_ticket_file
 
 
 ExecutionResult = subprocess.CompletedProcess[str]
@@ -941,8 +942,7 @@ class ImpacketRunner:
         try:
             if path.exists() and path.read_bytes() == _EMPTY_MIT_CCACHE_BYTES:
                 return
-            path.write_bytes(_EMPTY_MIT_CCACHE_BYTES)
-            path.chmod(0o600)
+            write_ticket_file(path, _EMPTY_MIT_CCACHE_BYTES)
         except OSError as exc:
             print_info_debug(
                 "[impacket] Could not prepare empty Kerberos cache isolation file: "

@@ -36,6 +36,7 @@ alike.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import PROVEN_STATUSES
 from dataclasses import dataclass
 from typing import Any, Final, Iterable, Mapping, Sequence
 
@@ -62,9 +63,7 @@ from adscan_core.reporting.principal_display import format_graph_node_label
 #: Step / edge statuses that mean the escalation actually ran. Spans the three
 #: status vocabularies' proven tokens, the same set the rest of the reporting
 #: layer uses (``adcs_finding_state``, ``user_exposure_ranking``).
-_PROVEN_STATUSES: Final[frozenset[str]] = frozenset(
-    {"success", "exploited", "domain_compromised"}
-)
+_PROVEN_STATUSES: Final[frozenset[str]] = PROVEN_STATUSES
 
 
 @dataclass(frozen=True)

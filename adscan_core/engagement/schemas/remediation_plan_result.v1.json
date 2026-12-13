@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://adscanpro.com/schemas/adscan.remediation_plan_result/1",
   "title": "ADscan remediation plan result v1",
-  "description": "deliverables/remediation_plans/<plan_digest>.json: the complete verified remediation curve the on-demand plan job generates for one (scan, profile, bar) triple, by rebuilding the attack graph under each prefix of the ordered fixes and recomputing the canonical domain listing (remediation_planner.generate_plan). Distinct from remediation_simulation/1 (one what-if of a selected set): this is the complete, unbudgeted curve under the profile's constraints. It reuses the simulation schema's route, route_step, impact and refused $defs verbatim where the meaning is identical. A projection, never a result: honesty.is_projection is always true and honesty.confirm names the adscan recheck command that verifies it. Carries no containment field and no static-attribution figure. Names AD objects, so it is client data. Declared objects may gain fields within the major; do not reject unknown keys. Spec: docs/superpowers/specs/2026-11-28-remediation-plan-on-demand.md § 2.5, § 3.3.",
+  "description": "deliverables/remediation_plans/<plan_digest>.json: the complete verified remediation curve the on-demand plan job generates for one (scan, profile, bar) triple, by rebuilding the attack graph under each prefix of the ordered fixes and recomputing the canonical domain listing (remediation_planner.generate_plan). Distinct from remediation_simulation/1 (one what-if of a selected set): this is the complete, unbudgeted curve under the profile's constraints. It reuses the simulation schema's route, route_step, impact and refused $defs verbatim where the meaning is identical. A projection, never a result: honesty.is_projection is always true and honesty.confirm names the adscan recheck command that verifies it. Carries no containment field. An estimated plan (honesty.estimate) reads each change, the order and every point but the whole set from today's listing; those figures sit under estimate / estimated, never in the measured fields. Names AD objects, so it is client data. Declared objects may gain fields within the major; do not reject unknown keys. Spec: docs/superpowers/specs/2026-11-28-remediation-plan-on-demand.md § 2.5, § 3.3.",
   "type": "object",
   "required": ["schema", "status", "domain", "bar", "basis", "baseline", "honesty"],
   "properties": {
@@ -21,6 +21,7 @@
       "properties": {
         "profile_digest": {"type": ["string", "null"], "$comment": "sha256 of the remediation_profile/1 document, null when no profile was applied."},
         "cannot_change": {"type": "array", "items": {"type": "string"}, "$comment": "The action ids the profile (instances plus expanded capability families) made uncuttable."},
+        "kept_instance_keys": {"type": "array", "items": {"type": "string"}, "$comment": "The instances the client marked \"must stay\" inside a change (request.kept_instance_keys, the configure view's instance keys). The actions that remove them are in cannot_change. Empty when none; absent in a plan written before it existed."},
         "unmatched": {
           "type": "array",
           "items": {
@@ -74,7 +75,7 @@
         "exposure_bar_routes": {"type": "integer", "minimum": 0, "$comment": "The bar routes the report counts as open exposure (posture_inputs.carries_client_exposure, the figure exposure_kpis.path_axis[...].exposure_total stamps). The figure a surface prints as open routes; equal to the report's by construction."},
         "unassessed_bar_routes": {"type": "integer", "minimum": 0, "$comment": "The bar routes ADscan mapped but had no surface to run itself (status unsupported). In the bar, so the plan closes them, and stated beside the exposure figure. exposure_bar_routes + unassessed_bar_routes == bar_routes."},
         "account_population": {"type": ["integer", "null"], "minimum": 0, "$comment": "The domain's account population as the report states it (exposure_kpis.domain_user_count); null when the scan stamped none."},
-        "exposure": {"type": "number", "minimum": 0, "$comment": "Exposure: the sum, over the open routes to the bar, of evidence x (1 + log2(accounts that can start the route, inside the report's account population)); evidence is 3 when ADscan ran the route end to end or partly, 2 attempted, 1 otherwise; a route no account of the population can start weighs 0. Two decimals. Measured on a real listing."},
+        "exposure": {"type": "number", "minimum": 0, "$comment": "Exposure: the sum, over the open routes to the bar, of each route's weight under the per-instance severity model (technique_priority.route_exposure_weight): the reach band of the accounts that can start the route, inside the report's account population, x the product of each step's likelihood (1.0 for a step ADscan ran, otherwise from the technique's exploitability; MemberOf hops carry no factor) x the weight of the route's tier jump (standard tier to Tier 0). A route no account of the population can start weighs 0. Two decimals. Measured on a real listing."},
         "account_routes": {"type": "integer", "minimum": 0, "$comment": "Each open route to the bar counts once per account that can start it (inside the report's account population). A change removes the difference between two listings: a route closed for everyone removes all its accounts, a route narrowed from 100 accounts to 1 removes 99, a route that comes into view adds its own."},
         "broad_routes": {"type": "integer", "minimum": 0, "$comment": "The open bar routes that start from a population any account belongs to (Everyone, Authenticated Users, Domain Users, Domain Computers): while one is open, any user or computer account reaches the bar."},
         "own_route_accounts": {"type": "array", "items": {"type": "object", "required": ["account"], "properties": {"account": {"type": "string", "$comment": "The account key (sAMAccountName, lower case)."}, "label": {"type": "string"}, "tier": {"type": "string"}, "tier_label": {"type": "string"}}}, "$comment": "The accounts the other open bar routes start from or resolve to: every account that is not Tier 0, with its tier."},
@@ -140,9 +141,11 @@
       "properties": {
         "today_route_keys": {"type": "array", "items": {"type": "string"}},
         "routes": {"type": "object", "$comment": "route_key -> the route (the route shape, plus open_to_every_account and closed_by: the action ids of the plan's changes and quick reductions that can cut it)."},
-        "selections": {"type": "object", "$comment": "selection key (sha256 of the sorted action ids joined by a newline, first 16 hex) -> {action_ids, open_route_keys, broad_routes, own_route_accounts, exposure, account_routes}."}
+        "selections": {"type": "object", "$comment": "selection key (sha256 of the sorted action ids joined by a newline, first 16 hex) -> {action_ids, open_route_keys, broad_routes, own_route_accounts, exposure, account_routes, route_sets, route_sets_summary}. route_sets: per collapsed row of the bar under that selection, {set_id, state (closed|hardened|open), member_total, members_closed, members_hardened, open_members, closed_upstream, reason}, the same rule as remediation_sets; route_sets_summary: {total, closed, hardened, open}. Both absent in a plan written before they existed."}
       }
     },
+    "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}, "$comment": "One entry per object the plan touches, with its edits (the unit minimum_set.size counts). Absent in a document written before it existed."},
+    "remediation_sets": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/remediation_sets"}], "$comment": "The collapsed rows of the bar under the plan's set."},
     "mitigations_applied": {
       "type": "array",
       "$comment": "The hardening the client chose (request.mitigation_action_ids): changes that raise the bar and close nothing. Never on the curve, never in the minimum set; the finding of each stays open. Empty when none was chosen.",
@@ -215,7 +218,7 @@
       "properties": {
         "action_ids": {"type": "array", "items": {"type": "string"}},
         "size": {"type": "integer", "minimum": 0},
-        "lower_bound": {"type": "integer", "minimum": 0},
+        "lower_bound": {"type": "integer", "minimum": 0}, "edits": {"type": "integer", "minimum": 0, "$comment": "With weights per_object: the actions (edits) of the set; size and lower_bound then count objects touched."}, "weights": {"type": "string"},
         "exact": {"type": "boolean"},
         "verified": {"type": "boolean"},
         "status": {"type": "string"},
@@ -238,6 +241,7 @@
         "complete": {"type": "boolean"},
         "measured_steps": {"type": "integer", "minimum": 0},
         "total_steps": {"type": "integer", "minimum": 0},
+        "estimated_steps": {"type": "integer", "minimum": 0, "$comment": "Curve points that carry an estimate instead of a rebuilt measurement (an estimated plan). Absent in a document written before it existed: read as 0."},
         "stopped_reason": {"type": ["string", "null"], "$comment": "stop or memory when status is stopped; null otherwise."}
       }
     },
@@ -247,13 +251,43 @@
       "properties": {
         "is_projection": {"const": true},
         "oracle": {"enum": ["L0", "L1"]},
-        "verified": {"type": "boolean", "$comment": "Whether the whole curve was verified; false when stopped."},
-        "coverage": {"type": "string", "$comment": "complete, or a short word for the gap."},
-        "confirm": {"type": "string", "$comment": "The adscan recheck command that confirms the plan."}
+        "verified": {"type": "boolean", "$comment": "Whether every point of the curve was rebuilt; false when stopped, and false for an estimated plan (only its whole set is rebuilt)."},
+        "coverage": {"type": "string", "$comment": "complete, estimated (an estimated plan whose whole set one rebuild checked), or a short word for the gap."},
+        "confirm": {"type": "string", "$comment": "The adscan recheck command that confirms the plan."},
+        "estimate": {
+          "type": "object",
+          "$comment": "An estimated plan (the set, each change and the order estimated from today's listing, the whole set rebuilt once): how the estimate compared with that rebuild and what the plan cost. Spec: docs/superpowers/specs/2026-12-08-remediation-static-plan-tier0-chokepoints.md.",
+          "properties": {
+            "agrees": {"type": "boolean", "$comment": "The rebuild lists exactly the routes the estimate left open."},
+            "static_routes": {"type": "integer", "minimum": 0, "$comment": "Open routes the estimate predicted for the estimated set."},
+            "measured_routes": {"type": "integer", "minimum": 0, "$comment": "Open routes the rebuild of that set lists."},
+            "closed_beyond_estimate": {"type": "integer", "minimum": 0, "$comment": "Routes the estimate left open that the rebuild closed."},
+            "open_beyond_estimate": {"type": "integer", "minimum": 0, "$comment": "Routes of today's listing the estimate closed that the rebuild kept open."},
+            "unpredicted_routes": {"type": "integer", "minimum": 0, "$comment": "Routes the rebuild lists that the estimate did not predict."},
+            "closed_beyond_on_derived": {"type": "integer", "minimum": 0, "$comment": "Of the routes closed beyond the estimate, those holding a derived step."},
+            "estimated_set_size": {"type": "integer", "minimum": 0},
+            "refined": {"type": "boolean", "$comment": "The rebuild did not confirm the estimate, so the set was completed with rebuilds and every point of the curve was rebuilt; minimum_set is the result of those rebuilds."},
+            "builds_before_refining": {"type": "integer", "minimum": 0},
+            "rebuilds": {"type": "integer", "minimum": 0, "$comment": "Graph rebuilds the whole plan used."},
+            "estimates": {"type": "integer", "minimum": 0, "$comment": "Estimated listings the plan read."}
+          }
+        }
       }
     }
   },
   "$defs": {
+    "route_effect": {
+      "type": "object",
+      "required": ["route_key", "effect"],
+      "$comment": "One route a curve point changed. closed, still_open and narrowed name the route as it stood at the previous point; revealed names the new route.",
+      "properties": {
+        "route_key": {"type": "string", "$comment": "The route's short id, the same key route views and closes_watched use."},
+        "effect": {"enum": ["closed", "still_open", "narrowed", "revealed"], "$comment": "closed: no route of this point continues it. still_open: the same collapsed row, now open through another member (by). narrowed: a route of this point continues it from further along, so fewer accounts can start it (starters). revealed: a route whose identity the previous point did not hold."},
+        "by": {"type": "array", "items": {"type": "string"}, "$comment": "still_open only: the member(s) that keep the row open."},
+        "starters": {"type": "array", "items": {"type": "string"}, "$comment": "narrowed only: who can still start the route, at most 20 named."},
+        "starters_total": {"type": "integer", "minimum": 0, "$comment": "narrowed only: how many can still start it, every one counted."}
+      }
+    },
     "impact": {
       "type": "object",
       "required": ["routes_closed_net", "routes_removed", "routes_revealed", "sources_cut", "reach_users_cut", "closes"],
@@ -327,10 +361,18 @@
         "action_ids": {"type": "array", "items": {"type": "string"}, "$comment": "A list so a later grouping (one phase per owner) needs no major bump; the PoC emits one id per step."},
         "verified": {"type": "boolean"},
         "cumulative_routes_remaining": {"type": "integer", "minimum": 0, "$comment": "The bar's routes still open after the first k steps, revealed ones included; present only when verified."},
-        "cumulative_bar_routes_closed": {"type": "integer", "minimum": 0, "$comment": "The baseline bar routes the listing no longer holds after the first k steps, counted by route identity."},
-        "cumulative_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "Bar routes the listing holds after the first k steps that the baseline listing did not show (it folded them under a broader route that a step has now cut). They were open all along; they count in cumulative_routes_remaining until a later step closes them. Absent in a document written before it existed: read as 0."},
-        "marginal_bar_routes_closed": {"type": "integer", "minimum": 0, "$comment": "The routes to the bar open at the previous measured point (the baseline for the first) that are gone at this one, by route identity. It includes a route an earlier step brought into view. At every measured point: cumulative_routes_remaining(n) = cumulative_routes_remaining(n-1) - marginal_bar_routes_closed(n) + marginal_bar_routes_revealed(n), starting from baseline.bar_routes."},
-        "marginal_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "The routes to the bar that were not open at the previous measured point and are at this one: routes the listing held under a broader one until this step cut it."},
+        "cumulative_bar_routes_closed": {"type": "integer", "minimum": 0, "$comment": "The baseline bar routes no route of this point continues, counted by route identity: a collapsed row shown through another member (kept_open) and the tail of a shortened route (narrowed) are not closed."},
+        "cumulative_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "Bar routes the listing holds after the first k steps whose identity the baseline did not hold (it folded them under a broader route that a step has now cut). A collapsed row shown through another member and the tail of a shortened route are not revealed. They were open all along; they count in cumulative_routes_remaining until a later step closes them. Absent in a document written before it existed: read as 0."},
+        "marginal_bar_routes_closed": {"type": "integer", "minimum": 0, "$comment": "The routes to the bar open at the previous measured point (the baseline for the first) that no route of this one continues, by route identity (a route kept open by another member or narrowed is not closed). It includes a route an earlier step brought into view. At every measured point: cumulative_routes_remaining(n) = cumulative_routes_remaining(n-1) - marginal_bar_routes_closed(n) + marginal_bar_routes_revealed(n) + marginal_bar_routes_regrouped(n), starting from baseline.bar_routes."},
+        "marginal_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "The routes to the bar open at this point whose identity the previous measured point did not hold: routes the listing held under a broader one until this step cut it. A collapsed row now shown through another member (marginal_bar_routes_kept_open) and the tail of a shortened route (marginal_bar_routes_narrowed) are not new."},
+        "cumulative_bar_routes_narrowed": {"type": "integer", "minimum": 0, "$comment": "Baseline bar routes that a route of this point continues from further along (the tail of the route, starting from a narrower origin, e.g. the roasted account once its roasting is cut). Neither closed nor revealed."},
+        "cumulative_bar_routes_kept_open": {"type": "integer", "minimum": 0, "$comment": "Baseline bar routes (collapsed rows) still open through another of their interchangeable members. Neither closed nor revealed."},
+        "cumulative_bar_routes_regrouped": {"type": "integer", "minimum": 0, "$comment": "Routes of this point that continue a baseline route beyond one per baseline route (zero unless a route now shows as two). cumulative_routes_remaining = baseline bar routes - cumulative_bar_routes_closed + cumulative_bar_routes_revealed + cumulative_bar_routes_regrouped."},
+        "marginal_bar_routes_narrowed": {"type": "integer", "minimum": 0, "$comment": "Routes open at the previous measured point that this point continues from further along (see cumulative_bar_routes_narrowed)."},
+        "marginal_bar_routes_kept_open": {"type": "integer", "minimum": 0, "$comment": "Collapsed rows open at the previous measured point that stay open through another member; kept_open_by names the members."},
+        "marginal_bar_routes_regrouped": {"type": "integer", "minimum": 0, "$comment": "See cumulative_bar_routes_regrouped, against the previous measured point."},
+        "kept_open_by": {"type": "array", "items": {"type": "string"}, "$comment": "The members through which the rows counted in marginal_bar_routes_kept_open stay open. Absent when none."},
+        "route_effects": {"type": "array", "items": {"$ref": "#/$defs/route_effect"}, "$comment": "Route by route, what this point did to the routes to the bar open at the previous measured point (the baseline for the first): one entry per route it closed, kept open through another member, or narrowed, and per route it revealed. A route left exactly as it was has no entry. The counts match: closed entries = marginal_bar_routes_closed, still_open = marginal_bar_routes_kept_open, narrowed = marginal_bar_routes_narrowed, revealed = marginal_bar_routes_revealed."},
         "cumulative_account_routes": {"type": "integer", "minimum": 0, "$comment": "The (account, route) pairs still open at this point (see baseline.account_routes). A row removed the previous point's figure minus this one; negative when it brings routes into view."},
         "cumulative_exposure": {"type": "number", "minimum": 0, "$comment": "The exposure measured at this point (see baseline.exposure)."},
         "optional": {"type": "boolean", "$comment": "In exposure_order: true on a narrowing change, which is not one of the plan's changes."},
@@ -344,9 +386,46 @@
         "listing_routes_remaining": {"type": "integer", "minimum": 0, "$comment": "Every route the canonical listing keeps; may exceed baseline.routes when a cut reveals a folded route."},
         "cumulative_exposure_bar_routes_remaining": {"type": "integer", "minimum": 0, "$comment": "The routes to the bar still open after the first k steps that the report counts as open exposure (posture_inputs.carries_client_exposure): the population of baseline.exposure_bar_routes and of every client-facing 'routes to domain compromise' figure. cumulative_routes_remaining also counts the routes ADscan mapped and did not run itself. Present only when verified; absent in a document written before it existed."},
         "marginal_exposure_bar_routes_closed": {"type": "integer", "minimum": 0, "$comment": "Of marginal_bar_routes_closed, the routes that carried exposure at the previous measured point."},
-        "marginal_exposure_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "Of marginal_bar_routes_revealed, the routes that carry exposure."}
+        "marginal_exposure_bar_routes_revealed": {"type": "integer", "minimum": 0, "$comment": "Of marginal_bar_routes_revealed, the routes that carry exposure."},
+        "set_ids": {"type": "array", "items": {"type": "string"}, "$comment": "The collapsed rows (remediation_sets set_id) this point's change acts on. Absent when none."},
+        "set_progress": {"type": "array", "$comment": "Per row in set_ids: members removed with the changes up to this point, out of the row's members, and whether this change closes it on its own.", "items": {"type": "object", "properties": {"set_id": {"type": "string"}, "members_closed_after": {"type": "integer", "minimum": 0}, "members_total": {"type": "integer", "minimum": 0}, "closes_alone": {"type": "boolean"}}}},
+        "object_key": {"type": "string", "$comment": "The object this point's change touches (see changes); the edits of one object are adjacent."},
+        "change": {"type": "integer", "minimum": 1, "$comment": "The position in changes of the object this point edits."},
+        "estimate": {
+          "type": "object",
+          "$comment": "An estimated plan: the figures of this point ESTIMATED from today's listing, with no rebuild. Present only when verified is false, and then the top-level figures are absent, so a reader of the top-level figures only ever reads a measurement. Same meaning as the top-level fields of the same name.",
+          "properties": {
+            "cumulative_routes_remaining": {"type": "integer", "minimum": 0},
+            "cumulative_bar_routes_closed": {"type": "integer", "minimum": 0},
+            "cumulative_bar_routes_revealed": {"type": "integer", "minimum": 0},
+            "marginal_bar_routes_closed": {"type": "integer", "minimum": 0},
+            "marginal_bar_routes_revealed": {"type": "integer", "minimum": 0},
+            "cumulative_bar_routes_narrowed": {"type": "integer", "minimum": 0},
+            "cumulative_bar_routes_kept_open": {"type": "integer", "minimum": 0},
+            "cumulative_bar_routes_regrouped": {"type": "integer", "minimum": 0},
+            "marginal_bar_routes_narrowed": {"type": "integer", "minimum": 0},
+            "marginal_bar_routes_kept_open": {"type": "integer", "minimum": 0},
+            "marginal_bar_routes_regrouped": {"type": "integer", "minimum": 0},
+            "kept_open_by": {"type": "array", "items": {"type": "string"}},
+            "route_effects": {"type": "array", "items": {"$ref": "#/$defs/route_effect"}},
+            "cumulative_account_routes": {"type": "integer", "minimum": 0},
+            "cumulative_exposure": {"type": "number", "minimum": 0},
+            "cumulative_broad_routes_remaining": {"type": "integer", "minimum": 0},
+            "cumulative_own_route_accounts": {"type": "integer", "minimum": 0},
+            "own_route_accounts": {"type": "array", "items": {"type": "object"}},
+            "reach_unchanged": {"type": "boolean"},
+            "revealed_routes_left_open": {"type": "integer", "minimum": 0},
+            "closes_watched": {"type": "array", "items": {"type": "string"}},
+            "listing_routes_remaining": {"type": "integer", "minimum": 0},
+            "cumulative_exposure_bar_routes_remaining": {"type": "integer", "minimum": 0},
+            "marginal_exposure_bar_routes_closed": {"type": "integer", "minimum": 0},
+            "marginal_exposure_bar_routes_revealed": {"type": "integer", "minimum": 0}
+          }
+        }
       }
     },
+    "change": {"type": "object", "$comment": "One change of the plan: the object it touches (the lever's declared role on the finding's role derivation) and the edits made on it, in curve order.", "properties": {"position": {"type": "integer", "minimum": 1}, "object_key": {"type": "string"}, "objects": {"type": "array", "items": {"type": "object"}}, "action_ids": {"type": "array", "items": {"type": "string"}}, "edits": {"type": "integer", "minimum": 1}, "resolved": {"type": "boolean", "$comment": "false when the derivation returns no object for the action (it is its own change)."}}},
+    "remediation_sets": {"type": "object", "$comment": "The collapsed rows of the bar (rows that stand for two or more interchangeable members, whatever fold made them) and their state under a selection, read off today's listing with no rebuild. A row is closed when a step every member shares is removed or every member has a step removed (and the row carries every member's route); hardened when every member is removed or hardened (a raises_bar change on one of its steps) and at least one only hardened; open otherwise. surface_reduced counts member instances the selection removes, out of all of them; it does not enter the exposure, which counts each listed row once.", "properties": {"sets": {"type": "array", "items": {"type": "object", "properties": {"route_key": {"type": "string"}, "route": {"type": "object", "$comment": "The row as the plan names a route (route view)."}, "finding_keys": {"type": "array", "items": {"type": "string"}, "$comment": "Catalog keys of the findings the members' own steps are."}, "member_total": {"type": "integer", "minimum": 0}, "members_complete": {"type": "boolean", "$comment": "Every member carries its route; when false, members beyond those listed are read as open."}, "shared_action_ids": {"type": "array", "items": {"type": "string"}, "$comment": "Changes on a step every member shares: each closes the row alone."}, "members": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "display": {"type": "string"}, "instance_keys": {"type": "array", "items": {"type": "string"}, "$comment": "The instances that set this member apart (its steps no other member shares), as the configure view keys them (instance_key). Empty when no graph was read."}, "state": {"enum": ["removed", "hardened", "open"]}, "action_ids": {"type": "array", "items": {"type": "string"}, "$comment": "Every change that acts on this member's route."}, "selected_action_ids": {"type": "array", "items": {"type": "string"}}, "objects_touched": {"type": "array", "items": {"type": "string"}, "$comment": "object_key of each selected change acting on it (see changes)."}, "mitigation_action_ids": {"type": "array", "items": {"type": "string"}}, "open_reason": {"type": "string", "$comment": "cannot_change when every change that would remove it is one the client cannot make."}}}}, "state": {"enum": ["closed", "hardened", "open"]}, "kept_open_by": {"type": "array", "items": {"type": "string"}, "$comment": "Labels of the members that keep the row open."}, "open_members": {"type": "array", "items": {"type": "string"}, "$comment": "The same members by their client display name."}, "label": {"type": "string", "$comment": "The route's two ends as the plan names them (source -> target): data a surface composes its title from, not a worded title."}, "target_label": {"type": "string"}, "member_noun": {"type": "object", "$comment": "The noun the members count in, by their kind.", "properties": {"one": {"type": "string"}, "other": {"type": "string"}}}, "reason": {"enum": ["closed_upstream", "every_member_closed", "hardened_members", "kept_by_client", "unlisted_members", "members_untouched"], "$comment": "Why the row is in its state; a code the surface words."}, "unlisted_members_open": {"type": "boolean"}, "set_id": {"type": "string", "$comment": "Durable within the scan (the row's route_key)."}, "members_closed": {"type": "integer", "minimum": 0, "$comment": "Members removed (all of them when a shared step is removed)."}, "members_hardened": {"type": "integer", "minimum": 0}, "closed_upstream": {"type": "boolean", "$comment": "A change on a step every member shares closes the row."}, "plan_positions": {"type": "array", "items": {"type": "integer", "minimum": 1}, "$comment": "Plan only: the curve positions whose change acts on this row."}, "progress": {"type": "array", "$comment": "Plan only: per position in plan_positions, the members removed once the changes up to it are applied.", "items": {"type": "object", "properties": {"position": {"type": "integer", "minimum": 1}, "action_id": {"type": "string"}, "members_closed_after": {"type": "integer", "minimum": 0}, "closes_alone": {"type": "boolean"}}}}}}}, "surface_reduced": {"type": "object", "properties": {"closed_instances": {"type": "integer", "minimum": 0}, "instances": {"type": "integer", "minimum": 0}}}, "unresolved_action_ids": {"type": "array", "items": {"type": "string"}, "$comment": "Changes whose object the finding's role derivation does not return; each counts as its own change."}, "summary": {"type": "object", "$comment": "How many rows are closed, hardened and open.", "properties": {"total": {"type": "integer", "minimum": 0}, "closed": {"type": "integer", "minimum": 0}, "hardened": {"type": "integer", "minimum": 0}, "open": {"type": "integer", "minimum": 0}}}}},
     "contribution": {
       "type": "object",
       "required": ["action_id", "instance_ids", "alone"],
@@ -427,8 +506,9 @@
             {"type": "null"},
             {"$ref": "#/$defs/impact"}
           ],
-          "$comment": "The action's measured impact on its own, or null when not measured."
-        }
+          "$comment": "The action's impact on its own (measured, or estimated when estimated is true), or null when not measured."
+        },
+        "estimated": {"type": "boolean", "$comment": "true when alone and reach are estimated from today's listing instead of measured by a rebuild of the change alone (an estimated plan)."}
       }
     }
   }

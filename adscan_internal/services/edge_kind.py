@@ -527,16 +527,19 @@ class ControlStrength(str, Enum):
     """Code-execution strength an access/auth edge grants on the target host.
 
     Ordered (see :data:`_CONTROL_STRENGTH_RANK`):
-    ``FULL > SESSION > CONDITIONAL_EXEC > LOW > NOT_APPLICABLE``.
+    ``FULL > CONDITIONAL_EXEC > SESSION > LOW > NOT_APPLICABLE``.
 
     * ``FULL`` — full local administrator on the host. Grants SYSTEM-level
       code execution and LSASS/SAM credential access (``AdminTo``).
+    * ``CONDITIONAL_EXEC`` — database sysadmin (``SQLAdmin``): command
+      execution on the host by design (``xp_cmdshell``) as the SQL service
+      account, which on Windows holds SeImpersonate and reaches SYSTEM
+      reliably (ADscan runs that escalation itself). Ranked above a session
+      (decided 2026-12-07): a non-admin session needs a separate local
+      privilege escalation.
     * ``SESSION`` — an interactive or remote session/shell at whatever
       privilege the source lands with — not guaranteed administrator
       (``CanPSRemote``, ``CanRDP``, ``ExecuteDCOM``).
-    * ``CONDITIONAL_EXEC`` — database sysadmin that reaches host code
-      execution only through an extra, often-disabled step such as
-      ``xp_cmdshell`` (``SQLAdmin``).
     * ``LOW`` — a database/service session with no inherent host
       code-execution (``SQLAccess``).
     * ``NOT_APPLICABLE`` — the edge is not an access/auth edge, or control
@@ -554,8 +557,8 @@ class ControlStrength(str, Enum):
 # Higher rank = stronger code-execution capability on the target host.
 _CONTROL_STRENGTH_RANK: Final[dict[ControlStrength, int]] = {
     ControlStrength.FULL: 4,
-    ControlStrength.SESSION: 3,
-    ControlStrength.CONDITIONAL_EXEC: 2,
+    ControlStrength.CONDITIONAL_EXEC: 3,
+    ControlStrength.SESSION: 2,
     ControlStrength.LOW: 1,
     ControlStrength.NOT_APPLICABLE: 0,
 }
@@ -578,7 +581,7 @@ _CONTROL_STRENGTH_BY_RELATION: Final[dict[str, ControlStrength]] = {
     "canpsremote": ControlStrength.SESSION,
     "canrdp": ControlStrength.SESSION,
     "executedcom": ControlStrength.SESSION,
-    # DB sysadmin → host only via an extra (often-disabled) step.
+    # DB sysadmin → command execution as the SQL service account by design.
     "sqladmin": ControlStrength.CONDITIONAL_EXEC,
     # DB session, usually no host code-execution.
     "sqlaccess": ControlStrength.LOW,

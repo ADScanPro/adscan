@@ -230,6 +230,7 @@ def _stamp_roast_crack_outcome(
     """
     if recovered:
         return
+    from adscan_core.reporting.attack_step_reason_codes import ReasonCode  # noqa: PLC0415
     from adscan_internal.services.cracking.crack_outcome import (  # noqa: PLC0415
         background_crack_pending,
     )
@@ -246,6 +247,7 @@ def _stamp_roast_crack_outcome(
             roast_type=roast_type,
             username=target_user,
             status="attempted",
+            reason_code=ReasonCode.CRACK_PENDING.value,
         )
         return
     try:

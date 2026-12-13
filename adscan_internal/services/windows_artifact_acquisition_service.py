@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
-from typing import Callable
+from typing import Any, Callable
 
 
 @dataclass(slots=True, frozen=True)
@@ -111,8 +111,15 @@ class WindowsArtifactAcquisitionService:
         batch_fetcher: BatchFetcher | None = None,
         file_fetcher: FileFetcher,
         is_auth_invalid_error: AuthInvalidPredicate | None = None,
+        content_review: Any = None,
     ) -> WindowsArtifactAcquisitionResult:
         """Acquire files using batch or per-file backends when available.
+
+        With ``content_review`` (``services/remote_content_review``) each file is
+        reviewed in memory and written only when kept: ``downloaded_files`` then
+        lists the files on disk, and a file reviewed and not kept is in none of the
+        lists (the review counts it). The batch backend receives the review through
+        its own closure.
 
         ``environment`` is the scan policy's (``lab`` / ``real``). A lab resets its
         credentials, so an auth-invalid error there stops the remaining fetches
@@ -150,7 +157,12 @@ class WindowsArtifactAcquisitionService:
         for remote_path, relative_path in file_targets:
             save_path = os.path.join(download_dir, relative_path)
             try:
-                downloaded_files.append(file_fetcher(remote_path, save_path))
+                if content_review is None:
+                    downloaded_files.append(file_fetcher(remote_path, save_path))
+                else:
+                    local_path = content_review.fetch(remote_path, save_path, file_fetcher)
+                    if local_path is not None:
+                        downloaded_files.append(local_path)
             except Exception as exc:  # noqa: BLE001
                 if (
                     lab_environment

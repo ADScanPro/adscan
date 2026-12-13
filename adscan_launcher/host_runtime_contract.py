@@ -10,6 +10,11 @@ class: the worker has no ``/dev/net/tun``, so the launcher gave the engine
 neither ``--device /dev/net/tun`` nor ``--cap-add NET_ADMIN``, and the
 engine's own preflight then aborted the scan. The host resolver files are the
 same class (the engine would get the worker's empty view, not the host's DNS).
+The GPU was the third: the worker has no ``/dev/nvidia*`` and no
+``nvidia-container-cli``, so every console scan and calibration ran on the CPU
+of a machine with a GPU. The NVIDIA device nodes, ``/dev/dri`` and the NVIDIA
+runtime verdict now travel in this contract too, consumed by
+``docker_commands._detect_gpu_docker_run_args``.
 
 This module is the ONE place those host-gated inputs are named. They are PROBED
 ONCE where the launcher can actually see the host:
@@ -44,9 +49,11 @@ import base64
 import binascii
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Mapping
+
+from adscan_launcher.nvidia_runtime_check import NvidiaRuntimeVerdict
 
 #: The environment variable ``adscan web up`` sets on the worker to carry the
 #: host's view of the contract into the containerized launcher. Its PRESENCE is
@@ -67,6 +74,16 @@ SYSTEMD_RESOLVED_FILES: tuple[str, ...] = (
     "/run/systemd/resolve/stub-resolv.conf",
 )
 
+#: The NVIDIA device nodes whose presence makes the host a GPU candidate
+#: (``--gpus all`` once Docker offers the nvidia runtime and the stack answers).
+NVIDIA_DEVICE_PATHS: tuple[str, ...] = ("/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm")
+
+#: The Intel/AMD render nodes behind the opt-in ``--device /dev/dri``.
+DRI_DEVICE_PATH = "/dev/dri"
+
+#: Where the loaded NVIDIA kernel module describes each card (``Model:`` line).
+_NVIDIA_GPU_INFO_GLOB = "/proc/driver/nvidia/gpus/*/information"
+
 
 @dataclass(frozen=True)
 class HostRuntimeContract:
@@ -76,10 +93,24 @@ class HostRuntimeContract:
         tun_available: The host exposes ``/dev/net/tun`` (ligolo TUN pivoting).
         systemd_resolved_files: The subset of :data:`SYSTEMD_RESOLVED_FILES`
             that exist on the host, in canonical order.
+        nvidia_devices_present: The host has NVIDIA device nodes. ``None``
+            means this contract did not probe it (one written by an older
+            ``adscan web up``); the resolver then probes locally, as before.
+        dri_present: The host has ``/dev/dri`` (opt-in passthrough). ``None``
+            as above.
+        nvidia_runtime: The host's ``nvidia-container-cli info`` verdict,
+            probed by ``adscan web up`` when the devices are present. ``None``
+            means "not probed here": the launcher probes where it runs (the
+            host CLI and the appliance, whose launcher IS on the host).
+        gpu_name: The card's name as the host's driver reports it, or "".
     """
 
     tun_available: bool
     systemd_resolved_files: tuple[str, ...]
+    nvidia_devices_present: bool | None = None
+    dri_present: bool | None = None
+    nvidia_runtime: NvidiaRuntimeVerdict | None = None
+    gpu_name: str = ""
 
 
 def _path_exists(path: str) -> bool:
@@ -96,18 +127,96 @@ def _is_file(path: str) -> bool:
         return False
 
 
-def probe_host_runtime_contract() -> HostRuntimeContract:
+def probe_nvidia_devices() -> bool:
+    """Whether THIS filesystem has NVIDIA device nodes (host-only meaning)."""
+    return any(_path_exists(p) for p in NVIDIA_DEVICE_PATHS)
+
+
+def probe_dri_present() -> bool:
+    """Whether THIS filesystem has ``/dev/dri`` (host-only meaning)."""
+    return _path_exists(DRI_DEVICE_PATH)
+
+
+def read_nvidia_gpu_name() -> str:
+    """The first card's model from the loaded driver, or "" (best-effort, no subprocess)."""
+    import glob  # noqa: PLC0415
+
+    for info in sorted(glob.glob(_NVIDIA_GPU_INFO_GLOB)):
+        try:
+            text = Path(info).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            key, _, value = line.partition(":")
+            if key.strip().lower() == "model" and value.strip():
+                return " ".join(value.split())
+    return ""
+
+
+def probe_host_runtime_contract(*, include_gpu_runtime: bool = False) -> HostRuntimeContract:
     """Probe the LOCAL filesystem for the host-gated inputs.
 
     Correct wherever the caller can actually see the host: the host CLI, and
     ``adscan web up`` (which runs on the host). It must NOT be called to decide
     the engine run from inside the worker - that is what the injected contract
     is for; use :func:`resolve_host_runtime_contract`.
+
+    ``include_gpu_runtime``: also ask the host NVIDIA stack whether a container
+    can be given the GPU (``nvidia-container-cli info``, about 15 ms, only when
+    the device nodes exist). ``adscan web up`` passes it, because the worker
+    cannot run that probe against the host. The host CLI leaves it off: its
+    launcher runs the probe itself, lazily, only once Docker has advertised the
+    nvidia runtime, exactly as before.
     """
+    nvidia = probe_nvidia_devices()
+    runtime: NvidiaRuntimeVerdict | None = None
+    if include_gpu_runtime and nvidia:
+        from adscan_launcher import nvidia_runtime_check  # noqa: PLC0415
+
+        runtime = nvidia_runtime_check.probe_nvidia_runtime()
     return HostRuntimeContract(
         tun_available=_path_exists(TUN_DEVICE_PATH),
         systemd_resolved_files=tuple(p for p in SYSTEMD_RESOLVED_FILES if _is_file(p)),
+        nvidia_devices_present=nvidia,
+        dri_present=probe_dri_present(),
+        nvidia_runtime=runtime,
+        gpu_name=read_nvidia_gpu_name() if nvidia else "",
     )
+
+
+def _encode_verdict(verdict: NvidiaRuntimeVerdict | None) -> dict | None:
+    if verdict is None:
+        return None
+    return {
+        "probe_ok": bool(verdict.probe_ok),
+        "usable": bool(verdict.usable),
+        "code": str(verdict.code or ""),
+        "loaded_driver": verdict.loaded_driver,
+        "installed_driver": verdict.installed_driver,
+        "detail": str(verdict.detail or "")[:200],
+    }
+
+
+def _decode_verdict(data: object) -> NvidiaRuntimeVerdict | None:
+    if not isinstance(data, dict):
+        return None
+
+    def _opt(key: str) -> str | None:
+        value = data.get(key)
+        return str(value) if value else None
+
+    return NvidiaRuntimeVerdict(
+        probe_ok=bool(data.get("probe_ok")),
+        usable=bool(data.get("usable")),
+        code=str(data.get("code") or ""),
+        loaded_driver=_opt("loaded_driver"),
+        installed_driver=_opt("installed_driver"),
+        detail=str(data.get("detail") or ""),
+    )
+
+
+def _optional_bool(value: object) -> bool | None:
+    return None if value is None else bool(value)
 
 
 def encode_contract(contract: HostRuntimeContract) -> str:
@@ -121,6 +230,10 @@ def encode_contract(contract: HostRuntimeContract) -> str:
         {
             "tun_available": bool(contract.tun_available),
             "systemd_resolved_files": list(contract.systemd_resolved_files),
+            "nvidia_devices_present": contract.nvidia_devices_present,
+            "dri_present": contract.dri_present,
+            "nvidia_runtime": _encode_verdict(contract.nvidia_runtime),
+            "gpu_name": contract.gpu_name,
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -152,6 +265,10 @@ def decode_contract(raw: str | None) -> HostRuntimeContract | None:
     return HostRuntimeContract(
         tun_available=bool(data.get("tun_available")),
         systemd_resolved_files=allowed,
+        nvidia_devices_present=_optional_bool(data.get("nvidia_devices_present")),
+        dri_present=_optional_bool(data.get("dri_present")),
+        nvidia_runtime=_decode_verdict(data.get("nvidia_runtime")),
+        gpu_name=" ".join(str(data.get("gpu_name") or "").split())[:120],
     )
 
 
@@ -170,5 +287,12 @@ def resolve_host_runtime_contract(
     """
     decoded = decode_contract(os_environ.get(HOST_RUNTIME_CONTRACT_ENV))
     if decoded is not None:
+        # A contract written by an ``adscan web up`` older than the GPU fields
+        # carries no GPU decision: keep today's behaviour (a local probe, which
+        # in the worker finds nothing) until the next ``adscan web up``.
+        if decoded.nvidia_devices_present is None:
+            decoded = replace(decoded, nvidia_devices_present=probe_nvidia_devices())
+        if decoded.dri_present is None:
+            decoded = replace(decoded, dri_present=probe_dri_present())
         return decoded
     return probe()

@@ -103,6 +103,17 @@ from adscan_core.reporting.recovery_sources import (
     recovered_by_source_view,
     source_record_label,
 )
+from adscan_core.reporting.held_credentials import (
+    EXPOSED_METHODS,
+    METHOD_CRACKED,
+    METHOD_FOUND_STORED,
+    METHOD_GUESSED,
+    METHOD_SET_BY_ASSESSMENT,
+    WEAK_METHODS,
+    build_held_credentials,
+    classify_origin,
+    held_counts,
+)
 from adscan_core.reporting.i18n.formatting import join_sentences
 from adscan_core.reporting.i18n.formatting import join_clauses
 from adscan_core.reporting.i18n.formatting import join_items
@@ -159,8 +170,25 @@ OUTCOME_ORDER: tuple[str, ...] = (
 ROUTE_CRACKED_HASH = "cracked_hash"
 ROUTE_GUESSED = "guessed"
 ROUTE_ENVIRONMENT = "environment"
+#: The assessment set the password itself during a step (a reset the route
+#: needed). The account's own password was never recovered.
+ROUTE_SET_BY_ASSESSMENT = "set_by_assessment"
 ROUTE_OTHER = "other"
-RECOVERY_ROUTES: tuple[str, ...] = (ROUTE_CRACKED_HASH, ROUTE_GUESSED, ROUTE_ENVIRONMENT, ROUTE_OTHER)
+RECOVERY_ROUTES: tuple[str, ...] = (
+    ROUTE_CRACKED_HASH,
+    ROUTE_GUESSED,
+    ROUTE_ENVIRONMENT,
+    ROUTE_SET_BY_ASSESSMENT,
+    ROUTE_OTHER,
+)
+
+#: The recovery route each held method reads as (``held_credentials``).
+_ROUTE_FOR_METHOD: dict[str, str] = {
+    METHOD_CRACKED: ROUTE_CRACKED_HASH,
+    METHOD_GUESSED: ROUTE_GUESSED,
+    METHOD_FOUND_STORED: ROUTE_ENVIRONMENT,
+    METHOD_SET_BY_ASSESSMENT: ROUTE_SET_BY_ASSESSMENT,
+}
 
 #: Why an account received no spray guess. Owned is an engagement success; the
 #: two offline reasons hand the account to offline work; the rest are safety or
@@ -266,6 +294,7 @@ _ROUTE_PHRASES: dict[str, str] = {
     ROUTE_CRACKED_HASH: pgettext_noop("already recovered route", "by cracking a different hash"),
     ROUTE_GUESSED: pgettext_noop("already recovered route", "by password spraying"),
     ROUTE_ENVIRONMENT: pgettext_noop("already recovered route", "from a value found in the environment"),
+    ROUTE_SET_BY_ASSESSMENT: pgettext_noop("already recovered route", "because the assessment reset it"),
     ROUTE_OTHER: pgettext_noop("already recovered route", "by another route"),
 }
 
@@ -430,9 +459,18 @@ def _earlier_rows(
         row: dict[str, Any] = {"account": str(account).strip()}
         offline_outcome = spray_outcome = ""
         if passes or (recovered and method != "spray"):
+            earlier_pass = normalize_pass((recovered or {}).get("detail")) if recovered and method != "spray" else ""
+            if (
+                recovered
+                and method != "spray"
+                and classify_origin((recovered or {}).get("detail"))[0] == METHOD_FOUND_STORED
+            ):
+                # The earlier scan found this password stored, it did not crack
+                # it (held_credentials classifies the same slug).
+                earlier_pass = PASS_FOUND_IN_ENVIRONMENT
             offline_row = _offline_row(
                 {"kinds": info.get("kinds") or [KIND_OTHER], "passes": passes},
-                normalize_pass((recovered or {}).get("detail")) if recovered and method != "spray" else "",
+                earlier_pass,
             )
             if recovered and method != "spray":
                 offline_row["outcome"] = OUTCOME_RECOVERED
@@ -500,6 +538,49 @@ def _already_recovered_map(
             resolved = ROUTE_GUESSED
         out[name] = resolved
     return out
+
+
+#: Key, under the block's ``offline``, of each account's offline result counted
+#: over EVERY account row (this scan's and an earlier scan's, named or not): the
+#: figures the offline table states, from the same rows the account list shows
+#: (gate 15.1.0: the table read "Held 0 / Tested in part 14" beside an account
+#: list showing 6 held and 8 of those 14 recovered by an earlier scan). Stamped
+#: by the scan so the report and the web read one figure (technical_report 2.54).
+OFFLINE_PER_ACCOUNT_KEY = "per_account"
+#: Of :func:`final_offline_counts`' ``recovered``, how many an earlier scan recovered.
+OFFLINE_FINAL_EARLIER_RECOVERED = "earlier_recovered"
+
+
+def final_offline_counts(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """Each account's offline result as its row states it, counted once.
+
+    ``recovered``: cracked offline, in this scan or an earlier one (a password
+    found stored in the environment was not cracked, so it is not counted).
+    ``resisted`` and ``truncated`` only for an account whose password no method
+    recovered, so "not shown to be strong" never covers a recovered password.
+    """
+    counts: Counter[str] = Counter()
+    earlier = 0
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        offline = _block(row.get("offline"))
+        outcome = str(offline.get("outcome") or "")
+        overall = str(row.get("outcome") or "")
+        if outcome == OUTCOME_RECOVERED:
+            if offline.get("recovered_pass") == PASS_FOUND_IN_ENVIRONMENT:
+                continue
+            counts[OUTCOME_RECOVERED] += 1
+            if _block(row.get("origin")).get("kind") == ORIGIN_EARLIER_SCAN:
+                earlier += 1
+        elif outcome in (OUTCOME_RESISTED, OUTCOME_TRUNCATED) and overall != OUTCOME_RECOVERED:
+            counts[outcome] += 1
+    return {
+        OUTCOME_RECOVERED: counts[OUTCOME_RECOVERED],
+        OUTCOME_RESISTED: counts[OUTCOME_RESISTED],
+        OUTCOME_TRUNCATED: counts[OUTCOME_TRUNCATED],
+        OFFLINE_FINAL_EARLIER_RECOVERED: earlier,
+    }
 
 
 def _overall_outcome(*outcomes: str) -> str:
@@ -575,6 +656,8 @@ def build_credential_testing(
     row_limit: int = DEFAULT_ROW_LIMIT,
     environment_found: Iterable[str] = (),
     already_recovered_by_account: Mapping[str, str] | None = None,
+    held_origins_by_account: Mapping[str, Any] | None = None,
+    epoch_by_account: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Derive the per-domain credential testing block.
 
@@ -617,6 +700,14 @@ def build_credential_testing(
             wins, and an account recovered here needs no entry. It creates no
             row and enters no count; it is what lets a finding say why a hash
             was never attacked instead of calling the account untested.
+        held_origins_by_account: ``{account: [acquisition record, ...]}`` for
+            every client account whose plaintext the credential store holds
+            (``credentials_meta[...]["origins"]``: ``origin``, ``at``,
+            ``evidence``). Classified with the rows into ``held``
+            (:mod:`adscan_core.reporting.held_credentials`), the ONE answer to
+            which passwords the assessment holds and how.
+        epoch_by_account: ``{account: {"pwdlastset", "kvno"}}``, the password
+            epoch each held entry applies to, when known.
 
     Returns:
         The persist-ready block. Never a password, a candidate or a hash.
@@ -714,6 +805,46 @@ def build_credential_testing(
     already_recovered = _already_recovered_map(
         rows, already_recovered_by_account, display=display, hits=hits
     )
+    held = build_held_credentials(
+        rows,
+        held_origins_by_account,
+        account_key=pass_account_key,
+        epoch_by_account=epoch_by_account,
+        earlier_origin_by_account={
+            account: (
+                str((info.get("recovered") or {}).get("method") or ""),
+                str((info.get("recovered") or {}).get("detail") or ""),
+            )
+            for account, info in (earlier_by_account or {}).items()
+            if isinstance(info, Mapping) and isinstance(info.get("recovered"), Mapping)
+        },
+    )
+    # A reuse crack that only matched the account's OWN held password (found
+    # stored, set by the assessment) did not crack anything: the offline method
+    # reads "recovered another way", and the account's row stays recovered.
+    for name, entry in held.items():
+        if entry.get("method") in WEAK_METHODS:
+            continue
+        own = offline.get(pass_account_key(name))
+        if own is not None and own.get("outcome") == OUTCOME_RECOVERED and own.get("recovered_pass", "") in (
+            PASS_REUSE,
+            "",
+        ):
+            own["outcome"] = OUTCOME_ALREADY_RECOVERED
+            own.pop("recovered_pass", None)
+            own.pop("source", None)
+    # The route a finding words comes from the held classification, so a reuse
+    # crack of an account's own held password never reads as a cracked hash.
+    by_key = {pass_account_key(name): name for name in already_recovered}
+    for name, entry in held.items():
+        route = _ROUTE_FOR_METHOD.get(str(entry.get("method") or ""), ROUTE_OTHER)
+        existing = by_key.get(pass_account_key(name))
+        if route == ROUTE_OTHER and existing:
+            continue
+        if existing and existing != name:
+            already_recovered.pop(existing, None)
+        already_recovered[name] = route
+        by_key[pass_account_key(name)] = name
 
     def _rank(row: Mapping[str, Any]) -> tuple[int, int, str]:
         return (
@@ -754,6 +885,7 @@ def build_credential_testing(
                 [*executed_passes, *(p["pass"] for r in offline.values() for p in r["passes"])]
             ),
             "by_kind": {k: by_kind[k] for k in OFFLINE_KINDS if k in by_kind},
+            OFFLINE_PER_ACCOUNT_KEY: final_offline_counts(rows),
             # Every recovered account counted, named or not (the row limit only
             # bounds the list of names).
             "by_source": recovered_by_source(
@@ -789,6 +921,11 @@ def build_credential_testing(
         # came by, whether or not this block records a test for it. Not bounded
         # by the row limit: a finding reads it for the accounts IT lists.
         "already_recovered": already_recovered,
+        # Every account whose password the assessment holds, classified by how
+        # (held_credentials): weak (cracked, guessed), found stored, set by the
+        # assessment, other. Not bounded by the row limit.
+        "held": held,
+        "held_counts": held_counts(held),
         "accounts": listed,
         "accounts_total": len(rows),
         "accounts_listed": len(listed),
@@ -818,7 +955,24 @@ def _pass_labels(tokens: Iterable[object]) -> list[str]:
     return [recovery_pass_label(t) for t in _ordered_passes(tokens) if recovery_pass_label(t)]
 
 
-def _offline_statement(offline: Mapping[str, Any]) -> str:
+def _offline_final(data: Mapping[str, Any]) -> dict[str, int] | None:
+    """The per-account offline figures, or ``None`` when the block cannot give them.
+
+    Read from the figures the scan stamped (:data:`OFFLINE_PER_ACCOUNT_KEY`).
+    A block written before 15.1.1 has none: they are counted over its account
+    rows when it lists every account, else ``None``, and the surface then states
+    that scan's pass counts as before.
+    """
+    stamped = _block(data.get("offline")).get(OFFLINE_PER_ACCOUNT_KEY)
+    if isinstance(stamped, Mapping):
+        return {str(k): _non_negative(v) for k, v in stamped.items()}
+    rows = [r for r in data.get("accounts") or () if isinstance(r, Mapping)]
+    if rows and not any(_non_negative(n) for n in _block(data.get("accounts_not_listed")).values()):
+        return final_offline_counts(rows)
+    return None
+
+
+def _offline_statement(offline: Mapping[str, Any], final: Mapping[str, int] | None = None) -> str:
     tested = _non_negative(offline.get("accounts_tested"))
     if not tested:
         return ""
@@ -832,7 +986,7 @@ def _offline_statement(offline: Mapping[str, Any]) -> str:
     parts = [tr("{lead}.", lead=lead)]
     if passes:
         parts.append(tr("The passes covered {passes}.", passes=passes))
-    truncated = _non_negative(offline.get(OUTCOME_TRUNCATED))
+    truncated = _non_negative((final if final is not None else offline).get(OUTCOME_TRUNCATED))
     if truncated:
         parts.append(
             trn(
@@ -920,7 +1074,8 @@ def credential_testing_view(block: object) -> dict[str, Any]:
     data = _block(block)
     offline = _block(data.get("offline"))
     spray = _block(data.get("spray"))
-    offline_statement = _offline_statement(offline)
+    final = _offline_final(data)
+    offline_statement = _offline_statement(offline, final)
     spray_statement = _spray_statement(spray)
     excluded_rows = [
         {"key": reason, "label": exclusion_reason_label(reason), "count": _non_negative(count)}
@@ -942,8 +1097,11 @@ def credential_testing_view(block: object) -> dict[str, Any]:
         for cat, count in _block(spray.get("tried_by_category")).items()
         if spray_category_tried_label(cat)
     ]
+    # The table counts each account's result as the account list states it
+    # (earlier-scan results included), so the two never disagree.
+    counts_source: Mapping[str, Any] = final if final is not None else offline
     offline_rows = [
-        {"key": o, "label": outcome_label(o), "count": _non_negative(offline.get(o))}
+        {"key": o, "label": outcome_label(o), "count": _non_negative(counts_source.get(o))}
         for o in (OUTCOME_RECOVERED, OUTCOME_RESISTED, OUTCOME_TRUNCATED)
         if offline_statement
     ]
@@ -960,6 +1118,9 @@ def credential_testing_view(block: object) -> dict[str, Any]:
     sources = recovered_by_source_view(
         offline.get("by_source"),
         recovered_total=max(_non_negative(offline.get(OUTCOME_RECOVERED)) - found_in_environment, 0),
+        # The list tracing covers this scan's recoveries only; say so when the
+        # table above also counts an earlier scan's.
+        this_scan=bool(final and _non_negative(final.get(OFFLINE_FINAL_EARLIER_RECOVERED))),
     )
     return {
         "present": present,
@@ -1247,9 +1408,14 @@ def _account_kind_outcome(
     outcome = str(offline.get("outcome") or OUTCOME_NOT_TESTED) if attacked else OUTCOME_NOT_TESTED
     if outcome not in OUTCOME_ORDER:
         outcome = OUTCOME_NOT_TESTED
-    if outcome == OUTCOME_RECOVERED:
-        return outcome, "", attacked
     route = held.get(pass_account_key(account), "")
+    if outcome == OUTCOME_RECOVERED:
+        if route in (ROUTE_ENVIRONMENT, ROUTE_SET_BY_ASSESSMENT):
+            # The crack only confirmed a password the assessment already held
+            # (the reuse pass tries the account's own known password): held, not
+            # cracked (held_credentials).
+            return OUTCOME_ALREADY_RECOVERED, route, attacked
+        return outcome, "", attacked
     if route:
         return OUTCOME_ALREADY_RECOVERED, route, attacked
     return outcome, "", attacked
@@ -1513,11 +1679,13 @@ def _recovered_finding_statement(names: list[str], by_account: Mapping[str, Mapp
     offline_passes: list[str] = []
     spray_categories: list[str] = []
     environment = 0
+    earlier = 0
     other = 0
     for name in names:
         row = _block(by_account.get(pass_account_key(name)))
         offline = _block(row.get("offline"))
         spray = _block(row.get("spray"))
+        from_earlier_scan = _block(row.get("origin")).get("kind") == ORIGIN_EARLIER_SCAN
         if offline.get("recovered_pass") == PASS_FOUND_IN_ENVIRONMENT:
             # Not cracked: found in plain sight and proven by a sign-in.
             environment += 1
@@ -1525,10 +1693,23 @@ def _recovered_finding_statement(names: list[str], by_account: Mapping[str, Mapp
             offline_passes.append(str(offline["recovered_pass"]))
         elif spray.get("recovered_category"):
             spray_categories.append(str(spray["recovered_category"]))
+        elif from_earlier_scan and row.get("outcome") == OUTCOME_RECOVERED:
+            # Recovered by an earlier scan of this environment (gate 15.1.0: it
+            # read "recovered another way, described in the attack paths", and
+            # no route describes it). The account list carries that scan's date.
+            earlier += 1
         else:
             other += 1
-    if not offline_passes and not spray_categories and not environment:
+    if not offline_passes and not spray_categories and not environment and not earlier:
         return {"present": False, "statement": "", "counts": {}}
+    if len(names) == 1 and earlier and not (offline_passes or spray_categories or environment):
+        return {
+            "present": True,
+            "statement": gettext(
+                "The password of the account listed here was recovered by an earlier scan of this environment."
+            ),
+            "counts": {"offline": 0, "spray": 0, "environment": 0, "earlier_scan": 1, "other": 0},
+        }
     if len(names) == 1:
         statement = (
             tr(
@@ -1554,6 +1735,7 @@ def _recovered_finding_statement(names: list[str], by_account: Mapping[str, Mapp
                 "offline": len(offline_passes),
                 "spray": len(spray_categories),
                 "environment": environment,
+                "earlier_scan": 0,
                 "other": 0,
             },
         }
@@ -1588,11 +1770,20 @@ def _recovered_finding_statement(names: list[str], by_account: Mapping[str, Mapp
                 categories=_join(labels),
             )
         )
+    if earlier:
+        clauses.append(
+            trn(
+                "{n} was recovered by an earlier scan of this environment",
+                "{n} were recovered by an earlier scan of this environment",
+                earlier,
+                n=format_int(earlier),
+            )
+        )
     if other:
         clauses.append(
             trn(
-                "{n} was recovered another way, described in the attack paths",
-                "{n} were recovered another way, described in the attack paths",
+                "{n} was obtained another way, stated beside the account in the list below",
+                "{n} were obtained other ways, stated beside each account in the list below",
                 other,
                 n=format_int(other),
             )
@@ -1614,6 +1805,7 @@ def _recovered_finding_statement(names: list[str], by_account: Mapping[str, Mapp
             "offline": len(offline_passes),
             "spray": len(spray_categories),
             "environment": environment,
+            "earlier_scan": earlier,
             "other": other,
         },
     }
@@ -1746,18 +1938,86 @@ def credential_step_phrases(notes: object) -> dict[str, str]:
     }
 
 
-def held_accounts_for_domain(technical_report: object, domain: object) -> list[str]:
-    """The recovered set of *domain* as persisted in ``technical_report.json``.
+#: What a held route token means as a held method, for a block written before
+#: the ``held`` map existed (15.1.0 and older).
+_METHOD_FOR_ROUTE: dict[str, str] = {
+    ROUTE_CRACKED_HASH: METHOD_CRACKED,
+    ROUTE_GUESSED: METHOD_GUESSED,
+    ROUTE_ENVIRONMENT: METHOD_FOUND_STORED,
+    ROUTE_SET_BY_ASSESSMENT: METHOD_SET_BY_ASSESSMENT,
+}
 
-    :func:`recovered_accounts` over the domain's stamped block (the engine's
-    ``recovered_account_set``, written by every rebuild of the block), for a
-    render that runs in a later process or on the web backend. ``[]`` when the
-    report carries no block. Pure.
+
+def held_credentials(block: object) -> dict[str, dict[str, Any]]:
+    """``{account: held entry}``: every account whose password the assessment holds, and how.
+
+    THE reader of the held classification (:mod:`adscan_core.reporting.held_credentials`).
+    Each entry carries ``method`` (cracked, guessed, found_stored,
+    set_by_assessment, other), ``detail``, ``weak``, ``origin`` and, when known,
+    ``epoch``. A block written before the map existed is classified from its
+    rows and its ``already_recovered`` routes, so an older workspace reads the
+    same way. Pure.
+    """
+    data = _block(block)
+    stored = data.get("held")
+    if isinstance(stored, Mapping):
+        return {str(k): dict(v) for k, v in stored.items() if isinstance(v, Mapping)}
+    held = build_held_credentials(
+        [row for row in data.get("accounts") or () if isinstance(row, Mapping)],
+        {},
+        account_key=pass_account_key,
+    )
+    have = {pass_account_key(name) for name in held}
+    for account, route in _block(data.get("already_recovered")).items():
+        key = pass_account_key(account)
+        if not key or key in have:
+            continue
+        method = _METHOD_FOR_ROUTE.get(normalize_recovery_route(route), "other")
+        held[str(account).strip()] = {
+            "method": method,
+            "detail": "",
+            "weak": method in WEAK_METHODS,
+            "origin": {"kind": ORIGIN_THIS_SCAN, "at": None},
+        }
+        have.add(key)
+    return held
+
+
+def weak_password_accounts(block: object) -> list[str]:
+    """The accounts whose password was cracked or guessed: proof it is WEAK.
+
+    What the Password Hygiene figures and the recovered-passwords finding count.
+    A password found stored, or set by the assessment, is never in it.
+    """
+    return [name for name, entry in held_credentials(block).items() if entry.get("method") in WEAK_METHODS]
+
+
+def exposed_password_accounts(block: object) -> list[str]:
+    """The accounts whose password was found stored: proof it is EXPOSED, not weak."""
+    return [name for name, entry in held_credentials(block).items() if entry.get("method") in EXPOSED_METHODS]
+
+
+def held_not_weak(block: object) -> list[dict[str, Any]]:
+    """``[{account, method, detail}]`` for every held password that is not a weak one."""
+    return [
+        {"account": name, "method": str(entry.get("method") or ""), "detail": str(entry.get("detail") or "")}
+        for name, entry in held_credentials(block).items()
+        if entry.get("method") not in WEAK_METHODS
+    ]
+
+
+def held_accounts_for_domain(technical_report: object, domain: object) -> list[str]:
+    """Every held account of *domain* as persisted in ``technical_report.json``.
+
+    :func:`held_credentials` over the domain's stamped block, whatever the
+    method (a route member whose password was found stored is held just the
+    same), for a render that runs in a later process or on the web backend.
+    ``[]`` when the report carries no block. Pure.
     """
     domains = technical_report.get("domains") if isinstance(technical_report, Mapping) else None
     entry = domains.get(str(domain or "")) if isinstance(domains, Mapping) else None
     block = entry.get(CREDENTIAL_TESTING_KEY) if isinstance(entry, Mapping) else None
-    return list(recovered_accounts(block)) if isinstance(block, Mapping) else []
+    return list(held_credentials(block)) if isinstance(block, Mapping) else []
 
 
 def recovered_accounts_for_kind(block: object, kind: object) -> list[str]:
@@ -1774,13 +2034,20 @@ def recovered_accounts_for_kind(block: object, kind: object) -> list[str]:
         return []
     names: list[str] = []
     seen: set[str] = set()
-    for row in _block(block).get("accounts") or ():
+    data = _block(block)
+    held = {
+        key: route
+        for key, route in _held_routes(data).items()
+        if route in (ROUTE_ENVIRONMENT, ROUTE_SET_BY_ASSESSMENT)
+    }
+    for row in data.get("accounts") or ():
         if not isinstance(row, Mapping):
             continue
-        # The same per-account reading as the finding sentence and the badge;
-        # an empty ``held`` because this note names cracked hashes of THIS kind
-        # only, never a password recovered another way.
-        if _account_kind_outcome(row.get("account"), row, token, {})[0] != OUTCOME_RECOVERED:
+        # The same per-account reading as the finding sentence and the badge.
+        # Only the held routes that mean "not cracked" are passed, because this
+        # note names cracked hashes of THIS kind only, never a password
+        # recovered another way.
+        if _account_kind_outcome(row.get("account"), row, token, held)[0] != OUTCOME_RECOVERED:
             continue
         key = pass_account_key(row.get("account"))
         if key and key not in seen:
@@ -1847,6 +2114,11 @@ def iter_credential_testing(domain_entries: Iterable[tuple[str, Any]]) -> list[t
 __all__ = [
     "CREDENTIAL_TESTING_KEY",
     "DEFAULT_ROW_LIMIT",
+    "ROUTE_SET_BY_ASSESSMENT",
+    "exposed_password_accounts",
+    "held_credentials",
+    "held_not_weak",
+    "weak_password_accounts",
     "EXCLUDED_CLEANUP_ACCOUNT",
     "EXCLUDED_CRACKABLE_HASH_HELD",
     "EXCLUDED_LOCKED_OUT",

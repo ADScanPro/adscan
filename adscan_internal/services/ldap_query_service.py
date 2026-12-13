@@ -185,7 +185,23 @@ def _query_shell_ldap(
     search_base: str | None = None,
     search_scope: str = "SUBTREE",
 ) -> list[LDAPEntry] | None:
-    """Resolve shell context and execute a native LDAP query (entries, or ``None``)."""
+    """Resolve shell context and execute a native LDAP query (entries, or ``None``).
+
+    ``None`` without any contact during an offline analysis
+    (``adscan_core.offline_analysis``): the run reads only the workspace.
+    """
+    from adscan_core.offline_analysis import (  # noqa: PLC0415
+        GAP_DIRECTORY_QUERY,
+        note_offline_gap,
+        offline_analysis_active,
+    )
+
+    if offline_analysis_active(shell):
+        note_offline_gap(GAP_DIRECTORY_QUERY)
+        print_info_debug(
+            f"[ldap] {operation_name} skipped: offline analysis, the directory is not queried."
+        )
+        return None
     from adscan_internal.services.ldap_transport_service import (
         bind_workspace_ticket_for_user,
         prepare_kerberos_ldap_environment,

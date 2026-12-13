@@ -29,7 +29,7 @@ from adscan_internal.services.attack_graph_core import (  # noqa: PLC2701
     _build_implicit_dumplsa_overlay,
     _build_local_reuse_virtual_state,
     _build_local_reuse_useful_node_ids,
-    _count_actionable_edges,
+    _depth_counts,
     _edges_chain_ok,
     _is_nontraversable_attack_edge,
     _is_same_local_reuse_cluster_chain,
@@ -298,8 +298,7 @@ def compute_maximal_attack_paths_rustworkx(
     ) -> None:
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return
-        actionable_depth = _count_actionable_edges(acc_steps)
-        structural_depth = len(acc_steps) - actionable_depth
+        actionable_depth, structural_depth = _depth_counts(acc_steps)
         if (
             actionable_depth >= max_depth
             or structural_depth >= _MAX_STRUCTURAL_HOPS
@@ -470,8 +469,7 @@ def compute_maximal_attack_paths_from_start_rustworkx(
     ) -> None:
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return
-        actionable_depth = _count_actionable_edges(acc_steps)
-        structural_depth = len(acc_steps) - actionable_depth
+        actionable_depth, structural_depth = _depth_counts(acc_steps)
         if (
             actionable_depth >= max_depth
             or structural_depth >= _MAX_STRUCTURAL_HOPS

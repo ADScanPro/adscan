@@ -49,7 +49,7 @@ from adscan_internal.workspaces.io import json_default
 FORMAT_ENV_VAR = "ADSCAN_ATTACK_GRAPH_FORMAT"
 
 #: Root keys that exist only in format 2 (dropped by the format-1 writer).
-_FORMAT2_ONLY_ROOT_KEYS = frozenset({"technique_knowledge", "collection"})
+_FORMAT2_ONLY_ROOT_KEYS = frozenset({"technique_knowledge", "collection", "object_reach"})
 
 #: Root key of a file a stopped build left behind (``mark_export_incomplete``).
 EXPORT_STATE_KEY = "export_state"
@@ -215,6 +215,14 @@ def export_graph(
         fmt = 0
     else:
         fmt = format_major if format_major in (1, 2) else requested_format_major()
+        if isinstance(graph, dict):
+            # The per-object reach travels with the graph it describes: a live
+            # graph patched since its last build gets a fresh block here.
+            from adscan_internal.services.object_reach import (  # noqa: PLC0415
+                ensure_object_reach_current,
+            )
+
+            ensure_object_reach_current(graph)
     directory = os.path.dirname(destination)
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(

@@ -7,7 +7,7 @@ surface, can walk the SQL service account's filesystem view this way. This
 module is the pure-logic half of the review: parsing the capability probe,
 reconstructing absolute paths from ``xp_dirtree``'s depth-based rows, and
 building the SAME manifest shape :class:`WindowsFileMappingService` produces
-so the existing credential-hygiene analysis pipeline (credsweeper_service,
+so the existing credential-hygiene analysis pipeline (secret_review_service,
 loot_credential_analysis_service, spidering_service,
 ``WindowsFileMappingService.select_entries_by_extensions``) consumes it
 unchanged, regardless of which transport discovered the files.

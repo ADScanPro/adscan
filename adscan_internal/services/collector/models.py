@@ -379,6 +379,10 @@ class CollectionResult:
     # Machine-account password rotation policy recovered from GPO SYSVOL templates
     # (set by the orchestrator in audit scope). None = not inspected / unavailable.
     machine_password_policy: Any | None = None
+    # One record per GPO of the same SYSVOL read: its security template's logon
+    # rights, or why it was not read (``machine_password_policy.GpoSecurityTemplate``).
+    # Empty when SYSVOL was not read in this collection.
+    gpo_security_templates: list[Any] = field(default_factory=list)
 
     def record_stage_failure(self, stage: str, reason: str, detail: str = "") -> None:
         """Record that ``stage`` could not finish (deduplicated on stage + reason)."""

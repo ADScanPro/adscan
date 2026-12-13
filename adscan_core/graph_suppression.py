@@ -336,6 +336,13 @@ class EdgeSelector:
       (:func:`edge_authority_references`) is corrected, and an edge whose
       authorities cannot be established stays.
 
+    * ``demote_to`` — a DEMOTION, not a suppression: the matched edge is still
+      written, under the relation ``demote_to`` (a SQL Server login that loses the
+      sysadmin role still connects: ``SQLAdmin`` becomes ``SQLAccess``). A
+      demoting selector never suppresses anything (:func:`selectors_suppress_edge`
+      skips it); the pass that writes the edge asks :func:`demoted_relation`.
+      It must name the relation and both endpoints, so it changes one edge.
+
     A selector with EVERY field empty matches NOTHING, never everything: that is
     the footgun guard, so an accidentally-blank selector cannot erase the graph.
     """
@@ -348,6 +355,7 @@ class EdgeSelector:
     template_name: str = ""
     authority_id: str = ""
     authority_name: str = ""
+    demote_to: str = ""
 
     def authority_aliases(self) -> frozenset[str]:
         """The keys this selector's authority is known by; empty when not authority-scoped."""
@@ -513,7 +521,8 @@ def selectors_suppress_edge(
     The two pooled rules read the edge's ``notes``; without them only the first
     applies.
     """
-    chosen = tuple(selectors)
+    # A demoting selector rewrites an edge's relation; it never removes one.
+    chosen = tuple(s for s in selectors if not s.demote_to)
     if not chosen:
         return False
     edge = {
@@ -643,6 +652,9 @@ class SuppressionPlan:
                     if (s.authority_id or s.authority_name)
                     else []
                 )
+                # A demotion appends a tagged value, so it never collides with
+                # a removal of the same edge.
+                + (["demote", s.demote_to] if s.demote_to else [])
                 for s in self.edge_selectors
             ],
         }
@@ -687,6 +699,38 @@ def activate_edge_suppressions(
         yield sels
     finally:
         _ACTIVE_EDGE_SUPPRESSIONS.reset(token)
+
+
+def demoted_relation(
+    relation: str,
+    *,
+    from_id: str,
+    to_id: str,
+    from_label: str = "",
+    to_label: str = "",
+) -> str:
+    """The relation an edge is written under in the active simulation.
+
+    ``relation`` unchanged outside a simulation, or when no active demoting
+    selector names this exact edge (relation and both endpoints). Otherwise the
+    selector's ``demote_to``: the change keeps the edge but lowers what it grants.
+    """
+    active = _ACTIVE_EDGE_SUPPRESSIONS.get()
+    if not active:
+        return relation
+    for selector in active:
+        if not selector.demote_to or not (selector.relation and selector.from_id and selector.to_id):
+            continue
+        if selector.fields_admit(
+            from_id=from_id,
+            to_id=to_id,
+            relation=relation,
+            from_label=from_label,
+            to_label=to_label,
+            check_host=False,
+        ):
+            return selector.demote_to
+    return relation
 
 
 def active_edge_suppressions() -> tuple[EdgeSelector, ...] | None:

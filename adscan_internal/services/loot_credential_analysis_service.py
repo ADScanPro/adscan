@@ -4,14 +4,17 @@ This layer is intentionally protocol-agnostic. Callers provide a local
 ``loot_dir`` plus protocol-specific persistence paths and source labels.
 The service then handles:
 
-- engine selection (`CredSweeper` / `AI` / `CredSweeper + AI` / `Skip`)
+- engine selection (`Secret review` / `AI` / `Secret review + AI` / `Skip`). The
+  secret review is the share secret engine (``secret_review_service``).
 - optional AI historical context reuse
 - optional deeper AI pass
 - normalization and merge of findings
-- SecretIntelligenceService pass (filename-aware, always runs alongside CredSweeper)
+- SecretIntelligenceService pass (filename-aware, always runs alongside the secret review)
 """
 
 from __future__ import annotations
+
+from adscan_core import prompt_events as _prompt_events
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,9 +29,10 @@ from adscan_internal import (
     print_warning,
 )
 from adscan_internal.rich_output import mark_sensitive
-from adscan_internal.services.credsweeper_service import (
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC,
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT,
+from adscan_internal.services.secret_review_service import (
+    SECRET_REVIEW_PROFILE_FILESYSTEM_DOC,
+    SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT,
+    SecretReviewService,
 )
 from adscan_internal.services.domain_posture import get_posture
 from adscan_internal.services.secret_intelligence_service import (
@@ -48,10 +52,14 @@ from adscan_internal.services.share_loot_ai_analysis_service import (
 from adscan_core.async_bridge import run_async_sync
 from adscan_core.rich_output import print_exception
 
-ENGINE_CREDSWEEPER = "credsweeper"
+ENGINE_SECRET_REVIEW = "secret_review"
 ENGINE_AI = "ai"
-ENGINE_BOTH = "credsweeper_plus_ai"
+ENGINE_BOTH = "secret_review_plus_ai"
 ENGINE_SKIP = "skip"
+
+#: The default choice of the engine prompt: the local review, which runs the
+#: share secret engine (``secret_review_service``).
+_SECRET_REVIEW_LABEL = "ADscan secret review (default)"
 
 
 @dataclass(frozen=True)
@@ -108,31 +116,31 @@ def select_loot_credential_analysis_engine(
     selector = getattr(shell, "_questionary_select", None)
     selection_reason = "interactive_default"
     if getattr(shell, "auto", False):
-        selected = ENGINE_CREDSWEEPER
+        selected = ENGINE_SECRET_REVIEW
         selection_reason = "shell_auto_mode"
     else:
         if not callable(selector):
-            selected = ENGINE_CREDSWEEPER
+            selected = ENGINE_SECRET_REVIEW
             selection_reason = "questionary_select_unavailable"
         elif not ai_configured:
-            selected_idx = selector(
+            selected_idx = _prompt_events.ask_as("loot_credential_analysis.select_loot_credential_analysis_engine.credential_analysis_engine", selector)(
                 f"Credential analysis engine for {phase_label}:",
-                ["CredSweeper (default)", "Skip credential analysis"],
+                [_SECRET_REVIEW_LABEL, "Skip credential analysis"],
                 default_idx=0,
             )
-            selected = ENGINE_SKIP if selected_idx == 1 else ENGINE_CREDSWEEPER
+            selected = ENGINE_SKIP if selected_idx == 1 else ENGINE_SECRET_REVIEW
             selection_reason = (
                 "ai_unavailable_skip_selected"
                 if selected == ENGINE_SKIP
-                else "ai_unavailable_default_credsweeper"
+                else "ai_unavailable_default_secret_review"
             )
         else:
-            selected_idx = selector(
+            selected_idx = _prompt_events.ask_as("loot_credential_analysis.select_loot_credential_analysis_engine.credential_analysis_engine_2", selector)(
                 f"Credential analysis engine for {phase_label}:",
                 [
-                    "CredSweeper (default)",
+                    _SECRET_REVIEW_LABEL,
                     "AI (Codex on local loot)",
-                    "CredSweeper + AI",
+                    "ADscan secret review + AI",
                     "Skip credential analysis",
                 ],
                 default_idx=0,
@@ -144,7 +152,7 @@ def select_loot_credential_analysis_engine(
             elif selected_idx == 3:
                 selected = ENGINE_SKIP
             else:
-                selected = ENGINE_CREDSWEEPER
+                selected = ENGINE_SECRET_REVIEW
             selection_reason = f"interactive_idx_{selected_idx}"
     phase_engines[phase] = selected
     print_info_debug(
@@ -170,7 +178,7 @@ def select_dev_ai_history_action(
     selector = getattr(shell, "_questionary_select", None)
     if not callable(selector):
         return "use_context"
-    selected_idx = selector(
+    selected_idx = _prompt_events.ask_as("loot_credential_analysis.select_dev_ai_history_action", selector)(
         (
             "AI prior-context policy:\n"
             f"Phase: {phase_label}\n"
@@ -203,8 +211,8 @@ def should_run_deeper_ai_loot_pass(
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        return bool(confirmer(prompt, default=False))
-    return Confirm.ask(prompt, default=False)
+        return bool(_prompt_events.ask_as("loot_credential_analysis.should_run_deeper_ai_loot_pass.confirmer", confirmer)(prompt, default=False))
+    return _prompt_events.ask_as("loot_credential_analysis.should_run_deeper_ai_loot_pass.confirm_ask", Confirm.ask)(prompt, default=False)
 
 
 def drop_nonpassword_content_findings(
@@ -301,9 +309,9 @@ def normalize_secret_intelligence_findings_to_grouped_credentials(
     ``{rule_name: [(value, ml_probability, context_line, line_num, file_path), ...]}``
 
     The second slot is named ``ml_probability`` for compatibility with the
-    CredSweeper-shaped tuple, but the spray pipeline treats it as a generic
+    grouped-findings tuple, but the spray pipeline treats it as a generic
     [0.0, 1.0] confidence prior used for prioritization and dedup
-    (see ``normalize_credsweeper_ml_probability`` in
+    (see ``normalize_secret_review_score`` in
     ``adscan_internal.cli.creds``). We populate it with the deterministic
     :attr:`SecretFinding.confidence_score` from the scoring engine so the
     existing spray prioritization, deduplication, and lockout-aware filters
@@ -315,7 +323,7 @@ def normalize_secret_intelligence_findings_to_grouped_credentials(
         findings: Raw SecretFinding list from SecretIntelligenceService.
 
     Returns:
-        Dict keyed by rule name, values are 5-tuples in the CredSweeper format.
+        Dict keyed by rule name, values are 5-tuples in the grouped-findings format.
     """
     normalized: dict[str, list[tuple[str, float | None, str, int | None, str]]] = {}
     seen: set[tuple[str, str, int | None, str]] = set()
@@ -342,16 +350,16 @@ def _rescore_cs_custom_findings(
     policy: "ScoringPolicy",
 ) -> dict[str, list[tuple]]:
     """Replace ``ml_prob=0.0`` with a computed :func:`score_cs_finding` score
-    for every CredSweeper custom-rule finding.
+    for every locale-rule finding.
 
-    CredSweeper primary findings (JWT, AWS keys, etc.) carry real ML
+    Primary rule findings (JWT, AWS keys, etc.) carry real ML
     probabilities and are left untouched. Custom rule findings carry
     ``ml_prob=0.0`` by default — this function populates them with a
     policy-aware :class:`ScoreBreakdown` total so they participate in the
     same tier display as :class:`SecretIntelligenceService` findings.
 
     Args:
-        findings: Grouped credential dict from the CredSweeper pass.
+        findings: Grouped credential dict from the secret review pass.
         policy: AD password policy derived from posture (or defaults).
 
     Returns:
@@ -409,7 +417,7 @@ def _run_secret_intelligence_pass(
 
     Returns:
         Tuple ``(grouped_findings, indicators)``. ``grouped_findings`` is the
-        CredSweeper-shaped dict that merges into the credential pipeline.
+        grouped-findings dict that merges into the credential pipeline.
         ``indicators`` is the operator review queue — files surfaced because
         their filename suggests credentials but no value was extracted.
         Both are empty on failure.
@@ -513,16 +521,15 @@ def run_loot_credential_analysis(
     candidate_files: int,
     analysis_context: dict[str, Any],
     ai_history_path: str,
-    credsweeper_path: str,
-    credsweeper_output_dir: str,
-    jobs: int,
-    credsweeper_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]] | None = None,
+    precomputed_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]] | None = None,
 ) -> LootCredentialAnalysisResult:
     """Run the configured credential analysis engine for one local loot directory.
 
-    SecretIntelligenceService always runs alongside CredSweeper (merge mode).
-    Its findings cover structural blind spots (bare-string files, multi-line
-    context, vault containers) that CredSweeper cannot detect regardless of rules.
+    ``precomputed_findings`` are the secret review's findings when the caller
+    already reviewed the files (in memory, or a reused phase cache); otherwise
+    the loot directory is reviewed here. SecretIntelligenceService always runs
+    alongside (merge mode): its findings cover structural blind spots
+    (bare-string files, multi-line context, vault containers).
     """
     analysis_engine = select_loot_credential_analysis_engine(
         shell=shell,
@@ -531,7 +538,7 @@ def run_loot_credential_analysis(
         phase_label=phase_label,
         candidate_files=candidate_files,
     )
-    findings = dict(credsweeper_findings or {})
+    findings = dict(precomputed_findings or {})
     indicators: list[SecretIndicator] = []
     secret_findings: list[SecretFinding] = []
     ai_attempted = False
@@ -555,7 +562,7 @@ def run_loot_credential_analysis(
     # Position: before the CS pass so that CS custom findings are rescored
     # with the same policy that SI uses.
     scoring_policy: ScoringPolicy | None = None
-    if analysis_engine in {ENGINE_CREDSWEEPER, ENGINE_BOTH}:
+    if analysis_engine in {ENGINE_SECRET_REVIEW, ENGINE_BOTH}:
         try:
             posture = get_posture(getattr(shell, "domains_data", None) or {}, domain=domain)
             scoring_policy = ScoringPolicy.from_password_policy(
@@ -574,21 +581,18 @@ def run_loot_credential_analysis(
                 f"[scoring] Policy lookup failed; using defaults: {type(_exc).__name__}"
             )
 
-    if analysis_engine in {ENGINE_CREDSWEEPER, ENGINE_BOTH} and not findings:
-        credsweeper_service = shell._get_credsweeper_service()
-        findings = credsweeper_service.analyze_path_with_options(
+    # An empty precomputed result is an answer (nothing found), never a reason to
+    # review the loot again: only a caller that did not review asks for one here.
+    if analysis_engine in {ENGINE_SECRET_REVIEW, ENGINE_BOTH} and precomputed_findings is None:
+        findings = SecretReviewService().analyze_path(
             loot_dir,
-            credsweeper_path=credsweeper_path,
-            json_output_dir=credsweeper_output_dir,
             include_custom_rules=True,
             rules_profile=(
-                CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC
+                SECRET_REVIEW_PROFILE_FILESYSTEM_DOC
                 if "document" in phase
-                else CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT
+                else SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT
             ),
-            custom_ml_threshold="0.0",
             doc="document" in phase,
-            jobs=jobs,
         )
         # Rescore CS custom rule findings — replace ml_prob=0.0 with a
         # policy-aware confidence_score so they rank in the same tier system
@@ -600,12 +604,12 @@ def run_loot_credential_analysis(
                 f"phase={mark_sensitive(phase_label, 'text')}"
             )
 
-    # Always run SecretIntelligenceService alongside CredSweeper — covers the
-    # bare-string / multi-line / binary cases CredSweeper structurally cannot handle.
+    # Always run SecretIntelligenceService alongside the secret review — covers the
+    # bare-string / multi-line / binary cases a line review structurally cannot handle.
     # Findings merge into the credential pipeline; indicators stay separate as
     # operator review-queue items (never become attack paths).
     # scoring_policy was already resolved before the CS pass and is reused here.
-    if analysis_engine in {ENGINE_CREDSWEEPER, ENGINE_BOTH}:
+    if analysis_engine in {ENGINE_SECRET_REVIEW, ENGINE_BOTH}:
         si_grouped, si_indicators, si_findings = _run_secret_intelligence_pass(
             loot_dir, scoring_policy=scoring_policy
         )

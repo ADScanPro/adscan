@@ -1263,17 +1263,50 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                                        'Drives.xml, lea el atributo cpassword y descífrelo con la clave '
                                        'AES de GPP publicada.'}],
                  'references': [{'title': 'The Hacker Recipes: Group Policy Preferences'}]},
- 'hassession': {'_src': {'verify': 'd1214712ee63', 'exploit': 'ec12aaf941d7', 'references': '2dedc003c7df'},
-                'verify': [{'intro': 'Liste las sesiones interactivas del host para confirmar que una cuenta '
-                                     'de un tier superior tiene la sesión iniciada.'},
-                           {'intro': "Como alternativa, enumere las sesiones de inicio y sus entidades de seguridad."},
-                           {'intro': 'Enumeración de solo lectura de quién tiene la sesión iniciada en el '
-                                     'host en este momento.'}],
-                'exploit': [{'intro': 'Enumere las sesiones activas para averiguar qué usuario con '
-                                      'privilegios tiene la sesión iniciada.'},
-                            {'intro': 'Con administración en el host, registre una tarea en la sesión de ese '
-                                      'usuario para suplantarlo (RPC del Programador de tareas sobre SMB)'}],
-                'references': [{'title': 'The Hacker Recipes: Impersonation'}]},
+ 'hassession': {
+     "_src": {
+         "verify": "9368612dd02a",
+         "exploit": "6752e5ed421e",
+         "references": "2dedc003c7df",
+         "gaps": "5b2790c7d0a4",
+     },
+     "verify": [
+         {
+             "intro": "Liste las sesiones interactivas del host para confirmar que una cuenta de"
+             " un tier superior tiene la sesión iniciada.",
+             "fixed_when": "Ninguna cuenta de un tier superior tiene una sesión interactiva en el equipo.",
+         },
+         {
+             "intro": "Como alternativa, enumere las sesiones de inicio y sus entidades de seguridad.",
+         },
+         {
+             "intro": "Enumeración de solo lectura de quién tiene la sesión iniciada en el host en"
+             " este momento.",
+             "fixed_when": "Ninguna cuenta de un tier superior tiene sesión iniciada en el equipo.",
+         },
+     ],
+     "exploit": [
+         {
+             "intro": "Enumere las sesiones activas para averiguar qué usuario con privilegios"
+             " tiene la sesión iniciada.",
+         },
+         {
+             "intro": "Con administración en el host, registre una tarea en la sesión de ese"
+             " usuario para suplantarlo (RPC del Programador de tareas sobre SMB)",
+             "fixed_when": "No hay ninguna sesión de un tier superior en el equipo para robar o suplantar.",
+         },
+         {
+             "intro": "Sin restricción de logon aplicada, una cuenta de tier superior aún entra"
+             " aquí pese a cuentas dedicadas y jump hosts. Confirme si hay sesión"
+             " robable.",
+         },
+     ],
+     "gaps": [
+         {"reason": "Una lectura de sesiones no basta. Revise el modelo de tiers y la política"
+             " de restricción de logon para confirmar que no entran cuentas superiores."},
+     ],
+     "references": [{"title": "The Hacker Recipes: Impersonation"}],
+ },
  'hasshadowcredentials': {'_src': {'verify': 'cab1d6a41208',
                                    'exploit': '32212a8db584',
                                    'references': '523c2fbbe9b9'},
@@ -1289,29 +1322,55 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                                                 'inicia sesión como {target} con PKINIT y recupera su hash '
                                                 'NT.'}],
                           'references': [{'title': 'The Hacker Recipes: Shadow Credentials'}]},
- 'kerberoasting': {'_src': {'verify': '8cbe1a9764dd',
-                            'exploit': '9c8b1b483b54',
-                            'references': '30d62760e6b3'},
-                   'verify': [{'intro': 'Liste los nombres de entidad de seguridad de servicio registrados '
-                                        'en {target} y los tipos de cifrado que acepta. Cualquier valor en '
-                                        'servicePrincipalName significa que todos los usuarios del dominio '
-                                        'pueden solicitar un ticket cifrado con la clave de esta cuenta.'},
-                              {'intro': 'Desde cualquier equipo unido al dominio, solicite un ticket para '
-                                        'ese servicio y lea el tipo de cifrado que eligió el controlador de '
-                                        'dominio. RC4-HMAC es el más débil y el más rápido de atacar sin '
-                                        'conexión.'},
-                              {'intro': 'Solicite el ticket de servicio de {target} con la cuenta del '
-                                        'análisis. La salida es el hash que un atacante se llevaría para '
-                                        'atacarlo sin conexión, y solicitarlo no cambia nada en el '
-                                        'directorio.'}],
-                   'exploit': [{'intro': 'Guarde en un fichero el ticket de servicio de {target}.'},
-                               {'intro': 'Crackéelo offline. El modo 13100 corresponde a un ticket RC4 '
-                                         '($krb5tgs$23$), el 19600 a un ticket AES128 ($krb5tgs$17$) y el '
-                                         '19700 a un ticket AES256 ($krb5tgs$18$).'},
-                               {'intro': 'Desde un host Windows unido al dominio, solicite el ticket de '
-                                         'servicio de {target} y muéstrelo como un hash que se puede '
-                                         'crackear.'}],
-                   'references': [{'title': 'The Hacker Recipes: Kerberoast'}]},
+ 'kerberoasting': {
+     "_src": {
+         "verify": "8f90eeeb72ff",
+         "exploit": "cf3897079e5a",
+         "references": "30d62760e6b3",
+     },
+     "verify": [
+         {
+             "intro": "Liste los nombres de entidad de seguridad de servicio registrados en"
+             " {target} y los tipos de cifrado que acepta. Cualquier valor en"
+             " servicePrincipalName significa que todos los usuarios del dominio pueden"
+             " solicitar un ticket cifrado con la clave de esta cuenta.",
+             "fixed_when": "La cuenta no expone ningún ticket de servicio susceptible de Kerberoasting"
+             " porque no tiene SPN o solo acepta AES con una clave fuerte.",
+         },
+         {
+             "intro": "Desde cualquier equipo unido al dominio, solicite un ticket para ese"
+             " servicio y lea el tipo de cifrado que eligió el controlador de dominio."
+             " RC4-HMAC es el más débil y el más rápido de atacar sin conexión.",
+             "fixed_when": "El controlador de dominio emite el ticket de servicio cifrado con AES en"
+             " lugar de RC4.",
+         },
+         {
+             "intro": "Solicite el ticket de servicio de {target} con la cuenta del análisis. La"
+             " salida es el hash que un atacante se llevaría para atacarlo sin conexión,"
+             " y solicitarlo no cambia nada en el directorio.",
+             "fixed_when": "La solicitud del ticket de servicio no devuelve ningún hash RC4 crackeable.",
+         },
+     ],
+     "exploit": [
+         {
+             "intro": "Guarde en un fichero el ticket de servicio de {target}.",
+             "fixed_when": "No hay ningún ticket de servicio susceptible de Kerberoasting que guardar.",
+         },
+         {
+             "intro": "Crackéelo offline. El modo 13100 corresponde a un ticket RC4"
+             " ($krb5tgs$23$), el 19600 a un ticket AES128 ($krb5tgs$17$) y el 19700 a un"
+             " ticket AES256 ($krb5tgs$18$).",
+             "fixed_when": "El ticket obtenido ya no se puede crackear porque la clave es fuerte o solo"
+             " usa AES.",
+         },
+         {
+             "intro": "Desde un host Windows unido al dominio, solicite el ticket de servicio de"
+             " {target} y muéstrelo como un hash que se puede crackear.",
+             "fixed_when": "La solicitud del ticket de servicio no devuelve ningún hash crackeable.",
+         },
+     ],
+     "references": [{"title": "The Hacker Recipes: Kerberoast"}],
+ },
  'kerberoskeylist': {'_src': {'verify': '18b1e18fee96',
                               'exploit': '41a0299326eb',
                               'references': 'b392c57ed2bf'},
@@ -1529,19 +1588,39 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                                       'SID de Enterprise Admins de la raíz del bosque y después replique la '
                                       'raíz del bosque.'}],
                 'references': [{'title': 'The Hacker Recipes: Trusts'}]},
- 'readgmsapassword': {'_src': {'verify': '3930eb5119e0',
-                               'exploit': '634431424abe',
-                               'references': 'c96b22cd1283'},
-                      'verify': [{'intro': 'Liste las entidades de seguridad autorizadas a obtener la '
-                                           'contraseña administrada de {target}. Que {source} aparezca aquí, '
-                                           'directamente o a través de un grupo, es el hallazgo.'},
-                                 {'intro': 'Lea la misma lista con la cuenta del análisis. Es una operación '
-                                           'de solo lectura y no devuelve ninguna contraseña.'}],
-                      'exploit': [{'intro': 'Obtenga la contraseña administrada de {target} como {source}. '
-                                            'La herramienta deriva su hash NT.'},
-                                  {'intro': 'La misma obtención para todas las cuentas administradas que la '
-                                            'entidad de seguridad puede leer.'}],
-                      'references': [{'title': 'The Hacker Recipes: ReadGMSAPassword'}]},
+ 'readgmsapassword': {
+     "_src": {
+         "verify": "a68626c0e5da",
+         "exploit": "f523a3b831e3",
+         "references": "c96b22cd1283",
+     },
+     "verify": [
+         {
+             "intro": "Liste las entidades de seguridad autorizadas a obtener la contraseña"
+             " administrada de {target}. Que {source} aparezca aquí, directamente o a"
+             " través de un grupo, es el hallazgo.",
+             "fixed_when": "PrincipalsAllowedToRetrieveManagedPassword en la gMSA solo incluye los"
+             " equipos que ejecutan el servicio.",
+         },
+         {
+             "intro": "Lea la misma lista con la cuenta del análisis. Es una operación de solo"
+             " lectura y no devuelve ninguna contraseña.",
+             "fixed_when": "msDS-GroupMSAMembership ya no resuelve a la entidad del hallazgo.",
+         },
+     ],
+     "exploit": [
+         {
+             "intro": "Obtenga la contraseña administrada de {target} como {source}. La"
+             " herramienta deriva su hash NT.",
+         },
+         {
+             "intro": "La misma obtención para todas las cuentas administradas que la entidad de"
+             " seguridad puede leer.",
+             "fixed_when": "La entidad ya no puede recuperar la contraseña gestionada de la gMSA.",
+         },
+     ],
+     "references": [{"title": "The Hacker Recipes: ReadGMSAPassword"}],
+ },
  'readlapspassword': {'_src': {'verify': '19a92dc0850d',
                                'exploit': '2c894bbfe571',
                                'references': 'b365a6f05e8b'},
@@ -1581,17 +1660,37 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
              'exploit': [{'intro': 'Mueva el SPN delegado al destino y después haga S4U hacia él como un '
                                    'usuario con privilegios.'}],
              'references': [{'title': 'The Hacker Recipes: Delegations'}]},
- 'sqladmin': {'_src': {'verify': 'caab49b69a79', 'exploit': '287267235f70', 'references': 'ff0bfc1160c5'},
-              'verify': [{'intro': 'Liste los miembros del rol de servidor sysadmin de SQL y las entidades '
-                                   'de seguridad de Windows asignadas a inicios de sesión sysadmin.'},
-                         {'intro': 'Compruebe el estado de xp_cmdshell.'},
-                         {'intro': 'Comprobación de solo lectura de si la cuenta es sysadmin de SQL (sin '
-                                   'ejecutar ningún comando)'}],
-              'exploit': [{'intro': (
-                  "Confirme sysadmin y después habilite y use xp_cmdshell para ejecutar comandos del "
-                  "sistema operativo. IS_SRVROLEMEMBER devuelve 1 para un sysadmin."
-              )}],
-              'references': [{'title': 'The Hacker Recipes: Mssql'}]},
+ 'sqladmin': {
+     "_src": {
+         "verify": "2378a2ec1451",
+         "exploit": "287267235f70",
+         "references": "ff0bfc1160c5",
+     },
+     "verify": [
+         {
+             "intro": "Liste los miembros del rol de servidor sysadmin de SQL y las entidades de"
+             " seguridad de Windows asignadas a inicios de sesión sysadmin.",
+             "fixed_when": "El principal entre tiers ya no está en el rol sysadmin de SQL ni tiene"
+             " login sysadmin.",
+         },
+         {
+             "intro": "Compruebe el estado de xp_cmdshell.",
+         },
+         {
+             "intro": "Comprobación de solo lectura de si la cuenta es sysadmin de SQL (sin"
+             " ejecutar ningún comando)",
+             "fixed_when": "El principal ya no es sysadmin en SQL Server.",
+         },
+     ],
+     "exploit": [
+         {
+             "intro": "Confirme sysadmin y después habilite y use xp_cmdshell para ejecutar"
+             " comandos del sistema operativo. IS_SRVROLEMEMBER devuelve 1 para un"
+             " sysadmin.",
+         },
+     ],
+     "references": [{"title": "The Hacker Recipes: Mssql"}],
+ },
  'synclapspassword': {'_src': {'verify': '7327da5be43b',
                                'exploit': 'abcb35629aff',
                                'references': '478ee54cf936'},
@@ -1605,25 +1704,51 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                                             'de LAPS (LAPS heredado)'},
                                   {'intro': "La misma lectura como consulta directa del atributo ms-Mcs-AdmPwd."}],
                       'references': [{'title': 'The Hacker Recipes: Read LAPS Password'}]},
- 'unconstraineddelegation': {'_src': {'verify': 'f78c97bba8e4',
-                                      'exploit': 'e0c626f8b894',
-                                      'references': '7e3deaf15d37'},
-                             'verify': [{'intro': 'Liste los equipos de confianza para delegación sin '
-                                                  'restricciones, aparte de los controladores de dominio. '
-                                                  'Cada cuenta que se autentica en uno de ellos deja en su '
-                                                  'memoria un ticket reutilizable.'},
-                                        {'intro': 'Liste las cuentas con privilegios que no están protegidas '
-                                                  'frente a la delegación. Los miembros de Protected Users, '
-                                                  'o las cuentas marcadas como confidenciales, nunca dejan '
-                                                  'un ticket así.'},
-                                        {'intro': 'Liste los mismos equipos con la cuenta del análisis. Es '
-                                                  'una operación de solo lectura.'}],
-                             'exploit': [{'intro': 'En {source}, con derechos de administrador local, vigile '
-                                                   'los tickets que llegan a la memoria.'},
-                                         {'intro': 'Haga que el controlador de dominio se autentique en '
-                                                   '{source}, con lo que deja allí su ticket para que el '
-                                                   'monitor lo capture.'}],
-                             'references': [{'title': 'The Hacker Recipes: Unconstrained delegation'}]},
+ 'unconstraineddelegation': {
+     "_src": {
+         "verify": "1c41398a4408",
+         "exploit": "57770af5b9f7",
+         "references": "7e3deaf15d37",
+     },
+     "verify": [
+         {
+             "intro": "Liste los equipos de confianza para delegación sin restricciones, aparte de"
+             " los controladores de dominio. Cada cuenta que se autentica en uno de ellos"
+             " deja en su memoria un ticket reutilizable.",
+             "fixed_when": "Ninguna cuenta salvo los controladores de dominio es de confianza para"
+             " delegación sin restricciones.",
+         },
+         {
+             "intro": "Liste las cuentas con privilegios que no están protegidas frente a la"
+             " delegación. Los miembros de Protected Users, o las cuentas marcadas como"
+             " confidenciales, nunca dejan un ticket así.",
+         },
+         {
+             "intro": "Liste los mismos equipos con la cuenta del análisis. Es una operación de"
+             " solo lectura.",
+             "fixed_when": "La enumeración ya no lista la cuenta como de confianza para delegación sin"
+             " restricciones.",
+         },
+     ],
+     "exploit": [
+         {
+             "intro": "En {source}, con derechos de administrador local, vigile los tickets que"
+             " llegan a la memoria.",
+         },
+         {
+             "intro": "Haga que el controlador de dominio se autentique en {source}, con lo que"
+             " deja allí su ticket para que el monitor lo capture.",
+             "fixed_when": "Un controlador de dominio coaccionado ya no deja un ticket reutilizable en"
+             " el host.",
+         },
+         {
+             "intro": "Contener el impacto durante la migración mantiene el flag de delegación sin"
+             " restricciones y permite capturar tickets de cuentas no protegidas, así que"
+             " compruebe si aún llega uno coaccionado.",
+         },
+     ],
+     "references": [{"title": "The Hacker Recipes: Unconstrained delegation"}],
+ },
  'useraspass': {'_src': {'verify': 'e1358b32a774', 'exploit': '49e08d092024', 'references': '8ba2d1ad9972'},
                 'verify': [{'intro': 'Lea la directiva de bloqueo para conocer la ventana por debajo de la '
                                      'cual debe mantenerse un password spraying.'},

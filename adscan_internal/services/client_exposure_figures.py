@@ -338,6 +338,46 @@ def aggregate_blast_radius(
     }
 
 
+#: ``exposure_kpis`` key of the completeness gap per class (restated from
+#: ``exposure_score_service.REACH_COMPLETENESS_KEY`` to keep this module light).
+REACH_COMPLETENESS_KEY = "reach_completeness"
+#: Accounts named in the completeness line before it gives only the count.
+UNLISTED_REACH_NAME_LIMIT = 5
+
+
+def aggregate_reach_completeness(
+    domains: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+    reach_class: str = "domain_breaker",
+) -> dict[str, Any]:
+    """The accounts a figure counts that reach ``reach_class`` with no listed route.
+
+    The account figures follow each account's reach over the whole graph, so
+    they can count an account that no listed route starts from. A report never
+    claims a route it cannot show: this states those accounts, from the
+    engine-stamped ``exposure_kpis.reach_completeness`` of each domain, summed
+    across domains (disjoint). ``accounts`` names them when there are at most
+    :data:`UNLISTED_REACH_NAME_LIMIT`, else stays empty and only the count is
+    said. ``available`` is False when no domain recorded the gap (an older scan).
+    """
+    entries = list(domains.values()) if isinstance(domains, Mapping) else list(domains)
+    count = 0
+    names: list[str] = []
+    available = False
+    for entry in entries:
+        kpis = entry.get("exposure_kpis") if isinstance(entry, Mapping) else None
+        gap_block = kpis.get(REACH_COMPLETENESS_KEY) if isinstance(kpis, Mapping) else None
+        if not isinstance(gap_block, Mapping):
+            continue
+        available = True
+        gap = gap_block.get(reach_class)
+        if not isinstance(gap, Mapping):
+            continue
+        count += int(gap.get("reach_without_listed_route_count") or 0)
+        names.extend(str(n) for n in gap.get("reach_without_listed_route") or [] if n)
+    named = sorted(set(names)) if count <= UNLISTED_REACH_NAME_LIMIT and len(set(names)) == count else []
+    return {"available": available, "reach_class": reach_class, "count": count, "accounts": named}
+
+
 def aggregate_tier0_population(
     domains: Mapping[str, Any] | Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
@@ -438,10 +478,10 @@ def aggregate_tier0_population(
         tier1_accounts=tier1_accounts,
     )
     # PRECEDENCE is decided per domain, never on the sum. The sprawl rule
-    # carries an absolute floor (``_TIER0_SPRAWL_FLOOR``) so a small directory
-    # cannot trip it on arithmetic alone, and adding domains together is exactly
-    # that arithmetic: two domains with three Tier 0 accounts each cross a floor
-    # of five that neither crosses, and the estate headline would flip to
+    # is graded against the size of ONE domain (the privileged-population
+    # model), and adding domains together would grade a different shape: two
+    # domains that each hold a plausible handful of Tier 0 accounts can sum to a
+    # count no single domain carries, and the estate headline would flip to
     # sprawl while every per-domain view leads with path exposure. An estate
     # view must tell the same story as its domains, summed. So sprawl leads the
     # estate exactly when it leads at least one domain. Nothing is hidden by

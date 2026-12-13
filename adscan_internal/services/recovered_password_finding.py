@@ -1,4 +1,4 @@
-"""The recovered-passwords finding, derived from ONE set of recovered accounts.
+"""The recovered-passwords finding, derived from the ONE held-credential classification.
 
 The finding (``recovered_account_passwords``) used to be a snapshot taken when
 the collection ran: it intersected the credential store AT THAT MOMENT with the
@@ -17,6 +17,16 @@ recovery picture changes (``credential_testing_state.record_credential_testing_f
 * every account the credential-testing derivation reads as recovered (offline,
   spray, earlier scan, found in the environment), so an account whose stored
   value a directory replication later superseded with a hash is not dropped.
+
+Since 15.2 the finding lists EVERY password the assessment holds in cleartext
+(founder decision, 2026-12-12): every one of them is to be changed, whatever
+obtained it. Each account carries its held method (cracked, guessed, found
+stored) and whether that proves the password weak; the strength figures still
+count the weak ones only. A password the assessment set itself is not the
+client's, and a hash never cracked is not held. The account list and the words
+for each method are :mod:`adscan_core.reporting.recovered_passwords`. The
+credential store is read here only as the INPUT of the held classification
+(:func:`held_origin_records`).
 
 Names and origin slugs only; never a password.
 """
@@ -87,14 +97,43 @@ def client_recovered_accounts_from_store(shell: Any, domain: str) -> tuple[set[s
     return recovered, found_in_environment
 
 
-def _recovered_account_row(name: str, is_admin_like: bool, found_in_environment: Mapping[str, str]) -> dict[str, Any]:
-    """One account of the finding; an environment-found account says so."""
-    row: dict[str, Any] = {"samaccountname": name, "is_admin_like": is_admin_like}
-    origin = found_in_environment.get(name)
-    if origin:
-        row["found_in_environment"] = True
-        row["found_in_environment_origin"] = origin
-    return row
+def held_origin_records(shell: Any, domain: str) -> dict[str, list[dict[str, Any]]]:
+    """``{account: [acquisition record, ...]}`` for every client plaintext the store holds.
+
+    The input the held classification reads (``build_credential_testing``'s
+    ``held_origins_by_account``): the acquisition records of
+    ``credentials_meta[account]["origins"]`` (origin, when, evidence), or the
+    scalar ``credential_origin`` for a workspace written before the list existed.
+    Names, slugs and dates only.
+    """
+    recovered, found = client_recovered_accounts_from_store(shell, domain)
+    domain_data = (getattr(shell, "domains_data", None) or {}).get(domain) or {}
+    meta_map = domain_data.get("credentials_meta")
+    meta_map = meta_map if isinstance(meta_map, dict) else {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    for name in sorted(recovered, key=str.casefold):
+        meta = meta_map.get(name)
+        if not isinstance(meta, dict):
+            meta = next(
+                (v for k, v in meta_map.items() if str(k).casefold() == name.casefold() and isinstance(v, dict)),
+                {},
+            )
+        records: list[dict[str, Any]] = []
+        for entry in meta.get("origins") or ():
+            if isinstance(entry, Mapping) and str(entry.get("origin") or "").strip():
+                records.append(
+                    {
+                        "origin": str(entry.get("origin")),
+                        "at": str(entry.get("at") or ""),
+                        "evidence": str(entry.get("evidence") or ""),
+                    }
+                )
+        if not records and str(meta.get("credential_origin") or "").strip():
+            records.append({"origin": str(meta.get("credential_origin")), "at": "", "evidence": ""})
+        if not records and found.get(name):
+            records.append({"origin": found[name], "at": "", "evidence": ""})
+        out[name] = records
+    return out
 
 
 def recovered_password_finding_details(
@@ -103,17 +142,24 @@ def recovered_password_finding_details(
     *,
     enabled_usernames: Iterable[str],
     admin_like_usernames: Iterable[str],
-    extra_recovered: Iterable[str] = (),
+    held: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """The finding's details over the ONE recovered set, or ``None`` when nothing to report.
+    """The finding's details over EVERY held cleartext password, or ``None`` when nothing to report.
 
     Args:
         enabled_usernames: The enabled user population (the ratio's denominator).
         admin_like_usernames: Those the password-compliance snapshot flags administrative.
-        extra_recovered: Accounts the credential-testing derivation reads as
-            recovered (``credential_testing.recovered_accounts``), unioned with
-            the credential store's.
+        held: ``{account: held entry}``, the held classification
+            (``credential_testing_state.held_credential_map``). Every account
+            whose method is one the client is asked to change
+            (``recovered_passwords.ROTATION_METHODS``) is listed: cracked,
+            guessed and found stored alike. A hash never cracked is not held.
     """
+    del shell, domain  # the classification already read the store
+    from adscan_core.reporting.recovered_passwords import (  # noqa: PLC0415
+        is_rotation_method,
+        rotation_account_record,
+    )
     from adscan_internal.services.collector.audit_analyzer import (  # noqa: PLC0415
         build_recovered_password_summary,
     )
@@ -122,15 +168,15 @@ def recovered_password_finding_details(
     if not enabled:
         # No enabled population read: no denominator the client could verify.
         return None
-    recovered, found_in_environment = client_recovered_accounts_from_store(shell, domain)
-    store_folded = {name.casefold() for name in recovered}
-    for name in extra_recovered or ():
+    entries: dict[str, Mapping[str, Any]] = {}
+    for name, entry in (held or {}).items():
         text = str(name or "").strip()
-        if text and text.casefold() not in store_folded:
-            recovered.add(text)
-            store_folded.add(text.casefold())
-    if not recovered:
+        if not text or not isinstance(entry, Mapping) or not is_rotation_method(entry.get("method")):
+            continue
+        entries.setdefault(text.casefold(), entry)
+    if not entries:
         return None
+    recovered = {str(n).strip() for n in (held or {}) if str(n or "").strip().casefold() in entries}
     # The summary folds names to lower case; keep the directory's spelling.
     spelling = {name.casefold(): name for name in (*enabled, *recovered)}
     summary = build_recovered_password_summary(
@@ -140,27 +186,35 @@ def recovered_password_finding_details(
     )
     if not summary.should_report:
         return None
-    env_by_folded = {name.casefold(): origin for name, origin in found_in_environment.items()}
-    env_named = {spelling.get(k, k): v for k, v in env_by_folded.items()}
 
-    def _name(folded: str) -> str:
-        return spelling.get(folded, folded)
+    def _name(folded_name: str) -> str:
+        return spelling.get(folded_name, folded_name)
 
     admin = [_name(n) for n in summary.admin_like_recovered_usernames]
     enabled_hits = [_name(n) for n in summary.enabled_recovered_usernames]
+    admin_set = set(admin)
+    ordered = admin + [name for name in enabled_hits if name not in admin_set]
+    accounts = [
+        rotation_account_record(name, entries[name.casefold()], is_admin_like=name in admin_set)
+        for name in ordered
+        if name.casefold() in entries
+    ]
     return {
         "enabled_recovered": summary.enabled_recovered,
         "enabled_total": summary.enabled_total,
         "enabled_pct": summary.enabled_pct,
+        # Of the listed accounts, those whose password proved WEAK (cracked or
+        # guessed): the strength figures (Password Hygiene, F-010) count these only.
+        "weak_recovered": sum(1 for record in accounts if record["weak"]),
         # Drives the contextual elevation to critical.
         "admin_like_recovered": summary.admin_like_recovered,
         "recovered_total": summary.recovered_total,
         # The recovered accounts outside the enabled population, named so the
         # finding states which population it counts beside the hygiene report.
         "not_enabled_recovered": [_name(n) for n in summary.not_enabled_recovered_usernames],
-        # Administrative accounts first: they are the ones that make this an incident.
-        "accounts": [_recovered_account_row(name, True, env_named) for name in admin]
-        + [_recovered_account_row(name, False, env_named) for name in enabled_hits if name not in set(admin)],
+        # Administrative accounts first: they are the ones that make this an
+        # incident. Each with how its password was obtained (tokens only).
+        "accounts": accounts,
         "username": admin[0] if admin else enabled_hits[0],
     }
 
@@ -187,12 +241,14 @@ def _enabled_population(workspace: str, domain: str) -> tuple[list[str], list[st
     return enabled, admin_like
 
 
-def refresh_recovered_password_finding(shell: Any, domain: str, recovered_accounts: Iterable[str]) -> bool:
+def refresh_recovered_password_finding(shell: Any, domain: str, held: Mapping[str, Mapping[str, Any]]) -> bool:
     """Re-derive the finding when the recovery picture changed after the collection.
 
     Only refreshes a finding the collection already recorded or a domain whose
     enabled population is on record, so a domain the collection never read gets
-    no invented denominator. Best-effort: never raises.
+    no invented denominator. A finding whose held set is now empty (its accounts
+    were reclassified as set by the assessment) is retracted.
+    Best-effort: never raises.
     """
     try:
         workspace = str(getattr(shell, "current_workspace_dir", "") or "")
@@ -204,16 +260,19 @@ def refresh_recovered_password_finding(shell: Any, domain: str, recovered_accoun
             domain,
             enabled_usernames=enabled,
             admin_like_usernames=admin_like,
-            extra_recovered=recovered_accounts,
+            held=held,
         )
-        if details is None:
-            return False
         from adscan_core.reporting.technical_report import (  # noqa: PLC0415
             read_technical_finding_details,
             record_technical_finding,
+            retract_technical_finding,
         )
 
         previous = read_technical_finding_details(shell, domain, RECOVERED_PASSWORD_FINDING_KEY)
+        if details is None:
+            if previous and enabled:
+                return retract_technical_finding(shell, domain, key=RECOVERED_PASSWORD_FINDING_KEY)
+            return False
         if previous and all(previous.get(k) == v for k, v in details.items()):
             return False
         record_technical_finding(shell, domain, key=RECOVERED_PASSWORD_FINDING_KEY, details=details)
@@ -231,6 +290,7 @@ def refresh_recovered_password_finding(shell: Any, domain: str, recovered_accoun
 __all__ = [
     "RECOVERED_PASSWORD_FINDING_KEY",
     "client_recovered_accounts_from_store",
+    "held_origin_records",
     "recovered_password_finding_details",
     "refresh_recovered_password_finding",
 ]

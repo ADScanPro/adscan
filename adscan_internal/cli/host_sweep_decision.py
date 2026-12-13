@@ -24,6 +24,8 @@ The stop-and-continue proceeds with the partial data, never blocking.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -141,7 +143,7 @@ def resolve_host_sweep_stop_decision(
     verdicts = [DECISION_STOP, DECISION_CONTINUE, DECISION_EXIT]
 
     while True:
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("host_sweep_decision.resolve_host_sweep_stop_decision", questionary_select_index)(
             title="Host enrichment stopped. How do you want to continue?",
             options=options,
             default_idx=0,

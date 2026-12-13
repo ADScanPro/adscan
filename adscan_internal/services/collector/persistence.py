@@ -321,6 +321,14 @@ class CollectorPersistence:
         )
 
         _register_collected_hostnames_for_telemetry(result)
+        # The logons ADscan's own sign-ins stamped on an account are not the
+        # account's use: grade them from the last logon before ours, before any
+        # finding, inventory or figure reads the value.
+        from adscan_core import own_signins  # noqa: PLC0415
+
+        own_signins.apply_to_nodes(
+            getattr(shell, "current_workspace_dir", None), domain, result.nodes.values()
+        )
         # Bounded, and not repeated after a memory stop of this run (the stop is
         # a state the rest of the run reads; see ``derive_findings_bounded``).
         derive_findings_bounded(shell, domain, result)

@@ -724,9 +724,34 @@ def definitive_credential_rejection(exc_or_msg: Any) -> str | None:
     code = _kerberos_error_code(exc_or_msg)
     if code is not None:
         return CREDENTIAL_REJECTION_KERBEROS_CODES.get(code)
-    from adscan_core.auth_outcome import AuthOutcome, classify_ldap_bind  # noqa: PLC0415
+    return ldap_bind_credential_rejection(exc_or_msg)
 
-    verdict = classify_ldap_bind(_chain_text_with_bind_diagnostics(exc_or_msg))
+
+def ldap_bind_credential_verdict(exc: BaseException) -> Any:
+    """The lockout guard's verdict on a failed LDAP bind, from its own diagnostic.
+
+    Reads only the bind (``adscan_core.auth_outcome.classify_ldap_bind`` over
+    the chain text plus each bind's raw ``diagnosticMessage``), so a Kerberos
+    error that preceded an NTLM fallback in the same chain never decides it.
+    Returns an ``AuthVerdict``; ``UNKNOWN`` for a bare ``invalidCredentials`` /
+    ``SEC_E_LOGON_DENIED`` (a starting domain controller answers that too, and so
+    does one with NTLM disabled by policy).
+    """
+    from adscan_core.auth_outcome import AuthOutcome, AuthVerdict, classify_ldap_bind  # noqa: PLC0415
+
+    if not isinstance(exc, BaseException) or is_scope_egress_refusal(exc):
+        return AuthVerdict(AuthOutcome.UNKNOWN)
+    return classify_ldap_bind(_chain_text_with_bind_diagnostics(exc))
+
+
+def ldap_bind_credential_rejection(exc: Any) -> str | None:
+    """The reason when a failed LDAP bind's diagnostic names the credential or account.
+
+    ``data 52e`` (wrong secret) or an account-state sub-status; ``None`` otherwise.
+    """
+    from adscan_core.auth_outcome import AuthOutcome  # noqa: PLC0415
+
+    verdict = ldap_bind_credential_verdict(exc)
     if verdict.outcome in (AuthOutcome.WRONG_SECRET, AuthOutcome.ACCOUNT_STATE):
         return verdict.reason or "the credential was refused"
     return None

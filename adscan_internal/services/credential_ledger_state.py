@@ -32,6 +32,8 @@ crack or a spray; the work simply runs (the safe side).
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 import threading
 import uuid
@@ -161,7 +163,7 @@ def confirm_skip_earlier_work(shell: Any, *, accounts_spared: int, what: str) ->
             return True
         from adscan_core.rich_output import confirm_ask  # noqa: PLC0415
 
-        retest = confirm_ask(
+        retest = _prompt_events.ask_as("credential_ledger_state.confirm_skip_earlier_work", confirm_ask)(
             f"{accounts_spared} accounts still have the password an earlier scan already tested "
             f"({what}). Re-run those tests anyway?",
             default=False,

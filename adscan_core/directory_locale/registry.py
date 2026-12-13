@@ -49,6 +49,9 @@ LOCALE_MODULES: tuple[str, ...] = (
     "adscan_core.directory_locale.locales.ru",
     "adscan_core.directory_locale.locales.ar",
     "adscan_core.directory_locale.locales.hi",
+    "adscan_core.directory_locale.locales.el",
+    "adscan_core.directory_locale.locales.he",
+    "adscan_core.directory_locale.locales.th",
 )
 
 _LOCK = threading.RLock()

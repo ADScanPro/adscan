@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any
 from datetime import UTC, datetime
 
@@ -1086,11 +1088,11 @@ def ask_for_adcs_esc(
 
     marked_username = mark_sensitive(username, "user")
     if template:
-        respuesta = Confirm.ask(
+        respuesta = _prompt_events.ask_as("adcs.adcs_esc.exploit_vulnerability_esc_user", Confirm.ask)(
             f"Do you want to exploit vulnerability ESC{esc} as user {marked_username} for template {template}?"
         )
     else:
-        respuesta = Confirm.ask(
+        respuesta = _prompt_events.ask_as("adcs.adcs_esc.exploit_vulnerability_esc_user_2", Confirm.ask)(
             f"Do you want to exploit vulnerability ESC{esc} for user {marked_username}?"
         )
 

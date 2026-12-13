@@ -13,6 +13,7 @@ from adscan_core.directory_locale.model import (
     DirectoryLocale,
     LanguageEvidence,
     account,
+    concept,
     password,
 )
 from adscan_core.directory_locale.scripts import LATIN
@@ -28,6 +29,26 @@ LOCALE = DirectoryLocale(
         password("salasanat", joins_left=True),
         account("käyttäjätunnus"),
         account("käyttäjänimi"),
+    ),
+    concepts=(
+        concept("pin", "pin-koodi", "tunnusluku", sources=(_sources.WIKTIONARY_PIN,)),
+        concept(
+            "secret_key",
+            "avain",
+            "salakirjoitusavain",
+            sources=(_sources.WIKTIONARY_KEY,),
+        ),
+        concept(
+            "access_code", "pääsykoodi", sources=(_sources.WIKTIONARY_ACCESS_CODE,)
+        ),
+        concept(
+            "credentials",
+            "kirjautumistiedot",
+            "tunnistetiedot",
+            "valtuustiedot",
+            sources=(_sources.MICROSOFT_TERMINOLOGY,),
+        ),
+        concept("passphrase", "tunnuslause", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
     ),
     legacy_encodings=("cp1252",),
     password_pack=PACK,
@@ -103,5 +124,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_PASSWORD,
         _sources.WIKTIONARY_USERNAME,
         _sources.PYTHON_CODECS,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

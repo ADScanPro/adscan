@@ -218,7 +218,7 @@ MESSAGES: dict[str, Message] = {
     "Who is in it": "成員",
     "Your own defences": "貴單位自身的防禦",
     "and %(n)s more": {"other": "及另外 %(n)s 項"},
-    "baseline %(band)s %(score)s": "基準 %(band)s %(score)s",
+    'catalog baseline %(band)s': '型錄基準 %(band)s',
     "each reach %(n)s compromise route": {"other": "，各可到達 %(n)s 條入侵路徑"},
     "nothing outstanding": "沒有待處理項目",
     "of %(n)s identified attack path": {"other": "共識別 %(n)s 條攻擊路徑"},

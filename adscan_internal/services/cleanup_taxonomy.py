@@ -317,6 +317,10 @@ KIND_DACL_ACE_ADDED = "dacl_ace_added"
 KIND_OWNER_CHANGED = "owner_changed"
 #: A group membership ADscan added (never a membership that already existed).
 KIND_GROUP_MEMBERSHIP_ADDED = "group_membership_added"
+#: An AD-integrated DNS A record ADscan created (the ESC8 Kerberos-relay DNS
+#: alias, or the cross-org TGT delegation alias). Removed at exit (deleted over
+#: LDAP and confirmed), or manual_required naming the record.
+KIND_DNS_RECORD_ADDED = "dns_record_added"
 
 # ── Remote-artefact kinds (files ADscan writes on an assessed HOST) ───────────
 # These are not directory objects: nothing in Active Directory changes, but a
@@ -998,6 +1002,16 @@ def ca_backup_service_remediation(
         "SERVICE_NAME", service_name or _FILL["temporary_service"]
     )
     return body.replace("CA_HOST", ca_host or _FILL["ca_host"])
+
+
+def dns_record_added_remediation(*, fqdn: str | None = None, zone: str | None = None) -> str:
+    """Render the client-facing remediation for an ADIDNS A record ADscan created."""
+    record = (fqdn or "").strip()
+    zone_name = (zone or "").strip()
+    if record and zone_name and record.lower().endswith("." + zone_name.lower()):
+        record = record[: -(len(zone_name) + 1)]
+    body = gettext(MANUAL_DNS_RECORD).replace("ZONE", zone_name or "ZONE")
+    return body.replace("RECORD", record or fqdn or "RECORD")
 
 
 def object_restored_remediation(object_dn: str | None) -> str:

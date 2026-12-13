@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any
 from datetime import datetime, timezone
 from pathlib import Path
@@ -167,7 +169,7 @@ def run_ask_setup(shell: Any) -> None:
         return
     provider = AIProvider(provider_choice)
     model_default = _default_model_for_provider(provider)
-    model_value = Prompt.ask(
+    model_value = _prompt_events.ask_as("ai.run_ask_setup.model_identifier", Prompt.ask)(
         "Model identifier",
         default=config.model if config.provider == provider else model_default,
     )
@@ -182,7 +184,7 @@ def run_ask_setup(shell: Any) -> None:
         AIProvider.GEMINI,
         AIProvider.OPENAI_COMPATIBLE,
     }:
-        api_key_value = Prompt.ask(
+        api_key_value = _prompt_events.ask_as("ai.run_ask_setup.api_key_leave_blank", Prompt.ask)(
             "API key (leave blank to keep existing)",
             default=api_key_value,
             password=True,
@@ -196,7 +198,7 @@ def run_ask_setup(shell: Any) -> None:
             if provider == AIProvider.OLLAMA
             else "http://localhost:4000/v1"
         )
-        base_url_value = Prompt.ask("Base URL", default=default_url)
+        base_url_value = _prompt_events.ask_as("ai.run_ask_setup.base_url", Prompt.ask)("Base URL", default=default_url)
 
     if provider in {
         AIProvider.CODEX_CLI,
@@ -230,7 +232,7 @@ def run_ask_setup(shell: Any) -> None:
         )
         command_template = profile_default_template
         auth_check_command = profile_default_auth_check
-        preflight_enabled = Confirm.ask(
+        preflight_enabled = _prompt_events.ask_as("ai.run_ask_setup.enable_preflight_checks_before", Confirm.ask)(
             "Enable preflight checks before running prompts?",
             default=config.external_cli.preflight_enabled,
         )
@@ -240,7 +242,7 @@ def run_ask_setup(shell: Any) -> None:
             print_info(f"Selected profile: {profile.display_name}")
             print_info(f"Login hint: {profile.login_hint}")
             print_info(f"Docs: {profile.docs_url}")
-        accepted = Confirm.ask(
+        accepted = _prompt_events.ask_as("ai.run_ask_setup.codex_subscription_mode_sends", Confirm.ask)(
             "Codex subscription mode sends prompts/context to OpenAI. Continue?",
             default=False,
         )
@@ -269,7 +271,7 @@ def run_ask_setup(shell: Any) -> None:
         AIProvider.GEMINI,
         AIProvider.OPENAI_COMPATIBLE,
     }:
-        accepted = Confirm.ask(
+        accepted = _prompt_events.ask_as("ai.run_ask_setup.cloud_mode_may_send", Confirm.ask)(
             "Cloud mode may send sensitive data to third-party providers. Continue?",
             default=False,
         )
@@ -288,7 +290,7 @@ def run_ask_setup(shell: Any) -> None:
         preflight_enabled=config.external_cli.preflight_enabled,
         codex_transport=config.codex_transport,
     )
-    if not Confirm.ask("Save this AI configuration?", default=True):
+    if not _prompt_events.ask_as("ai.run_ask_setup.save_ai_configuration", Confirm.ask)("Save this AI configuration?", default=True):
         print_warning("Setup cancelled by user.")
         return
 
@@ -1105,7 +1107,7 @@ def _run_interactive_ask(shell: Any) -> None:
         return
     print_info("AI interactive mode. Type 'exit' to close.")
     while True:
-        prompt = Prompt.ask("ask")
+        prompt = _prompt_events.ask_as("ai.run_interactive_ask", Prompt.ask)("ask")
         if prompt.strip().lower() in {"exit", "quit", ":q"}:
             break
         if not prompt.strip():
@@ -1203,14 +1205,14 @@ def _select_option(
     """
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
-        idx = selector(title, options, default_idx)
+        idx = _prompt_events.ask_as("ai.select_option.selector", selector)(title, options, default_idx)
         if idx is None:
             return None
         if 0 <= int(idx) < len(options):
             return options[int(idx)]
         return None
 
-    return Prompt.ask(
+    return _prompt_events.ask_as("ai.select_option.prompt_ask", Prompt.ask)(
         title,
         choices=options,
         default=options[default_idx] if 0 <= default_idx < len(options) else options[0],

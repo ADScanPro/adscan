@@ -22,6 +22,8 @@ MESSAGES: dict[str, Message] = {
     "Disable the HTTP web-enrollment interface on this CA and require HTTPS for certificate enrollment. HTTP carries no TLS channel to bind, so it accepts relayed authentication and channel binding cannot protect it.": "Deshabilite la interfaz de inscripción web por HTTP en esta CA y exija HTTPS para la inscripción de certificados. HTTP no tiene un canal TLS al que vincular la autenticación, así que acepta autenticación por relay y el channel binding no puede protegerla.",
     "Enforce Extended Protection for Authentication (channel binding) on the HTTPS certificate-enrollment site so a relayed session is bound to its TLS channel and rejected.": "Aplique la protección extendida para la autenticación (channel binding) en el sitio HTTPS de inscripción de certificados, para que una sesión obtenida por relay quede vinculada a su canal TLS y se rechace.",
     "HTTP and HTTPS": "HTTP y HTTPS",
+    "The coerced authentication was relayed over Kerberos, because NTLM is disabled on the target.": "La autenticación coaccionada se retransmitió por Kerberos, porque NTLM está deshabilitado en el objetivo.",
+    "The coerced authentication was relayed over NTLM.": "La autenticación coaccionada se retransmitió por NTLM.",
     "Restrict certificate web enrollment: require HTTPS with Extended Protection for Authentication (channel binding), and disable the HTTP enrollment interface where it is not required.": "Restrinja la inscripción web de certificados. Exija HTTPS con la protección extendida para la autenticación (channel binding) y deshabilite la interfaz de inscripción por HTTP donde no se necesite.",
     "Web enrollment is exposed over {available}; channel binding (EPA) does not apply to an HTTP endpoint.": "La inscripción web está expuesta por {available}; el channel binding (EPA) no es aplicable a un punto de conexión HTTP.",
     "Web enrollment is exposed over {available}; channel binding (EPA) is enforced.": "La inscripción web está expuesta por {available}; el channel binding (EPA) está aplicado.",
@@ -156,6 +158,8 @@ MESSAGES: dict[str, Message] = {
     # ── attack_path_execution_events ──────────────────────────────────────────
     "Not executed: no account could be confirmed to revoke the certificate on this certification authority.": "No ejecutado. No se pudo confirmar ninguna cuenta capaz de revocar el certificado en esta entidad de certificación.",
     "Not executed: the cleanup account could not be confirmed to undo this change.": "No ejecutado. No se pudo confirmar que la cuenta de limpieza pueda deshacer este cambio.",
+    "Not executed: the certificate authority belongs to another domain and was not contacted from this domain's collection.": "No ejecutado. La entidad de certificación pertenece a otro dominio y no se contactó desde la recolección de este dominio.",
+    'Not run. The certificate authority belongs to another domain and is assessed with that domain, so ADscan requested no certificate from it here.': "No se ejecutó. La entidad de certificación pertenece a otro dominio y se evalúa con ese dominio, así que ADscan no le solicitó ningún certificado aquí.",
     # ── adscan_core/scan_policy/cleanup_dependent_labels.py ───────────────────
     "Not executed: undoing its change needs a cleanup account, and none was supplied for this scan.": (
         "No ejecutado. Deshacer su cambio requiere una cuenta de limpieza, y no se proporcionó "
@@ -243,6 +247,8 @@ MESSAGES: dict[str, Message] = {
     "Run as {principal}, a credential ADscan obtained through another route.": "Ejecutado como {principal}, una credencial que ADscan obtuvo a través de otra ruta.",
     "Proven on another route (from {origin_source} to {origin_target}); not run again on this route.": "Demostrado en otra ruta (de {origin_source} a {origin_target}); no se volvió a ejecutar en esta ruta.",
     "Proven on another route; not run again on this route.": "Demostrado en otra ruta; no se volvió a ejecutar en esta ruta.",
+    "Proven on Path {path} (from {origin_source} to {origin_target}); not run again on this route.": "Demostrado en la Ruta {path} (de {origin_source} a {origin_target}); no se volvió a ejecutar en esta ruta.",
+    "Proven on Path {path}; not run again on this route.": "Demostrado en la Ruta {path}; no se volvió a ejecutar en esta ruta.",
     "Membership of the domain's built-in Administrators group, through a writable Group Policy object that applies to a domain controller": "Pertenencia al grupo integrado Administrators del dominio, a través de un objeto de directiva de grupo modificable que se aplica a un controlador de dominio",
     "Relay of a domain controller's NTLMv1 authentication into resource-based delegation, which yields a service ticket as that domain controller's own account": "Relay de la autenticación NTLMv1 de un controlador de dominio hacia una delegación basada en recursos, que proporciona un ticket de servicio como la cuenta de ese mismo controlador de dominio",
     "The coercion request was sent, but the target never authenticated back.": "Se envió la solicitud de coerción, pero el objetivo no llegó a autenticarse de vuelta.",
@@ -762,6 +768,9 @@ MESSAGES: dict[str, Message] = {
     "Russian": "ruso",
     "Arabic": "árabe",
     "Hindi": "hindi",
+    "Greek": "griego",
+    "Hebrew": "hebreo",
+    "Thai": "tailandés",
     "language setting {tag} on {n} user": {
         "one": "configuración de idioma {tag} en {n} usuario",
         "other": "configuración de idioma {tag} en {n} usuarios",
@@ -1132,17 +1141,23 @@ MESSAGES: dict[str, Message] = {
     "The trust between the two domains carries this reach, so control of {source} also exposes {target}.": "La relación de confianza entre los dos dominios permite este alcance, así que el control de {source} también expone {target}.",
     "They appear in this report from directory data only and were not assessed.": "Aparecen en este informe solo a partir de datos del directorio y no se evaluaron.",
     "This exclusion matched nothing; check the name.": "Esta exclusión no coincidió con nada; revise el nombre.",
+    "This route depends on the certification authority {where}, a domain outside the engagement scope, so it was not executed from that point on.": {
+        "one": "Esta ruta depende de la entidad de certificación {where}, un dominio fuera del alcance de la evaluación, así que no se ejecutó a partir de ese punto.",
+        "other": "Esta ruta depende de las entidades de certificación {where}, dominios fuera del alcance de la evaluación, así que no se ejecutó a partir de ese punto.",
+    },
     "This route passes through {where}, so it was not executed from that point on.": "Esta ruta pasa por {where}, así que no se ejecutó a partir de ese punto.",
     "This route passes through {where}, which is outside the engagement scope, so it was not executed from that point on.": {
         "one": "Esta ruta pasa por {where}, que está fuera del alcance de la evaluación, así que no se ejecutó a partir de ese punto.",
         "other": "Esta ruta pasa por {where}, que están fuera del alcance de la evaluación, así que no se ejecutó a partir de ese punto.",
     },
+    "a certificate request": "una solicitud de certificado",
     "a child-to-parent escalation over the forest trust": "una escalada de dominio hijo a dominio padre a través de la relación de confianza del bosque",
     "a computer or account that could not be confirmed as within the engagement scope": "un equipo o una cuenta que no se pudo confirmar dentro del alcance de la evaluación",
     "a cross-forest ticket delegation over the trust": "una delegación de tickets entre bosques a través de la relación de confianza",
     "a domain outside the engagement scope": "un dominio fuera del alcance de la evaluación",
     "a scope entry that could apply had not been matched to a directory object": "una entrada del alcance que podía aplicarse no se había asociado a un objeto del directorio",
     "address {value} on {where}": "dirección {value} en {where}",
+    "{ca}, in {domain}": "{ca}, en {domain}",
     "an excluded computer or account": "un equipo o una cuenta excluidos",
     "as confirmed by the operator before collection": "según confirmó el operador antes de la recopilación",
     "as set by the scan policy": "según lo definió la política de análisis",

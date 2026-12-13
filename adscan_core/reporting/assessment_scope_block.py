@@ -138,9 +138,16 @@ RUN_BY_NOTE = gettext_noop(
     "lets the auditor match the scan policy against the written authorization."
 )
 NO_LIMITATIONS = gettext_noop("No limitations or coverage gaps were recorded for this assessment.")
+#: One basis for every framework (gate 15.1.0: ENS, NIS2 and DORA were counted
+#: over their transcribed universe and ISO 27001, PCI DSS and CIS over the
+#: measures related to the checks, in one row). Only the related set exists for
+#: every framework, so every line counts over it and the note says so. The
+#: universe counts stay in the control evidence index, where each is labelled.
 NOT_ASSESSED_NOTE = gettext_noop(
-    "A measure is not assessed when no check in this scan tests it. The counts are per "
-    "framework. They are never added across frameworks."
+    "Each count is taken over the measures of that framework that this scan's checks "
+    "relate to, so every line uses the same basis. Where the framework's full list is "
+    "transcribed, its size follows. A measure counts as not assessed when no check in "
+    "this scan tested it. The counts are never added across frameworks."
 )
 METHODOLOGY_NOTE = gettext_noop(
     "See the methodology section of the Security Assessment Report in this kit. It sets out how "
@@ -478,6 +485,14 @@ def _limitation_statements(facts: Mapping[str, Any]) -> list[str]:
 
 
 def _not_assessed_row(frameworks: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """One line per framework, every line counted over the same basis.
+
+    The basis is the measures of the framework that this scan's checks relate
+    to, the only set every framework has, and :data:`NOT_ASSESSED_NOTE` states
+    it. A transcribed universe follows as context ("out of 73 measures in
+    Anexo II"), never as the basis. A framework with no related measure states
+    nothing.
+    """
     items = []
     for fw in frameworks or ():
         if not isinstance(fw, Mapping):
@@ -487,35 +502,25 @@ def _not_assessed_row(frameworks: Iterable[Mapping[str, Any]]) -> dict[str, Any]
         if total <= 0:
             continue
         key = _text(fw.get("key")).lower()
-        universe = framework_universe_total(key)
         label = _text(fw.get("label")) or key.upper()
         count = format_int(int(counts.get("not_assessed") or 0))
-        if "universe_not_assessed" in counts and universe and key in _UNIVERSE_PHRASES:
-            items.append(
-                pgettext("scope block", NOT_ASSESSED_OVER_UNIVERSE_PHRASE).format(
-                    framework=label,
-                    count=format_int(int(counts.get("universe_not_assessed") or 0)),
-                    universe=universe_phrase(key, int(counts.get("universe_total") or universe)),
-                )
-            )
-            continue
+        universe = framework_universe_total(key)
         if universe and key in _UNIVERSE_PHRASES:
+            # The framework's full size is context, never the basis of the count.
             items.append(
                 pgettext("scope block", _NOT_ASSESSED_UNIVERSE_PHRASE).format(
                     framework=label,
                     count=count,
                     related=format_int(total),
-                    universe=pgettext("scope block", _UNIVERSE_PHRASES[key]).format(
-                        n=format_int(universe)
-                    ),
+                    universe=universe_phrase(key, universe),
                 )
             )
-        else:
-            items.append(
-                pgettext("scope block", _NOT_ASSESSED_RELATED_PHRASE).format(
-                    framework=label, count=count, related=format_int(total)
-                )
+            continue
+        items.append(
+            pgettext("scope block", _NOT_ASSESSED_RELATED_PHRASE).format(
+                framework=label, count=count, related=format_int(total)
             )
+        )
     if not items:
         return None
     return _row(ROW_NOT_ASSESSED, items=items, note=gettext(NOT_ASSESSED_NOTE))

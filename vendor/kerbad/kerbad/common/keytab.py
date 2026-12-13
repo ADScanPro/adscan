@@ -250,8 +250,8 @@ class Keytab:
 
     def to_file(self, filename:str):
         """Writes the keytab to a file"""
-        with open(filename, 'wb') as f:
-            f.write(self.to_bytes())
+        from kerbad.common.utils import write_private_file
+        write_private_file(filename, self.to_bytes())
 
     def __repr__(self):
         t = '=== Keytab ===\r\n'

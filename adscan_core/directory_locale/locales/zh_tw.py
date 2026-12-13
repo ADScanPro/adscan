@@ -14,7 +14,12 @@ CP950.
 from __future__ import annotations
 
 from adscan_core.directory_locale.locales import _east_asian, _sources
-from adscan_core.directory_locale.model import DirectoryLocale, account, password
+from adscan_core.directory_locale.model import (
+    DirectoryLocale,
+    account,
+    concept,
+    password,
+)
 from adscan_core.directory_locale.scripts import HAN
 from adscan_core.password_locales.data.zh_tw import PACK
 
@@ -37,6 +42,13 @@ LOCALE = DirectoryLocale(
         account("帳戶"),
         account("賬戶"),
     ),
+    concepts=(
+        concept("pin", "個人識別碼", "pin碼", sources=(_sources.WIKTIONARY_PIN,)),
+        concept("secret_key", "密鑰", "金鑰", sources=(_sources.WIKTIONARY_KEY,)),
+        concept("access_code", "存取碼", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("credentials", "登入資訊", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("passphrase", "複雜密碼", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+    ),
     legacy_encodings=("cp950",),
     colon_marks=_east_asian.COLON_MARKS,
     equals_marks=_east_asian.EQUALS_MARKS,
@@ -52,5 +64,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_USERNAME,
         _sources.PYTHON_CODECS,
         _sources.PRODUCTION_DETECTOR,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

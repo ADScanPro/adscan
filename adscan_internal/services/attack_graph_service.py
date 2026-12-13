@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import copy
 import hashlib
 import json
@@ -215,9 +217,25 @@ _DUPLICATE_LABEL_DEBUG_SAMPLE_LIMIT = 5
 
 # Edge classification for CTEM correlation (centralized in attack_step_catalog).
 EXPLOITATION_EDGE_VULN_KEYS: dict[str, str] = get_exploitation_relation_vuln_keys()
-ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS = os.getenv(
-    "ADSCAN_ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS", "1"
-).strip().lower() in {"1", "true", "yes", "on"}
+#: Explicit override of terminal-membership expansion. ``None`` (the default)
+#: means "read ``ADSCAN_ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS`` when asked", so
+#: the answer follows the environment of the moment instead of whichever value
+#: the process had when this module was first imported.
+ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS: bool | None = None
+
+
+def attack_path_expand_terminal_memberships() -> bool:
+    """Whether terminal-membership expansion is on, read at call time.
+
+    The override constant wins when set; otherwise the environment variable
+    (default on) decides, exactly as the former import-time constant did.
+    """
+    if ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS is not None:
+        return bool(ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS)
+    return os.getenv(
+        "ADSCAN_ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS", "1"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+
 
 _ATTACK_PATH_DEBUG_SUMMARY_TABLES_ENABLED = True
 _EVERYONE_SID = "S-1-1-0"
@@ -1321,6 +1339,22 @@ def resolve_principal_groups(
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
+
+    from adscan_core.offline_analysis import (  # noqa: PLC0415
+        GAP_MEMBERSHIP,
+        note_offline_gap,
+        offline_analysis_active,
+    )
+
+    if offline_analysis_active(shell):
+        # An offline analysis contacts no host: a membership the workspace does
+        # not hold stays unknown (declared), never read from the directory.
+        note_offline_gap(GAP_MEMBERSHIP)
+        print_info_debug(
+            f"[membership] no membership recorded for {marked_principal}@{marked_domain}; "
+            "offline analysis, the directory is not queried."
+        )
+        return {"groups": [], "group_sids": [], "source": "none"}
 
     print_info_debug(
         f"[membership] BloodHound unavailable for {marked_principal}@{marked_domain}; "
@@ -3073,7 +3107,7 @@ def _operator_declines_sampled_routes(
             return False
         from adscan_core.rich_output import confirm_ask  # noqa: PLC0415
 
-        return not confirm_ask(
+        return not _prompt_events.ask_as("attack_graph.operator_declines_sampled_routes", confirm_ask)(
             "Continue with a representative sample of routes?", default=True
         )
     except Exception as prompt_exc:  # noqa: BLE001 — never block discovery on a prompt
@@ -3183,10 +3217,13 @@ def _resolve_tier2_exposure_for_graph(
         if not terminals:
             return None
         from adscan_internal.services.chokepoint_cardinality import (
-            tier2_exposure_ratio,
+            tier2_exposure_ratio_from_reach,
         )
+        from adscan_internal.services.object_reach import object_reach_for_graph
 
-        return tier2_exposure_ratio(graph, value_terminals=terminals)
+        # Read from each object's Compromise Reach (layer 1), the derivation the
+        # account figures of the user axis read too.
+        return tier2_exposure_ratio_from_reach(graph, object_reach_for_graph(graph))
     except Exception as exc:  # noqa: BLE001 — the ratio is best-effort.
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -3498,6 +3535,20 @@ def _structural_token_digest(token: str) -> int:
     )
 
 
+def _stamped_tier_token(node: Mapping[str, Any]) -> str:
+    """Return the node's stamped ``privilege_tier`` (lower-case), or ``""``.
+
+    Same read order as ``compromise_class.node_stamped_privilege_tier``
+    (``properties`` first, then top level), inlined so the per-node hash stays
+    cheap and needs no enum parse.
+    """
+    props = node.get("properties")
+    raw = props.get("privilege_tier") if isinstance(props, Mapping) else None
+    if raw is None:
+        raw = node.get("privilege_tier")
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
 def _graph_structural_hash(graph: dict[str, Any]) -> str:
     """Return a stable structural fingerprint of an attack graph.
 
@@ -3506,7 +3557,11 @@ def _graph_structural_hash(graph: dict[str, Any]) -> str:
     ``admit_frontier_edge`` / ``_is_nontraversable_attack_edge``):
 
     - the NODE set (id + ``kind`` — ``kind`` gates the ``WriteSPN`` → Computer
-      non-traversable rule; it is a structural attribute, never a status field);
+      non-traversable rule; it is a structural attribute, never a status field)
+      plus each node's STAMPED ``privilege_tier``: the engine decides where a
+      route stops and which targets count as Tier 0 from it, and a client tier
+      correction (``tier_overrides``) changes only that stamp, so a correction
+      must move the epoch. A node without a stamp hashes exactly as before;
     - the EDGE set as ``(from, relation, to)`` triples, endpoint-key-agnostic
       (``from``/``source`` and ``to``/``target``, mirroring every graph consumer
       so a freshly-inserted ``source``/``target``-keyed derived edge counts).
@@ -3553,7 +3608,9 @@ def _graph_structural_hash(graph: dict[str, Any]) -> str:
             if not node_id:
                 continue
             kind = str(node.get("kind") or "").strip().lower()
-            node_sum += _structural_token_digest(f"{node_id}\x1f{kind}")
+            tier = _stamped_tier_token(node)
+            token = f"{node_id}\x1f{kind}" if not tier else f"{node_id}\x1f{kind}\x1f{tier}"
+            node_sum += _structural_token_digest(token)
             node_count += 1
 
         edges = graph.get("edges")
@@ -3743,6 +3800,11 @@ def attack_paths_epoch_fingerprint(shell: object, domain: str) -> tuple[Any, ...
         return _mtime_epoch_fingerprint(shell, domain)
 
 
+#: The status of a step closed with certainty by the environment's topology or
+#: configuration (``relay_status_constants.CONFIGURATION_CLOSE_STATUS``). Never
+#: promoted by a proven twin of the same label-space hop.
+_CLOSED_EDGE_STATUS = "closed_by_configuration"
+
 # Fully-proven EDGE statuses (a real execution succeeded), ranked strongest-last.
 # These are EDGE statuses only — "partial" is a PATH status a chain earns from a
 # proven step and is never an edge status, so it is deliberately absent here.
@@ -3753,27 +3815,60 @@ _PROVEN_EXECUTION_EDGE_STATUS_RANK: dict[str, int] = {
 }
 
 
-def _edge_hop_label_key(
-    edge: Mapping[str, Any], label_for: Callable[[str], str]
-) -> tuple[str, str, str] | None:
-    """Return the label-space ``(from, relation, to)`` identity for one edge.
+#: ``(from name, from realm, relation, to name, to realm)``: one logical hop.
+HopKey = tuple[str, str, str, str, str]
+
+
+def _hop_endpoint_key(label: str) -> tuple[str, str]:
+    """``(name, realm)`` of one hop endpoint label, the realm kept.
+
+    The name is :func:`_normalize_account` (realm stripped, lower-cased), so the
+    twins of ONE principal (its SID-keyed node and an execution recorder's
+    label-keyed entry node) still collapse. The realm is read from the label's
+    own ``name@REALM`` / ``REALM\\name`` form and lower-cased, so the same names
+    in two domains (``Domain Admins`` of a child and of its parent) never do. A
+    label without a realm (a host FQDN, which is already unique) keeps ``""``.
+    """
+    raw = strip_sensitive_markers(str(label or "")).strip()
+    realm = ""
+    if "@" in raw:
+        realm = raw.rsplit("@", 1)[1]
+    elif "\\" in raw:
+        realm = raw.split("\\", 1)[0]
+    return _normalize_account(raw), realm.strip().rstrip(".").lower()
+
+
+def hop_key(from_label: str, relation: str, to_label: str) -> HopKey | None:
+    """The realm-aware identity of one hop: the ONE key for twin folds and status reads.
+
+    Both :func:`reconcile_proven_execution_edge_status` and the warm-serve status
+    index (:func:`_build_current_edge_status_index`, read by
+    :func:`_rederive_cached_record_statuses`) key a hop here, so a proven
+    execution is folded only onto a twin of the same domain and host, never onto
+    the same relation between same-named objects of another domain.
+    """
+    rel = str(relation or "").strip().lower()
+    if not rel or not str(from_label or "").strip() or not str(to_label or "").strip():
+        return None
+    from_name, from_realm = _hop_endpoint_key(from_label)
+    to_name, to_realm = _hop_endpoint_key(to_label)
+    return (from_name, from_realm, rel, to_name, to_realm)
+
+
+def _edge_hop_label_key(edge: Mapping[str, Any], label_for: Callable[[str], str]) -> HopKey | None:
+    """Return the label-space :func:`hop_key` for one edge (``None`` when malformed).
 
     LABEL-space (not node-id) so two edges that model the SAME logical hop through
     DIFFERENT node representations of one principal (e.g. the collector's
     SID-keyed ``Domain Users`` node and an execution recorder's label-keyed
-    ``Domain Users`` entry node) collapse to the same key. Returns ``None`` for a
-    malformed edge.
+    ``Domain Users`` entry node) collapse to the same key; the realm is kept, so
+    the same names in another domain do not.
     """
     from_id = str(edge.get("from") or edge.get("source") or "")
     to_id = str(edge.get("to") or edge.get("target") or "")
-    relation = str(edge.get("relation") or "").strip().lower()
-    if not from_id or not to_id or not relation:
+    if not from_id or not to_id:
         return None
-    return (
-        _normalize_account(label_for(from_id)),
-        relation,
-        _normalize_account(label_for(to_id)),
-    )
+    return hop_key(label_for(from_id), str(edge.get("relation") or ""), label_for(to_id))
 
 
 def reconcile_proven_execution_edge_status(graph: dict[str, Any]) -> int:
@@ -3822,7 +3917,7 @@ def reconcile_proven_execution_edge_status(graph: dict[str, Any]) -> int:
         return node_id
 
     # Strongest proven status observed per logical hop.
-    proven_by_hop: dict[tuple[str, str, str], str] = {}
+    proven_by_hop: dict[HopKey, str] = {}
     for edge in edges:
         if not isinstance(edge, dict):
             continue
@@ -3847,7 +3942,9 @@ def reconcile_proven_execution_edge_status(graph: dict[str, Any]) -> int:
             new_edges.append(edge)
             continue
         status = str(edge.get("status") or "").strip().lower()
-        if status in _PROVEN_EXECUTION_EDGE_STATUS_RANK:
+        if status in _PROVEN_EXECUTION_EDGE_STATUS_RANK or status == _CLOSED_EDGE_STATUS:
+            # A step closed with certainty by its own topology or configuration
+            # keeps that verdict over any twin.
             new_edges.append(edge)
             continue
         key = _edge_hop_label_key(edge, _label_for)
@@ -3864,12 +3961,12 @@ def reconcile_proven_execution_edge_status(graph: dict[str, Any]) -> int:
     return upgraded
 
 
-def _build_current_edge_status_index(graph: dict[str, Any]) -> dict[tuple[str, str, str], str]:
-    """Index the warm graph's CURRENT edge statuses by ``(from, relation, to)`` label.
+def _build_current_edge_status_index(graph: dict[str, Any]) -> dict[HopKey, str]:
+    """Index the warm graph's CURRENT edge statuses by :func:`hop_key`.
 
-    Endpoints are resolved node-id -> label and normalized with
-    :func:`_normalize_account` so they compare against a cached step's
-    ``details.from``/``details.to`` labels. Relation is lower-cased. When two
+    Endpoints are resolved node-id -> label and keyed realm-aware, so they
+    compare against a cached step's ``details.from``/``details.to`` labels and a
+    step of one domain never reads another domain's same-named hop. When two
     edges share one label-space hop (an alias/entry-node twin of the same
     principal), the PROVEN status wins over a discovered/theoretical one — the
     same reconciliation :func:`reconcile_proven_execution_edge_status` applies to
@@ -3877,7 +3974,7 @@ def _build_current_edge_status_index(graph: dict[str, Any]) -> dict[tuple[str, s
     recompute. Best-effort: a malformed graph yields an empty index (no
     re-derivation, cached serve).
     """
-    index: dict[tuple[str, str, str], str] = {}
+    index: dict[HopKey, str] = {}
     nodes = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
     edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
 
@@ -3890,18 +3987,18 @@ def _build_current_edge_status_index(graph: dict[str, Any]) -> dict[tuple[str, s
     for edge in edges:
         if not isinstance(edge, dict):
             continue
-        from_id = str(edge.get("from") or edge.get("source") or "")
-        to_id = str(edge.get("to") or edge.get("target") or "")
-        relation = str(edge.get("relation") or "").strip().lower()
         status = str(edge.get("status") or "").strip().lower()
-        if not from_id or not to_id or not relation or not status:
+        key = _edge_hop_label_key(edge, _label_for)
+        if key is None or not status:
             continue
-        key = (
-            _normalize_account(_label_for(from_id)),
-            relation,
-            _normalize_account(_label_for(to_id)),
-        )
         existing = index.get(key)
+        if existing == _CLOSED_EDGE_STATUS:
+            # A closed step keeps its verdict over any twin (see
+            # ``reconcile_proven_execution_edge_status``).
+            continue
+        if status == _CLOSED_EDGE_STATUS:
+            index[key] = status
+            continue
         if existing is not None and _edge_status_rank(existing) >= _edge_status_rank(status):
             # Keep the stronger-proof status: a proven execution twin must not be
             # overwritten by a later discovered/theoretical edge of the same hop.
@@ -3959,14 +4056,13 @@ def _rederive_cached_record_statuses(
             for step in steps:
                 if not isinstance(step, dict):
                     continue
-                relation = str(step.get("action") or "").strip().lower()
                 details = step.get("details") if isinstance(step.get("details"), dict) else {}
-                key = (
-                    _normalize_account(str(details.get("from") or "")),
-                    relation,
-                    _normalize_account(str(details.get("to") or "")),
+                key = hop_key(
+                    str(details.get("from") or ""),
+                    str(step.get("action") or ""),
+                    str(details.get("to") or ""),
                 )
-                current = status_index.get(key)
+                current = status_index.get(key) if key is not None else None
                 if current is None:
                     continue
                 # Route the RAW edge status through the SAME display transform the
@@ -7528,7 +7624,9 @@ def get_rodc_prp_control_paths(
 
 def _inventory_adcs_path(domain_dir: str, filename: str) -> str:
     """Return path to a native-collector inventory file inside domain_dir."""
-    return os.path.join(domain_dir, "inventory", filename)
+    from adscan_core.graph_file_reader import inventory_file_in_dir  # noqa: PLC0415
+
+    return str(inventory_file_in_dir(domain_dir, filename))
 
 
 def load_adcs_attack_step_records(domain_dir: str) -> "list | None":
@@ -8286,6 +8384,19 @@ def _attack_path_get_recursive_groups(
     snapshot_empty = snapshot_groups is not None and not snapshot_groups
     if snapshot_groups:
         return snapshot_groups
+
+    from adscan_core.offline_analysis import (  # noqa: PLC0415
+        GAP_MEMBERSHIP,
+        note_offline_gap,
+        offline_analysis_active,
+    )
+
+    if offline_analysis_active(shell):
+        # An offline analysis contacts no host: what the workspace holds is the
+        # answer, and a principal it does not cover is recorded as a gap.
+        if snapshot_groups is None:
+            note_offline_gap(GAP_MEMBERSHIP)
+        return []
 
     if snapshot_empty:
         try:
@@ -11336,66 +11447,6 @@ class CredentialSourceStep:
     entry_kind: str = ""
     notes: dict[str, Any] = field(default_factory=dict)
     record_on_failure: bool = False
-
-
-# Relocated to attack_graph_core (shell-free) so the shared core non-domain listing
-# collapse can consume it; aliased here so existing callsites/imports are unchanged.
-_is_collectable_computers_scope_node = attack_graph_core.is_collectable_computers_scope_node
-
-
-def _is_scope_expandable_computer_node(node: dict[str, Any] | None) -> bool:
-    """Return True when a graph node is a real computer target for scope edges."""
-    if not isinstance(node, dict) or _node_kind(node) != "Computer":
-        return False
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    if props.get("is_smb_host") is False or props.get("is_gmsa") is True:
-        return False
-    return str(props.get("account_type") or "").strip().casefold() != "gmsa"
-
-
-def _expand_collectable_computers_scope_edge(
-    graph: dict[str, Any],
-    edge: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Expand a compressed group-inferred host access edge into runtime host edges."""
-    relation = str(edge.get("relation") or "").strip()
-    if relation not in {"CanRDP", "CanPSRemote"}:
-        return [edge]
-    nodes_map = graph.get("nodes")
-    if not isinstance(nodes_map, dict):
-        return [edge]
-    target_id = str(edge.get("to") or "").strip()
-    target_node = nodes_map.get(target_id)
-    if not _is_collectable_computers_scope_node(target_node):
-        return [edge]
-
-    expanded: list[dict[str, Any]] = []
-    original_notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
-    for computer_id, computer_node in nodes_map.items():
-        if not _is_scope_expandable_computer_node(computer_node):
-            continue
-        expanded_edge = dict(edge)
-        expanded_edge["to"] = str(computer_id)
-        expanded_edge["edge_type"] = str(edge.get("edge_type") or "native_ldap")
-        expanded_edge["notes"] = {
-            **original_notes,
-            "compressed_target": target_id,
-            "target_selector": "all_collectable_computers",
-            "scope_expanded": True,
-        }
-        expanded.append(expanded_edge)
-    return expanded
-
-
-def _iter_runtime_graph_edges(graph: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    """Yield persisted edges, expanding compressed scope edges for path search."""
-    edges = graph.get("edges")
-    if not isinstance(edges, list):
-        return
-    for edge in edges:
-        if not isinstance(edge, dict):
-            continue
-        yield from _expand_collectable_computers_scope_edge(graph, edge)
 
 
 @_runtime_writer("record_credential_source_steps")
@@ -15266,6 +15317,46 @@ def _with_crack_pass(
     return out
 
 
+def _roast_entry_sources(
+    shell: object,
+    domain: str,
+    graph: dict[str, Any],
+    *,
+    roast_type: str,
+    default_entry_label: str,
+    entry_label: str | None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return the ``(entry node id, source notes)`` pairs a roasting edge is drawn from.
+
+    The same sources the collector derivation draws
+    (``graph_build.passes.roasting.derive_roasting_edges``), so the recorder
+    updates the collector's edges in place: Authenticated Users for every
+    roasting technique and, for AS-REP roasting, also the stored ``Unauthenticated
+    (network access)`` entry, because the domain controller answers that request
+    with no credential. An explicit ``entry_label`` names one source only.
+    """
+    if entry_label:
+        return [(ensure_entry_node_for_domain(shell, domain, graph, label=entry_label), {})]
+    sources = [
+        (ensure_entry_node_for_domain(shell, domain, graph, label=default_entry_label), {})
+    ]
+    if roast_type == "asreproast":
+        from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+            REACHED_VIA_NETWORK_ACCESS,
+            unauthenticated_entry_notes,
+        )
+
+        ids = upsert_nodes(
+            graph, [network_position_entry_node_record(domain, REACHED_VIA_NETWORK_ACCESS)]
+        )
+        entry_id = next(iter(ids.values()), "")
+        if entry_id:
+            sources.append(
+                (entry_id, unauthenticated_entry_notes(REACHED_VIA_NETWORK_ACCESS))
+            )
+    return sources
+
+
 @_runtime_writer("upsert_roast_entry_edge")
 def upsert_roast_entry_edge(
     shell: object,
@@ -15293,11 +15384,13 @@ def upsert_roast_entry_edge(
         return False
     relation, principal_kind, default_entry_label = relation_info
     graph = load_attack_graph(shell, domain)
-    entry_id = ensure_entry_node_for_domain(
+    sources = _roast_entry_sources(
         shell,
         domain,
         graph,
-        label=entry_label or default_entry_label,
+        roast_type=roast_type_norm,
+        default_entry_label=default_entry_label,
+        entry_label=entry_label,
     )
     principal_id = ensure_principal_node_for_domain(
         shell,
@@ -15308,15 +15401,18 @@ def upsert_roast_entry_edge(
     )
     if str(status or "").strip().lower() == "success":
         notes = _with_crack_pass(shell, domain, username, notes)
-    upsert_edge(
-        graph,
-        from_id=entry_id,
-        to_id=principal_id,
-        relation=relation,
-        edge_type="entry_vector",
-        status=status,
-        notes=notes,
-    )
+    for entry_id, source_notes in sources:
+        edge_notes = dict(notes or {})
+        edge_notes.update(source_notes)
+        upsert_edge(
+            graph,
+            from_id=entry_id,
+            to_id=principal_id,
+            relation=relation,
+            edge_type="entry_vector",
+            status=status,
+            notes=edge_notes,
+        )
     save_attack_graph(shell, domain, graph)
     return True
 
@@ -15617,6 +15713,8 @@ def update_roast_entry_edge_status(
     wordlist: str | None = None,
     entry_label: str | None = None,
     reason_code: str | None = None,
+    credential_basis: str | None = None,
+    basis_detail: Mapping[str, Any] | None = None,
 ) -> bool:
     """Update the roasting entry edge status and append wordlist attempt notes.
 
@@ -15635,7 +15733,6 @@ def update_roast_entry_edge_status(
             render as a never-touched ``theoretical`` edge.
     """
     from adscan_core.reporting.attack_step_reason_codes import (
-        REASON_CODE_KEY,
         normalize_reason_code,
     )
 
@@ -15656,11 +15753,13 @@ def update_roast_entry_edge_status(
     relation, principal_kind, default_entry_label = relation_info
 
     graph = load_attack_graph(shell, domain)
-    entry_id = ensure_entry_node_for_domain(
+    sources = _roast_entry_sources(
         shell,
         domain,
         graph,
-        label=entry_label or default_entry_label,
+        roast_type=roast_type_norm,
+        default_entry_label=default_entry_label,
+        entry_label=entry_label,
     )
     principal_id = ensure_principal_node_for_domain(
         shell,
@@ -15671,6 +15770,73 @@ def update_roast_entry_edge_status(
     )
 
     now = _utc_now_iso()
+    for entry_id, source_notes in sources:
+        _write_roast_entry_edge_status(
+            shell,
+            domain,
+            graph,
+            entry_id=entry_id,
+            principal_id=principal_id,
+            relation=relation,
+            username=username,
+            status=status,
+            wordlist=wordlist,
+            reason_code_norm=reason_code_norm,
+            source_notes=source_notes,
+            now=now,
+            credential_basis=(credential_basis or "").strip(),
+            basis_detail=dict(basis_detail or {}),
+        )
+    save_attack_graph(shell, domain, graph)
+    return True
+
+
+#: The display fields a credential basis carries onto a roast edge's notes, read
+#: by ``step_evidence`` to word the step's statement.
+_CREDENTIAL_BASIS_FIELDS: tuple[str, ...] = ("recovered_on", "password_set_on", "hash_match")
+
+
+def _stamp_credential_basis(
+    notes: dict[str, Any], credential_basis: str, basis_detail: Mapping[str, Any] | None
+) -> None:
+    """Stamp ``credential_basis`` and its display fields onto a roast edge's notes.
+
+    A reused earlier-recovery password marks the roast step success and sets
+    ``credential_basis`` so ``step_evidence`` renders the reuse sentence instead
+    of the generic proven line. A no-op for an ordinary crack (empty basis).
+    """
+    if not str(credential_basis or "").strip():
+        return
+    notes["credential_basis"] = str(credential_basis).strip()
+    detail = basis_detail or {}
+    for key in _CREDENTIAL_BASIS_FIELDS:
+        value = detail.get(key)
+        if value not in (None, ""):
+            notes[key] = value
+
+
+def _write_roast_entry_edge_status(
+    shell: object,
+    domain: str,
+    graph: dict[str, Any],
+    *,
+    entry_id: str,
+    principal_id: str,
+    relation: str,
+    username: str,
+    status: str,
+    wordlist: str | None,
+    reason_code_norm: str,
+    source_notes: dict[str, Any],
+    now: str,
+    credential_basis: str = "",
+    basis_detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Advance one roasting edge's status and append the attempt (one source)."""
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        REASON_CODE_KEY,
+    )
+
     edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
     for edge in edges:
         if not isinstance(edge, dict):
@@ -15696,6 +15862,7 @@ def update_roast_entry_edge_status(
         else:
             attempts.append({"status": status, "at": now})
         notes["attempts"] = attempts
+        notes.update(source_notes)
         # Stamp the structured reason code so the cause (e.g. hash captured but
         # not cracked) reaches the client. Written regardless of whether the
         # status rank advanced: the status may stay ``failed`` while the reason
@@ -15704,14 +15871,14 @@ def update_roast_entry_edge_status(
             notes[REASON_CODE_KEY] = reason_code_norm
         if str(edge.get("status") or "").strip().lower() == "success":
             notes = _with_crack_pass(shell, domain, username, notes)
+        _stamp_credential_basis(notes, credential_basis, basis_detail)
         edge["notes"] = notes
         from adscan_internal.services import graph_runtime  # noqa: PLC0415
 
         graph_runtime.record_direct_writes(graph, edges=[edge])
-        save_attack_graph(shell, domain, graph)
-        return True
+        return
 
-    notes: dict[str, Any] = {}
+    notes: dict[str, Any] = dict(source_notes)
     if wordlist:
         notes["attempts"] = [{"wordlist": wordlist, "status": status, "at": now}]
     else:
@@ -15720,6 +15887,7 @@ def update_roast_entry_edge_status(
         notes[REASON_CODE_KEY] = reason_code_norm
     if str(status or "").strip().lower() == "success":
         notes = _with_crack_pass(shell, domain, username, notes)
+    _stamp_credential_basis(notes, credential_basis, basis_detail)
     upsert_edge(
         graph,
         from_id=entry_id,
@@ -15729,8 +15897,6 @@ def update_roast_entry_edge_status(
         status=status,
         notes=notes,
     )
-    save_attack_graph(shell, domain, graph)
-    return True
 
 
 def has_attack_paths_for_user(shell: object, domain: str, username: str) -> bool:
@@ -17225,6 +17391,7 @@ def _apply_stage7_and_decorate(
     recursive_groups_by_principal: dict[str, Any] | None,
     runtime_graph: dict[str, Any] | None,
     base_graph: dict[str, Any],
+    target_mode: str | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 7 (target-priority tagging + path-based classification) + decorate.
 
@@ -17258,7 +17425,7 @@ def _apply_stage7_and_decorate(
         # Phase 3 — path-based compromise-class classifier overrides the
         # legacy target-node heuristic when they disagree (e.g. CanPSRemote
         # to a DC must be tier0_foothold, not direct_compromise).
-        apply_path_based_classification(rec, tgt_node)
+        apply_path_based_classification(rec, tgt_node, target_mode=target_mode)
         if rec.get("target_priority_class") == "tierzero":
             _tier0_count += 1
         elif rec.get("target_priority_class") == "highvalue":
@@ -17430,6 +17597,7 @@ def _apply_local_postprocessing_pipeline(
             recursive_groups_by_principal=_recursive_groups_by_principal,
             runtime_graph=runtime_graph,
             base_graph=_base_graph,
+            target_mode=target_mode,
         )
 
     # Log scope / rule matrix (mirrors BH CE pipeline header).
@@ -17472,24 +17640,6 @@ def _apply_local_postprocessing_pipeline(
         # alter the records or the compute.
         attack_path_progress.notify_stage(label, len(current_records))
 
-    scope_filtered_records: list[dict[str, Any]] = []
-    scope_terminal_removed = 0
-    for rec in records:
-        node_labels = rec.get("nodes") if isinstance(rec.get("nodes"), list) else []
-        terminal_label = str(
-            rec.get("target") or (node_labels[-1] if node_labels else "") or ""
-        ).strip()
-        terminal_node = _label_to_node.get(terminal_label)
-        if _is_collectable_computers_scope_node(terminal_node):
-            scope_terminal_removed += 1
-            continue
-        scope_filtered_records.append(rec)
-    if scope_terminal_removed:
-        print_info_debug(
-            f"[local-pipeline] collectable-computers scope filter: "
-            f"removed {scope_terminal_removed} internal scope-terminal path(s)"
-        )
-    records = scope_filtered_records
 
     _maybe_print_attack_paths_summary_debug(
         domain, records, stage_label="1/6 · raw local-dfs"
@@ -17618,6 +17768,8 @@ def _apply_local_postprocessing_pipeline(
         scope=scope,
         principal_count=principal_count,
     )
+    # A route the minimizer cut short is judged by its own terminal.
+    attack_paths_core.restamp_rewritten_terminals(records, _label_to_node)
     n_minimized = sum(1 for r in records if r.get("meta", {}).get("minimized"))
     if n_minimized or n_before_min != len(records):
         print_info_debug(
@@ -17866,6 +18018,16 @@ def _apply_local_postprocessing_pipeline(
         )
     _stage_done("prefix-dominated-6b", records)
 
+    # The well-known-group copy of an unauthenticated entry's route, judged on
+    # the KEPT listing (the shared rule, applied last because the stages above
+    # rewrite records after its early pass in the core pipeline).
+    if str(scope or "").strip().lower() == "domain":
+        records = attack_paths_core.suppress_wellknown_start_duplicates_of_unauthenticated_entry(
+            records,
+            runtime_graph if isinstance(runtime_graph, dict) else _base_graph,
+            ignore_trailing_context=True,
+        )
+
     # Stage 7 (target-priority tagging + path-based classification) and the
     # decorate seam are shell-only metadata. Both scopes end here.
     return _apply_stage7_and_decorate(
@@ -17876,6 +18038,7 @@ def _apply_local_postprocessing_pipeline(
         recursive_groups_by_principal=_recursive_groups_by_principal,
         runtime_graph=runtime_graph,
         base_graph=_base_graph,
+        target_mode=target_mode,
     )
 
 
@@ -17972,7 +18135,7 @@ def _compute_display_paths_for_user_impl(
             enumeration_cap,
             target,
             str(target_mode or "object").strip().lower(),
-            bool(ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS),
+            bool(attack_path_expand_terminal_memberships()),
             bool(force_perterminal),
         ),
     )
@@ -18037,7 +18200,7 @@ def _compute_display_paths_for_user_impl(
         domain=domain,
         base_graph=base_graph,
         snapshot=snapshot,
-        expand_terminal_memberships=ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS,
+        expand_terminal_memberships=attack_path_expand_terminal_memberships(),
         materialized_artifacts=materialized_artifacts,
     )
     runtime_graph: dict[str, Any] = dict(prepared_graph)
@@ -18072,7 +18235,7 @@ def _compute_display_paths_for_user_impl(
         and not _graph_has_persisted_memberships(runtime_graph)
     ):
         candidate_to_ids: set[str] = {start_node_id}
-        if ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS:
+        if attack_path_expand_terminal_memberships():
             for edge in runtime_graph["edges"]:
                 if not isinstance(edge, dict):
                     continue
@@ -18107,7 +18270,7 @@ def _compute_display_paths_for_user_impl(
                     enumeration_cap=enumeration_cap,
                     target=target,
                     target_mode=target_mode,
-                    expand_terminal_memberships=ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS,
+                    expand_terminal_memberships=attack_path_expand_terminal_memberships(),
                     filter_shortest_paths=False,
                     materialized_artifacts=(
                         {
@@ -18406,7 +18569,7 @@ def _compute_display_paths_for_domain_impl(
             enumeration_cap,
             target,
             str(target_mode or "object").strip().lower(),
-            bool(ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS),
+            bool(attack_path_expand_terminal_memberships()),
             # keep_longest changes the domain-listing output (shortest HV-aware vs
             # holistic longest), so it MUST be part of the cache key — otherwise
             # alternating modes in one process returns stale results.
@@ -18503,7 +18666,7 @@ def _compute_display_paths_for_domain_impl(
         domain=domain,
         base_graph=base_graph,
         snapshot=snapshot,
-        expand_terminal_memberships=ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS,
+        expand_terminal_memberships=attack_path_expand_terminal_memberships(),
         materialized_artifacts=materialized_artifacts,
     )
     runtime_graph: dict[str, Any] = dict(prepared_graph)
@@ -18530,7 +18693,7 @@ def _compute_display_paths_for_domain_impl(
         shell, domain, runtime_graph
     )
     if (
-        ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS
+        attack_path_expand_terminal_memberships()
         and not snapshot
         and not _graph_has_persisted_memberships(runtime_graph)
     ):
@@ -18563,7 +18726,7 @@ def _compute_display_paths_for_domain_impl(
                     enumeration_cap=enumeration_cap,
                     target=target,
                     target_mode=target_mode,
-                    expand_terminal_memberships=ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS,
+                    expand_terminal_memberships=attack_path_expand_terminal_memberships(),
                     start_node_ids=start_node_ids,
                     materialized_artifacts=(
                         {
@@ -19243,7 +19406,7 @@ def _ask_or_get_attack_path_engine(shell: object) -> tuple[str, int]:
     ]
 
     try:
-        idx = shell._questionary_select(  # type: ignore[attr-defined]
+        idx = _prompt_events.ask_as("attack_graph.ask_or_get_attack_path_engine.select_attack_path_engine", shell._questionary_select)(  # type: ignore[attr-defined]
             "Select attack path engine:",
             options,
             default_idx=0,
@@ -19255,7 +19418,7 @@ def _ask_or_get_attack_path_engine(shell: object) -> tuple[str, int]:
 
     # For local engines, ask whether to use sequential or parallel execution.
     try:
-        parallelism_idx = shell._questionary_select(  # type: ignore[attr-defined]
+        parallelism_idx = _prompt_events.ask_as("attack_graph.ask_or_get_attack_path_engine.parallelism_mode_dev_benchmark", shell._questionary_select)(  # type: ignore[attr-defined]
             "Parallelism mode  [dev benchmark]:",
             [
                 "Sequential  (single process)",
@@ -20636,7 +20799,7 @@ def _compute_display_paths_for_principals_impl(
         domain=domain,
         base_graph=base_graph,
         snapshot=snapshot,
-        expand_terminal_memberships=ATTACK_PATH_EXPAND_TERMINAL_MEMBERSHIPS,
+        expand_terminal_memberships=attack_path_expand_terminal_memberships(),
         materialized_artifacts=materialized_artifacts,
     )
     runtime_graph: dict[str, Any] = dict(prepared_graph)

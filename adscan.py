@@ -24,8 +24,8 @@ if __name__ == "__main__":
 
         print(_sealing_notice, file=_sys.stderr)
 
+from adscan_core import prompt_events as _prompt_events
 from adscan_core.async_bridge import run_on_new_loop, run_sync_off_loop
-from adscan_core.domain_auth_state import is_authenticated_state
 from adscan_core.ci_exit_codes import exit_code_for_signal
 from adscan_core.scan_control import ScanAbortRequested, scan_control
 
@@ -583,7 +583,7 @@ def _guard_unsupported_distribution(command: str | None) -> None:
             )
             raise SystemExit(1)
 
-        proceed = Confirm.ask(
+        proceed = _prompt_events.ask_as("shell.guard_unsupported_distribution", Confirm.ask)(
             "Continue anyway (not recommended)?",
             default=False,
         )
@@ -1862,7 +1862,7 @@ def _guard_root_shell_without_user_context(command: str) -> None:
         )
         print_panel(message, title=title, border_style="yellow")
 
-        proceed = Confirm.ask(
+        proceed = _prompt_events.ask_as("shell.guard_root_shell_without_user_context", Confirm.ask)(
             "Continue anyway (not recommended)?",
             default=False,
         )
@@ -2402,36 +2402,6 @@ def _get_template_path():
     return None
 
 
-def _get_credsweeper_config_path() -> Optional[str]:
-    """Return the effective primary CredSweeper rules path.
-
-    This wrapper exists for legacy callers in ``adscan.py`` and delegates to the
-    centralized CredSweeper service resolution logic so the monolith does not
-    maintain a divergent view of runtime/build-time rules sources.
-    """
-    from adscan_internal.services.credsweeper_service import (
-        _get_credsweeper_config_path as _service_get_credsweeper_config_path,
-    )
-
-    return _service_get_credsweeper_config_path()
-
-
-def _get_credsweeper_custom_rules_path() -> Optional[str]:
-    """Return the effective secondary/custom CredSweeper rules path."""
-    from adscan_internal.services.credsweeper_service import (
-        _get_credsweeper_custom_rules_path as _service_get_credsweeper_custom_rules_path,
-    )
-
-    return _service_get_credsweeper_custom_rules_path()
-
-
-def _get_credsweeper_rules_paths() -> Tuple[Optional[str], Optional[str]]:
-    """Return the effective primary/custom CredSweeper rules paths."""
-    from adscan_internal.services.credsweeper_service import get_credsweeper_rules_paths
-
-    return get_credsweeper_rules_paths()
-
-
 # Global system packages configuration - shared between handle_install and handle_check
 SYSTEM_PACKAGES_CONFIG = {
     # Core tools
@@ -2490,7 +2460,7 @@ SYSTEM_PACKAGES_CONFIG = {
     # verifying it made `adscan check` fail on a package that is never installed.
     # Cross-compilation support for Windows targets
     "gcc-mingw-w64-x86-64": "x86_64-w64-mingw32-gcc",
-    # manspider depends on python-magic, which requires the system libmagic runtime.
+    # python-magic (an engine runtime dependency) needs the system libmagic runtime.
     "libmagic1": "libmagic1",
 }
 
@@ -3154,7 +3124,7 @@ def _normalize_vcs_repo_url(vcs_spec: str) -> Optional[str]:
     """Return the repository URL portion of a pip VCS spec.
 
     Example:
-        git+https://github.com/ADScanPro/MANSPIDER@cedb138 -> https://github.com/ADScanPro/MANSPIDER
+        git+https://github.com/example/tool@cedb138 -> https://github.com/example/tool
 
     Args:
         vcs_spec: VCS requirement string from PipToolsConfig.
@@ -3181,7 +3151,7 @@ def _get_installed_vcs_reference_by_url(
 ) -> Optional[Dict[str, Optional[str]]]:
     """Locate a VCS-installed distribution by matching its PEP 610 URL.
 
-    Some projects (e.g., MANSPIDER) install with a distribution name that does
+    Some projects install with a distribution name that does
     not match the GitHub repo folder name, so looking up the distribution by
     package name can fail. This helper scans installed distributions and finds
     the one whose ``direct_url.json`` matches the expected repo URL.
@@ -3315,24 +3285,6 @@ PipToolsConfig = {  # pylint: disable=invalid-name
         # Ensure pycryptodome is present in the isolated venv to avoid
         # "unsupported hash type MD4" errors when running tools like dacledit.py.
         "extra_specs": ["pycryptodome==3.23.0"],
-    },
-    "manspider": {
-        "spec": "git+https://github.com/ADScanPro/MANSPIDER@cedb138",
-        "check_target": "manspider",
-        "check_type": "executable",
-        "exe_name": "manspider",
-        # NOTE: Upstream MANSPIDER declares python-magic in its pyproject.toml.
-        # We intentionally avoid forcing it here to keep venv resolution aligned
-        # with the tool's own dependency metadata. If manspider still fails at
-        # runtime, the likely missing piece is the system libmagic runtime
-        # (libmagic1), which we install via SYSTEM_PACKAGES_CONFIG.
-        # "extra_specs": ["python-magic==0.4.27"],
-    },
-    "credsweeper": {
-        "spec": "credsweeper==1.18.3",
-        "check_target": "credsweeper",
-        "check_type": "executable",
-        "exe_name": "credsweeper",
     },
     "pypykatz": {
         "spec": "pypykatz==0.6.13",
@@ -9012,7 +8964,7 @@ def handle_start(args: argparse.Namespace | None = None) -> None:
             is_first_run=is_first_run,
             show_first_run_helper=show_first_run_helper,
             mark_first_run_complete=mark_first_run_complete,
-            confirm_ask=lambda prompt, default: Confirm.ask(prompt, default=default),
+            confirm_ask=lambda prompt, default: _prompt_events.ask_as("shell.handle_start", Confirm.ask)(prompt, default=default),
             exit=sys.exit,
         ),
     )
@@ -9733,6 +9685,7 @@ class PentestShell:
 
         execute_audit_post_compromise(self, domain, username, credential)
 
+    @_prompt_events.names_prompt
     def _questionary_select(
         self,
         title: str,
@@ -9781,6 +9734,7 @@ class PentestShell:
             shell=self,
         )
 
+    @_prompt_events.names_prompt
     def _questionary_confirm(
         self,
         prompt: str,
@@ -9831,10 +9785,13 @@ class PentestShell:
             print_telemetry_only(
                 f"[confirm][answer] {prompt}: {'Yes' if default else 'No'}"
             )
+            with _prompt_events.asking(kind="confirm", question=prompt, default=default) as event:
+                event.answer(default, how=_prompt_events.HOW_AUTO_DEFAULT)
             return default
 
         return Confirm.ask(prompt, default=default)
 
+    @_prompt_events.names_prompt
     def _questionary_checkbox(
         self,
         title: str,
@@ -9853,6 +9810,7 @@ class PentestShell:
             shell=self,
         )
 
+    @_prompt_events.names_prompt
     def _questionary_multiselect(
         self,
         title: str,
@@ -10221,7 +10179,7 @@ class PentestShell:
                 pass
 
             # Use prompt with fuzzy completion
-            selected = prompt(
+            selected = _prompt_events.ask_as("shell.fuzzy_select_lab.prompt", prompt)(
                 message,
                 completer=completer,
                 style=style,
@@ -10253,7 +10211,7 @@ class PentestShell:
 
             matches = get_close_matches(selected, lab_options, n=1, cutoff=0.6)
             if matches:
-                if Confirm.ask(f"Did you mean '{matches[0]}'?", default=True):
+                if _prompt_events.ask_as("shell.fuzzy_select_lab.did_mean", Confirm.ask)(f"Did you mean '{matches[0]}'?", default=True):
                     return matches[0]
             print_warning(f"'{selected}' not found in lab list")
             return None
@@ -10280,7 +10238,7 @@ class PentestShell:
             print_warning(
                 f"Fuzzy search failed: {e}. Falling back to simple selection."
             )
-            selection_idx = self._questionary_select(prompt_text, lab_options)
+            selection_idx = _prompt_events.ask_as("shell.fuzzy_select_lab.questionary_select", self._questionary_select)(prompt_text, lab_options)
             if selection_idx is not None and 0 <= selection_idx < len(lab_options):
                 return lab_options[selection_idx]
             return None
@@ -10669,7 +10627,7 @@ class PentestShell:
             "Use file with 'Firstname Lastname' entries",
             "Enter names interactively",
         ]
-        choice = self._questionary_select(
+        choice = _prompt_events.ask_as("shell.generate_user_permutations_interactive.select_input_wordlist_domain", self._questionary_select)(
             f"Select input for wordlist in domain {domain}", options
         )
         if choice is None:
@@ -10678,7 +10636,7 @@ class PentestShell:
         names = []
         if choice == 0:
             marked_domain = mark_sensitive(domain, "domain")
-            path = Prompt.ask(
+            path = _prompt_events.ask_as("shell.generate_user_permutations_interactive.path_file_names_domain", Prompt.ask)(
                 f"Path to file with names for domain {marked_domain}:", default=""
             )
             if not path:
@@ -10814,18 +10772,6 @@ class PentestShell:
         from adscan_core.runtime_channel import is_dev_image
 
         self.netexec_path = (shutil.which("nxc") if is_dev_image() else None) or None
-        self.manspider_path = get_tool_executable_path("manspider")
-        self.credsweeper_path = get_tool_executable_path("credsweeper")
-        if not self.credsweeper_path:
-            try:
-                from adscan_internal.services.credsweeper_service import (
-                    CredSweeperService,
-                )
-
-                if CredSweeperService.is_library_available():
-                    self.credsweeper_path = "__credsweeper_library__"
-            except Exception:  # noqa: BLE001
-                self.credsweeper_path = None
         self.pypykatz_path = get_tool_executable_path("pypykatz")
         self.kerbrute_path = get_external_tool_executable("kerbrute")
         self.medusa_path = None  # replaced by aardwolf native RDP stack
@@ -10959,7 +10905,6 @@ class PentestShell:
         self._enumeration_service: Optional[Any] = None
         self._dns_resolver_service: Optional[Any] = None
         self._dns_discovery_service: Optional[Any] = None
-        self._credsweeper_service: Optional[Any] = None
         self._spidering_service: Optional[Any] = None
         self._ai_service: Optional[Any] = None
 
@@ -11182,23 +11127,6 @@ class PentestShell:
         self._dns_discovery_service = service
         return service
 
-    def _get_credsweeper_service(self):
-        """Get or create a cached CredSweeperService instance.
-
-        This service encapsulates CredSweeper CLI integration so that multiple
-        workflows (manspider share spidering, PowerShell history, transcripts,
-        etc.) can reuse a single, testable implementation.
-        """
-        existing = self._credsweeper_service
-        if existing is not None:
-            return existing
-
-        from adscan_internal.services import CredSweeperService
-
-        service = CredSweeperService(command_executor=self.run_command)
-        self._credsweeper_service = service
-        return service
-
     def _get_spidering_service(self) -> "SpideringService":
         """Get or create a cached SpideringService instance."""
         existing = getattr(self, "_spidering_service", None)
@@ -11209,7 +11137,6 @@ class PentestShell:
 
         spider_service = SpideringService(
             command_executor=self.run_command,
-            credsweeper_service=self._get_credsweeper_service(),
             file2john_callback=self.file2john,
             certipy_callback=self.ptc_certipy,
             list_zip_callback=self.list_zip,
@@ -11219,7 +11146,6 @@ class PentestShell:
             keepass_artifact_callback=self._process_keepass_artifact,
             office_artifact_callback=self._process_office_artifact,
             handle_found_credentials_callback=self.handle_found_credentials,
-            credsweeper_path=getattr(self, "credsweeper_path", None),
             pypykatz_path=self.pypykatz_path,
         )
         self._spidering_service = spider_service
@@ -11253,13 +11179,6 @@ class PentestShell:
         )
         self._keepass_artifact_service = service
         return service
-
-    @staticmethod
-    def _resolve_keepass2john_path() -> str | None:
-        """Return the preferred keepass2john converter path."""
-        from adscan_internal.services import JohnArtifactCrackingService
-
-        return JohnArtifactCrackingService.resolve_converter_path("keepass2john")
 
     @staticmethod
     def _normalize_keepass_entry_username(username: str, domain: str) -> str:
@@ -11337,6 +11256,19 @@ class PentestShell:
             print_exception(show_locals=False, exception=exc)
             return None
 
+    @staticmethod
+    def _report_ntp_restore_result(ok: bool, detail: object) -> None:
+        """Log the NTP restore answer; warn the operator once when it failed."""
+        from adscan_core.rich_output import print_info_debug, print_warning
+
+        message = str(getattr(detail, "message", None) or detail or "")
+        print_info_debug(f"Host time sync restore: ok={ok} detail={message}")
+        if not ok:
+            print_warning(
+                "ADscan could not turn the computer's automatic time sync back on. "
+                "Check the date and time settings on this computer."
+            )
+
     def _restore_ntp_service(self):
         """Put host time sync back the way this session found it, at exit.
 
@@ -11368,11 +11300,12 @@ class PentestShell:
                     "Unsupported op"
                 )
                 if unsupported and session_disabled_ntp:
-                    host_helper_client_request(
+                    resp = host_helper_client_request(
                         sock_path, op="timedatectl_set_ntp", payload={"value": True}
                     )
-            except (HostHelperError, OSError):
-                pass
+                PentestShell._report_ntp_restore_result(bool(getattr(resp, "ok", False)), resp)
+            except (HostHelperError, OSError) as exc:
+                PentestShell._report_ntp_restore_result(False, exc)
             return
         if not session_disabled_ntp or shutil.which("timedatectl") is None:
             return
@@ -11867,18 +11800,18 @@ class PentestShell:
 
                         # Comparisons reverted to strings to match what queued_prompt sends
                         if prompt_type_for_queue == "choice":
-                            actual_result = Prompt.ask(
+                            actual_result = _prompt_events.ask_as("shell.output_processor_loop.prompt_ask", Prompt.ask)(
                                 question_text,
                                 choices=choices_value,
                                 default=default_value,
                                 console=input_console,
                             )
                         elif prompt_type_for_queue == "password":
-                            actual_result = Prompt.ask(
+                            actual_result = _prompt_events.ask_as("shell.output_processor_loop.prompt_ask_2", Prompt.ask)(
                                 question_text, password=True, console=input_console
                             )
                         elif prompt_type_for_queue == "confirm":
-                            actual_result = Confirm.ask(
+                            actual_result = _prompt_events.ask_as("shell.output_processor_loop.confirm_ask", Confirm.ask)(
                                 question_text,
                                 default=default_value,
                                 console=input_console,
@@ -11886,7 +11819,7 @@ class PentestShell:
                         # elif prompt_type_for_queue == 'int': # Example if IntPrompt is added (using string)
                         #     actual_result = IntPrompt.ask(question_text, default=default_value, console=self.console)
                         elif prompt_type_for_queue == "general_text":
-                            actual_result = Prompt.ask(
+                            actual_result = _prompt_events.ask_as("shell.output_processor_loop.prompt_ask_3", Prompt.ask)(
                                 question_text,
                                 default=str(default_value)
                                 if default_value is not None
@@ -13776,7 +13709,15 @@ class PentestShell:
             from adscan_internal.services.background_jobs.jobs_view import (
                 background_result_due,
             )
+            from adscan_internal.services.password_recovery.results import (
+                inject_pending_recoveries,
+            )
 
+            # Recoveries written to the workspace outbox by a crack this session
+            # does not hold (an earlier session that ended before its drain, the
+            # password recovery service) join the bus here, so they are applied
+            # by this same drain and nowhere else.
+            inject_pending_recoveries(self)
             results = registry.drain_notifications(
                 select=lambda result: background_result_due(self, result)
             )
@@ -13910,19 +13851,24 @@ class PentestShell:
             _progress, results = split_crack_progress_results(registry.drain_notifications())
             self._apply_capture_events_at_drain(results)
             cracking = [r for r in results if getattr(r, "kind", "") == "cracking"]
-            if not cracking:
-                return
-            from adscan_internal.services.attack_graph_service import (
-                suppress_dev_engine_picker,
-            )
+            documents, cracking = self._split_document_crack_results(cracking)
+            if documents:
+                # The document record still learns the outcome; nothing is
+                # handed to the credential checks with no session left to run them.
+                self._apply_document_crack_results_at_drain(documents, feed_candidates=False)
+            if cracking:
+                from adscan_internal.services.attack_graph_service import (
+                    suppress_dev_engine_picker,
+                )
 
-            print_info_debug(f"crack-drain: recording {len(cracking)} result(s) at exit")
-            with suppress_dev_engine_picker():
-                self._record_crack_passes_at_drain(cracking)
-                self._persist_cracking_job_harvest(cracking)
-                self._record_context_crack_attribution_at_drain(cracking)
-                self._record_credential_testing_at_drain(cracking)
-                self._apply_crack_outcomes_at_drain(cracking)
+                print_info_debug(f"crack-drain: recording {len(cracking)} result(s) at exit")
+                with suppress_dev_engine_picker():
+                    self._record_crack_passes_at_drain(cracking)
+                    self._persist_cracking_job_harvest(cracking)
+                    self._record_context_crack_attribution_at_drain(cracking)
+                    self._record_credential_testing_at_drain(cracking)
+                    self._apply_crack_outcomes_at_drain(cracking)
+            self._after_crack_results_applied(documents + cracking)
         except Exception as exc:  # noqa: BLE001 — exit recording never blocks the exit
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -13942,6 +13888,13 @@ class PentestShell:
             suppress_dev_engine_picker,
         )
 
+        all_results = list(results or ())
+        documents, results = self._split_document_crack_results(all_results)
+        if documents:
+            self._apply_document_crack_results_at_drain(documents, feed_candidates=True)
+        if not results:
+            self._after_crack_results_applied(all_results)
+            return
         with suppress_dev_engine_picker():
             # The pass each account fell to is recorded BEFORE the harvest folds
             # the recovery into the password-hygiene block, so the fold credits
@@ -13954,6 +13907,165 @@ class PentestShell:
             # part, or held) from it.
             self._apply_crack_outcomes_at_drain(results)
             self._render_harvest_review_at_drain(newly_cracked)
+        self._after_crack_results_applied(all_results)
+
+    def _after_crack_results_applied(self, results) -> None:
+        """Settle the password recovery job store from crack results the drain applied.
+
+        Marks each applied outbox entry in the credential ledger and moves each
+        store job to its outcome (recovered, exhausted, resumable, stopped).
+        Runs only after the results went through the drain above, so an entry
+        is never marked applied before its recovery reached the workspace.
+        """
+        from adscan_internal.services.password_recovery.results import (
+            after_results_applied,
+        )
+
+        after_results_applied(self, results)
+
+    @staticmethod
+    def _split_document_crack_results(results):
+        """``(documents, accounts)``: crack results of share documents vs accounts.
+
+        A document's "account" in its hash file is the document's label, so its
+        result must reach neither the harvest review nor the credential testing
+        table nor the hygiene figures, which all count directory accounts.
+        """
+        from adscan_internal.services.credential_harvest_record import (
+            CAPTURE_SHARE_DOCUMENT,
+        )
+
+        documents, accounts = [], []
+        for result in results or ():
+            detail = getattr(result, "detail", None) or {}
+            origin = str(detail.get("capture_origin") or "").strip().lower()
+            (documents if origin == CAPTURE_SHARE_DOCUMENT else accounts).append(result)
+        return documents, accounts
+
+    def _apply_document_crack_results_at_drain(self, results, *, feed_candidates: bool) -> None:
+        """Settle drained share-document cracks through the crack-outcome seam.
+
+        ``apply_crack_outcome`` records each document's outcome on the protected
+        document record; when ``feed_candidates``, each recovered password goes
+        to the credential checks the way a password found in a share does (the
+        document's host and share, the account the review read it as).
+        """
+        from adscan_internal.cli.cracking import _extract_hash_users
+        from adscan_internal.services.cracking.crack_outcome import (
+            outcome_from_job_detail,
+        )
+
+        for result in results or ():
+            try:
+                detail = getattr(result, "detail", None) or {}
+                hash_file = str(detail.get("hash_file") or "")
+                outcome = outcome_from_job_detail(
+                    detail,
+                    accounts=_extract_hash_users(hash_file) if hash_file else (),
+                )
+                if outcome is None:
+                    continue
+                self._settle_document_crack_outcome(outcome, feed_candidates=feed_candidates)
+            except Exception as exc:  # noqa: BLE001 — one result never breaks the drain
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)
+
+    def _settle_document_crack_outcome(self, outcome, *, feed_candidates: bool) -> None:
+        """Settle ONE share-document crack outcome through the crack-outcome seam.
+
+        The one path a document crack lands by, whether it ran in a background
+        job (the drain) or inline in the share phase
+        (``share_document_readability.settle_inline_document_cracks``):
+        ``apply_crack_outcome`` writes the protected-document record, and a
+        recovered password feeds the credential checks like a password found in a
+        share (the document's host and share, the account the review read it as).
+        """
+        from adscan_internal.services.cracking.crack_outcome import (
+            apply_crack_outcome,
+        )
+
+        applied = apply_crack_outcome(self, outcome)
+        for document in applied.documents_recovered:
+            path = str(document.get("path") or "")
+            print_success(
+                "Password recovered for a protected document: "
+                f"{mark_sensitive(path, 'path')}"
+            )
+            if not feed_candidates:
+                continue
+            secret = str(document.get("secret") or "")
+            self.handle_found_credentials(
+                {"office_artifact": [(secret, 1.0, path, None, path)]},
+                outcome.domain,
+                source_hosts=[document["host"]] if document.get("host") else [],
+                source_shares=[document["share"]] if document.get("share") else [],
+                auth_username=str(document.get("reviewed_by") or ""),
+                source_artifact="encrypted Office document",
+                analysis_origin="deterministic",
+                ai_findings=[],
+            )
+            self._review_decrypted_document_contents(document, outcome.domain)
+
+    def _review_decrypted_document_contents(self, document, domain: str) -> None:
+        """Open a cracked protected document and review its contents for secrets.
+
+        The document is reopened with the recovered password and decrypted, then
+        its content is sent through the SAME share-secret review a
+        readable share document gets. A cracked ``passwords.xlsx`` then yields
+        the credentials inside it, not just its own password. The decrypted
+        content is written only to a private scratch directory that is removed as
+        soon as the scan ends, and on the Enterprise appliance that directory is
+        memory-backed through the sealing SSOT, so there is never a cleartext copy
+        on disk beside the original, which stays as evidence. Never raises.
+        """
+        from adscan_internal.services.cracking.artifact_decrypt import (
+            build_decrypted_targets,
+            document_review_scratch,
+            write_decrypted_targets_to_dir,
+        )
+        from adscan_internal.services.secret_review_service import (
+            SECRET_REVIEW_PROFILE_FILESYSTEM_DOC,
+            SecretReviewService,
+        )
+
+        try:
+            decrypted = build_decrypted_targets(
+                path=str(document.get("path") or ""),
+                document_format=str(document.get("format") or ""),
+                protection=str(document.get("protection") or ""),
+                password=str(document.get("secret") or ""),
+            )
+            if decrypted.unsupported_reason:
+                print_info(
+                    "A cracked protected document could not be opened for content "
+                    f"review: {decrypted.unsupported_reason}."
+                )
+            if not decrypted.targets:
+                return
+            service = SecretReviewService()
+            with document_review_scratch(self._get_workspace_cwd()) as scratch_dir:
+                write_decrypted_targets_to_dir(decrypted.targets, scratch_dir)
+                findings = service.analyze_path(
+                    scratch_dir,
+                    rules_profile=SECRET_REVIEW_PROFILE_FILESYSTEM_DOC,
+                    include_custom_rules=True,
+                    doc=True,
+                )
+            if not findings:
+                return
+            self.handle_found_credentials(
+                findings,
+                domain,
+                source_hosts=[document["host"]] if document.get("host") else [],
+                source_shares=[document["share"]] if document.get("share") else [],
+                auth_username=str(document.get("reviewed_by") or ""),
+                source_artifact="contents of a cracked protected document",
+                analysis_origin="deterministic",
+                ai_findings=[],
+            )
+        except Exception as exc:  # noqa: BLE001 - one document never breaks the drain
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
 
     def _record_credential_testing_at_drain(self, results) -> None:
         """Record what each drained crack job tried, per account (foreground only).
@@ -15225,7 +15337,7 @@ class PentestShell:
                             break
                     else:
                         # Default exit behavior if no do_exit or it's not a confirming one
-                        if Confirm.ask("Are you sure you want to exit?", default=False):
+                        if _prompt_events.ask_as("shell.run", Confirm.ask)("Are you sure you want to exit?", default=False):
                             break
                     continue  # If exit was cancelled
 
@@ -15821,7 +15933,7 @@ class PentestShell:
                 )  # Avoid printing hash
             elif variable == "base_dn":
                 # Consider using rich.prompt.Prompt for input later
-                input_domain = Prompt.ask(
+                input_domain = _prompt_events.ask_as("shell.do_set", Prompt.ask)(
                     "[b cyan]Enter the domain for this Base DN: [/b cyan]"
                 )
                 self.domains_data[input_domain]["base_dn"] = value
@@ -16365,7 +16477,7 @@ class PentestShell:
                 if not _should_disable_interactive_prompts(self):
                     from adscan_internal.cli.start import run_start_auth
 
-                    if Confirm.ask(
+                    if _prompt_events.ask_as("shell.do_creds", Confirm.ask)(
                         "Do you want to start authenticated initialization now?",
                         default=True,
                     ):
@@ -16668,7 +16780,7 @@ class PentestShell:
             )
             return None
 
-        if not confirm_directory_change(
+        if not _prompt_events.ask_as("shell.maybe_change_password_after_must_change.would_like_assign_new", confirm_directory_change)(
             self, "Would you like ADscan to assign a new strong password now?",
             check_id=PASSWORD_ROTATION_CHECK_ID,
         ):
@@ -16676,7 +16788,7 @@ class PentestShell:
             return None
 
         suggested_password = generate_strong_password(16)
-        new_password = Prompt.ask(
+        new_password = _prompt_events.ask_as("shell.maybe_change_password_after_must_change.new_password_assign", Prompt.ask)(
             "New password to assign",
             default=suggested_password,
         ).strip()
@@ -16951,7 +17063,10 @@ class PentestShell:
         from rich.panel import Panel
 
         from adscan_internal.rich_output import mark_sensitive
-        from adscan_internal.services.credential_service import CredentialStatus
+        from adscan_internal.services.credential_service import (
+            CredentialStatus,
+            ntlm_fallback_success_line,
+        )
 
         self._last_domain_credential_verification_result = None
         self._last_verified_domain_name = None
@@ -17122,16 +17237,9 @@ class PentestShell:
             # operator sees the real path when the NTLM fallback fired (the
             # up-front header announces the planned Kerberos path).
             if not ui_silent:
-                _protocol_label = {
-                    "kerberos": "Kerberos",
-                    "ntlm-ldap": "NTLM over LDAP",
-                    "ntlm-smb": "NTLM over SMB",
-                }.get(getattr(result, "protocol_used", "kerberos"), "Kerberos")
-                if _protocol_label != "Kerberos":
-                    print_info(
-                        "Kerberos KDC was unreachable; credential validated via "
-                        f"[bold]{_protocol_label}[/bold] (no TGT minted)."
-                    )
+                _fallback_line = ntlm_fallback_success_line(result)
+                if _fallback_line:
+                    print_info(_fallback_line)
 
             if result.status == CredentialStatus.VALID and isinstance(
                 result.raw_output, bytes
@@ -17212,7 +17320,7 @@ class PentestShell:
                 f"'[bold]{marked_user}[/bold]' last changed their password in "
                 f"{suggestion.pwdlastset_year}."
             )
-            retry_variant = Confirm.ask(
+            retry_variant = _prompt_events.ask_as("shell.verify_domain_credentials.maybe_retry_pwdlastset_year_variant", Confirm.ask)(
                 "Try the likely year-rolled variant "
                 f"{marked_suggested_password} for this same user?",
                 default=True,
@@ -17489,7 +17597,7 @@ class PentestShell:
                 )
 
             def _prompt_manual_username() -> str | None:
-                answer = prompt_ask(
+                answer = _prompt_events.ask_as("shell.verify_domain_credentials.prompt_manual_username", prompt_ask)(
                     "Enter the correct username, or 'n' to skip",
                     default="n",
                 )
@@ -19857,7 +19965,7 @@ class PentestShell:
             # enumerated with the auth domain's credential — show that, not "N/A".
             username = resolve_effective_username_for_domain(self, target_domain)
 
-            if confirm_operation(
+            if _prompt_events.ask_as("shell.ldap_descriptions", confirm_operation)(
                 operation_name="LDAP Description Password Search",
                 description="Scans user description fields in LDAP for exposed passwords",
                 context={
@@ -21664,7 +21772,7 @@ class PentestShell:
         from adscan_internal.rich_output import mark_sensitive
 
         marked_domain = mark_sensitive(domain, "domain")
-        if Confirm.ask(
+        if _prompt_events.ask_as("shell.pass_policy", Confirm.ask)(
             f"Do you want to attempt to enumerate the password policy for domain {marked_domain}?",
             default=False,
         ):
@@ -22117,368 +22225,6 @@ class PentestShell:
 
         target_domain = resolve_repl_domain_or_default(self, target_domain) or ""
         return run_gpp_passwords(self, target_domain=target_domain)
-
-    def manspider_passwd_files(self, target_domain, username, password, shares, hosts):
-        from adscan_internal.rich_output import mark_sensitive
-        from adscan_internal.services.smb_exclusion_policy import (
-            build_manspider_exclusion_args,
-        )
-
-        if self._should_skip_unauth_followups(target_domain, username):
-            return
-
-        if target_domain not in self.domains:
-            marked_target_domain = mark_sensitive(target_domain, "domain")
-            print_error(
-                f"Domain '{marked_target_domain}' is not configured. Please add or select a valid domain."
-            )
-            return
-        from adscan_internal.cli.smb import manspider_sign_in_withheld
-
-        if manspider_sign_in_withheld(
-            self, domain=target_domain, username=username, password=password
-        ):
-            return {"completed": False, "sign_in_refused": True}
-        workspace_path = os.path.abspath(self.current_workspace_dir)
-        spider_output_dir = os.path.join(workspace_path, "smb", "spidering")
-        spider_output_arg = shlex.quote(spider_output_dir)
-        manspider_bin = shlex.quote(str(self.manspider_path))
-        hosts_str = " ".join(shlex.quote(str(host)) for host in hosts)
-        exclusion_args = build_manspider_exclusion_args()
-        if is_authenticated_state(self.domains_data[target_domain]["auth"]):
-            auth = self.build_auth_nxc(
-                username, password, target_domain, kerberos=False
-            )
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} {auth} "
-                f"-c '\\$ANSIBLE_VAULT' -l {spider_output_arg} "
-                f"{exclusion_args}"
-            )
-        else:
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} "
-                f"-c '\\$ANSIBLE_VAULT' -l {spider_output_arg} "
-                f"{exclusion_args}"
-            )
-
-        # Professional operation header
-
-        print_operation_header(
-            "Share Spidering (Password Files)",
-            details={
-                "Domain": target_domain,
-                "Target Hosts": f"{len(hosts)} hosts",
-                "Search Pattern": "ANSIBLE_VAULT",
-                "Output": f"{workspace_path}/smb/spidering/",
-            },
-            icon="🔍",
-        )
-
-        print_info_debug(f"Command: {command}")
-        self.execute_manspider(
-            command,
-            target_domain,
-            "gpp",
-            hosts=hosts,
-            shares=shares,
-            auth_username=username,
-        )
-
-    def manspider_extensions(
-        self,
-        target_domain,
-        username,
-        password,
-        shares,
-        hosts,
-        *,
-        extensions=None,
-        phase=None,
-    ):
-        from adscan_internal.rich_output import mark_sensitive
-        from adscan_internal.services.smb_sensitive_file_policy import (
-            SMB_SENSITIVE_SCAN_PHASE_DIRECT_SECRET_ARTIFACTS,
-            SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS,
-        )
-        from adscan_internal.services.smb_exclusion_policy import (
-            build_manspider_exclusion_args,
-            GLOBAL_SMB_HEAVY_ARTIFACT_MAX_FILESIZE_MB,
-        )
-
-        if self._should_skip_unauth_followups(target_domain, username):
-            return
-
-        if target_domain not in self.domains:
-            marked_target_domain = mark_sensitive(target_domain, "domain")
-            print_error(
-                f"Domain '{marked_target_domain}' is not configured. Please add or select a valid domain."
-            )
-            return
-        from adscan_internal.cli.smb import manspider_sign_in_withheld
-
-        if manspider_sign_in_withheld(
-            self, domain=target_domain, username=username, password=password
-        ):
-            return {"completed": False, "sign_in_refused": True}
-        workspace_path = os.path.abspath(self.current_workspace_dir)
-        output_subdir = "artifacts"
-        if phase == SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS:
-            output_subdir = "heavy_artifacts"
-        elif phase == SMB_SENSITIVE_SCAN_PHASE_DIRECT_SECRET_ARTIFACTS:
-            output_subdir = "direct_secret_artifacts"
-        spider_output_dir = os.path.join(
-            workspace_path, "smb", "spidering", output_subdir
-        )
-        os.makedirs(spider_output_dir, exist_ok=True)
-        spider_output_arg = shlex.quote(spider_output_dir)
-        manspider_bin = shlex.quote(str(self.manspider_path))
-        hosts_str = " ".join(shlex.quote(str(host)) for host in hosts)
-        exclusion_args = build_manspider_exclusion_args()
-        selected_extensions = list(
-            extensions
-            or [
-                "pfx",
-                "vdi",
-                "kdbx",
-                "kdb",
-                "conf",
-                "rsa",
-                "key",
-                "pem",
-                "psd1",
-                "psm1",
-                "pub",
-                "config",
-                "xlsm",
-                "zip",
-                "pcap",
-                "DMP",
-                "xlsx",
-            ]
-        )
-        extensions_arg = " ".join(shlex.quote(str(ext)) for ext in selected_extensions)
-        if is_authenticated_state(self.domains_data[target_domain]["auth"]):
-            auth = self.build_auth_nxc(
-                username, password, target_domain, kerberos=False
-            )
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} {auth} "
-                f"-e {extensions_arg} -l {spider_output_arg} "
-                f"--max-filesize {GLOBAL_SMB_HEAVY_ARTIFACT_MAX_FILESIZE_MB}M {exclusion_args}"
-            )
-        else:
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} "
-                f"-e {extensions_arg} -l {spider_output_arg} "
-                f"--max-filesize {GLOBAL_SMB_HEAVY_ARTIFACT_MAX_FILESIZE_MB}M {exclusion_args}"
-            )
-
-        # Professional operation header
-
-        print_operation_header(
-            "Share Spidering (File Extensions)",
-            details={
-                "Domain": target_domain,
-                "Target Hosts": f"{len(hosts)} hosts",
-                "Extensions": "pfx, kdbx, conf, key, pem, xlsx, zip...",
-                "Max File Size": "50 MB",
-                "Output": f"{workspace_path}/smb/spidering/",
-            },
-            icon="🕷️",
-        )
-
-        print_info_debug(f"Command: {command}")
-        return self.execute_manspider(
-            command,
-            target_domain,
-            "ext",
-            hosts=hosts,
-            shares=shares,
-            auth_username=username,
-            loot_dir=spider_output_dir,
-            phase=phase,
-        )
-
-    def manspider_passw(
-        self,
-        target_domain,
-        username,
-        password,
-        shares,
-        hosts,
-        *,
-        profile=None,
-        phase=None,
-        analysis_context=None,
-    ):
-        from adscan_internal.rich_output import mark_sensitive
-        from adscan_internal.services.credsweeper_service import (
-            get_default_credsweeper_jobs,
-        )
-        from adscan_internal.services.smb_exclusion_policy import (
-            build_manspider_exclusion_args,
-        )
-        from adscan_internal.services.smb_sensitive_file_policy import (
-            DEFAULT_SMB_SENSITIVE_FILE_PROFILE,
-            SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
-            get_manspider_sensitive_extensions,
-            get_sensitive_phase_max_file_size_bytes,
-        )
-
-        if self._should_skip_unauth_followups(target_domain, username):
-            return
-
-        if target_domain not in self.domains:
-            marked_target_domain = mark_sensitive(target_domain, "domain")
-            print_error(
-                f"Domain '{marked_target_domain}' is not configured. Please add or select a valid domain."
-            )
-            return
-        from adscan_internal.cli.smb import manspider_sign_in_withheld
-
-        if manspider_sign_in_withheld(
-            self, domain=target_domain, username=username, password=password
-        ):
-            return {"completed": False, "sign_in_refused": True}
-        workspace_path = os.path.abspath(self.current_workspace_dir)
-        output_subdir = "passw"
-        if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS:
-            output_subdir = "document_credentials"
-        spider_output_dir = os.path.join(
-            workspace_path, "smb", "spidering", output_subdir
-        )
-        os.makedirs(spider_output_dir, exist_ok=True)
-        spider_output_arg = shlex.quote(spider_output_dir)
-        manspider_bin = shlex.quote(str(self.manspider_path))
-        hosts_str = " ".join(shlex.quote(str(host)) for host in hosts)
-        exclusion_args = build_manspider_exclusion_args()
-        extensions_arg = " ".join(
-            shlex.quote(extension)
-            for extension in get_manspider_sensitive_extensions(
-                str(profile or DEFAULT_SMB_SENSITIVE_FILE_PROFILE)
-            )
-        )
-        max_filesize_arg = ""
-        if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS:
-            max_file_size_bytes = get_sensitive_phase_max_file_size_bytes(
-                SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS
-            )
-            if isinstance(max_file_size_bytes, int) and max_file_size_bytes > 0:
-                max_file_size_mb = max(1, int(max_file_size_bytes // (1024 * 1024)))
-                max_filesize_arg = f"--max-filesize {max_file_size_mb}M "
-        if is_authenticated_state(self.domains_data[target_domain]["auth"]):
-            auth = self.build_auth_nxc(
-                username, password, target_domain, kerberos=False
-            )
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} {auth} "
-                f"-e {extensions_arg} -l {spider_output_arg} "
-                f"{max_filesize_arg}{exclusion_args}"
-            )
-        else:
-            command = (
-                f"{manspider_bin} --threads 256 {hosts_str} "
-                f"-e {extensions_arg} -l {spider_output_arg} "
-                f"{max_filesize_arg}{exclusion_args}"
-            )
-        marked_target_domain = mark_sensitive(target_domain, "domain")
-        print_info(
-            f"Searching for possible passwords in the shares of domain {marked_target_domain}."
-        )
-        print_info_debug(f"Command: {command}")
-
-        from adscan_core.interaction import is_non_interactive
-        from adscan_core.tui.patience_notice import (
-            PatienceNoticeConfig,
-            maybe_show_patience_notice,
-        )
-        from adscan_core.tui.progress_dashboard import (
-            ProgressDashboard,
-            ProgressDashboardConfig,
-        )
-
-        # Upfront patience notice -- threshold-gated on the host count queued for
-        # the share credential hunt. Silent below the threshold; a single line
-        # under non-interactive runs. Centralizes the old ad-hoc "be patient"
-        # print. count=0 keeps it silent when the host set is unavailable.
-        host_count = len(hosts) if hosts else 0
-        try:
-            maybe_show_patience_notice(
-                PatienceNoticeConfig(
-                    operation="Share credential hunt",
-                    unit="hosts",
-                    threshold=10,
-                    env_var="ADSCAN_PATIENCE_THRESHOLD_SHARE_CRED_HUNT",
-                ),
-                count=host_count,
-                non_interactive=is_non_interactive(self),
-            )
-        except Exception:  # noqa: BLE001 -- notice must never abort the hunt
-            pass
-
-        # Indeterminate live dashboard. manspider is a blocking subprocess with
-        # no parseable live-progress stream, so a determinate X/N bar would
-        # require a guessed ETA -- spinner + elapsed shows the hunt is alive so
-        # the operator avoids Ctrl+C-ing a working long scan. The blocking call
-        # runs in a single worker thread so the spinner ticks while it blocks;
-        # LiveSession falls back to inline logging on non-TTY/CI itself.
-        # FAIL-SAFE: a dashboard/LiveSession setup failure falls back to a plain
-        # blocking call so the hunt always runs and parsing is never skipped;
-        # an exception raised by the hunt itself propagates unchanged.
-        def _run_manspider() -> any:
-            return self.execute_manspider(
-                command,
-                target_domain,
-                "passw",
-                hosts=hosts,
-                shares=shares,
-                auth_username=username,
-                loot_dir=spider_output_dir,
-                credsweeper_jobs=get_default_credsweeper_jobs(),
-                phase=phase,
-                analysis_context=analysis_context,
-            )
-
-        try:
-            dashboard = ProgressDashboard(
-                ProgressDashboardConfig(
-                    title="Readable-Share Credential Hunt",
-                    total=None,  # indeterminate -- spinner + elapsed (opaque subprocess)
-                    unit="hosts",
-                )
-            )
-        except Exception:  # noqa: BLE001 -- dashboard build must never block the hunt
-            return _run_manspider()
-
-        def _safe_update(dash: "ProgressDashboard") -> None:
-            try:
-                dash.update()
-            except Exception:  # noqa: BLE001 -- a render error must not abort the hunt
-                pass
-
-        import concurrent.futures
-        import time as _time
-
-        call_started = False
-        try:
-            with dashboard.live_session():
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(_run_manspider)
-                    call_started = True
-                    while not fut.done():
-                        _safe_update(dashboard)
-                        _time.sleep(0.25)
-                    result = fut.result()  # re-raises worker exceptions here
-                    _safe_update(dashboard)
-                    return result
-        except Exception:  # noqa: BLE001
-            if call_started:
-                # The hunt (or its worker plumbing) raised -- propagate to the
-                # caller's existing handling. Do NOT re-run the hunt.
-                raise
-            # Dashboard / LiveSession failed before the call started -- fall back
-            # to a plain blocking call so the hunt still completes.
-            return _run_manspider()
 
     def do_smb_user_descriptions(self, domain):
         """
@@ -23461,7 +23207,7 @@ class PentestShell:
                     f"in {marked_domain}?"
                 )
                 if callable(confirmer):
-                    return bool(confirmer(prompt, default=True))
+                    return bool(_prompt_events.ask_as("shell.execute_netexec_gpp.confirm_ambiguous_gpp_domain_check", confirmer)(prompt, default=True))
                 return True
 
             def _store_ambiguous_gpp_candidate(
@@ -23802,7 +23548,7 @@ class PentestShell:
         selector = getattr(self, "_questionary_select", None)
         selected_idx = 0
         if callable(selector):
-            idx = selector(
+            idx = _prompt_events.ask_as("shell.select_keepass_entries_to_validate.choose_handle_extracted_keepass", selector)(
                 "Choose how to handle extracted KeePass credentials:",
                 options,
                 default_idx=0,
@@ -23820,7 +23566,7 @@ class PentestShell:
                 group_path = str(getattr(entry, "group_path", "") or "").strip() or "-"
                 row_options.append(f"{username} | {title} | {group_path}")
             if callable(selector):
-                idx = selector(
+                idx = _prompt_events.ask_as("shell.select_keepass_entries_to_validate.select_one_keepass_entry", selector)(
                     "Select one KeePass entry to validate and store:",
                     row_options,
                     default_idx=0,
@@ -23904,19 +23650,12 @@ class PentestShell:
         )
 
         marked_source = mark_sensitive(source_path, "path")
-        keepass2john_path = self._resolve_keepass2john_path()
-        if not keepass2john_path:
-            print_warning(
-                f"KeePass artifact found at {marked_source}, but keepass2john is not available."
-            )
-            return 0
-
         print_operation_header(
             "KeePass Artifact Analysis",
             details={
                 "Domain": mark_sensitive(domain, "domain"),
                 "Artifact": marked_source,
-                "Tooling": "keepass2john + john + pykeepass",
+                "Tooling": "native header read + john + pykeepass",
             },
             icon="🔐",
         )
@@ -23932,8 +23671,6 @@ class PentestShell:
             domain=domain,
             source_path=source_path,
             wordlist_path=wordlist_path,
-            keepass2john_path=keepass2john_path,
-            python_executable="python3",
             report_dir=report_dir,
         )
         if result.hash_file:
@@ -24023,76 +23760,76 @@ class PentestShell:
         source_shares: list[str] | None = None,
         auth_username: str | None = None,
     ) -> int:
-        """Crack one encrypted Office artifact with office2john + John."""
-        from adscan_internal.cli.cracking import resolve_cracking_wordlist
+        """Hand one encrypted Office artifact to the crack lane.
+
+        The hash is read in-process and cracked at the policy's effort (``fast``
+        inline, deeper tiers a background job), hashcat on Linux, John as the
+        Windows CPU fallback. A recovered password reaches the credential checks
+        there and then, or at the drain for a background job
+        (:meth:`_settle_document_crack_outcome`). Returns 1 when the hash was
+        extracted and handed to a crack, 0 otherwise.
+        """
         from adscan_internal.cli.office_artifact_renderer import (
             render_office_vault_detected,
-            render_office_vault_failed,
-            render_office_vault_unlocked,
-        )
-        from adscan_internal.services.john_artifact_cracking_service import (
-            JohnArtifactCrackingService,
         )
         from adscan_internal.services.office_artifact_service import (
-            OfficeArtifactService,
+            classify_document_container,
+        )
+        from adscan_internal.services.share_document_readability import (
+            RECOVERY_PASSWORD_RECOVERED,
+            RECOVERY_QUEUED,
+            DocumentReadability,
+            UnreadDocument,
+            office_recovery_hooks,
+            record_protected_document,
+            recover_protected_documents,
+            settle_inline_document_cracks,
+        )
+        from adscan_internal.services.cracking.artifact_decrypt import (
+            persist_if_in_review_scratch,
         )
 
-        marked_source = mark_sensitive(source_path, "path")
-        office2john_path = JohnArtifactCrackingService.resolve_converter_path("office2john")
-        if not office2john_path:
-            print_warning(
-                f"Encrypted Office artifact found at {marked_source}, "
-                "but office2john is not available."
-            )
+        verdict = classify_document_container(source_path)
+        if verdict is None or not verdict.protected:
             return 0
-
-        workspace_cwd = self._get_workspace_cwd()
+        # A member of a cracked archive sits in a review scratch that is removed
+        # as soon as the archive's review ends. The record below is how a
+        # background crack finds the document again to review its contents, so
+        # it must name a copy that outlives the scratch (sealed on the appliance).
+        source_path = persist_if_in_review_scratch(
+            source_path, workspace_dir=self._get_workspace_cwd(), domain=domain
+        )
+        extract, enqueue = office_recovery_hooks(self, domain=domain, phase="artifacts")
         render_office_vault_detected(
             file_path=source_path,
-            workspace_cwd=workspace_cwd,
-            office2john_available=True,
+            workspace_cwd=self._get_workspace_cwd(),
+            recovery_available=extract is not None,
         )
-
-        wordlist_path = resolve_cracking_wordlist(
-            shell=self,
-            hash_type="office",
-            domain=domain,
-            wordlists_dir=WORDLISTS_INSTALL_DIR,
-            failed=False,
-        )
-        report_dir = os.path.join("domains", domain, "smb", "office_artifacts")
-        svc = OfficeArtifactService()
-        result = svc.crack(
-            domain=domain,
-            source_path=source_path,
-            wordlist_path=wordlist_path,
-            office2john_path=office2john_path,
-            python_executable="python3",
-            report_dir=report_dir,
-        )
-
-        if result.cracked:
-            render_office_vault_unlocked(result=result, workspace_cwd=workspace_cwd)
-            # Feed the cracked password into the credential pipeline so it can
-            # be used for spraying and validation like any other found credential.
-            self.handle_found_credentials(
-                {
-                    "office_artifact": [
-                        (result.cracked_password, 1.0, source_path, None, source_path)
-                    ]
-                },
-                domain,
-                source_hosts=source_hosts or [],
-                source_shares=source_shares or [],
-                auth_username=auth_username or "",
-                source_artifact="encrypted Office document",
-                analysis_origin="deterministic",
-                ai_findings=[],
+        host = (source_hosts or [""])[0] if len(source_hosts or []) == 1 else ""
+        share = (source_shares or [""])[0] if len(source_shares or []) == 1 else ""
+        readability = DocumentReadability(documents=1)
+        readability.add(
+            UnreadDocument(
+                path=source_path,
+                reason=verdict.state,
+                format=verdict.format,
+                protection=verdict.protection,
+                size=verdict.size,
+                host=host,
+                share=share,
             )
-            return 1
-        else:
-            render_office_vault_failed(result=result, workspace_cwd=workspace_cwd)
-            return 0
+        )
+        recover_protected_documents(readability, extract=extract, enqueue=enqueue)
+        (item,) = readability.unread
+        record_protected_document(
+            self,
+            domain=domain,
+            item=item,
+            phase="artifacts",
+            reviewed_by=auth_username or "",
+        )
+        settle_inline_document_cracks(self, readability)
+        return 1 if item.recovery in (RECOVERY_QUEUED, RECOVERY_PASSWORD_RECOVERED) else 0
 
     @staticmethod
     def _looks_like_cpassword_value(value: str | None) -> bool:
@@ -24247,56 +23984,21 @@ class PentestShell:
             print_error("Error processing DMP file.")
             print_exception(show_locals=False, exception=e)
 
-    def execute_manspider(
-        self,
-        command,
-        domain,
-        scan_type,
-        hosts=None,
-        shares=None,
-        auth_username=None,
-        loot_dir=None,
-        credsweeper_jobs=None,
-        phase=None,
-        analysis_context=None,
-    ):
-        """Delegate to smb module for consistency."""
-        from adscan_internal.cli.smb import execute_manspider
+    def analyze_log_for_secrets(self, log_file: str) -> dict:
+        """Review one local log file for secrets and return the grouped findings.
 
-        return execute_manspider(
-            self,
-            command=command,
-            domain=domain,
-            scan_type=scan_type,
-            hosts=hosts,
-            shares=shares,
-            auth_username=auth_username,
-            loot_dir=loot_dir,
-            credsweeper_jobs=credsweeper_jobs,
-            phase=phase,
-            analysis_context=analysis_context,
-        )
-
-    def analyze_log_with_credsweeper(self, log_file: str) -> dict:
+        A thin wrapper over :meth:`SecretReviewService.analyze_file`, the one seam
+        every local file goes through.
         """
-        Analyze a log file with CredSweeper and return all credential-like findings.
-
-        This is a thin wrapper around ``CredSweeperService.analyze_file`` so that
-        existing flows in ``adscan.py`` can keep their current call sites while
-        the heavy lifting is delegated to the service layer.
-        """
-        if not getattr(self, "credsweeper_path", None):
-            print_info_verbose(
-                "Credential extraction tool not available. Skipping analysis."
-            )
-            return {}
-
         if not os.path.exists(log_file):
             print_warning(f"Log file not found: {log_file}")
             return {}
 
-        service = self._get_credsweeper_service()
-        return service.analyze_file(log_file, credsweeper_path=self.credsweeper_path)
+        from adscan_internal.services.secret_review_service import (
+            SecretReviewService,
+        )
+
+        return SecretReviewService().analyze_file(log_file)
 
     def display_credentials_with_rich(self, credentials):
         """Display all found credentials in a structured, aesthetic format using Rich."""
@@ -24386,10 +24088,10 @@ class PentestShell:
         source_shares: list[str] | None = None,
         auth_username: str | None = None,
         source_artifact: str | None = None,
-        analysis_origin: str = "credsweeper",
+        analysis_origin: str = "secret_review",
         ai_findings: list[object] | None = None,
     ):
-        """Handle all credentials found by CredSweeper, display them with Rich, save them to files, and offer password spraying."""
+        """Handle all credentials found by the share-secret review, display them with Rich, save them to files, and offer password spraying."""
         from adscan_internal.cli.creds import handle_found_credentials
 
         handle_found_credentials(
@@ -25210,7 +24912,7 @@ class PentestShell:
                 (f"{option.label} (Recommended)" if index == 0 else option.label)
                 for index, option in enumerate(actionable)
             ]
-            choice_idx = selector(
+            choice_idx = _prompt_events.ask_as("shell.handle_privileged_group_membership.select_followup_option", selector)(
                 (
                     f"Multiple privileged follow-ups are available for "
                     f"{marked_username}@{marked_domain}. Which one do you want to run?"
@@ -26008,7 +25710,7 @@ class PentestShell:
                     self.user_postauth_access(domain, username, password)
                 else:
                     marked_username = mark_sensitive(username, "user")
-                    respuesta = Confirm.ask(
+                    respuesta = _prompt_events.ask_as("shell.user_privs", Confirm.ask)(
                         f"Do you want to enumerate post-auth service access for user {marked_username}?", default=True
                     )
                     if respuesta:  # Prompt.ask for (y/n) returns boolean
@@ -26275,7 +25977,7 @@ class PentestShell:
                 print_exception(show_locals=False, exception=e)
         else:
             marked_username = mark_sensitive(username, "user")
-            respuesta = Confirm.ask(
+            respuesta = _prompt_events.ask_as("shell.enumerate_user_aces", Confirm.ask)(
                 f"Do you want to enumerate the ACEs for user {marked_username}?"
             )
             if respuesta:
@@ -27358,7 +27060,7 @@ class PentestShell:
         """Attempts to extract TGT using gettgtpkinit.py"""
         try:
             if not username:
-                username = Prompt.ask("Specify the user for the PFX file: ")
+                username = _prompt_events.ask_as("shell.ptc_pfx", Prompt.ask)("Specify the user for the PFX file: ")
 
             # Create the kerberos directory if it does not exist
             workspace_cwd = self._get_workspace_cwd()
@@ -29164,7 +28866,7 @@ class PentestShell:
             self.do_host_inventory(target_domain)
         else:
             marked_target_domain = mark_sensitive(target_domain, "domain")
-            answer = Confirm.ask(
+            answer = _prompt_events.ask_as("shell.computers", Confirm.ask)(
                 f"Do you want to enumerate host inventory for the domain {marked_target_domain}?"
             )
             if answer:  # Prompt.ask for (y/n) returns boolean
@@ -29898,6 +29600,44 @@ class PentestShell:
         self._report_verb_exit_code(code)
         return None
 
+    def do_tier(self, args):
+        """
+        Correct the Privilege Tier ADscan assessed for an object (PRO).
+
+        ``tier set <object> <tier> --reason "..."`` records your team's tier for
+        a user, computer or group; ``tier clear <object>`` removes it; ``tier
+        list`` shows the corrections of this workspace. The same guard as the
+        web console decides what may change: an object never goes below the tier
+        of a group it belongs to, a built-in Tier 0 object or a Tier 0 held by
+        control is never lowered, and a domain-wide group cannot be re-tiered.
+        Findings, attack paths and the report use a correction from the next
+        graph build.
+
+        Args:
+            args (str): ``set <object> <tier> --reason "..." [--domain D] [--type T]``,
+                ``clear <object>`` or ``list``.
+        """
+        from adscan_core import tier as _tier
+
+        if not _tier.is_pro():
+            from adscan_core.operator_role import resolve_cta_lane
+            from adscan_core.pro_upsell import print_pro_upsell
+
+            print_pro_upsell("tier", "direct_invocation", lane=resolve_cta_lane())
+            self._report_verb_exit_code(42)
+            return None
+        from adscan_internal.pro.cli.tier_command import EXIT_USAGE, run_tier_command
+
+        try:
+            code = run_tier_command(self, args or "")
+        except Exception as exc:  # noqa: BLE001 - a failed correction is not fatal
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+            print_error("Could not record the tier correction.")
+            code = EXIT_USAGE
+        self._report_verb_exit_code(code)
+        return None
+
     def _report_verb_exit_code(self, code):
         """Record a verb's own exit code for `adscan execute` to return.
 
@@ -30178,7 +29918,7 @@ class PentestShell:
             "Corporate — white/navy, print-safe (Big-4 / auditor)": "corporate_light",
         }
         _theme_keys = list(_THEME_MAP.keys())
-        theme_idx = self._questionary_select("Report theme:", _theme_keys)
+        theme_idx = _prompt_events.ask_as("shell.do_generate_report", self._questionary_select)("Report theme:", _theme_keys)
         theme_arg = (
             _THEME_MAP[_theme_keys[theme_idx]]
             if theme_idx is not None
@@ -31525,7 +31265,7 @@ class PentestShell:
                 if allow_skip:
                     iface_options.append("⏭  Skip (do not use a network interface)")
 
-                selection_idx = self._questionary_select(
+                selection_idx = _prompt_events.ask_as("shell.select_network_interface.select_network_interface", self._questionary_select)(
                     "Select network interface:",
                     iface_options,
                     default_idx=default_idx,
@@ -31580,7 +31320,7 @@ class PentestShell:
             # Fallback to manual input if netifaces not available
             from rich.prompt import Prompt
 
-            iface_input = Prompt.ask("Enter network interface (e.g., eth0, tun0)")
+            iface_input = _prompt_events.ask_as("shell.select_network_interface.enter_network_interface_e", Prompt.ask)("Enter network interface (e.g., eth0, tun0)")
 
             if not iface_input:
                 print_error("Network interface is required to continue.")
@@ -31645,7 +31385,7 @@ class PentestShell:
             "👤 Semi-automatic (with prompts)",
         ]
 
-        selection_idx = self._questionary_select("Select scan mode:", auto_options)
+        selection_idx = _prompt_events.ask_as("shell.prompt_auto_if_missing", self._questionary_select)("Select scan mode:", auto_options)
 
         if selection_idx is None:
             print_error("Auto mode is required to continue.")
@@ -31669,7 +31409,7 @@ class PentestShell:
 
         from rich.prompt import Prompt
 
-        hosts_input = Prompt.ask(
+        hosts_input = _prompt_events.ask_as("shell.prompt_hosts_if_missing", Prompt.ask)(
             "Enter target hosts (e.g., 192.168.1.0/24, 10.10.10.1-50)",
             default="192.168.1.0/24",
         )
@@ -32433,19 +32173,34 @@ class PentestShell:
 
         run_execute_verb(self, arg)
 
-    def do_recover_passwords(self, arg):
-        """Continue password recovery a scan handed over at its end.
+    def do_recover(self, arg):
+        """Resume the password recovery an earlier session left in this workspace.
 
-        A platform-run scan whose policy continues password recovery after the
-        scan parks the cracks still running; the platform worker runs
-        ``adscan execute recover_passwords -w <ws> -- --continuation <id>`` on
-        its own queue. Run without ``--continuation`` it continues the oldest
-        one the workspace holds. Offline: it never contacts the network.
+        Usage: recover [--account NAME ...] [--effort fast|balanced|thorough] [--resume] [--status]
+
+        The cracks run in the background of this session, as any background
+        crack does; each recovered password is applied at the prompt. ``--resume``
+        also includes accounts whose recovery was stopped. Offline: it never
+        contacts the network.
+        """
+        from adscan_internal.cli.recover import run_repl_recover  # noqa: PLC0415
+
+        run_repl_recover(self, arg)
+
+    def do_recover_passwords(self, arg):
+        """Continue password recovery a scan handed over at its end (alias for one release).
+
+        A workspace scanned before the password recovery service parked its
+        unfinished cracks as a continuation; the platform worker may still run
+        ``adscan execute recover_passwords -w <ws> -- --continuation <id>``.
+        The continuation becomes jobs of the workspace's job store; the
+        machine's recovery service continues them, or this run does in the
+        foreground when no service runs. Offline: it never contacts the network.
         """
         import shlex  # noqa: PLC0415
 
-        from adscan_internal.services.background_jobs.password_recovery import (  # noqa: PLC0415
-            run_password_recovery,
+        from adscan_internal.services.password_recovery.migration import (  # noqa: PLC0415
+            run_recover_passwords_alias,
         )
 
         tokens = shlex.split(str(arg or ""))
@@ -32454,7 +32209,10 @@ class PentestShell:
             index = tokens.index("--continuation")
             if index + 1 < len(tokens):
                 continuation_id = tokens[index + 1]
-        run_password_recovery(self, continuation_id=continuation_id)
+        # Kept one release as an alias (spec 2026-12-09 section 9): the work
+        # moves into the job store and the recovery service (or, without one,
+        # this foreground run) continues it.
+        run_recover_passwords_alias(self, continuation_id=continuation_id)
 
     def do_rerun_recovered_routes(self, arg):
         """Re-run the routes that passwords recovered after the scan moved.
@@ -32463,17 +32221,27 @@ class PentestShell:
         validated path, through the same seam the scan end uses, under the
         workspace's policy and engagement scope. Contacts the client's
         directory: the platform runs it only when a person asks
-        (``adscan execute rerun_recovered_routes -w <ws> -- --continuation <id>``).
+        (``adscan execute rerun_recovered_routes -w <ws> -- --continuation <id>``,
+        or ``-- --job <key> ...`` for accounts the recovery service recovered).
         """
         import shlex  # noqa: PLC0415
 
         from adscan_internal.services.background_jobs.password_recovery import (  # noqa: PLC0415
+            rerun_recovered_job_routes,
             rerun_recovered_routes,
         )
 
         tokens = shlex.split(str(arg or ""))
+        # ``--job <key>`` (repeatable): accounts the password recovery service
+        # recovered, named by their job in the workspace's store.
+        job_keys = [
+            tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "--job"
+        ]
+        if job_keys:
+            rerun_recovered_job_routes(self, job_keys=job_keys)
+            return
         if "--continuation" not in tokens or tokens.index("--continuation") + 1 >= len(tokens):
-            print_warning("Name the password recovery: -- --continuation <id>.")
+            print_warning("Name the password recovery: -- --continuation <id> or -- --job <key>.")
             return
         rerun_recovered_routes(
             self, continuation_id=tokens[tokens.index("--continuation") + 1]
@@ -32648,7 +32416,7 @@ class PentestShell:
                 new_auth = auth_value
             elif current_auth == "pwned":
                 marked_domain = mark_sensitive(domain, "domain")
-                selection_idx = self._questionary_select(
+                selection_idx = _prompt_events.ask_as("shell.do_clear_creds_and_auths", self._questionary_select)(
                     f"Domain {marked_domain} is marked as pwned. "
                     "Select the new auth state:",
                     ["auth", "unauth"],
@@ -33581,7 +33349,7 @@ def _fix_isolated_python_tool_venv(
     This recreates the tool venv and reinstalls the tool spec defined in PipToolsConfig.
 
     Args:
-        tool_key: Key in PipToolsConfig (e.g., "manspider", "credsweeper").
+        tool_key: Key in PipToolsConfig (e.g., "pypykatz").
         python_version: Pyenv Python version to use for venv creation.
 
     Returns:
@@ -33621,54 +33389,6 @@ def _fix_isolated_python_tool_venv(
         venv_path=VENV_PATH,
         python_version=python_version,
         pip_tools_config=PipToolsConfig,
-        deps=deps,
-    )
-
-
-def _diagnose_manspider_help_failure(
-    tool_python: str,
-    env: dict[str, str],
-) -> None:
-    """Best-effort diagnosis for MANSPIDER runtime failures.
-
-    MANSPIDER imports `magic` (python-magic). When python-magic or its libmagic
-    runtime dependency is missing, `manspider --help` often crashes immediately.
-
-    Args:
-        tool_python: The isolated venv python executable for manspider.
-        env: Environment configured for the isolated venv execution.
-    """
-    from adscan_internal.cli.isolated_tools import (
-        IsolatedToolsDeps,
-        diagnose_manspider_help_failure as _diagnose_manspider_help_failure_impl,
-    )
-
-    deps = IsolatedToolsDeps(
-        run_command=run_command,
-        get_clean_env_for_compilation=_get_clean_env_for_compilation,
-        parse_requirement_spec=_parse_requirement_spec,
-        run_pip_install_with_retries=_run_pip_install_with_retries,
-        configure_ssl_certificates=_configure_ssl_certificates,
-        is_pyenv_available=_is_pyenv_available,
-        install_pyenv_python_and_venv=_install_pyenv_python_and_venv,
-        apply_effective_user_home_to_env=_apply_effective_user_home_to_env,
-        expand_effective_user_path=_expand_effective_user_path,
-        sudo_validate=_sudo_validate,
-        telemetry_capture_exception=telemetry.capture_exception,
-        telemetry_capture=telemetry.capture,
-        print_info=print_info,
-        print_info_verbose=print_info_verbose,
-        print_info_debug=print_info_debug,
-        print_success=print_success,
-        print_warning=print_warning,
-        print_error=print_error,
-        print_instruction=print_instruction,
-        print_exception=print_exception,
-        mark_sensitive=mark_sensitive,
-    )
-    return _diagnose_manspider_help_failure_impl(
-        tool_python=tool_python,
-        env=env,
         deps=deps,
     )
 
@@ -33846,7 +33566,7 @@ def _build_update_context(
         print_error=print_error,
         print_success=print_success,
         print_panel=print_panel,
-        confirm_ask=lambda prompt, default: Confirm.ask(prompt, default=default),
+        confirm_ask=lambda prompt, default: _prompt_events.ask_as("shell.build_update_context", Confirm.ask)(prompt, default=default),
     )
 
 
@@ -33936,7 +33656,6 @@ def _build_check_context(handle_check_fn):
         build_venv_exec_env=_build_venv_exec_env,
         check_executable_help_works=_check_executable_help_works,
         fix_isolated_python_tool_venv=_fix_isolated_python_tool_venv,
-        diagnose_manspider_help_failure=_diagnose_manspider_help_failure,
         ensure_isolated_tool_extra_specs_installed=_ensure_isolated_tool_extra_specs_installed,
         verify_system_packages=_verify_system_packages,
         apply_effective_user_home_to_env=_apply_effective_user_home_to_env,
@@ -33980,7 +33699,7 @@ def _build_check_context(handle_check_fn):
         print_instruction=print_instruction,
         print_panel=print_panel,
         print_exception=print_exception,
-        confirm_ask=lambda prompt, default: Confirm.ask(prompt, default=default),
+        confirm_ask=lambda prompt, default: _prompt_events.ask_as("shell.build_check_context", Confirm.ask)(prompt, default=default),
         track_docs_link_shown=track_docs_link_shown,
         os_getenv=os.getenv,
         os_path_exists=os.path.exists,
@@ -34016,7 +33735,7 @@ def handle_uninstall():
     run_uninstall(
         config=UninstallConfig(adscan_base_dir=ADSCAN_BASE_DIR),
         deps=UninstallDeps(
-            confirm_ask=lambda prompt, default: Confirm.ask(prompt, default=default)
+            confirm_ask=lambda prompt, default: _prompt_events.ask_as("shell.handle_uninstall", Confirm.ask)(prompt, default=default)
         ),
     )
 
@@ -34048,17 +33767,23 @@ def _scan_policy_answers_decision(shell: Any, context: dict[str, object]) -> boo
     return answered
 
 
+@_prompt_events.names_prompt
 def _questionary_select_standalone(title: str, options: list, default_idx: int = 0):
     """Minimal questionary select for use outside the shell class."""
-    try:
-        from questionary import select
+    with _prompt_events.asking(
+        kind="select", question=title, choices=options, default=str(options[default_idx]) if 0 <= default_idx < len(options) else None
+    ) as event:
+        try:
+            from questionary import select
 
-        chosen = select(title, choices=options).ask()
+            chosen = select(title, choices=options).ask()
+        except Exception:
+            event.answer(None, how=_prompt_events.HOW_ERROR)
+            return default_idx
+        event.answer(chosen, how=_prompt_events.HOW_KEYBOARD if chosen is not None else _prompt_events.HOW_CANCELLED)
         if chosen is None:
             return default_idx
         return options.index(chosen) if chosen in options else default_idx
-    except Exception:
-        return default_idx
 
 
 def _should_use_docker_mode() -> bool:
@@ -34184,6 +33909,13 @@ def handle_recheck(args):
     return run_recheck_command(args, _execute_bootstrap_deps())
 
 
+def handle_recover(args):
+    """Handle ``adscan recover`` — resume a workspace's password recovery (PRO)."""
+    from adscan_internal.cli.recover import run_recover_command
+
+    return run_recover_command(args, _execute_bootstrap_deps())
+
+
 def handle_doctor(args):
     """Handle ``adscan doctor`` — fast one-shot environment health check."""
     from adscan_internal.cli.doctor import (
@@ -34294,6 +34026,11 @@ def add_ci_subparser(subparsers):
         "-p",
         help="Password for auth mode. `-` reads it from standard input, so it stays off the command line.",
     )
+    # The client's cleanup account (only undoes ADscan's own changes), passed
+    # like -u/-p; the same flags `execute` and `doctor` take.
+    from adscan_core.cleanup_account_cli import add_cleanup_account_arguments
+
+    add_cleanup_account_arguments(ci_parser)
     ci_parser.add_argument(
         "--workspace",
         "-w",
@@ -34814,6 +34551,13 @@ if __name__ == "__main__":
     )
     _add_recheck_subparser(subparsers)
 
+    # ── adscan recover (resume a workspace's password recovery, PRO) ──
+    # Forwarded verbatim by the launcher (RECOVER_PASSTHROUGH).
+    from adscan_internal.cli.recover import (
+        add_recover_subparser as _add_recover_subparser,
+    )
+    _add_recover_subparser(subparsers)
+
     # ── adscan remediation simulate (the remediation planner, PRO) ─────
     # Forwarded verbatim by the launcher (REMEDIATION_PASSTHROUGH). The planner
     # lives in ``adscan_internal.pro`` (absent from LITE), so LITE registers a
@@ -35207,7 +34951,7 @@ if __name__ == "__main__":
     # The last-resort memory sentinel, for the engine's own run (never the host
     # launcher's docker path, never the web backend): at 95% of the memory
     # ceiling it records where the run stopped and exits with status 3.
-    if args.command in ("start", "ci", "execute", "recheck") and not (
+    if args.command in ("start", "ci", "execute", "recheck", "recover") and not (
         args.command in ("start", "ci") and _should_use_docker_mode()
     ):
         from adscan_internal.services.memory_sentinel_wiring import (
@@ -35509,6 +35253,17 @@ if __name__ == "__main__":
         finally:
             _capture_command_session(
                 "recheck",
+                success=(exit_code == 0),
+                extra={"mode": "container"},
+            )
+        sys.exit(exit_code)
+    elif args.command == "recover":
+        exit_code = 1
+        try:
+            exit_code = handle_recover(args)
+        finally:
+            _capture_command_session(
+                "recover",
                 success=(exit_code == 0),
                 extra={"mode": "container"},
             )

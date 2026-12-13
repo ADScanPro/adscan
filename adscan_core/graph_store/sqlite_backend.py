@@ -80,6 +80,7 @@ from typing import Any
 from adscan_core.graph_store.interface import (
     GraphStoreError,
     GraphStoreFrozenError,
+    GraphStoreLockedError,
     GraphStoreVersionError,
 )
 from adscan_core.graph_store.records import (
@@ -338,7 +339,7 @@ def _acquire_writer_lock(store_dir: Path) -> tuple[str, bool]:
                     f"graph store writer lock could not be created: {exc}"
                 ) from exc
             if handle is None:
-                raise GraphStoreError(
+                raise GraphStoreLockedError(
                     "another process holds the graph store for writing; open it read-only"
                 )
         _HELD_LOCKS[key] = [handle, 1]
@@ -645,6 +646,8 @@ class SqliteGraphStore:
         self._read_only = bool(read_only or frozen)
         self._closed = False
         self._wlock = threading.RLock()
+        #: Transactions this process committed (see :attr:`write_seq`).
+        self._write_seq = 0
         self._writer: sqlite3.Connection | None = None
         self._lock_key: str | None = None
         self._journal_mode = ""
@@ -873,8 +876,19 @@ class SqliteGraphStore:
                 raise GraphStoreError(
                     f"graph store of {self._domain} could not commit: {exc}"
                 ) from exc
+            self._write_seq += 1
             if self._checkpointer is not None:
                 self._checkpointer.nudge()
+
+    @property
+    def write_seq(self) -> int:
+        """How many write transactions this process committed to the store.
+
+        The process holding the store writable is its only writer, so an
+        unchanged count proves the store has not moved: a reader can skip a
+        generation query (the membership sidecar check runs on every read).
+        """
+        return self._write_seq
 
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection]:

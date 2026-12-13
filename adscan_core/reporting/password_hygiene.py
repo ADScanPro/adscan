@@ -72,6 +72,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from adscan_core.reporting.cracking_coverage import CRACKING_COVERAGE_KEY
+from adscan_core.reporting.held_credentials import (
+    METHOD_FOUND_STORED,
+    METHOD_SET_BY_ASSESSMENT,
+    is_weak_method,
+)
 from adscan_core.reporting.i18n import (
     format_int,
     format_list,
@@ -853,6 +858,187 @@ def rebase_recovered_by_pass(
     return out
 
 
+#: Key of the list of held passwords the figures do NOT count as recovered:
+#: found stored in the environment, or set by the assessment itself
+#: (``adscan_core.reporting.held_credentials``). Names and method tokens only.
+HELD_NOT_WEAK_KEY = "held_not_weak"
+
+
+def apply_held_classification(
+    block: Any,
+    held: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    tier_for: Optional[Callable[[str], str]] = None,
+    high_value_for: Optional[Callable[[str], bool]] = None,
+    secret_for: Optional[Callable[[str], str]] = None,
+) -> Optional[dict[str, Any]]:
+    """Keep only WEAK passwords in the figures; state the other held ones apart.
+
+    The block's "recovered" figures measure password STRENGTH: a hash that fell
+    to a wordlist, or a password a guess found. A password the assessment holds
+    because it was found stored (a description, a share, a policy file, an LSA
+    secret) or because the assessment set it is not evidence of a weak
+    password, yet it reached these figures twice over: the extraction counted a
+    found password as resolved, and the reuse pass "cracked" an account's hash
+    with the account's own held password. The held classification
+    (``credential_testing.held_credentials``) settles each account once; this
+    moves every recovered account it reads as not weak out of the recovered
+    counters (its segment, the Tier 0 names, the high-value counter, the rate
+    and, when ``secret_for`` reads its password in memory, the pattern count)
+    and lists every non-weak held password in :data:`HELD_NOT_WEAK_KEY`.
+
+    An account the classification does not know is left alone. The extracted
+    population is never touched. ``None`` when nothing changed. Pure apart from
+    the resolvers it is handed.
+    """
+    if not isinstance(block, Mapping) or not isinstance(held, Mapping):
+        return None
+    by_key = {pass_account_key(name): (str(name), entry) for name, entry in held.items() if pass_account_key(name)}
+    not_weak = sorted(
+        (
+            {
+                "account": name,
+                "method": str((entry or {}).get("method") or ""),
+                "detail": str((entry or {}).get("detail") or ""),
+            }
+            for name, entry in by_key.values()
+            if isinstance(entry, Mapping) and not is_weak_method(entry.get("method"))
+        ),
+        key=lambda row: (row["method"], row["account"].casefold()),
+    )
+    recovered_names = [str(a).strip() for a in block.get("recovered_accounts") or () if str(a or "").strip()]
+    demote = [
+        name
+        for name in recovered_names
+        if pass_account_key(name) in by_key
+        and not is_weak_method(by_key[pass_account_key(name)][1].get("method"))
+    ]
+    stored_not_weak = block.get(HELD_NOT_WEAK_KEY)
+    if not demote and isinstance(stored_not_weak, list) and stored_not_weak == not_weak:
+        return None
+    if not demote and not not_weak and HELD_NOT_WEAK_KEY not in block:
+        return None
+    out = dict(block)
+    out[HELD_NOT_WEAK_KEY] = not_weak
+    out["held_not_weak_total"] = len(not_weak)
+    if not demote:
+        return out
+    demoted_keys = {pass_account_key(name) for name in demote}
+    out["recovered_accounts"] = [n for n in recovered_names if pass_account_key(n) not in demoted_keys]
+    recovered_total = max(_non_negative_int(block.get("recovered_total")) - len(demote), 0)
+    out["recovered_total"] = recovered_total
+    extracted = _non_negative_int(block.get("extracted_total"))
+    if block.get("cracking_attempted"):
+        out["recovery_rate_pct"] = _pct(recovered_total, extracted)
+    per_segment: Counter = Counter()
+    for name in demote:
+        tier = TIER_TOKEN_UNGRADED
+        if tier_for is not None:
+            try:
+                tier = normalize_privilege_tier_token(tier_for(name)) or TIER_TOKEN_UNGRADED
+            except Exception:  # noqa: BLE001 - an ungradable account stays ungraded
+                tier = TIER_TOKEN_UNGRADED
+        per_segment[tier] += 1
+    segments: list[dict[str, Any]] = []
+    remaining = Counter(per_segment)
+    for segment in block.get("segments") or ():
+        if not isinstance(segment, Mapping):
+            continue
+        row = dict(segment)
+        tier = str(row.get("tier") or "")
+        take = min(remaining.get(tier, 0), _non_negative_int(row.get("recovered")))
+        if take:
+            row["recovered"] = _non_negative_int(row.get("recovered")) - take
+            remaining[tier] -= take
+            if row.get("coverage_pct") is not None or block.get("cracking_attempted"):
+                row["coverage_pct"] = _pct(row["recovered"], _non_negative_int(row.get("extracted")))
+        segments.append(row)
+    # A demoted account graded differently than when it was credited: take the
+    # rest from the ungraded row first, then from any row that still has one,
+    # so the segments always sum to the recovered total.
+    leftover = sum(remaining.values())
+    for row in sorted(segments, key=lambda r: 0 if r.get("tier") == TIER_TOKEN_UNGRADED else 1):
+        if leftover <= 0:
+            break
+        take = min(leftover, _non_negative_int(row.get("recovered")))
+        if take:
+            row["recovered"] -= take
+            leftover -= take
+            row["coverage_pct"] = _pct(row["recovered"], _non_negative_int(row.get("extracted")))
+    out["segments"] = segments
+    out["tier0_recovered_accounts"] = [
+        n for n in block.get("tier0_recovered_accounts") or () if pass_account_key(n) not in demoted_keys
+    ]
+    if high_value_for is not None:
+        drop = 0
+        for name in demote:
+            try:
+                drop += 1 if high_value_for(name) else 0
+            except Exception:  # noqa: BLE001 - a flag never fails the classification
+                continue
+        out["high_value_recovered"] = max(_non_negative_int(block.get("high_value_recovered")) - drop, 0)
+    if secret_for is not None and block.get("predictable_pattern_count") is not None:
+        predictable = _non_negative_int(block.get("predictable_pattern_count"))
+        assessed = _non_negative_int(block.get("predictable_assessed_total"))
+        for name in demote:
+            try:
+                verdict = _is_predictable(str(secret_for(name) or ""))
+            except Exception:  # noqa: BLE001 - the pattern count is optional
+                verdict = None
+            if verdict is None:
+                continue
+            assessed = max(assessed - 1, 0)
+            predictable = max(predictable - int(verdict), 0)
+        out["predictable_pattern_count"] = predictable if assessed else None
+        out["predictable_assessed_total"] = assessed
+    return out
+
+
+def held_not_weak_statement(block: Mapping[str, Any]) -> str:
+    """The held passwords the figures do not count, stated apart (``""`` when none)."""
+    rows = [r for r in block.get(HELD_NOT_WEAK_KEY) or () if isinstance(r, Mapping)]
+    if not rows:
+        return ""
+    stored = sum(1 for r in rows if r.get("method") == METHOD_FOUND_STORED)
+    set_by = sum(1 for r in rows if r.get("method") == METHOD_SET_BY_ASSESSMENT)
+    other = len(rows) - stored - set_by
+    parts: list[str] = []
+    if stored:
+        parts.append(
+            trn(
+                "{n} password was found stored in the environment (a description, a share, a policy file "
+                "or a system secret). That shows it was exposed, not that it was weak, so it is reported "
+                "in the finding for where it was stored and not counted here.",
+                "{n} passwords were found stored in the environment (a description, a share, a policy file "
+                "or a system secret). That shows they were exposed, not that they were weak, so they are "
+                "reported in the findings for where they were stored and not counted here.",
+                stored,
+                n=format_int(stored),
+            )
+        )
+    if set_by:
+        parts.append(
+            trn(
+                "{n} password was set by the assessment during a step, so it is not counted here.",
+                "{n} passwords were set by the assessment during a step, so they are not counted here.",
+                set_by,
+                n=format_int(set_by),
+            )
+        )
+    if other:
+        parts.append(
+            trn(
+                "{n} further password is held by a route that shows nothing about its strength, so it is "
+                "not counted here.",
+                "{n} further passwords are held by a route that shows nothing about their strength, so "
+                "they are not counted here.",
+                other,
+                n=format_int(other),
+            )
+        )
+    return join_sentences(parts)
+
+
 def raise_hygiene_attempt(
     block: Any, *, executed_passes: Iterable[str] = ()
 ) -> Optional[dict[str, Any]]:
@@ -1592,7 +1778,9 @@ def _headline(block: Mapping[str, Any]) -> str:
     if shared:
         lead = join_sentences((lead, shared))
     outside = outside_population_statement(block)
-    return join_sentences((lead, outside)) if outside else lead
+    lead = join_sentences((lead, outside)) if outside else lead
+    not_weak = held_not_weak_statement(block)
+    return join_sentences((lead, not_weak)) if not_weak else lead
 
 
 def _display_account(name: Any) -> str:
@@ -2245,6 +2433,9 @@ __all__ = [
     "iter_present_password_hygiene",
     "latent_disabled_view",
     "merge_recovered_into_hygiene",
+    "HELD_NOT_WEAK_KEY",
+    "apply_held_classification",
+    "held_not_weak_statement",
     "raise_hygiene_attempt",
     "password_hygiene_view",
     "predictable_pattern_statement",

@@ -35,6 +35,7 @@ from adscan_core.reporting.attack_path_memory_gate import (
 from adscan_core.reporting.unauthenticated_reach import (
     UNAUTHENTICATED_ENTRY_AFFECTED_SOURCE,
     is_unauthenticated_entry_label,
+    notes_are_unauthenticated_reachable,
     step_is_unauthenticated_reachable,
 )
 from adscan_core.reporting.well_known_principals import (
@@ -883,6 +884,62 @@ def in_scope_segment(steps: list[Any]) -> tuple[list[Any], bool]:
     return list(steps or ()), False
 
 
+#: Marker a rule leaves on a record whose TERMINAL it rewrote (a route cut short).
+#: Every field the search stamped from the original terminal is stale until
+#: :func:`restamp_rewritten_terminal` re-derives it from the new one.
+TERMINAL_REWRITTEN_KEY = "_terminal_rewritten"
+
+
+def mark_terminal_rewritten(record: dict[str, Any]) -> None:
+    """Point a record cut short at its new terminal and flag it for re-stamping.
+
+    ``terminal_target_label`` names the search's original terminal; classification
+    and the tier stamps read it before ``target``, so a stale value makes the
+    shortened route carry the class of the route it was cut from.
+    """
+    nodes = record.get("nodes")
+    terminal = str(nodes[-1]) if isinstance(nodes, list) and nodes else str(record.get("target") or "")
+    record["target"] = terminal
+    if "terminal_target_label" in record:
+        record["terminal_target_label"] = terminal
+    record[TERMINAL_REWRITTEN_KEY] = True
+
+
+def restamp_rewritten_terminal(
+    record: dict[str, Any],
+    label_to_node: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
+    """Re-derive every terminal-dependent field of ``record`` from its own terminal.
+
+    The same stamps the search applies when it emits a route
+    (``attack_graph_core._build_light_display_records``: target priority, the
+    path-based compromise class) and the tier stamps the listing reads, so a
+    route a rule cut short is judged as what it now is. Best-effort: a failed
+    stamp never loses the route.
+    """
+    record.pop(TERMINAL_REWRITTEN_KEY, None)
+    terminal = str(record.get("terminal_target_label") or record.get("target") or "")
+    node = (label_to_node or {}).get(terminal) if terminal else None
+    target_node = dict(node) if isinstance(node, Mapping) else None
+    try:
+        attack_graph_core.stamp_record_target_priority(record, target_node)
+        apply_path_based_classification(record, target_node or {})
+        stamp_records_target_tier([record], label_to_node)
+        stamp_records_domain_compromise_tier([record], label_to_node)
+    except Exception:  # noqa: BLE001 - a stamp never loses the route
+        pass
+
+
+def restamp_rewritten_terminals(
+    records: Iterable[dict[str, Any]],
+    label_to_node: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
+    """:func:`restamp_rewritten_terminal` for every record a rule flagged."""
+    for record in records:
+        if isinstance(record, dict) and record.get(TERMINAL_REWRITTEN_KEY):
+            restamp_rewritten_terminal(record, label_to_node)
+
+
 def _truncate_record_at(
     record: dict[str, Any],
     end: int,
@@ -920,17 +977,11 @@ def _truncate_record_at(
     new_record["length"] = sum(
         1 for rel in new_rels if rel.strip().lower() not in _CONTEXT_RELATIONS_LOWER
     )
-    new_record["target"] = new_nodes[-1]
     new_record.pop("terminal_target_label", None)
     new_record["steps"] = kept_steps
     new_record["status"] = _derive_display_status_from_steps(kept_steps)
-    target_node = (label_to_node or {}).get(new_nodes[-1]) or {}
-    try:
-        apply_path_based_classification(new_record, target_node)
-        stamp_records_target_tier([new_record], label_to_node)
-        stamp_records_domain_compromise_tier([new_record], label_to_node)
-    except Exception:  # noqa: BLE001 - a stamp never loses the route
-        pass
+    mark_terminal_rewritten(new_record)
+    restamp_rewritten_terminal(new_record, label_to_node)
     return new_record
 
 
@@ -1302,6 +1353,8 @@ def collapse_memberof_prefixes(
 def suppress_wellknown_start_duplicates_of_unauthenticated_entry(
     records: list[dict[str, Any]],
     graph: dict[str, Any],
+    *,
+    ignore_trailing_context: bool = False,
 ) -> list[dict[str, Any]]:
     """Drop a record that duplicates a proven no-credential path under a
     well-known-group start.
@@ -1339,6 +1392,18 @@ def suppress_wellknown_start_duplicates_of_unauthenticated_entry(
     leading hop reuses that edge, including a well-known-group-rooted twin. A
     label-based check is required to tell the true synthetic entry apart from
     the duplicate this pass exists to remove.
+
+    The pipelines apply it twice. Early, before minimisation, so a manufactured
+    duplicate never takes part in a containment decision. And last, on the
+    KEPT listing, with ``ignore_trailing_context=True``: minimisation and the
+    trailing-membership trim rewrite records after the early pass, so a
+    duplicate can only become identical to its synthetic twin later
+    (``Authenticated Users -ASREPRoasting-> USER -MemberOf-> Everyone`` and
+    ``Unauthenticated -ASREPRoasting-> USER -MemberOf-> Users`` both end as
+    ``... -ASREPRoasting-> USER``). The last pass reads only records that are
+    kept, so its twin is kept by construction; ignoring trailing context hops
+    (``MemberOf`` and the other structural relations) compares the two by what
+    they do, as the listing shows them.
     """
     if not records:
         return records
@@ -1349,6 +1414,20 @@ def suppress_wellknown_start_duplicates_of_unauthenticated_entry(
             return False
         return is_unauthenticated_entry_label(nodes[0])
 
+    def _twin_key(
+        rels: list[Any], nodes: list[Any]
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        rel_list = list(rels)
+        node_list = list(nodes[1:])
+        if ignore_trailing_context:
+            while (
+                rel_list
+                and str(rel_list[-1] or "").strip().lower() in _CONTEXT_RELATIONS_LOWER
+            ):
+                rel_list.pop()
+                node_list.pop()
+        return _string_tuple(rel_list), _string_tuple(node_list)
+
     synthetic_twin_keys: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
     for record in records:
         if not _is_synthetic_entry_record(record):
@@ -1357,7 +1436,7 @@ def suppress_wellknown_start_duplicates_of_unauthenticated_entry(
         rels = record.get("relations")
         if not isinstance(nodes, list) or not isinstance(rels, list) or len(nodes) < 2:
             continue
-        synthetic_twin_keys.add((_string_tuple(rels), _string_tuple(nodes[1:])))
+        synthetic_twin_keys.add(_twin_key(rels, nodes))
 
     if not synthetic_twin_keys:
         # No proven credential-less foothold in this record set: strict no-op,
@@ -1393,8 +1472,8 @@ def suppress_wellknown_start_duplicates_of_unauthenticated_entry(
         if not isinstance(nodes, list) or not isinstance(rels, list) or len(nodes) < 2:
             filtered.append(record)
             continue
-        key = (_string_tuple(rels), _string_tuple(nodes[1:]))
-        if key in synthetic_twin_keys and _source_is_wellknown(str(nodes[0])):
+        key = _twin_key(rels, nodes)
+        if key[0] and key in synthetic_twin_keys and _source_is_wellknown(str(nodes[0])):
             continue
         filtered.append(record)
 
@@ -2698,6 +2777,27 @@ def minimize_display_paths(
         snapshot.get("group_to_parents") if isinstance(snapshot, dict) else {}
     )
 
+    snapshot_label_to_sid = (
+        snapshot.get("label_to_sid") if isinstance(snapshot, dict) else None
+    )
+    if not isinstance(snapshot_label_to_sid, dict):
+        snapshot_label_to_sid = {}
+    snapshot_group_labels_raw = (
+        snapshot.get("group_labels") if isinstance(snapshot, dict) else None
+    )
+    snapshot_group_labels = (
+        {str(label) for label in snapshot_group_labels_raw}
+        if isinstance(snapshot_group_labels_raw, (list, set, tuple))
+        else set()
+    )
+    snapshot_members_read_raw = (
+        snapshot.get("groups_members_read") if isinstance(snapshot, dict) else None
+    )
+    snapshot_members_read = (
+        {str(label) for label in snapshot_members_read_raw}
+        if isinstance(snapshot_members_read_raw, (list, set, tuple))
+        else set()
+    )
     principal_groups_cache: dict[str, set[str]] = {}
     ancestor_cache: dict[str, set[str]] = {}
     canonical_label_cache: dict[str, str] = {}
@@ -2763,6 +2863,28 @@ def minimize_display_paths(
             canonical in user_principal_labels or canonical in computer_principal_labels
         )
 
+    def snapshot_kind_and_sid(label: str) -> tuple[str, str]:
+        """``("group" | "", SID | "")`` for a label, from the membership snapshot."""
+        canonical = canonical_label(label)
+        kind = "group" if canonical in snapshot_group_labels else ""
+        sid = str(snapshot_label_to_sid.get(canonical) or "").strip().upper()
+        return kind, sid if sid.startswith("S-1-") else ""
+
+    def snapshot_members_were_read(label: str) -> bool:
+        """Whether the collector read the real ``member`` attribute of this group."""
+        return canonical_label(label) in snapshot_members_read
+
+    def group_ancestors_by_label(group_label: str) -> set[str]:
+        """The groups a GROUP belongs to, nested membership included."""
+        canonical_group = canonical_label(group_label)
+        if not canonical_group:
+            return set()
+        return set(
+            _expand_group_ancestors(
+                domain, canonical_group, group_to_parents, ancestor_cache
+            )
+        )
+
     # When scope is not explicitly supplied (legacy callers), default to an empty
     # string so that scope-gated minimizations (leading_memberof, domain-only) are
     # NOT applied.  Callers that want domain-scope behaviour must pass scope="domain".
@@ -2804,6 +2926,9 @@ def minimize_display_paths(
             principal_group_closure_by_label=principal_group_closure_by_label,
             is_membership_principal=is_membership_principal,
             canonical_label=canonical_label,
+            group_ancestors_by_label=group_ancestors_by_label,
+            snapshot_kind_and_sid=snapshot_kind_and_sid,
+            snapshot_members_were_read=snapshot_members_were_read,
             # Same scope rule as leading-memberof: a single queried principal IS
             # the point of interest, so its prefix must never be stripped to a
             # group. (domain / multi-principal views keep the strip-to-group.)
@@ -2983,6 +3108,42 @@ def _excise_display_record_loop(
     return new_record
 
 
+#: Record ``meta`` key naming how a cut route was shown to already hold the group
+#: its redundant ``MemberOf`` hop joined (``RedundantMemberOfHop.basis``).
+REDUNDANT_MEMBEROF_BASIS_META_KEY = "redundant_memberof_basis"
+
+
+
+def _record_node_kinds_and_sids(
+    record: dict[str, Any], node_count: int
+) -> tuple[list[str], list[str]]:
+    """Each node's object kind (lower-case) and SID, from the record's step identity.
+
+    ``step_identity`` stamps ``source_kind`` / ``source_sid`` and ``target_kind`` /
+    ``target_sid`` on every step's ``details``. Step ``i`` leaves node ``i``, so
+    node ``i`` reads step ``i``'s source and the last node reads the last step's
+    target. A record whose steps do not line up with its nodes, or a node with no
+    stamped identity, yields ``""`` (unknown, never a guess).
+    """
+    kinds = [""] * node_count
+    sids = [""] * node_count
+    steps = record.get("steps")
+    if not isinstance(steps, list) or len(steps) != node_count - 1:
+        return kinds, sids
+    for index, step in enumerate(steps):
+        details = step.get("details") if isinstance(step, dict) else None
+        if not isinstance(details, dict):
+            continue
+        for node_index, prefix in ((index, "source"), (index + 1, "target")):
+            kind = str(details.get(f"{prefix}_kind") or "").strip().lower()
+            sid = str(details.get(f"{prefix}_sid") or "").strip().upper()
+            if kind and not kinds[node_index]:
+                kinds[node_index] = kind
+            if sid.startswith("S-1-") and not sids[node_index]:
+                sids[node_index] = sid
+    return kinds, sids
+
+
 def _minimize_display_record_by_redundant_memberof(
     record: dict[str, Any],
     *,
@@ -2991,6 +3152,9 @@ def _minimize_display_record_by_redundant_memberof(
     canonical_label: Callable[[str], str],
     preserve_source: bool = False,
     preserved_prefixes: list[dict[str, Any]] | None = None,
+    group_ancestors_by_label: Callable[[str], set[str]] | None = None,
+    snapshot_kind_and_sid: Callable[[str], tuple[str, str]] | None = None,
+    snapshot_members_were_read: Callable[[str], bool] | None = None,
 ) -> dict[str, Any] | None:
     """Eliminate display records that contain redundant MemberOf prefix pivots.
 
@@ -3060,9 +3224,39 @@ def _minimize_display_record_by_redundant_memberof(
     # priority-membership-suppression filter.
     labels = [str(node or "").strip() for node in nodes]
     canonical_labels = [canonical_label(label) if label else "" for label in labels]
-    redundant_memberof_indices = [
-        hop.index
-        for hop in attack_graph_core.redundant_memberof_hops(
+    # The object kind and SID of each node, read from the identity the record's
+    # steps carry (``source_*`` of step i is node i, ``target_*`` of the last step
+    # is the last node). A route whose ORIGIN is a group holds that group and the
+    # broad populations it sits inside (``redundant_memberof_hops``).
+    node_kinds, node_sids = _record_node_kinds_and_sids(record, len(nodes))
+    if snapshot_kind_and_sid is not None:
+        # The membership snapshot is the authority; the step identity fills what
+        # it does not name.
+        for node_index, label in enumerate(labels):
+            if not label:
+                continue
+            kind, sid = snapshot_kind_and_sid(label)
+            if kind:
+                node_kinds[node_index] = kind
+            if sid:
+                node_sids[node_index] = sid
+    steps_list = record.get("steps")
+    entry_details = (
+        steps_list[0].get("details")
+        if isinstance(steps_list, list)
+        and steps_list
+        and isinstance(steps_list[0], dict)
+        else None
+    )
+
+    def _groups_of(index: int) -> set[str]:
+        label = labels[index]
+        if index == 0 and not is_membership_principal(label):
+            return group_ancestors_by_label(label) if group_ancestors_by_label else set()
+        return principal_group_closure_by_label(label)
+
+    redundant_hops = list(
+        attack_graph_core.redundant_memberof_hops(
             rels,
             gate_relations,
             node_count=len(nodes),
@@ -3070,12 +3264,27 @@ def _minimize_display_record_by_redundant_memberof(
             and is_membership_principal(labels[index]),
             principal_key=lambda index: canonical_labels[index],
             group_key=lambda index: canonical_labels[index],
-            groups_of=lambda index: principal_group_closure_by_label(labels[index]),
+            groups_of=_groups_of,
+            is_group=lambda index: node_kinds[index] == "group",
+            sid_of=lambda index: node_sids[index],
+            entry_proven_credential_less=notes_are_unauthenticated_reachable(
+                entry_details
+            ),
+            members_read=lambda index: bool(
+                snapshot_members_were_read is not None
+                and labels[index]
+                and snapshot_members_were_read(labels[index])
+            ),
         )
-    ]
+    )
+    redundant_memberof_indices = [hop.index for hop in redundant_hops]
 
     if not redundant_memberof_indices:
         return record
+    # How the route was shown to already hold the group (directory membership,
+    # SID containment, or a built-in group's Windows default); every part of the
+    # cut route records it.
+    cut_basis = redundant_hops[0].basis
 
     # The path contains a redundant MemberOf hop. The route is cut there into
     # its two parts, and BOTH are kept:
@@ -3113,6 +3322,9 @@ def _minimize_display_record_by_redundant_memberof(
             _string_tuple([str(n) for n in truncated_nodes]),
             _string_tuple([str(r) for r in truncated_rels]),
         )
+        # The prefix ends at the principal before the hop, not at the route's
+        # terminal: nothing stamped from that terminal may travel with it.
+        mark_terminal_rewritten(truncated)
         if "length" in truncated:
             truncated["length"] = sum(
                 1
@@ -3157,6 +3369,7 @@ def _minimize_display_record_by_redundant_memberof(
         _meta["minimized"] = True
         _meta["minimized_reason"] = reason
         _meta["minimized_start_label"] = str(truncated_nodes[0])
+        _meta[REDUNDANT_MEMBEROF_BASIS_META_KEY] = cut_basis
         return truncated
 
     def _reopened_record() -> dict[str, Any] | None:
@@ -3214,6 +3427,7 @@ def _minimize_display_record_by_redundant_memberof(
         _meta["minimized"] = True
         _meta["minimized_reason"] = "strip_to_group_redundant_memberof"
         _meta["minimized_start_label"] = str(stripped_nodes[0])
+        _meta[REDUNDANT_MEMBEROF_BASIS_META_KEY] = cut_basis
         return stripped
 
     prefix = _prefix_record(
@@ -3538,19 +3752,8 @@ def apply_nondomain_display_listing_collapse(
     if display_friendly is None:
         display_friendly = target_mode_norm != "object"
 
-    # Stage 1: collectable-computers scope-terminal filter (internal scope nodes).
-    scope_filtered: list[dict[str, Any]] = []
-    for rec in records:
-        node_labels = rec.get("nodes") if isinstance(rec.get("nodes"), list) else []
-        terminal_label = str(
-            rec.get("target") or (node_labels[-1] if node_labels else "") or ""
-        ).strip()
-        if attack_graph_core.is_collectable_computers_scope_node(
-            label_to_node.get(terminal_label)
-        ):
-            continue
-        scope_filtered.append(rec)
-    records = scope_filtered
+    # Stage 1: the input. (No route ends on the legacy "Collectable Computers"
+    # scope node: ``is_traversable_attack_edge`` never admits an edge into it.)
     _stage("input+scope-filter", records)
 
     # Stage 2: non-terminal MemberOf trim (mirrors BH CE; target all/lowpriv only).
@@ -3622,6 +3825,8 @@ def apply_nondomain_display_listing_collapse(
     _stage("annotate-affected-users", records)
 
     # Stage 6: tier stamps + tier-descent noise prune, then the containment collapse.
+    # A route a rule cut short is judged by its own terminal first.
+    restamp_rewritten_terminals(records, label_to_node)
     stamp_records_target_tier(records, label_to_node=label_to_node)
     stamp_records_domain_compromise_tier(records, label_to_node=label_to_node)
     records = apply_tier_descent_prune(records, label_to_node)
@@ -3668,7 +3873,7 @@ def apply_nondomain_display_listing_collapse(
             rec.get("terminal_target_label") or rec.get("target") or ""
         )
         tgt_node = label_to_node.get(target_lookup_label) or {}
-        apply_path_based_classification(rec, tgt_node)
+        apply_path_based_classification(rec, tgt_node, target_mode=target_mode)
 
     return records
 
@@ -4056,6 +4261,9 @@ def compute_display_paths_for_domain(
         for nid, n in (runtime_graph.get("nodes") or {}).items()
         if isinstance(n, dict)
     }
+    # A route a rule cut short is judged by its own terminal, never by the one
+    # the search stamped on the route it was cut from.
+    restamp_rewritten_terminals(deduped, _l2n)
     filtered, _ = attack_graph_core.filter_domain_listing_paths(
         deduped,
         label_to_node=_l2n,
@@ -4069,6 +4277,12 @@ def compute_display_paths_for_domain(
         phase="filter_contained_paths_for_domain_listing",
         started_at=filtered_started_at,
         records=filtered,
+    )
+    # The well-known-group copy of an unauthenticated entry's route, judged on
+    # the KEPT listing: minimisation can make a copy identical to its synthetic
+    # twin only after the early pass ran.
+    filtered = suppress_wellknown_start_duplicates_of_unauthenticated_entry(
+        filtered, runtime_graph, ignore_trailing_context=True
     )
     # Engagement scope: a route that compromises an in-scope domain and then
     # leaves the scope is split at the boundary, so the in-scope segment counts
@@ -4264,6 +4478,7 @@ def compute_display_paths_for_start_node(
             for nid, n in (runtime_graph.get("nodes") or {}).items()
             if isinstance(n, dict)
         }
+        restamp_rewritten_terminals(annotated, _l2n)
         stamp_records_target_tier(annotated, label_to_node=_l2n)
         filtered_started_at = time.monotonic()
         filtered = filter_shortest_paths_for_principals(annotated)
@@ -4499,6 +4714,7 @@ def compute_display_paths_for_principals(
             for nid, n in (graph.get("nodes") or {}).items()
             if isinstance(n, dict)
         }
+        restamp_rewritten_terminals(annotated, _l2n)
         stamp_records_target_tier(annotated, label_to_node=_l2n)
         filtered_started_at = time.monotonic()
         filtered = filter_shortest_paths_for_principals(annotated)

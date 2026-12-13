@@ -658,6 +658,59 @@ class ImpacketMSSQLBackend:
             method="openrowset_bulk_native",
         )
 
+    def read_file_span(
+        self,
+        *,
+        domain: str,
+        username: str,
+        secret: str,
+        remote_path: str,
+        offset: int = 0,
+        length: int | None = None,
+        max_bytes: int | None = None,
+        linked_server: str | None = None,
+        timeout: int = 300,
+    ) -> tuple[bytes | None, int | None, str | None]:
+        """Read a file, or one span of it, through ``OPENROWSET(BULK ..., SINGLE_BLOB)``.
+
+        Returns ``(data, file_length, error)``. With ``length`` only that span
+        crosses the connection (``SUBSTRING`` over the blob). With ``max_bytes``
+        the file's length is returned with no content when it is larger, so a file
+        above the caller's memory limit is never read.
+        """
+        escaped_remote_path = self._escape_tsql_literal(remote_path)
+        source = f"OPENROWSET(BULK N'{escaped_remote_path}', SINGLE_BLOB) AS FileContent"
+        if length is not None:
+            start = max(0, int(offset)) + 1
+            content = f"SUBSTRING(BulkColumn, {start}, {max(0, int(length))})"
+        elif max_bytes is not None:
+            content = f"CASE WHEN DATALENGTH(BulkColumn) <= {max(0, int(max_bytes))} THEN BulkColumn END"
+        else:
+            content = "BulkColumn"
+        query = f"SELECT DATALENGTH(BulkColumn) AS FileLength, {content} AS FileData FROM {source}"
+        result = self.execute_query(
+            domain=domain,
+            username=username,
+            secret=secret,
+            query=query,
+            linked_server=linked_server,
+            timeout=timeout,
+        )
+        if not result.success or not result.rows:
+            return None, None, result.error_message or "Native MSSQL read returned no rows."
+        row = result.rows[0] if isinstance(result.rows[0], dict) else {}
+        try:
+            file_length = int(row.get("FileLength")) if row.get("FileLength") is not None else None
+        except (TypeError, ValueError):
+            file_length = None
+        value = row.get("FileData")
+        if value is None:
+            return None, file_length, None
+        data = self._extract_bulk_bytes({"FileData": value})
+        if data is None:
+            return None, file_length, "Could not decode MSSQL BULK read payload."
+        return data, file_length, None
+
     @staticmethod
     def _collapse_results(
         results: list[NativeMSSQLQueryResult],

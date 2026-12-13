@@ -202,6 +202,16 @@ class CrackCalibration:
     #: They stay in use (their old coefficients) and read as missing, so a
     #: measurement in passes resumes the re-measure where a pass stopped.
     remeasure_pending: tuple[str, ...] = ()
+    #: The device each mode was measured on, stamped as the mode is measured.
+    #: A mode absent here (every mode of a document written before 2026-12-11)
+    #: was measured on the document's device. Read through :meth:`device_for`.
+    measured_on: Mapping[str, cte.EstimateDevice] = field(default_factory=dict)
+
+    def device_for(self, mode: str) -> cte.EstimateDevice:
+        """The device ``mode`` was measured on."""
+        return self.measured_on.get(str(mode)) or cte.EstimateDevice(
+            kind=self.device_kind, name=self.device_name
+        )
 
     def __post_init__(self) -> None:
         # No explicit list means this calibration tried exactly what it
@@ -299,6 +309,7 @@ class CrackCalibration:
             "dictionary_first_use_seconds": float(self.dictionary_first_use_seconds),
             "attempted_modes": list(self.attempted_modes),
             "remeasure_pending": list(self.remeasure_pending),
+            "measured_on": {mode: dev.to_dict() for mode, dev in self.measured_on.items()},
         }
 
     @classmethod
@@ -338,6 +349,7 @@ class CrackCalibration:
             # measured modes then stand in for it (see ``__post_init__``).
             attempted_modes=tuple(str(m) for m in (data.get("attempted_modes") or ())),
             remeasure_pending=tuple(str(m) for m in (data.get("remeasure_pending") or ())),
+            measured_on=cte.measured_on_from_dict(data.get("measured_on")),
         )
 
 
@@ -763,6 +775,12 @@ def measure_calibration(
     )
     attempted: list[str] = list(base.attempted_modes) if base is not None else []
     pending: list[str] = list(base.remeasure_pending) if base is not None else []
+    run_device = cte.EstimateDevice(
+        kind=cte.DEVICE_GPU if has_gpu else cte.DEVICE_CPU, name=device_name
+    )
+    measured_on: dict[str, cte.EstimateDevice] = (
+        {m: base.device_for(m) for m in base.coefficients} if base is not None else {}
+    )
     # Measured once per fresh container, so a resume keeps the figure it already
     # has instead of spending two more samples on it.
     dictionary_first_use: Optional[float] = (
@@ -784,6 +802,7 @@ def measure_calibration(
             dictionary_first_use_seconds=float(dictionary_first_use or 0.0),
             attempted_modes=tuple(attempted),
             remeasure_pending=tuple(pending),
+            measured_on=dict(measured_on),
         )
 
     def persist() -> None:
@@ -854,6 +873,7 @@ def measure_calibration(
                 pending.remove(mode)
             if per_rung:
                 coefficients[mode] = per_rung
+                measured_on[mode] = run_device
             # Saved here, one mode at a time: this mode is usable from now on,
             # and whatever stops the run next cannot take it away.
             persist()
@@ -1123,6 +1143,11 @@ def build_calibrated_estimate_set(
         calibrated_at=calibration.calibrated_at,
         fingerprint=calibration.fingerprint,
         gpu_comparison=gpu_comparison,
+        measured_on={
+            mode: calibration.device_for(mode)
+            for mode in calibration.coefficients
+            if mode in calibration.measured_on
+        },
     )
 
 
@@ -1235,6 +1260,23 @@ class CalibrationOutcome:
     continues: bool = False
 
 
+def _record_observation(probe: HardwareProbe) -> None:
+    """Record this machine's fingerprint and what is known of its GPU.
+
+    The probe sees only what this run's container was given; the launcher's
+    ``ADSCAN_GPU_DEGRADED`` / ``ADSCAN_HOST_GPU`` say when the host has a GPU
+    the run did not get, which is what lets the crack-time table explain a row
+    measured on the processor of a GPU machine.
+    """
+    gpu_name = (
+        device_display_name(probe.device_names, cte.DEVICE_GPU) if probe.has_gpu else ""
+    )
+    cte.record_observed_fingerprint(
+        probe.fingerprint,
+        host_gpu=cte.observe_host_gpu(run_has_gpu=probe.has_gpu, run_gpu_name=gpu_name),
+    )
+
+
 def calibration_needed(observed: Optional[cte.HardwareFingerprint]) -> bool:
     """Whether a calibration should run.
 
@@ -1261,7 +1303,7 @@ def refresh_estimate_set(shell: Any) -> None:
     try:
         probe = probe_hardware(shell)
         if probe is not None:
-            cte.record_observed_fingerprint(probe.fingerprint)
+            _record_observation(probe)
         calibration = load_calibration()
         if calibration is None or not calibration_is_current(
             calibration, probe.fingerprint if probe is not None else None
@@ -1449,7 +1491,7 @@ def run_crack_time_calibration(
     try:
         probe = probe_hardware(shell)
         if probe is not None:
-            cte.record_observed_fingerprint(probe.fingerprint)
+            _record_observation(probe)
         if (
             if_needed
             and not remeasure

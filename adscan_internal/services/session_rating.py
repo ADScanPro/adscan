@@ -21,6 +21,8 @@ The funnel never blocks a non-interactive run: it is gated on
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from pathlib import Path
 from typing import Any
 
@@ -252,7 +254,7 @@ def _handle_detractor(shell, rating: int, value_tier: str) -> None:
     """
     print_info("Thanks — noted. That's exactly the signal we build against.")
     try:
-        answer = prompt_ask(
+        answer = _prompt_events.ask_as("session_rating.handle_detractor", prompt_ask)(
             "What's the one thing that would make it a 5? (Enter to skip)",
             default="",
             shell=shell,
@@ -295,7 +297,7 @@ def run_rating_funnel(shell, *, value_tier: str | None) -> bool:
             padding=(1, 2),
             fit=True,
         )
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("session_rating.run_rating_funnel", questionary_select_index)(
             title="Rate this session",
             options=list(_RATING_OPTIONS),
             default_idx=_SKIP_INDEX,

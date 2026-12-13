@@ -19,6 +19,8 @@ REPL command so the two cannot ask differently:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any, Optional
 
 from adscan_core import telemetry
@@ -78,7 +80,7 @@ def choose_poisoning_interface(shell: Any, *, default_launch: bool) -> Optional[
                 "Use a different interface...",
                 "Skip poisoning",
             ]
-            idx = questionary_select_index(
+            idx = _prompt_events.ask_as("poisoning_interface.choose_poisoning_interface", questionary_select_index)(
                 title=f"Start background poisoning on {current}?",
                 options=options,
                 default_idx=0 if default_launch else 2,
@@ -150,7 +152,7 @@ def choose_poisoning_interfaces(
             "Choose one interface (it is never widened)...",
             "Skip poisoning",
         ]
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("poisoning_interface.choose_poisoning_interfaces", questionary_select_index)(
             title=(
                 f"{len(names)} interfaces have an AD segment behind them. "
                 "Where should background poisoning listen?"

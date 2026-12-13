@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from pathlib import PurePosixPath
 from typing import Any
 
+from adscan_core.graph_file_reader import inventory_dir_in
 from adscan_core.reporting.share_credential_verification import (
     SINGLE_LAYER_VERIFICATIONS as _SINGLE_LAYER_VERIFICATIONS,
     VERIFICATION_FOLDER_ACL_ONLY as _FOLDER_ACL_ONLY,
@@ -260,14 +261,14 @@ _KNOWN_REACHED_VIA: frozenset[str] = frozenset({REACHED_VIA_NULL_SESSION, REACHE
 # Ambient "this share read is credential-less" scope
 # ---------------------------------------------------------------------------
 #
-# The share-spidering/CredSweeper credential producers (``cli/creds.py``'s
+# The share-spidering/secret review credential producers (``cli/creds.py``'s
 # ``process_cpassword_text`` / ``_store_recovered_securestring_credential``,
 # ``cli/smb.py``'s ``_handle_prioritized_findings_actions``) sit ~6-9 stack
 # frames below the ONE place that knows whether the CURRENT share enumeration
 # is running over a genuinely credential-less bind: ``run_null_shares`` /
 # ``run_guest_shares`` in ``cli/smb.py``. The intervening frames
 # (``_run_post_mapping_sensitive_data_workflow``, the deterministic
-# rclone/cifs/manspider backend selector, the staged phase runner, ...) are
+# share-reader method selector, the staged phase runner, ...) are
 # ALSO reused by a genuinely AUTHENTICATED caller
 # (``run_smb_share_credential_hunt``, driven from the attack-paths context
 # with a real domain credential) — so a positional parameter threaded through
@@ -327,7 +328,7 @@ def resolve_ambient_share_read_provenance(
 ) -> tuple[str, str | None, str | None]:
     """Fold the ambient credential-less scope into one provenance decision.
 
-    Every share-secret credential producer (CredSweeper/rclone share hunt,
+    Every share-secret credential producer (share-secret review hunt,
     AI-triage findings) calls this immediately before
     :meth:`ShareCredentialProvenanceService.build_credential_source_steps` so
     a proven guest/null-session share read is NEVER attributed to the
@@ -1018,7 +1019,7 @@ class ShareCredentialProvenanceService(BaseService):
                 else getattr(shell, "current_workspace_dir", "")
             )
             domains_dir = getattr(shell, "domains_dir", "domains")
-            inventory_dir = domain_subpath(workspace_cwd, domains_dir, domain_text, "inventory")
+            inventory_dir = str(inventory_dir_in(domain_subpath(workspace_cwd, domains_dir, domain_text)))
             return os.path.join(inventory_dir, "relationships.json")
         except Exception as exc:  # noqa: BLE001
             print_exception(exception=exc)

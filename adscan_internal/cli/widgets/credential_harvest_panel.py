@@ -22,6 +22,8 @@ classify them (see ``credential_harvest_classification.py``).
 """
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 
 from rich.console import Group
@@ -579,7 +581,7 @@ def _offer_add_credential_and_scan(
     selected: list[str] = []
     if options:
         selected = list(
-            questionary_checkbox_values(
+            _prompt_events.ask_as("credential_harvest_panel.offer_add_credential_and_scan", questionary_checkbox_values)(
                 title="Select harvested principals to add as credentials and pivot from:",
                 options=options,
                 default_values=options,
@@ -641,7 +643,7 @@ def _offer_retry_uncracked(
     if not auto_retry:
         if is_non_interactive(shell):
             return
-        proceed = confirm_ask(
+        proceed = _prompt_events.ask_as("credential_harvest_panel.offer_retry_uncracked", confirm_ask)(
             f"{len(escalatable)} harvested hash(es) remain uncracked. "
             "Retry with a stronger effort tier in the background?",
             default=True,

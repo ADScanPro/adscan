@@ -102,6 +102,8 @@ so this lane introduces no second way to invoke a cracker.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import hashlib
 import os
 import re
@@ -353,7 +355,7 @@ def _consent_for_session(shell: Any) -> bool:
                 title="Local password recovery",
             )
             consent = bool(
-                confirm_ask(
+                _prompt_events.ask_as("local_nt_crack.consent_for_session", confirm_ask)(
                     "Attack the recovered hashes locally now?",
                     default=True,
                 )
@@ -1518,7 +1520,7 @@ def _recrack_already_tested(shell: Any, *, hash_count: int) -> bool:
         from adscan_core.rich_output import confirm_ask  # noqa: PLC0415
 
         return bool(
-            confirm_ask(
+            _prompt_events.ask_as("local_nt_crack.recrack_already_tested", confirm_ask)(
                 f"These {hash_count} recovered hash(es) were already tested and have not "
                 "changed. Re-run password recovery anyway?",
                 default=False,
@@ -1828,7 +1830,7 @@ def _make_shortfall_decider(
             except Exception:  # noqa: BLE001 — a surface never blocks a question
                 pass
             print_panel(_shortfall_panel(shortfall), title="Local password recovery")
-            idx = questionary_select_index(
+            idx = _prompt_events.ask_as("local_nt_crack.make_shortfall_decider.decide", questionary_select_index)(
                 title="This stage will not finish in the time it has. What now?",
                 options=[label for label, _ in choices],
                 default_idx=len(choices) - 1,

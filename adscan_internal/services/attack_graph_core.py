@@ -58,6 +58,11 @@ from adscan_core.reporting.session_held_arrivals import (
     SESSION_HELD_DETAILS_KEY,
     SESSION_HELD_VALUE,
 )
+from adscan_core.reporting.well_known_principals import (
+    group_members_were_read,
+    sid_population_contains,
+)
+from adscan_internal.services.attack_path_kept_set import KeptSetLedger, Recheck
 from adscan_core.reporting.unauthenticated_reach import (
     UNAUTHENTICATED_ENTRY_KIND,
     entry_label_for_reached_via,
@@ -107,6 +112,7 @@ from adscan_internal.services.attack_step_catalog import (
 from adscan_core.reporting.collapsed_route_members import (
     ROUTE_MEMBERS_FIELD,
     build_route_members,
+    stash_member_paths,
 )
 from adscan_internal.services.smb_exclusion_policy import is_globally_excluded_smb_share
 from adscan_core.graph_compact import load_graph_file
@@ -127,6 +133,7 @@ from adscan_internal.services.tier_lattice import (
 # edge in every DFS engine.
 from adscan_internal.services.post_exploitation.access_followups import (
     ARRIVAL_CLASS_RELATIONS,
+    ENGINE_MANUFACTURED_FOLLOWUP_PROVENANCES,
     PRINCIPAL_COMPROMISE_FOLLOWUP_RELATIONS,
     AccessLane,
     gate_relation_key,
@@ -670,6 +677,93 @@ class RedundantMemberOfHop:
     index: int
     group: str
     holders: frozenset[str]
+    #: How the route was shown to already hold the group: ``membership`` (the
+    #: directory's membership data), ``sid_containment`` (the SIDs prove it) or
+    #: ``windows_default`` (the default members of a built-in group whose real
+    #: members were not read).
+    basis: str = "membership"
+
+
+#: ``RedundantMemberOfHop.basis`` values, strongest first.
+HOP_BASIS_MEMBERSHIP = "membership"
+HOP_BASIS_SID_CONTAINMENT = "sid_containment"
+HOP_BASIS_WINDOWS_DEFAULT = "windows_default"
+
+
+#: Everyone and Authenticated Users (the broad populations a group origin can be
+#: proven to sit inside from its SID alone, ``sid_population_contains``).
+_EVERYONE_SID = "S-1-1-0"
+_AUTHENTICATED_USERS_SID = "S-1-5-11"
+_BROAD_ORIGIN_CONTAINERS: tuple[str, ...] = (_EVERYONE_SID, _AUTHENTICATED_USERS_SID)
+
+
+def group_origin_hold_basis(
+    origin_sid: str,
+    group_sid: str,
+    *,
+    entry_proven_credential_less: bool,
+    group_members_read: bool = False,
+) -> str:
+    """How a route that STARTS at the group ``origin_sid`` already holds ``group_sid``.
+
+    A route whose origin is a group stands for any member of that group, so it
+    holds the origin itself and every broad population the origin provably sits
+    inside, decided from the SIDs by the well-known SSOT
+    (``sid_population_contains``): Domain Users and Authenticated Users are inside
+    Everyone, Domain Users is inside Authenticated Users. Nothing is guessed: a
+    containment the SIDs do not prove is not held.
+
+    BUILTIN\\Users holds Authenticated Users and Interactive by Windows default.
+    That default is used only when the group's real ``member`` attribute was not
+    read (``group_members_read``); when it was read, the collector recorded the
+    foreign security principals it holds as ``MemberOf`` edges and the caller's
+    directory membership decides instead.
+
+    Everyone is the one origin whose meaning depends on how the route started.
+    Everyone includes guest and anonymous access, so a route whose entry step was
+    PROVEN to run with no credential (``unauthenticated_reachable`` on the entry
+    edge, a guest or null-session read) genuinely starts without an account and
+    does not hold Authenticated Users. Any other Everyone entry (an ACE, or a
+    share file the scan read with an authenticated session) was exercised by a
+    signed-in principal, so the route holds Authenticated Users too.
+
+    Returns ``HOP_BASIS_SID_CONTAINMENT``, ``HOP_BASIS_WINDOWS_DEFAULT`` or ``""``
+    (not held). The origin's own nested groups (from directory data) are added by
+    the caller's ``groups_of`` in ``redundant_memberof_hops``, not here.
+    """
+    origin = str(origin_sid or "").strip().upper()
+    group = str(group_sid or "").strip().upper()
+    if not origin.startswith("S-1-") or not group.startswith("S-1-"):
+        return ""
+    inners = [origin]
+    if origin == _EVERYONE_SID and not entry_proven_credential_less:
+        inners.append(_AUTHENTICATED_USERS_SID)
+    if any(sid_population_contains(group, inner) for inner in inners):
+        return HOP_BASIS_SID_CONTAINMENT
+    if not group_members_read and any(
+        sid_population_contains(group, inner, assume_default_builtin_memberships=True)
+        for inner in inners
+    ):
+        return HOP_BASIS_WINDOWS_DEFAULT
+    return ""
+
+
+def group_origin_holds_sid(
+    origin_sid: str,
+    group_sid: str,
+    *,
+    entry_proven_credential_less: bool,
+    group_members_read: bool = False,
+) -> bool:
+    """Whether a group origin holds ``group_sid`` (``group_origin_hold_basis``)."""
+    return bool(
+        group_origin_hold_basis(
+            origin_sid,
+            group_sid,
+            entry_proven_credential_less=entry_proven_credential_less,
+            group_members_read=group_members_read,
+        )
+    )
 
 
 def redundant_memberof_hops(
@@ -681,6 +775,10 @@ def redundant_memberof_hops(
     principal_key: Callable[[int], str],
     group_key: Callable[[int], str],
     groups_of: Callable[[int], Iterable[str]],
+    is_group: Callable[[int], bool] | None = None,
+    sid_of: Callable[[int], str] | None = None,
+    entry_proven_credential_less: bool = False,
+    members_read: Callable[[int], bool] | None = None,
 ) -> list[RedundantMemberOfHop]:
     """The ``MemberOf`` hops of a route that bring it nothing new.
 
@@ -691,7 +789,20 @@ def redundant_memberof_hops(
     The hop is checked BEFORE the groups of its own node are added, and against
     other principals only, so a principal never makes its own hop redundant.
     Only a hop that leaves a membership principal (a user or a computer) is
-    judged: group-to-group nesting is topology, never redundant.
+    judged: group-to-group nesting is topology, never redundant. The hop is
+    judged against the whole run of memberships it starts (``USER -MemberOf->
+    Domain Users -MemberOf-> Users``): when the route already holds any group of
+    the run, the run is a detour and the hop that enters it is the one reported.
+
+    A GROUP origin is held too (``is_group``): the route holds the origin group,
+    its own nested groups (``groups_of`` of the origin) and the broad populations
+    it sits inside (``group_origin_holds_sid`` over ``sid_of``, with
+    ``entry_proven_credential_less`` deciding an Everyone origin, and
+    ``members_read`` saying which groups had their real members read, so a
+    built-in group's Windows default is used only when they were not). So
+    ``Authenticated Users -Kerberoasting-> USER -MemberOf-> Everyone`` is a
+    detour: the origin is already inside Everyone. Each hop carries the
+    ``basis`` it was decided on.
 
     The ONE implementation of the rule. The display minimisation
     (``attack_paths_core``) reads it over a record's labels and the membership
@@ -706,6 +817,40 @@ def redundant_memberof_hops(
     held_by: dict[str, set[str]] = {}
     controlled: set[str] = set()
     hops: list[RedundantMemberOfHop] = []
+
+    # A group origin: the route stands for any member of it.
+    origin_key = ""
+    origin_sid = ""
+    if (
+        node_count > 0
+        and is_group is not None
+        and not is_principal(0)
+        and is_group(0)
+    ):
+        origin_key = group_key(0)
+        if origin_key:
+            controlled.add(origin_key)
+            held_by.setdefault(origin_key, set()).add(origin_key)
+            for group in groups_of(0):
+                held_by.setdefault(group, set()).add(origin_key)
+            origin_sid = str(sid_of(0) or "") if sid_of is not None else ""
+
+    def _origin_hold_basis(node_index: int) -> str:
+        if not origin_sid or sid_of is None:
+            return ""
+        return group_origin_hold_basis(
+            origin_sid,
+            str(sid_of(node_index) or ""),
+            entry_proven_credential_less=entry_proven_credential_less,
+            group_members_read=bool(members_read(node_index)) if members_read else False,
+        )
+
+    basis_rank = {
+        HOP_BASIS_MEMBERSHIP: 0,
+        HOP_BASIS_SID_CONTAINMENT: 1,
+        HOP_BASIS_WINDOWS_DEFAULT: 2,
+    }
+
     for index, relation in enumerate(relations):
         if index >= node_count:
             break
@@ -717,11 +862,39 @@ def redundant_memberof_hops(
             and index + 1 < node_count
         ):
             group = group_key(index + 1)
-            holders = held_by.get(group) if group else None
+            # The hop starts a run of memberships: the group it joins and every
+            # group that group is nested into along the route. Holding ANY group
+            # of the run already brings the rest of it, so the hop is a detour.
+            holders: set[str] = set()
+            bases: set[str] = set()
+            run_index = index + 1
+            while run_index < node_count and not is_principal(run_index):
+                run_group = group_key(run_index)
+                if run_group:
+                    directory_holders = (held_by.get(run_group) or set()) - {key}
+                    if directory_holders:
+                        holders.update(directory_holders)
+                        bases.add(HOP_BASIS_MEMBERSHIP)
+                    if origin_key and origin_key != key:
+                        origin_basis = _origin_hold_basis(run_index)
+                        if origin_basis:
+                            holders.add(origin_key)
+                            bases.add(origin_basis)
+                if (
+                    run_index >= len(relations)
+                    or str(relations[run_index] or "").strip().lower() != "memberof"
+                ):
+                    break
+                run_index += 1
+            if not group:
+                holders = set()
             if holders and (holders - {key}):
                 hops.append(
                     RedundantMemberOfHop(
-                        index=index, group=group, holders=frozenset(holders - {key})
+                        index=index,
+                        group=group,
+                        holders=frozenset(holders - {key}),
+                        basis=min(bases, key=basis_rank.__getitem__),
                     )
                 )
         if (
@@ -909,19 +1082,55 @@ def is_implicit_followup_self_loop(from_id: str, to_id: str, relation: str) -> b
 #: ``edge_type`` of an engine follow-up the writer materialized.
 ENGINE_FOLLOWUP_EDGE_TYPE = "engine_followup"
 
-#: Overlay provenances persisted eagerly: the self-loop follow-ups only. The
-#: ``Computer -> DCSync -> Domain`` bridge (``implicit_dc_dcsync_bridge``) is NOT
-#: persisted: an unexecuted copy would read as a replication right to every
-#: consumer that inventories DCSync holders (findings, compliance, exposure), and
-#: its outcome already lands when it runs (both endpoints are collected nodes and
-#: a Domain target is exempt from the Tier-0-source filter).
-_PERSISTED_FOLLOWUP_PROVENANCES: frozenset[str] = frozenset(
+#: Synthetic follow-up provenances the writer does NOT persist (derived from the
+#: SSOT ``access_followups.ENGINE_MANUFACTURED_FOLLOWUP_PROVENANCES``):
+#:
+#: * the ``Computer -> DCSync -> Domain`` bridge (``implicit_dc_dcsync_bridge``):
+#:   an unexecuted copy would read as a replication right to every consumer that
+#:   inventories DCSync holders (findings, compliance, exposure), and its outcome
+#:   already lands when it runs (both endpoints are collected nodes and a Domain
+#:   target is exempt from the Tier-0-source filter);
+#: * the MSSQL SYSTEM escalations (``implicit_mssql_system_escalation_bridge``):
+#:   they parent on another overlay (the XpCmdshell channel), and an unexecuted
+#:   copy would read to every edge consumer as a capability the host holds.
+#:
+#: Persisted or not is a separate question from synthetic or not: every overlay
+#: in the SSOT carries the engine follow-up mark when it is built
+#: (:func:`engine_followup_overlay_notes`).
+_UNPERSISTED_FOLLOWUP_PROVENANCES: frozenset[str] = frozenset(
     {
-        "implicit_dumplsa_bridge",
-        "implicit_session_followup_bridge",
-        "implicit_xpcmdshell_bridge",
+        "implicit_dc_dcsync_bridge",
+        "implicit_mssql_system_escalation_bridge",
     }
 )
+
+#: Overlay provenances the writer persists eagerly: the SSOT minus the above.
+_PERSISTED_FOLLOWUP_PROVENANCES: frozenset[str] = (
+    ENGINE_MANUFACTURED_FOLLOWUP_PROVENANCES - _UNPERSISTED_FOLLOWUP_PROVENANCES
+)
+
+
+def engine_followup_overlay_notes(
+    provenance: str, parent_edge: Mapping[str, Any], **extra: Any
+) -> dict[str, Any]:
+    """Notes of an overlay edge a follow-up builder synthesizes, mark included.
+
+    Every follow-up overlay is built through here, so it carries the same mark a
+    persisted follow-up does (``origin = engine_followup``) from the moment it
+    exists. ``virtual`` says it is the in-memory copy, which is what keeps it out
+    of :func:`is_unrecorded_engine_followup` (a STORED follow-up no run touched).
+    """
+    if provenance not in ENGINE_MANUFACTURED_FOLLOWUP_PROVENANCES:
+        raise ValueError(f"not an engine follow-up provenance: {provenance}")
+    return {
+        "virtual": True,
+        "theoretical": True,
+        "synthesized_from": provenance,
+        "parent_edge": edge_ref(parent_edge),
+        ENGINE_FOLLOWUP_ORIGIN_KEY: ENGINE_FOLLOWUP_ORIGIN,
+        **extra,
+    }
+
 
 #: Statuses that mean no outcome has been recorded on a follow-up yet.
 _UNRECORDED_FOLLOWUP_STATUSES: frozenset[str] = frozenset({"", "discovered"})
@@ -952,6 +1161,24 @@ def edge_is_engine_followup(edge: Mapping[str, Any] | None) -> bool:
     return notes_are_engine_followup(edge.get("notes"))
 
 
+def step_is_engine_followup(
+    from_id: str, to_id: str, notes: Mapping[str, Any] | None
+) -> bool:
+    """True when a route step is an engine follow-up: free in the depth budget.
+
+    Read from ONE mark, never from a relation name: ``notes.origin =
+    engine_followup`` (:func:`notes_are_engine_followup`), which every follow-up
+    overlay carries from the moment it is built (:func:`engine_followup_overlay_notes`)
+    and every persisted follow-up keeps. Only a self-loop qualifies: the
+    once-per-node guard (``_self_loop_relation_already_used``) is what bounds free
+    steps, so a marked step that moves to another node (the DCSync bridge, the
+    SYSTEM escalation on a DC that lands on its Administrators group) still counts.
+    """
+    if str(from_id) != str(to_id):
+        return False
+    return notes_are_engine_followup(notes)
+
+
 def engine_followup_outcome_recorded(edge: Mapping[str, Any]) -> bool:
     """True when a run recorded something on the step: a status or a not-run reason."""
     status = str(edge.get("status") or "").strip().lower()
@@ -968,9 +1195,13 @@ def is_unrecorded_engine_followup(edge: Mapping[str, Any] | None) -> bool:
     derivation) skip it, because before the writer persisted it no such edge
     existed for them; the DFS reaches it through its overlay twin.
     """
-    return edge_is_engine_followup(edge) and not engine_followup_outcome_recorded(
-        edge  # type: ignore[arg-type]
-    )
+    if not edge_is_engine_followup(edge):
+        return False
+    notes = edge.get("notes")  # type: ignore[union-attr]
+    if isinstance(notes, Mapping) and notes.get("virtual"):
+        # The in-memory overlay copy, not a stored edge: it is what the DFS walks.
+        return False
+    return not engine_followup_outcome_recorded(edge)  # type: ignore[arg-type]
 
 
 def _graph_without_unrecorded_followups(graph: dict[str, Any]) -> dict[str, Any]:
@@ -1632,6 +1863,15 @@ def _is_nontraversable_attack_edge(
         # OPERATIONS is surfaced as the ``mssql_bulk_operations_overprivilege``
         # VULNERABILITY finding, never walked (same class as HasShadowCredentials).
         return True
+    if isinstance(nodes_map, dict):
+        # The synthetic "Collectable Computers" scope node collectors before
+        # 15.1.1 wrote: a device of the graph, never a host. The build retires
+        # it (``passes.builtin_remote_access``); an export written by an older
+        # version may still carry it, and no route may end on it.
+        if is_legacy_collectable_computers_scope_node(
+            nodes_map.get(str(edge.get("to") or "").strip())
+        ):
+            return True
     if str(edge.get("relation") or "").strip().lower() == "writespn":
         if isinstance(nodes_map, dict):
             target_node = nodes_map.get(str(edge.get("to") or "").strip())
@@ -1653,6 +1893,27 @@ def _is_nontraversable_attack_edge(
         ):
             return True
     return False
+
+
+def is_legacy_collectable_computers_scope_node(node: Any) -> bool:
+    """The synthetic host-scope node collectors before 15.1.1 wrote.
+
+    Collection used to compress "every computer" behind one synthetic Group node
+    (``Collectable Computers@<DOMAIN>``) as the target of the access it inferred
+    from the domain's CN=Builtin groups. That inference was wrong (those groups
+    are the domain controllers' local groups, see
+    ``graph_build.passes.builtin_remote_access``); the node survives only in
+    stores and exports written by an older version.
+    """
+    if not isinstance(node, dict):
+        return False
+    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+    return (
+        bool(props.get("synthetic"))
+        and str(props.get("scope_kind") or "").strip().lower() == "collectable_computers"
+        and str(props.get("target_selector") or "").strip().lower()
+        == "all_collectable_computers"
+    )
 
 
 def _node_object_sid(node: dict[str, Any]) -> str:
@@ -2433,6 +2694,11 @@ def _build_light_display_records(
 
     results: list[dict[str, Any]] = []
     seen: set[Any] = set()
+    # Built once for every path of this call (the graph does not change while
+    # the paths are shaped), not once per path.
+    memberof_index = (
+        memberof_targets_by_source(graph) if target == "highvalue" else None
+    )
 
     for path in computed:
         candidate = path
@@ -2440,7 +2706,11 @@ def _build_light_display_records(
             target_is_hv = _path_target_is_high_value(graph, path.target_id, mode=mode)
             if not target_is_hv:
                 promoted = _try_promote_target_via_membership_edges(
-                    graph, path, required_rank=1 if mode == "impact" else 3, mode=mode
+                    graph,
+                    path,
+                    required_rank=1 if mode == "impact" else 3,
+                    mode=mode,
+                    memberof_index=memberof_index,
                 )
                 if promoted:
                     candidate = promoted
@@ -2465,7 +2735,11 @@ def _build_light_display_records(
         record["is_tier_zero"] = priority_class == "tierzero"
         record["target_is_high_value"] = priority_class in {"tierzero", "highvalue"}
         # Phase 3 — path-based compromise-class classifier (overrides terminal_class).
-        _apply_pbc(record, target_node if isinstance(target_node, dict) else None)
+        _apply_pbc(
+            record,
+            target_node if isinstance(target_node, dict) else None,
+            target_mode=mode,
+        )
         nodes = record.get("nodes")
         rels = record.get("relations")
         if not isinstance(nodes, list) or not isinstance(rels, list):
@@ -2773,6 +3047,9 @@ def stamp_collapsed_route_fields(
         rep.pop(ROUTE_MEMBERS_FIELD, None)
     else:
         rep[ROUTE_MEMBERS_FIELD] = block
+    # Each member's own route, so a reader that must cut the row (the
+    # remediation planner) knows every route it stands for.
+    stash_member_paths(rep, members, node_kind=node_kind)
     rep["equivalent_route_count"] = routes
     rep["executed_route_count"] = min(walked, routes)
     rep["partial_route_count"] = min(partial, routes)
@@ -2881,6 +3158,7 @@ def collapse_equivalent_authenticated_routes(
     records: list[dict[str, Any]],
     *,
     node_kind: Callable[[str], str] | None = None,
+    folded_into: list[tuple[dict[str, Any], dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Collapse near-duplicate authenticated routes to one representative per key.
 
@@ -2917,6 +3195,10 @@ def collapse_equivalent_authenticated_routes(
     contextual/prefix dedup stages (6c/6b); reordering the survivors would make
     a downstream dedup keep a different (equivalent) rendering of the SAME core,
     surfacing as a spurious add/drop that is not a true fold.
+
+    ``folded_into``, when given, receives ``(member, representative source)`` for
+    every input record folded into another one, so a caller judging drops against
+    the kept set (``KeptSetLedger``) knows what each folded twin was dropped for.
     """
     groups: dict[tuple[str, str, frozenset[str]], list[dict[str, Any]]] = defaultdict(list)
     for r in records:
@@ -2973,6 +3255,10 @@ def collapse_equivalent_authenticated_routes(
                 records.index(r),
             ),
         )
+        if folded_into is not None:
+            folded_into.extend(
+                (member, rep_src) for member in members if member is not rep_src
+            )
         rep = dict(rep_src)
         # Counts summed over members (an earlier fold's stamps included) and the
         # shared member model, the same fields the sibling-pivot fold stamps.
@@ -3306,6 +3592,21 @@ def _route_passes_through_terminal(
     return any(str(node) == terminal for node in route_nodes)
 
 
+def _attack_core_contained_in_route(
+    inner_core: AttackCore | None,
+    outer_core: AttackCore | None,
+) -> bool:
+    """``inner`` appears whole, contiguous and literal inside ``outer``.
+
+    The containment test of the domain-listing collapse: a strict prefix or a
+    strict contiguous sub-sequence of the literal step sequence
+    (``attack_core_is_prefix`` / ``attack_core_is_subsequence``).
+    """
+    return attack_core_is_prefix(inner_core, outer_core) or attack_core_is_subsequence(
+        inner_core, outer_core
+    )
+
+
 def filter_contained_paths_for_domain_listing(
     records: list[dict[str, Any]],
     *,
@@ -3351,29 +3652,53 @@ def filter_contained_paths_for_domain_listing(
     if len(records) <= 1:
         return records, 0
 
-    def _finalize(
-        result: list[dict[str, Any]], removed: int
+    def _settle_and_fold(
+        ledger: KeptSetLedger, recheck: Recheck
     ) -> tuple[list[dict[str, Any]], int]:
-        """Status-aware fold of interchangeable authenticated twins (domain listing only).
+        """Settle the containment drops, then fold authenticated twins (domain listing).
 
-        Runs ``collapse_equivalent_authenticated_routes`` over the containment
-        survivors so twins that share an ``_authenticated_collapse_key`` (same
-        source, terminal, and remediable fix-set) but differ only in an
+        Every drop is judged against the KEPT set (``KeptSetLedger``): a record
+        that ends dropped never drops another. The fold of interchangeable
+        authenticated twins (``collapse_equivalent_authenticated_routes``) is
+        part of the same run, so a twin it folds away counts as dropped too: a
+        record contained only in folded twins is judged again and reinstated
+        when no kept record drops it. The fold runs over the kept records plus
+        the twins it already folded, so its counts stay whole.
+
+        The fold is status-aware: twins that share an ``_authenticated_collapse_key``
+        (same source, terminal, and remediable fix-set) but differ only in an
         interchangeable middle pivot fold to ONE executed-preferring
-        representative. This replaces the historical status-BLIND widest-affected
-        pick — the collapse prefers a PROVEN twin over a wider theoretical one and
-        widens ``affected`` to their union, closing the ``--trace`` gotcha where an
-        exploited narrow twin was dropped for a theoretical wider one.
-
-        Gated to the domain-listing SSOT (``affected_widening_carveout=True``, set
-        only by ``filter_domain_listing_paths`` for domain scope); the
-        owned/user/principals callers never pass it, so their output is untouched.
-        Non-authenticated / empty-fix records pass through the collapse unchanged.
+        representative, which widens ``affected`` to their union. Gated to the
+        domain-listing SSOT (``affected_widening_carveout=True``, set only by
+        ``filter_domain_listing_paths`` for domain scope); the
+        owned/user/principals callers never pass it.
         """
-        if not affected_widening_carveout:
-            return result, removed
-        collapsed = collapse_equivalent_authenticated_routes(result, node_kind=node_kind)
-        return collapsed, removed + (len(result) - len(collapsed))
+        order = ledger.records
+        fold_members: dict[int, dict[str, Any]] = {}
+        while True:
+            kept = ledger.settle(recheck=recheck)
+            if not affected_widening_carveout:
+                return kept, len(order) - len(kept)
+            kept_ids = {id(record) for record in kept}
+            fold_input = [
+                record
+                for record in order
+                if id(record) in kept_ids or id(record) in fold_members
+            ]
+            folds: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            collapsed = collapse_equivalent_authenticated_routes(
+                fold_input, node_kind=node_kind, folded_into=folds
+            )
+            new_folds = [
+                (member, representative)
+                for member, representative in folds
+                if id(member) not in fold_members
+            ]
+            if not new_folds:
+                return collapsed, len(order) - len(collapsed)
+            for member, representative in new_folds:
+                fold_members[id(member)] = member
+                ledger.drop(member, [representative])
 
     normalized: list[tuple[tuple[str, ...], tuple[str, ...], dict[str, Any]]] = []
     for record in records:
@@ -3453,57 +3778,82 @@ def filter_contained_paths_for_domain_listing(
         # affected-widening carve-out). ``kept_entries`` carries each survivor with
         # its literal signature so Pass 2 (below) can find, for a kept LONG path,
         # the kept SHORTER sub-paths that dominate it.
-        kept_entries: list[
-            tuple[tuple[str, ...], tuple[str, ...], dict[str, Any]]
-        ] = []
-        removed = 0
-        for nodes_t, rels_t, record in normalized:
-            sig = (nodes_t, rels_t)
+        # Every kept super-path that covers each sub-signature, with how it
+        # covers it (``plain`` / ``trust``, and whether it is a whole-population
+        # suffix), so a removal can be judged again against the KEPT set once
+        # Pass 2 has dropped some of those supers.
+        cover_sources: dict[
+            tuple[tuple[str, ...], tuple[str, ...]],
+            list[tuple[dict[str, Any], int, int, str, bool]],
+        ] = {}
+
+        def _pass1_removes(
+            record: dict[str, Any],
+            sig: tuple[tuple[str, ...], tuple[str, ...]],
+            cover: tuple[int, int] | None,
+            trust_cover: tuple[int, int] | None,
+            population_suffix: bool,
+        ) -> bool:
+            """Whether the covering supers (``cover``) remove ``record`` (Pass 1)."""
             # A route with no cross-domain trust step is never covered by a
             # longer route that adds one (``covered_by_trust``): stopping at a
             # domain and crossing its trust are two root causes with two fixes.
-            cover = covered.get(sig)
-            if _trust_relation_indices(rels_t):
-                trust_cover = covered_by_trust.get(sig)
+            if _trust_relation_indices(sig[1]):
                 if trust_cover is not None and (
                     cover is None or trust_cover[0] > cover[0]
                     or (trust_cover[0] == cover[0] and trust_cover[1] < cover[1])
                 ):
                     cover = trust_cover
-            if cover is not None:
-                cov_aff, cov_rank = cover
-                sub_aff = _record_affected_principal_count(record)
-                rescue = False
-                if affected_widening_carveout:
-                    if sub_aff > cov_aff:
-                        # Broader-origin sub-path (strictly more affected than every
-                        # kept super-path covering it) — strictly-more wins.
-                        rescue = True
-                    elif (
-                        sub_aff == cov_aff
-                        and _path_proof_rank(record) == 0
-                        and cov_rank != 0
-                    ):
-                        # Proof-aware tiebreak on an affected TIE: this sub-path is
-                        # FULLY-EXECUTED while the covering super at the max-affected
-                        # level is NOT — rescue it so a proven route is never buried
-                        # inside a longer non-executed chain. Fires ONLY on equality;
-                        # strictly-more still wins above, owned/principals never reach
-                        # here (flag off).
-                        rescue = True
-                    elif (
-                        _record_is_whole_population(record)
-                        and sig in covered_by_population_suffix
-                        and sub_aff >= cov_aff
-                    ):
-                        # A whole-population route that a longer whole-population
-                        # chain only passes through: the short route is the
-                        # finding, the chain a detour to the same terminal.
-                        rescue = True
-                if not rescue:
-                    removed += 1
-                    continue
-                # Rescued — fall through and keep it.
+            if cover is None:
+                return False
+            cov_aff, cov_rank = cover
+            sub_aff = _record_affected_principal_count(record)
+            if affected_widening_carveout:
+                if sub_aff > cov_aff:
+                    # Broader-origin sub-path (strictly more affected than every
+                    # kept super-path covering it) — strictly-more wins.
+                    return False
+                if (
+                    sub_aff == cov_aff
+                    and _path_proof_rank(record) == 0
+                    and cov_rank != 0
+                ):
+                    # Proof-aware tiebreak on an affected TIE: this sub-path is
+                    # FULLY-EXECUTED while the covering super at the max-affected
+                    # level is NOT — rescue it so a proven route is never buried
+                    # inside a longer non-executed chain. Fires ONLY on equality;
+                    # strictly-more still wins above, owned/principals never reach
+                    # here (flag off).
+                    return False
+                if (
+                    _record_is_whole_population(record)
+                    and population_suffix
+                    and sub_aff >= cov_aff
+                ):
+                    # A whole-population route that a longer whole-population
+                    # chain only passes through: the short route is the
+                    # finding, the chain a detour to the same terminal.
+                    return False
+            return True
+
+        kept_entries: list[
+            tuple[tuple[str, ...], tuple[str, ...], dict[str, Any]]
+        ] = []
+        ledger = KeptSetLedger([entry[2] for entry in normalized])
+        sig_by_id = {id(record): (nodes_t, rels_t) for nodes_t, rels_t, record in normalized}
+        for nodes_t, rels_t, record in normalized:
+            sig = (nodes_t, rels_t)
+            if _pass1_removes(
+                record,
+                sig,
+                covered.get(sig),
+                covered_by_trust.get(sig),
+                sig in covered_by_population_suffix,
+            ):
+                ledger.drop(
+                    record, [source[0] for source in cover_sources.get(sig, ())]
+                )
+                continue
             kept_entries.append((nodes_t, rels_t, record))
             rel_len = len(rels_t)
             if rel_len <= 0:
@@ -3517,6 +3867,9 @@ def filter_contained_paths_for_domain_listing(
                 sub = (nodes_t[start : end + 1], rels_t[start:end])
                 if trust_idx and any(start <= i < end for i in trust_idx):
                     _mark_covered_by_trust(sub, aff, rank)
+                    cover_sources.setdefault(sub, []).append(
+                        (record, aff, rank, "trust", False)
+                    )
                 elif trust_idx:
                     # The sub-path stops before (or starts after) the trust step:
                     # it is a different finding from this super-path, never
@@ -3524,10 +3877,14 @@ def filter_contained_paths_for_domain_listing(
                     return
                 else:
                     _mark_covered(sub, aff, rank)
-                    if is_population_super and end == rel_len:
+                    population_suffix = is_population_super and end == rel_len
+                    if population_suffix:
                         prev = covered_by_population_suffix.get(sub)
                         if prev is None or aff > prev:
                             covered_by_population_suffix[sub] = aff
+                    cover_sources.setdefault(sub, []).append(
+                        (record, aff, rank, "plain", population_suffix)
+                    )
 
             if preserve_prefix_paths:
                 # O(L): only strict suffixes share the same terminal by definition.
@@ -3562,8 +3919,41 @@ def filter_contained_paths_for_domain_listing(
         # dominance, never by bare length. Domain-listing scope ONLY
         # (``affected_widening_carveout``); the non-domain keep_longest callers pass
         # the flag off and get Pass-1-only behaviour, byte-identical to before.
+        def _merge_cover(current: tuple[int, int] | None, aff: int, rank: int) -> tuple[int, int]:
+            """Widest affected cover first, then the best proof rank among equals."""
+            if current is None:
+                return (aff, rank)
+            best_aff, best_rank = current
+            if aff > best_aff:
+                return (aff, rank)
+            if aff == best_aff:
+                return (aff, min(best_rank, rank))
+            return current
+
+        def _longest_pass1_reasons(
+            record: dict[str, Any], is_kept: Callable[[dict[str, Any]], bool]
+        ) -> list[dict[str, Any]]:
+            """The kept supers that remove ``record`` under the Pass-1 rule."""
+            sig = sig_by_id[id(record)]
+            cover: tuple[int, int] | None = None
+            trust_cover: tuple[int, int] | None = None
+            population_suffix = False
+            sources: list[dict[str, Any]] = []
+            for source, aff, rank, kind, pop in cover_sources.get(sig, ()):
+                if not is_kept(source):
+                    continue
+                sources.append(source)
+                if kind == "trust":
+                    trust_cover = _merge_cover(trust_cover, aff, rank)
+                else:
+                    cover = _merge_cover(cover, aff, rank)
+                    population_suffix = population_suffix or pop
+            if _pass1_removes(record, sig, cover, trust_cover, population_suffix):
+                return sources
+            return []
+
         if not affected_widening_carveout or len(kept_entries) <= 1:
-            return _finalize([entry[2] for entry in kept_entries], removed)
+            return _settle_and_fold(ledger, _longest_pass1_reasons)
 
         kept_sig_index: dict[
             tuple[tuple[str, ...], tuple[str, ...]],
@@ -3572,11 +3962,15 @@ def filter_contained_paths_for_domain_listing(
         for entry in kept_entries:
             kept_sig_index.setdefault((entry[0], entry[1]), []).append(entry)
 
-        pass2_kept: list[dict[str, Any]] = []
-        pass2_removed = 0
-        for a_nodes, a_rels, record in kept_entries:
+        def _longest_dominators(
+            a_nodes: tuple[str, ...],
+            a_rels: tuple[str, ...],
+            record: dict[str, Any],
+            is_kept: Callable[[dict[str, Any]], bool],
+        ) -> list[dict[str, Any]]:
+            """The KEPT shorter sub-paths that dominate ``record`` (Pass 2)."""
             a_rel_len = len(a_rels)
-            dominated = False
+            dominators: list[dict[str, Any]] = []
             if a_rel_len > 0:
                 a_tier = domain_compromise_tier_from_record(record)
                 a_terminal = a_nodes[-1] if a_nodes else None
@@ -3587,8 +3981,6 @@ def filter_contained_paths_for_domain_listing(
                 a_population = _record_is_whole_population(record)
                 probed: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
                 for start in range(0, a_rel_len):
-                    if dominated:
-                        break
                     for end in range(start + 1, a_rel_len + 1):
                         if end - start >= a_rel_len:
                             continue  # strict sub-sequence only (never A itself)
@@ -3600,7 +3992,7 @@ def filter_contained_paths_for_domain_listing(
                         if not bucket:
                             continue
                         for b_nodes, b_rels, other in bucket:
-                            if other is record:
+                            if other is record or not is_kept(other):
                                 continue
                             # A trust-escalation route is never collapsed into a
                             # shorter route without that trust step.
@@ -3614,15 +4006,15 @@ def filter_contained_paths_for_domain_listing(
                                 continue
                             b_tier = domain_compromise_tier_from_record(other)
                             if b_tier > a_tier:
-                                dominated = True
-                                break
+                                dominators.append(other)
+                                continue
                             if b_tier == a_tier and (
                                 (b_nodes[-1] if b_nodes else None) == a_terminal
                             ):
                                 b_aff = _record_affected_principal_count(other)
                                 if b_aff > a_aff:
-                                    dominated = True
-                                    break
+                                    dominators.append(other)
+                                    continue
                                 if (
                                     a_population
                                     and _record_is_whole_population(other)
@@ -3631,22 +4023,41 @@ def filter_contained_paths_for_domain_listing(
                                     # Whole-population sources are equals: the
                                     # chain that passes through B's source to the
                                     # same terminal yields to B.
-                                    dominated = True
-                                    break
+                                    dominators.append(other)
+                                    continue
                                 if (
                                     b_aff == a_aff
                                     and _path_proof_rank(other) == 0
                                     and a_proof != 0
                                 ):
-                                    dominated = True
-                                    break
-                        if dominated:
-                            break
-            if dominated:
-                pass2_removed += 1
-            else:
-                pass2_kept.append(record)
-        return _finalize(pass2_kept, removed + pass2_removed)
+                                    dominators.append(other)
+                                    continue
+            return dominators
+
+        # Pass 2, decided against the KEPT set: a dominating sub-path is strictly
+        # shorter than what it dominates, so deciding the shortest records first
+        # settles every possible dominator before it is read, and a record Pass 2
+        # drops never drops another.
+        pass2_order = sorted(
+            range(len(kept_entries)),
+            key=lambda index: (len(kept_entries[index][1]), index),
+        )
+        for index in pass2_order:
+            a_nodes, a_rels, record = kept_entries[index]
+            dominators = _longest_dominators(a_nodes, a_rels, record, ledger.is_kept)
+            if dominators:
+                ledger.drop(record, dominators)
+
+        def _longest_reasons(
+            record: dict[str, Any], is_kept: Callable[[dict[str, Any]], bool]
+        ) -> list[dict[str, Any]]:
+            """Both Pass rules, judged against the records ``is_kept`` accepts."""
+            nodes_t, rels_t = sig_by_id[id(record)]
+            return _longest_pass1_reasons(record, is_kept) + _longest_dominators(
+                nodes_t, rels_t, record, is_kept
+            )
+
+        return _settle_and_fold(ledger, _longest_reasons)
     else:
         # keep_shortest ladder — the domain-listing keep_shortest mode AND the
         # owned/user/principals callers. Matching is CONTEXT-INSENSITIVE (F5 Fix #1):
@@ -3708,8 +4119,8 @@ def filter_contained_paths_for_domain_listing(
         subsumed_by_id: dict[int, bool] = {}
         if affected_widening_carveout:
             higher_by_endpoints: dict[
-                tuple[tuple[str, str], tuple[str, str]],
-                list[tuple[AttackCore, int]],
+                tuple[tuple[str, ...], tuple[str, ...]],
+                list[tuple[AttackCore, int, dict[str, Any]]],
             ] = {}
             for _nt, _rt, record in normalized:
                 b_core = cores_by_id[id(record)]
@@ -3718,7 +4129,7 @@ def filter_contained_paths_for_domain_listing(
                 b_tier = tiers_by_id[id(record)]
                 b_steps = b_core[1]
                 n_b = len(b_steps)
-                seen_pairs: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+                seen_pairs: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
                 for i in range(n_b):
                     for j in range(i, n_b):
                         endpoints = (b_steps[i], b_steps[j])
@@ -3726,7 +4137,7 @@ def filter_contained_paths_for_domain_listing(
                             continue
                         seen_pairs.add(endpoints)
                         higher_by_endpoints.setdefault(endpoints, []).append(
-                            (b_core, b_tier)
+                            (b_core, b_tier, record)
                         )
             for _nt, _rt, record in normalized:
                 a_core = cores_by_id[id(record)]
@@ -3736,12 +4147,12 @@ def filter_contained_paths_for_domain_listing(
                 a_tier = tiers_by_id[id(record)]
                 a_endpoints = (a_core[1][0], a_core[1][-1])
                 subsumed = False
-                for b_core, b_tier in higher_by_endpoints.get(a_endpoints, ()):
+                for b_core, b_tier, b_record in higher_by_endpoints.get(
+                    a_endpoints, ()
+                ):
                     if b_tier <= a_tier or b_core is a_core:
                         continue
-                    if attack_core_is_prefix(a_core, b_core) or attack_core_is_subsequence(
-                        a_core, b_core
-                    ):
+                    if _attack_core_contained_in_route(a_core, b_core):
                         subsumed = True
                         break
                 subsumed_by_id[id(record)] = subsumed
@@ -3784,7 +4195,6 @@ def filter_contained_paths_for_domain_listing(
         # influences the legacy literal mode; on the attack core a prefix and a
         # same-terminal suffix coincide because context hops are already stripped.
         kept_entries: list[tuple[AttackCore | None, dict[str, Any]]] = []
-        kept_terminal_by_id: dict[int, str | None] = {}
         # Sub-quadratic scheduling index (byte-identical to the naive all-pairs
         # scan).  A kept sub-path is CONTAINED (prefix OR contiguous sub-sequence)
         # in the candidate only when its step tuple is a contiguous block of the
@@ -3806,22 +4216,28 @@ def filter_contained_paths_for_domain_listing(
         # on is pruned, and ``is_super_path`` is an existence (OR) over the
         # qualifying kept paths, so the pruned iteration order does not change it.
         kept_by_endpoints: dict[
-            tuple[tuple[str, str], tuple[str, str]],
+            tuple[tuple[str, ...], tuple[str, ...]],
             list[tuple[AttackCore, dict[str, Any]]],
         ] = {}
-        removed_multi = 0
-        for nodes_t, rels_t, record in normalized:
+        ledger = KeptSetLedger([entry[2] for entry in normalized])
+        terminal_of_id: dict[int, str | None] = {
+            id(record): (nodes_t[-1] if nodes_t else None)
+            for nodes_t, _rt, record in normalized
+        }
+
+        def _shortest_pass1_reasons(
+            record: dict[str, Any], is_kept: Callable[[dict[str, Any]], bool]
+        ) -> list[dict[str, Any]]:
+            """The kept sub-paths that remove ``record`` under the Pass-1 rule."""
             cand_core = cores_by_id[id(record)]
             cand_tier = tiers_by_id[id(record)]
-            cand_terminal = nodes_t[-1] if nodes_t else None
-            is_super_path = False
+            cand_terminal = terminal_of_id.get(id(record))
+            killers: list[dict[str, Any]] = []
             if cand_core is not None and cand_core[1]:
                 cand_steps = cand_core[1]
                 n_cand_steps = len(cand_steps)
-                probed_endpoints: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+                probed_endpoints: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
                 for i in range(n_cand_steps):
-                    if is_super_path:
-                        break
                     for j in range(i, n_cand_steps):
                         endpoints = (cand_steps[i], cand_steps[j])
                         if endpoints in probed_endpoints:
@@ -3831,14 +4247,15 @@ def filter_contained_paths_for_domain_listing(
                         if not bucket:
                             continue
                         for kept_core, kept_rec in bucket:
+                            if not is_kept(kept_rec):
+                                continue
                             if has_trust_by_id[id(record)] != has_trust_by_id[
                                 id(kept_rec)
                             ]:
                                 continue
-                            contained = attack_core_is_prefix(
+                            if not _attack_core_contained_in_route(
                                 kept_core, cand_core
-                            ) or attack_core_is_subsequence(kept_core, cand_core)
-                            if not contained:
+                            ):
                                 continue
                             # The candidate is a longer route THROUGH the kept one
                             # only if it passes through the kept route's terminal
@@ -3864,7 +4281,7 @@ def filter_contained_paths_for_domain_listing(
                                 cand_tier == kept_tier
                                 and cand_terminal is not None
                                 and cand_terminal
-                                != kept_terminal_by_id.get(id(kept_rec))
+                                != terminal_of_id.get(id(kept_rec))
                             ):
                                 continue
                             # Keep the longer candidate when it reaches the SAME terminal
@@ -3910,15 +4327,16 @@ def filter_contained_paths_for_domain_listing(
                                 record
                             ) and not _record_is_unauthenticated_reachable(kept_rec):
                                 continue
-                            is_super_path = True
-                            break
-                        if is_super_path:
-                            break
-            if is_super_path:
-                removed_multi += 1
+                            killers.append(kept_rec)
+            return killers
+
+        for nodes_t, rels_t, record in normalized:
+            cand_core = cores_by_id[id(record)]
+            killers = _shortest_pass1_reasons(record, ledger.is_kept)
+            if killers:
+                ledger.drop(record, killers)
             else:
                 kept_entries.append((cand_core, record))
-                kept_terminal_by_id[id(record)] = cand_terminal
                 # Index this kept path by its ``(first_step, last_step)`` endpoint
                 # pair so later candidates can find it as a possible contained
                 # sub-path via one bucket lookup.  Empty-step cores never
@@ -3950,7 +4368,7 @@ def filter_contained_paths_for_domain_listing(
         # index degraded to O(N²).  ``dominated`` is an existence (OR) over
         # qualifying B's, so the pruned iteration order does not change it.
         super_by_endpoints: dict[
-            tuple[tuple[str, str], tuple[str, str]],
+            tuple[tuple[str, ...], tuple[str, ...]],
             list[tuple[AttackCore, dict[str, Any]]],
         ] = {}
         for b_core, other in kept_entries:
@@ -3958,7 +4376,7 @@ def filter_contained_paths_for_domain_listing(
                 continue
             b_steps = b_core[1]
             n_b_steps = len(b_steps)
-            seen_b_endpoints: set[tuple[tuple[str, str], tuple[str, str]]] = set()
+            seen_b_endpoints: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
             for i in range(n_b_steps):
                 for j in range(i, n_b_steps):
                     endpoints = (b_steps[i], b_steps[j])
@@ -3981,108 +4399,202 @@ def filter_contained_paths_for_domain_listing(
             id(record): (_record_nodes(record) or [None])[-1]
             for _nt, _rt, record in normalized
         }
-        pass2_kept: list[dict[str, Any]] = []
-        pass2_removed = 0
-        for a_core, record in kept_entries:
+        def _shortest_dominators(
+            record: dict[str, Any], is_kept: Callable[[dict[str, Any]], bool]
+        ) -> list[dict[str, Any]]:
+            """The KEPT super-paths that dominate ``record`` (the Pass-2 rule)."""
+            a_core = cores_by_id[id(record)]
+            dominators: list[dict[str, Any]] = []
+            if a_core is None or not a_core[1]:
+                return dominators
             a_tier = tiers_by_id[id(record)]
-            a_terminal = kept_terminal_by_id.get(id(record))
+            a_terminal = terminal_of_id.get(id(record))
             rec_is_hv = is_hv_terminal(record) if is_hv_terminal is not None else False
-            dominated = False
-            if a_core is not None and a_core[1]:
-                a_aff = _record_affected_principal_count(record)
-                a_endpoints = (a_core[1][0], a_core[1][-1])
-                for b_core, other in super_by_endpoints.get(a_endpoints, ()):
-                    if other is record:
-                        continue
-                    if has_trust_by_id[id(other)] != has_trust_by_id[id(record)]:
-                        continue
-                    if not (
-                        attack_core_is_prefix(a_core, b_core)
-                        or attack_core_is_subsequence(a_core, b_core)
-                    ):
-                        continue
-                    # Belt-and-suspenders: a PROVEN no-credential foothold is never
-                    # dominated by an authenticated super-path that lacks the flag.
-                    if _record_is_unauthenticated_reachable(
-                        record
-                    ) and not _record_is_unauthenticated_reachable(other):
-                        continue
-                    # A different-terminal route is redundant only as a WAYPOINT of
-                    # B, which requires B to pass through A's terminal. The attack
-                    # core strips context hops, so A's core can be contained in B's
-                    # even when A's terminal is reached by a context hop B never
-                    # takes (a password-reuse group behind a roasted account): then
-                    # A's terminal is a separate finding, and dropping it loses it.
-                    a_end = end_by_id.get(id(record))
+            a_aff = _record_affected_principal_count(record)
+            a_endpoints = (a_core[1][0], a_core[1][-1])
+            for b_core, other in super_by_endpoints.get(a_endpoints, ()):
+                if other is record or not is_kept(other):
+                    continue
+                if has_trust_by_id[id(other)] != has_trust_by_id[id(record)]:
+                    continue
+                if not _attack_core_contained_in_route(a_core, b_core):
+                    continue
+                # Belt-and-suspenders: a PROVEN no-credential foothold is never
+                # dominated by an authenticated super-path that lacks the flag.
+                if _record_is_unauthenticated_reachable(
+                    record
+                ) and not _record_is_unauthenticated_reachable(other):
+                    continue
+                # A different-terminal route is redundant only as a WAYPOINT of
+                # B, which requires B to pass through A's terminal. The attack
+                # core strips context hops, so A's core can be contained in B's
+                # even when A's terminal is reached by a context hop B never
+                # takes (a password-reuse group behind a roasted account): then
+                # A's terminal is a separate finding, and dropping it loses it.
+                a_end = end_by_id.get(id(record))
+                if (
+                    a_end is not None
+                    and end_by_id.get(id(other)) != a_end
+                    and a_end not in visited_by_id.get(id(other), frozenset())
+                ):
+                    continue
+                b_tier = tiers_by_id[id(other)]
+                if rec_is_hv:
+                    # HV terminal stays protected (legacy) EXCEPT from a
+                    # broader-origin twin of the SAME compromise: same terminal,
+                    # same tier, strictly more affected principals.  Then the
+                    # narrow twin is redundant and the broad path carries the
+                    # blast-radius headline.  Domain-listing scope only — with the
+                    # carve-out off this branch never fires, so an HV terminal is
+                    # never dominated (byte-identical to the legacy guard).
                     if (
-                        a_end is not None
-                        and end_by_id.get(id(other)) != a_end
-                        and a_end not in visited_by_id.get(id(other), frozenset())
-                    ):
-                        continue
-                    b_tier = tiers_by_id[id(other)]
-                    if rec_is_hv:
-                        # HV terminal stays protected (legacy) EXCEPT from a
-                        # broader-origin twin of the SAME compromise: same terminal,
-                        # same tier, strictly more affected principals.  Then the
-                        # narrow twin is redundant and the broad path carries the
-                        # blast-radius headline.  Domain-listing scope only — with the
-                        # carve-out off this branch never fires, so an HV terminal is
-                        # never dominated (byte-identical to the legacy guard).
-                        if (
-                            affected_widening_carveout
-                            and b_tier == a_tier
-                            and kept_terminal_by_id.get(id(other)) == a_terminal
-                            and _record_affected_principal_count(other) > a_aff
-                        ):
-                            dominated = True
-                            break
-                        # Proof-aware tiebreak on an affected TIE (mirrors the
-                        # broader-origin carve-out above, on EQUALITY): drop this
-                        # non-executed HV twin in favour of a FULLY-EXECUTED super
-                        # of the same terminal/tier and equal blast radius, so the
-                        # proven route is the one that survives. Domain-listing
-                        # scope only — off, this branch never fires (byte-identical
-                        # to the legacy HV protection).
-                        if (
-                            affected_widening_carveout
-                            and b_tier == a_tier
-                            and kept_terminal_by_id.get(id(other)) == a_terminal
-                            and _record_affected_principal_count(other) == a_aff
-                            and _path_proof_rank(record) != 0
-                            and _path_proof_rank(other) == 0
-                        ):
-                            dominated = True
-                            break
-                        continue
-                    # DISTINCT-TERMINAL HARD GATE (domain listing only). A shorter path
-                    # A whose core is contained in the higher/equal-tier super-path B is
-                    # normally a redundant route and is dropped here. But when A ends at a
-                    # DIFFERENT terminal that is an INDEPENDENT finding (reachable by a
-                    # route no bigger chain subsumes — ``independent_terminals``), B merely
-                    # PIVOTS THROUGH A's terminal on the way to its own; A is a separately
-                    # compromisable target, not redundant, so it is preserved. This is the
-                    # coverage fix of the single-ladder spec: keep_shortest previously
-                    # buried such a distinct terminal because its short route is a
-                    # sub-sequence of the transiting chain, while keep_longest kept it via
-                    # that terminal's own longer independent route. A pure WAYPOINT
-                    # terminal (every route subsumed) is NOT independent and still
-                    # collapses. Owned/user/principals (carve-out OFF) never populate
-                    # ``independent_terminals`` and keep the legacy cross-terminal
-                    # most-direct collapse, byte-identical.
-                    if b_tier >= a_tier and not (
                         affected_widening_carveout
-                        and kept_terminal_by_id.get(id(other)) != a_terminal
-                        and a_terminal in independent_terminals
+                        and b_tier == a_tier
+                        and terminal_of_id.get(id(other)) == a_terminal
+                        and _record_affected_principal_count(other) > a_aff
                     ):
-                        dominated = True
-                        break
-            if dominated:
-                pass2_removed += 1
-            else:
-                pass2_kept.append(record)
+                        dominators.append(other)
+                        continue
+                    # Proof-aware tiebreak on an affected TIE (mirrors the
+                    # broader-origin carve-out above, on EQUALITY): drop this
+                    # non-executed HV twin in favour of a FULLY-EXECUTED super
+                    # of the same terminal/tier and equal blast radius, so the
+                    # proven route is the one that survives. Domain-listing
+                    # scope only — off, this branch never fires (byte-identical
+                    # to the legacy HV protection).
+                    if (
+                        affected_widening_carveout
+                        and b_tier == a_tier
+                        and terminal_of_id.get(id(other)) == a_terminal
+                        and _record_affected_principal_count(other) == a_aff
+                        and _path_proof_rank(record) != 0
+                        and _path_proof_rank(other) == 0
+                    ):
+                        dominators.append(other)
+                        continue
+                    continue
+                # DISTINCT-TERMINAL HARD GATE (domain listing only). A shorter path
+                # A whose core is contained in the higher/equal-tier super-path B is
+                # normally a redundant route and is dropped here. But when A ends at a
+                # DIFFERENT terminal that is an INDEPENDENT finding (reachable by a
+                # route no bigger chain subsumes — ``independent_terminals``), B merely
+                # PIVOTS THROUGH A's terminal on the way to its own; A is a separately
+                # compromisable target, not redundant, so it is preserved. This is the
+                # coverage fix of the single-ladder spec: keep_shortest previously
+                # buried such a distinct terminal because its short route is a
+                # sub-sequence of the transiting chain, while keep_longest kept it via
+                # that terminal's own longer independent route. A pure WAYPOINT
+                # terminal (every route subsumed) is NOT independent and still
+                # collapses. Owned/user/principals (carve-out OFF) never populate
+                # ``independent_terminals`` and keep the legacy cross-terminal
+                # most-direct collapse, byte-identical.
+                if b_tier >= a_tier and not (
+                    affected_widening_carveout
+                    and terminal_of_id.get(id(other)) != a_terminal
+                    and a_terminal in independent_terminals
+                ):
+                    dominators.append(other)
+            return dominators
 
-        return _finalize(pass2_kept, removed_multi + pass2_removed)
+        # Pass 2, decided against the KEPT set: a dominating super-path is
+        # strictly longer than what it dominates, so deciding the longest cores
+        # first settles every possible dominator before it is read, and a record
+        # Pass 2 drops never drops another.
+        pass2_order = sorted(
+            range(len(kept_entries)),
+            key=lambda index: (
+                -len((kept_entries[index][0] or ("", ()))[1]),
+                index,
+            ),
+        )
+        for index in pass2_order:
+            _a_core, record = kept_entries[index]
+            dominators = _shortest_dominators(record, ledger.is_kept)
+            if dominators:
+                ledger.drop(record, dominators)
+
+        def _shortest_reasons(
+            record: dict[str, Any], is_kept: Callable[[dict[str, Any]], bool]
+        ) -> list[dict[str, Any]]:
+            """Both Pass rules, judged against the records ``is_kept`` accepts."""
+            return _shortest_pass1_reasons(record, is_kept) + _shortest_dominators(
+                record, is_kept
+            )
+
+        return _settle_and_fold(ledger, _shortest_reasons)
+
+
+#: Where a listed route to a non-high-value host names the bigger routes that keep
+#: it listed: the HV-scope filter of :func:`filter_domain_listing_paths` keeps such a
+#: route only while a route of a higher domain-compromise tier passes through it
+#: (:func:`_domain_listing_waypoint_terminals`). The value is a list of route
+#: shapes (``{"steps": [...]}``), one per route that passes through the host (a
+#: collapsed row contributes each member it keeps a path for); their steps are
+#: decorated with the record's own (:func:`decorate_display_record`). Many of them are collapsed away before the listing,
+#: so the listing itself cannot show what kept the route; the remediation planner
+#: reads this to say when a change leaves the host a dead end.
+WAYPOINT_CONTAINERS_META_KEY = "waypoint_containers"
+#: The routes stated in full; set when there were more (nothing can then be
+#: concluded from the list).
+WAYPOINT_CONTAINERS_TRUNCATED_META_KEY = "waypoint_containers_truncated"
+#: At most this many routes are stated per host.
+WAYPOINT_CONTAINERS_CAP = 32
+
+
+@dataclass(frozen=True)
+class _WaypointIndex:
+    cores: list[AttackCore | None]
+    tiers: list[int]
+    higher_by_endpoints: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]]
+
+
+def _domain_listing_waypoint_index(records: list[dict[str, Any]]) -> _WaypointIndex:
+    """Each record's attack core and domain-compromise tier, indexed by endpoint pair."""
+    cores: list[AttackCore | None] = []
+    tiers: list[int] = []
+    for record in records:
+        nodes = record.get("nodes")
+        rels = record.get("relations")
+        core = (
+            attack_core_signature(nodes, rels)
+            if isinstance(nodes, list) and isinstance(rels, list)
+            else None
+        )
+        cores.append(core)
+        tiers.append(domain_compromise_tier_from_record(record))
+    higher_by_endpoints: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
+    for idx, b_core in enumerate(cores):
+        if b_core is None or not b_core[1]:
+            continue
+        b_steps = b_core[1]
+        seen: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+        for i in range(len(b_steps)):
+            for j in range(i, len(b_steps)):
+                endpoints = (b_steps[i], b_steps[j])
+                if endpoints in seen:
+                    continue
+                seen.add(endpoints)
+                higher_by_endpoints.setdefault(endpoints, []).append(idx)
+    return _WaypointIndex(cores=cores, tiers=tiers, higher_by_endpoints=higher_by_endpoints)
+
+
+def _waypoint_containers_of(index: _WaypointIndex, a_idx: int) -> Iterable[int]:
+    """The records of a strictly higher tier whose attack core contains record ``a_idx``'s."""
+    a_core = index.cores[a_idx]
+    if a_core is None or not a_core[1]:
+        return
+    a_tier = index.tiers[a_idx]
+    for b_idx in index.higher_by_endpoints.get((a_core[1][0], a_core[1][-1]), ()):
+        b_core = index.cores[b_idx]
+        if b_idx == a_idx or b_core is None or index.tiers[b_idx] <= a_tier:
+            continue
+        if attack_core_is_prefix(a_core, b_core) or attack_core_is_subsequence(a_core, b_core):
+            yield b_idx
+
+
+def _record_terminal(record: Mapping[str, Any]) -> str | None:
+    nodes = record.get("nodes")
+    return str(nodes[-1]) if isinstance(nodes, list) and nodes else None
 
 
 def _domain_listing_waypoint_terminals(records: list[dict[str, Any]]) -> set[str]:
@@ -4102,54 +4614,98 @@ def _domain_listing_waypoint_terminals(records: list[dict[str, Any]]) -> set[str
     stamps it before invoking). Indexed sub-quadratically by the endpoint pair,
     mirroring the containment-filter's ``super_by_endpoints`` pattern.
     """
-    cores: list[AttackCore | None] = []
-    tiers: list[int] = []
-    for record in records:
-        nodes = record.get("nodes")
-        rels = record.get("relations")
-        core = (
-            attack_core_signature(nodes, rels)
-            if isinstance(nodes, list) and isinstance(rels, list)
-            else None
-        )
-        cores.append(core)
-        tiers.append(domain_compromise_tier_from_record(record))
-    higher_by_endpoints: dict[
-        tuple[tuple[str, str], tuple[str, str]], list[tuple[AttackCore, int]]
-    ] = {}
-    for idx, b_core in enumerate(cores):
-        if b_core is None or not b_core[1]:
-            continue
-        b_tier = tiers[idx]
-        b_steps = b_core[1]
-        seen: set[tuple[tuple[str, str], tuple[str, str]]] = set()
-        for i in range(len(b_steps)):
-            for j in range(i, len(b_steps)):
-                endpoints = (b_steps[i], b_steps[j])
-                if endpoints in seen:
-                    continue
-                seen.add(endpoints)
-                higher_by_endpoints.setdefault(endpoints, []).append((b_core, b_tier))
+    index = _domain_listing_waypoint_index(records)
     waypoints: set[str] = set()
     for idx, record in enumerate(records):
-        nodes = record.get("nodes")
-        terminal = str(nodes[-1]) if isinstance(nodes, list) and nodes else None
+        terminal = _record_terminal(record)
         if terminal is None or terminal in waypoints:
             continue
-        a_core = cores[idx]
-        if a_core is None or not a_core[1]:
-            continue
-        a_tier = tiers[idx]
-        a_endpoints = (a_core[1][0], a_core[1][-1])
-        for b_core, b_tier in higher_by_endpoints.get(a_endpoints, ()):
-            if b_tier <= a_tier or b_core is a_core:
-                continue
-            if attack_core_is_prefix(a_core, b_core) or attack_core_is_subsequence(
-                a_core, b_core
-            ):
-                waypoints.add(terminal)
-                break
+        if next(iter(_waypoint_containers_of(index, idx)), None) is not None:
+            waypoints.add(terminal)
     return waypoints
+
+
+def _waypoint_container_paths(record: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """The route shapes a container stands for; ``None`` when a collapsed row keeps no path for some member."""
+    from adscan_core.reporting.collapsed_route_members import (  # noqa: PLC0415
+        collapsed_route_alternatives,
+    )
+
+    alternatives = collapsed_route_alternatives(record)
+    if alternatives is None:
+        steps = record.get("steps")
+        return [{"steps": [dict(s) for s in steps if isinstance(s, Mapping)]}] if isinstance(steps, list) else None
+    if not alternatives.complete:
+        return None
+    paths = [{"steps": [dict(s) for s in member.steps if isinstance(s, Mapping)]} for member in alternatives.with_paths()]
+    return paths or None
+
+
+def stamp_waypoint_containers(
+    kept: list[dict[str, Any]], records: list[dict[str, Any]], terminals: set[str]
+) -> None:
+    """Name, on each kept route to one of ``terminals``, the bigger routes passing through it.
+
+    ``records`` is the filter's input (the routes the waypoint test was judged
+    on, before the containment collapse). Every route of ``records`` that ends at
+    the terminal is matched against the strictly higher-tier routes containing
+    it, as :func:`_domain_listing_waypoint_terminals` decides. The meta dict is
+    replaced, never mutated, so a record sharing it keeps its own.
+    """
+    if not terminals:
+        return
+    index = _domain_listing_waypoint_index(records)
+    by_terminal: dict[str, list[int]] = {}
+    for idx, record in enumerate(records):
+        terminal = _record_terminal(record)
+        if terminal in terminals:
+            by_terminal.setdefault(terminal, []).append(idx)
+    stated: dict[str, tuple[list[dict[str, Any]], bool]] = {}
+    for terminal, a_indices in by_terminal.items():
+        paths: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        shapes_seen: set[tuple[tuple[str, str, str], ...]] = set()
+        truncated = False
+        for a_idx in a_indices:
+            for b_idx in _waypoint_containers_of(index, a_idx):
+                if b_idx in seen:
+                    continue
+                seen.add(b_idx)
+                container = _waypoint_container_paths(records[b_idx])
+                if container is None:
+                    truncated = True
+                    break
+                fresh = []
+                for shape in container:
+                    key = tuple(
+                        (
+                            str(st.get("action") or ""),
+                            str((st.get("details") or {}).get("from") or st.get("from_label") or ""),
+                            str((st.get("details") or {}).get("to") or st.get("to_label") or ""),
+                        )
+                        for st in shape["steps"]
+                    )
+                    if key not in shapes_seen:
+                        shapes_seen.add(key)
+                        fresh.append(shape)
+                if len(paths) + len(fresh) > WAYPOINT_CONTAINERS_CAP:
+                    truncated = True
+                    break
+                paths.extend(fresh)
+            if truncated:
+                break
+        stated[terminal] = (paths, truncated)
+    for record in kept:
+        terminal = _record_terminal(record)
+        if terminal not in stated:
+            continue
+        paths, truncated = stated[terminal]
+        meta = dict(record.get("meta")) if isinstance(record.get("meta"), Mapping) else {}
+        meta.pop(WAYPOINT_CONTAINERS_TRUNCATED_META_KEY, None)
+        meta[WAYPOINT_CONTAINERS_META_KEY] = [] if truncated else paths
+        if truncated:
+            meta[WAYPOINT_CONTAINERS_TRUNCATED_META_KEY] = True
+        record["meta"] = meta
 
 
 # ── Domain-scope listing shortest/longest mode ─────────────────────────────────
@@ -4244,6 +4800,17 @@ def filter_domain_listing_paths(
                 continue
             if _is_hv_terminal(r) or terminal in _waypoints:
                 scoped.append(r)
+        stamp_waypoint_containers(
+            scoped,
+            records,
+            {
+                terminal
+                for r in scoped
+                if resolve.get(str(r.get("target") or "")) is not None
+                and not _is_hv_terminal(r)
+                and (terminal := _record_terminal(r))
+            },
+        )
         return scoped, removed + (len(kept_records) - len(scoped))
 
     if keep_longest:
@@ -4752,12 +5319,7 @@ def _build_implicit_dumplsa_overlay(
                 "to": to_id,
                 "relation": "DumpLSA",
                 "kind": "derived",
-                "notes": {
-                    "virtual": True,
-                    "theoretical": True,
-                    "synthesized_from": "implicit_dumplsa_bridge",
-                    "parent_edge": edge_ref(edge),
-                },
+                "notes": engine_followup_overlay_notes("implicit_dumplsa_bridge", edge),
             }
         )
 
@@ -5562,12 +6124,7 @@ def _build_implicit_dc_dcsync_overlay(
                 "to": domain_node_id,
                 "relation": "DCSync",
                 "kind": "derived",
-                "notes": {
-                    "virtual": True,
-                    "theoretical": True,
-                    "synthesized_from": "implicit_dc_dcsync_bridge",
-                    "parent_edge": edge_ref(edge),
-                },
+                "notes": engine_followup_overlay_notes("implicit_dc_dcsync_bridge", edge),
             }
         )
 
@@ -5650,12 +6207,7 @@ def _build_implicit_session_followup_overlay(
                     "to": to_id,
                     "relation": technique,
                     "kind": "derived",
-                    "notes": {
-                        "virtual": True,
-                        "theoretical": True,
-                        "synthesized_from": "implicit_session_followup_bridge",
-                        "parent_edge": edge_ref(edge),
-                    },
+                    "notes": engine_followup_overlay_notes("implicit_session_followup_bridge", edge),
                 }
             )
 
@@ -5720,12 +6272,7 @@ def _build_implicit_xpcmdshell_overlay(
                 "to": to_id,
                 "relation": "XpCmdshell",
                 "kind": "derived",
-                "notes": {
-                    "virtual": True,
-                    "theoretical": True,
-                    "synthesized_from": "implicit_xpcmdshell_bridge",
-                    "parent_edge": edge_ref(edge),
-                },
+                "notes": engine_followup_overlay_notes("implicit_xpcmdshell_bridge", edge),
             }
         )
 
@@ -5888,14 +6435,14 @@ def _build_implicit_mssql_system_escalation_overlay(
                     "to": target_id,
                     "relation": relation,
                     "kind": "derived",
-                    "notes": {
-                        "virtual": True,
-                        "theoretical": True,
-                        "synthesized_from": "implicit_mssql_system_escalation_bridge",
-                        "parent_edge": edge_ref(channel),
-                        OS_IDENTITY_NOTE_KEY: identity,
-                        ARRIVAL_CLASS_NOTE_KEY: target_class,
-                    },
+                    "notes": engine_followup_overlay_notes(
+                        "implicit_mssql_system_escalation_bridge",
+                        channel,
+                        **{
+                            OS_IDENTITY_NOTE_KEY: identity,
+                            ARRIVAL_CLASS_NOTE_KEY: target_class,
+                        },
+                    ),
                 }
             )
     return overlay
@@ -6218,7 +6765,7 @@ def _build_high_value_terminal_candidate_ids(
         is_high_value = (
             _node_is_impact_high_value(node)
             if mode == "impact"
-            else _node_is_tier0(node)
+            else _node_is_tier0_frontier(node)
         )
         if is_high_value:
             direct_high_value_ids.add(str(node_id))
@@ -6466,6 +7013,12 @@ class Tier0ClosureSearch:
     become_steps: dict[str, AttackPathStep]
     principal_ids: frozenset[str]
     direct_groups: dict[str, tuple[str, ...]]
+    #: Group node ids and the SID of each node, so a route that starts at a
+    #: group holds that group's broad populations (``redundant_memberof_hops``).
+    group_ids: frozenset[str] = frozenset()
+    node_sids: dict[str, str] = field(default_factory=dict)
+    #: Groups whose real ``member`` attribute the collector read.
+    members_read_ids: frozenset[str] = frozenset()
     closure_cache: dict[
         tuple[str, frozenset[ClosureExclusion]], list[AttackPathStep] | None
     ] = field(default_factory=dict)
@@ -6729,8 +7282,40 @@ def _build_tier0_closures_by_domain(
             direct_groups=_direct_group_memberships(
                 edges if edges is not None else None, view.adjacency
             ),
+            group_ids=frozenset(
+                str(nid)
+                for nid, node in nodes_map.items()
+                if isinstance(node, dict)
+                and str(node.get("kind") or "").strip().lower() == "group"
+            ),
+            node_sids=_node_sids_by_id(nodes_map),
+            members_read_ids=frozenset(
+                str(nid)
+                for nid, node in nodes_map.items()
+                if group_members_were_read(node)
+            ),
         ),
     )
+
+
+def _node_sids_by_id(nodes_map: Mapping[str, Any]) -> dict[str, str]:
+    """``node id -> SID`` for every node that carries one (object id or ``name:S-..`` id)."""
+    sids: dict[str, str] = {}
+    for nid, node in nodes_map.items():
+        if not isinstance(node, dict):
+            continue
+        sid = node_identity_from_node(node).get("sid", "")
+        if not sid:
+            props = node.get("properties")
+            if isinstance(props, dict):
+                sid = str(props.get("objectid") or props.get("objectId") or "")
+        if not str(sid).upper().startswith("S-1-"):
+            text = str(nid)
+            tail = text.split(":", 1)[1] if text.lower().startswith("name:") else text
+            sid = tail if tail.upper().startswith("S-1-") else ""
+        if sid:
+            sids[str(nid)] = str(sid).strip().upper()
+    return sids
 
 
 def _direct_group_memberships(
@@ -7081,6 +7666,12 @@ def closure_admission_failure(
             principal_key=lambda index: node_ids[index],
             group_key=lambda index: node_ids[index],
             groups_of=lambda index: search.groups_of(node_ids[index]),
+            is_group=lambda index: node_ids[index] in search.group_ids,
+            sid_of=lambda index: search.node_sids.get(node_ids[index], ""),
+            entry_proven_credential_less=notes_are_unauthenticated_reachable(
+                steps[0].notes
+            ),
+            members_read=lambda index: node_ids[index] in search.members_read_ids,
         )
         if hop.index >= len(prefix_steps)
     ]
@@ -7440,7 +8031,7 @@ def annotate_also_reaches_domains(
             cached = bool(
                 isinstance(node, dict)
                 and not _node_is_domain(node)
-                and _node_is_tier0(node)
+                and _node_is_tier0_frontier(node)
             )
             tier0_cache[node_id] = cached
         return cached
@@ -7678,9 +8269,14 @@ def _dfs_sources_batch_worker(
     # DFS; see ``_close_route_at_frontier``).
     required_terminal: list[str | None] = [None]
 
+    followup_scope = tier0_ids.__contains__
+
     def emit(acc_steps: list[AttackPathStep]) -> None:
         if not acc_steps:
             return
+        acc_steps = drop_followups_the_route_does_not_need(
+            acc_steps, view=view, is_session_scope_node=followup_scope
+        )
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return
         if (
@@ -7715,8 +8311,7 @@ def _dfs_sources_batch_worker(
         if acc_steps and current == required_terminal[0]:
             emit(acc_steps)
             return
-        actionable_depth = _count_actionable_edges(acc_steps)
-        structural_depth = len(acc_steps) - actionable_depth
+        actionable_depth, structural_depth = _depth_counts(acc_steps)
         # A Domain terminal normally stops the DFS, but a compromised domain
         # that can escalate cross-forest (CrossOrgTgtDelegation etc.) into an
         # unvisited domain is NOT the end — keep traversing (mirrors the
@@ -8016,18 +8611,42 @@ def _perterminal_recon_slack() -> int:
         return 1
 
 
-def _count_actionable_edges(acc_steps: list[AttackPathStep]) -> int:
-    """Return the number of attack-step edges in the accumulated path.
+def _step_depth_kind(step: AttackPathStep) -> str:
+    """``structural``, ``followup`` or ``actionable`` for the depth budget."""
+    if str(step.relation or "").strip().lower() in _STRUCTURAL_RELATIONS_LOWER:
+        return "structural"
+    if step_is_engine_followup(step.from_id, step.to_id, step.notes):
+        return "followup"
+    return "actionable"
 
-    Excludes structural relations (``MemberOf``, ``Contains``, ``GpLink``,
-    ``TrustedBy``, ``HasSIDHistory``) — those don't grant privilege and
-    should not consume the depth budget specified by the operator.
+
+def _depth_counts(acc_steps: list[AttackPathStep]) -> tuple[int, int]:
+    """Return ``(actionable, structural)`` edge counts of the accumulated path.
+
+    Structural relations (``MemberOf``, ``Contains``, ``GpLink``, ``TrustedBy``,
+    ``HasSIDHistory``) count against ``_MAX_STRUCTURAL_HOPS`` only. Engine
+    follow-ups (:func:`step_is_engine_followup`: the self-loop steps ADscan adds
+    after an access) count against neither: like ``MemberOf`` they spend no
+    depth, and the once-per-node self-loop guard bounds them.
     """
-    return sum(
-        1
-        for step in acc_steps
-        if str(step.relation or "").strip().lower() not in _STRUCTURAL_RELATIONS_LOWER
-    )
+    actionable = 0
+    structural = 0
+    for step in acc_steps:
+        kind = _step_depth_kind(step)
+        if kind == "actionable":
+            actionable += 1
+        elif kind == "structural":
+            structural += 1
+    return actionable, structural
+
+
+def _count_actionable_edges(acc_steps: list[AttackPathStep]) -> int:
+    """Return the number of depth-spending edges in the accumulated path.
+
+    Excludes structural relations and engine follow-ups (see :func:`_depth_counts`):
+    neither consumes the depth budget specified by the operator.
+    """
+    return _depth_counts(acc_steps)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -8709,6 +9328,114 @@ def admit_frontier_edge(
     return "admit", is_self_loop, step_notes
 
 
+
+def _replay_admits_steps(
+    steps: list[AttackPathStep],
+    start: int,
+    *,
+    view: AttackPathExpansionView,
+    is_session_scope_node: Callable[[str], bool],
+) -> bool:
+    """Whether the engine admits ``steps[start:]`` after ``steps[:start]``.
+
+    Replays each step through :func:`admit_frontier_edge`, the same per-frontier
+    gate the route search applied, against the same expansion view, with the
+    search's pruning optimizations off (no reverse-reachability gate, no
+    choke-point suppression) and in session scope wherever the search could have
+    been in it (a Tier-0 node, the stricter of the two). The candidate edge is read
+    back from the view's frontier; a step the frontier no longer offers is not
+    admitted.
+    """
+    prefix = list(steps[:start])
+    visited = {steps[0].from_id} | {s.to_id for s in prefix if s.from_id != s.to_id}
+    for step in steps[start:]:
+        current = step.from_id
+        candidates = [
+            edge
+            for edge in iter_view_frontier(view, current, prefix)
+            if str(edge.get("to") or "") == step.to_id
+            and str(edge.get("relation") or "") == step.relation
+        ]
+        if not candidates:
+            return False
+        admitted = False
+        for edge in candidates:
+            verdict, _is_self_loop, _notes = admit_frontier_edge(
+                edge,
+                current=current,
+                acc_steps=prefix,
+                path_rels=[_gate_key(s) for s in prefix],
+                visited=visited,
+                view=view,
+                reachable_node_ids=set(),
+                terminal_set=None,
+                chokepoint_root_set=set(),
+                session_scope_only=is_session_scope_node(current),
+            )
+            if verdict == "admit":
+                admitted = True
+                break
+        if not admitted:
+            return False
+        if step.from_id != step.to_id:
+            visited.add(step.to_id)
+        prefix.append(step)
+    return True
+
+
+def session_scope_node_predicate(
+    nodes_map: Mapping[str, Any] | None,
+) -> Callable[[str], bool]:
+    """The nodes where the search may expand in session scope only: a Tier-0 node
+    that is not the domain object. The follow-up replay takes the stricter gate
+    there, so it never removes a follow-up the search needed."""
+
+    nodes = nodes_map if isinstance(nodes_map, Mapping) else {}
+
+    def is_session_scope_node(node_id: str) -> bool:
+        node = nodes.get(node_id)
+        return isinstance(node, dict) and _node_is_tier0(node) and not _node_is_domain(node)
+
+    return is_session_scope_node
+
+
+def drop_followups_the_route_does_not_need(
+    steps: list[AttackPathStep],
+    *,
+    view: AttackPathExpansionView,
+    is_session_scope_node: Callable[[str], bool],
+) -> list[AttackPathStep]:
+    """Remove the middle engine follow-ups whose product the rest of the route never uses.
+
+    A follow-up (a self-loop carrying the engine mark, :func:`step_is_engine_followup`)
+    in the MIDDLE of a route is kept only when the engine would not admit what
+    follows without it: replaying the rest of the route without the step through
+    :func:`admit_frontier_edge` fails. That is the engine's own answer to "does the
+    next step need what this follow-up produced" (the machine credential, SYSTEM,
+    an OS execution session), read from its gates and never from a list of
+    relations. A follow-up that ENDS the route is never removed: it is the step
+    that says how the credential or the session was obtained.
+
+    Returns ``steps`` itself when nothing is removed, else a new list.
+    """
+    if len(steps) < 3:
+        return steps
+    current = list(steps)
+    index = 1
+    changed = False
+    while index < len(current) - 1:
+        step = current[index]
+        if step_is_engine_followup(step.from_id, step.to_id, step.notes):
+            candidate = current[:index] + current[index + 1 :]
+            if _replay_admits_steps(
+                candidate, index, view=view, is_session_scope_node=is_session_scope_node
+            ):
+                current = candidate
+                changed = True
+                continue
+        index += 1
+    return current if changed else steps
+
 def _steps_start_with(
     following: list[AttackPathStep], closure: list[AttackPathStep]
 ) -> bool:
@@ -9066,9 +9793,14 @@ def compute_perterminal_attack_paths(
     terminal_flood: dict[str, tuple[list[str], dict[str, int]]] = {}
     _current_term_id: dict[str, str | None] = {"id": None}
 
+    followup_scope = session_scope_node_predicate(nodes_map)
+
     def _emit(acc_steps: list[AttackPathStep]) -> bool:
         if not acc_steps:
             return False
+        acc_steps = drop_followups_the_route_does_not_need(
+            acc_steps, view=view, is_session_scope_node=followup_scope
+        )
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return False
         signature = tuple(attack_path_step_signature(s) for s in acc_steps)
@@ -9180,8 +9912,7 @@ def compute_perterminal_attack_paths(
                     if _emit(acc_steps):
                         emitted_for_src["n"] += 1
                     return
-                actionable_depth = _count_actionable_edges(acc_steps)
-                structural_depth = len(acc_steps) - actionable_depth
+                actionable_depth, structural_depth = _depth_counts(acc_steps)
                 if (
                     actionable_depth >= max_depth
                     or structural_depth >= _MAX_STRUCTURAL_HOPS
@@ -9301,8 +10032,7 @@ def compute_perterminal_attack_paths(
                 budget.tick()
                 if acc_steps and current == _term:
                     return list(acc_steps)
-                actionable_depth = _count_actionable_edges(acc_steps)
-                structural_depth = len(acc_steps) - actionable_depth
+                actionable_depth, structural_depth = _depth_counts(acc_steps)
                 if (
                     actionable_depth >= max_depth
                     or structural_depth >= _MAX_STRUCTURAL_HOPS
@@ -9708,12 +10438,28 @@ def derive_domain_scope_source_ids(
         if _node_is_synthetic_unauthenticated_entry(node):
             result.add(str(node_id))
             continue
-        if not node_is_domain_route_start_account(node):
-            continue
-        if _node_is_effectively_high_value(node):
+        if not node_starts_domain_scope_route(node):
             continue
         result.add(str(node_id))
     return result
+
+
+def node_starts_domain_scope_route(node: dict[str, Any]) -> bool:
+    """Return True when a node may START a domain-scope route (outbound edge aside).
+
+    The per-node half of :func:`derive_domain_scope_source_ids`: an account of
+    the route-start population (:func:`node_is_domain_route_start_account`) that
+    is not effectively high value (Tier 0 by the stamp, or flagged high value).
+    A Tier 0 account already holds the domain, so it never starts a route and no
+    "accounts that can compromise the domain" figure counts it. Shared with the
+    per-account reach figures (``object_reach.account_reach_index``) so the
+    listing and the figures apply ONE start rule.
+    """
+    if not isinstance(node, dict):
+        return False
+    if not node_is_domain_route_start_account(node):
+        return False
+    return not _node_is_effectively_high_value(node)
 
 
 def derive_domain_scope_source_ids_for_graph(graph: dict[str, Any]) -> set[str]:
@@ -9833,7 +10579,7 @@ def compute_maximal_attack_paths(
     tier0_ids: frozenset[str] = frozenset(
         nid
         for nid, node in nodes_map.items()
-        if isinstance(node, dict) and not _node_is_domain(node) and _node_is_tier0(node)
+        if isinstance(node, dict) and not _node_is_domain(node) and _node_is_tier0_frontier(node)
     )
 
     mode = normalize_target_mode(terminal_mode)
@@ -10027,9 +10773,14 @@ def compute_maximal_attack_paths(
     # adds that foreign domain's own compromise to this listing.
     required_terminal: list[str | None] = [None]
 
+    followup_scope = session_scope_node_predicate(nodes_map)
+
     def emit(acc_steps: list[AttackPathStep]) -> None:
         if not acc_steps:
             return
+        acc_steps = drop_followups_the_route_does_not_need(
+            acc_steps, view=view, is_session_scope_node=followup_scope
+        )
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return
         if (
@@ -10041,7 +10792,7 @@ def compute_maximal_attack_paths(
         # Tier-0 frontier carve: a Tier-0 node with no forward closure to the
         # domain object is itself a valid terminal (the finding IS reaching that
         # Tier-0 asset), so accept it alongside the existing domain-terminal gate.
-        last_is_tier0_frontier = isinstance(last_node, dict) and _node_is_tier0(
+        last_is_tier0_frontier = isinstance(last_node, dict) and _node_is_tier0_frontier(
             last_node
         )
         if (
@@ -10082,8 +10833,7 @@ def compute_maximal_attack_paths(
             # A trust continuation reached the listed domain: that is its end.
             emit(acc_steps)
             return
-        actionable_depth = _count_actionable_edges(acc_steps)
-        structural_depth = len(acc_steps) - actionable_depth
+        actionable_depth, structural_depth = _depth_counts(acc_steps)
         # A Domain terminal normally stops the DFS, but a compromised domain that
         # can escalate cross-forest (CrossOrgTgtDelegation etc.) into an unvisited
         # domain is NOT the end — keep traversing so the cross-domain step chains
@@ -10119,7 +10869,7 @@ def compute_maximal_attack_paths(
             and not terminal_here
             and isinstance(node_here, dict)
             and not _node_is_domain(node_here)
-            and _node_is_tier0(node_here)
+            and _node_is_tier0_frontier(node_here)
             and not _domain_has_cross_domain_escalation_out(
                 current, adjacency, visited
             )
@@ -10333,7 +11083,7 @@ def compute_maximal_attack_paths_from_start(
     tier0_ids: frozenset[str] = frozenset(
         nid
         for nid, node in nodes_map.items()
-        if isinstance(node, dict) and not _node_is_domain(node) and _node_is_tier0(node)
+        if isinstance(node, dict) and not _node_is_domain(node) and _node_is_tier0_frontier(node)
     )
 
     # --- Per-terminal reverse-flood engine (opt-in via env) ------------------
@@ -10376,9 +11126,14 @@ def compute_maximal_attack_paths_from_start(
     # engine; see ``_close_route_at_frontier``).
     required_terminal: list[str | None] = [None]
 
+    followup_scope = session_scope_node_predicate(nodes_map)
+
     def emit(acc_steps: list[AttackPathStep]) -> None:
         if not acc_steps:
             return
+        acc_steps = drop_followups_the_route_does_not_need(
+            acc_steps, view=view, is_session_scope_node=followup_scope
+        )
         if max_paths_cap is not None and len(paths) >= max_paths_cap:
             return
         if (
@@ -10394,7 +11149,7 @@ def compute_maximal_attack_paths_from_start(
         last_is_tier0_frontier = (
             target != "lowpriv"
             and isinstance(last_node, dict)
-            and _node_is_tier0(last_node)
+            and _node_is_tier0_frontier(last_node)
         )
         if (
             target == "highvalue"
@@ -10421,8 +11176,7 @@ def compute_maximal_attack_paths_from_start(
         if acc_steps and current == required_terminal[0]:
             emit(acc_steps)
             return
-        actionable_depth = _count_actionable_edges(acc_steps)
-        structural_depth = len(acc_steps) - actionable_depth
+        actionable_depth, structural_depth = _depth_counts(acc_steps)
         # A Domain terminal normally stops the DFS, but a compromised domain that
         # can escalate cross-forest (CrossOrgTgtDelegation etc.) into an unvisited
         # domain is NOT the end — keep traversing so the cross-domain step chains
@@ -10453,7 +11207,7 @@ def compute_maximal_attack_paths_from_start(
             and not terminal_here
             and isinstance(node_here, dict)
             and not _node_is_domain(node_here)
-            and _node_is_tier0(node_here)
+            and _node_is_tier0_frontier(node_here)
             and not _domain_has_cross_domain_escalation_out(
                 current, adjacency, visited
             )
@@ -10542,7 +11296,7 @@ def compute_maximal_attack_paths_from_start(
         target != "lowpriv"
         and isinstance(start_node, dict)
         and not _node_is_domain(start_node)
-        and _node_is_tier0(start_node)
+        and _node_is_tier0_frontier(start_node)
     ):
         closure_from_start = tier0_closure.get(start_node_id)
         if closure_from_start:
@@ -10583,6 +11337,7 @@ def collect_source_step_signatures_on_high_value_paths(
 
     required_rank = 1 if mode == "impact" else 3
     results: set[tuple[str, str, str]] = set()
+    memberof_index: dict[str, list[str]] | None = None
 
     for path in compute_maximal_attack_paths_from_start(
         graph,
@@ -10594,11 +11349,16 @@ def collect_source_step_signatures_on_high_value_paths(
     ):
         candidate = path
         if not _path_target_is_high_value(graph, path.target_id, mode=mode):
+            if memberof_index is None:
+                # The DFS returned its full list before this loop runs, so the
+                # graph is settled: one index serves every path below.
+                memberof_index = memberof_targets_by_source(graph)
             promoted = _try_promote_target_via_membership_edges(
                 graph,
                 path,
                 required_rank=required_rank,
                 mode=mode,
+                memberof_index=memberof_index,
             )
             if not promoted:
                 continue
@@ -10980,11 +11740,15 @@ def decorate_display_record(
     # sibling. Those nested steps are light too, so decorate them here (they never
     # reach the top-level ``steps`` seam otherwise). Same graph, same idempotency,
     # same shared caches.
+    # Every fold also keeps each member's own route under ``meta.member_paths``
+    # (``stash_member_paths``): decorated the same way, so a member's steps carry
+    # the same identifiers as the row's own (the planner compares them).
     meta = record.get("meta")
     if isinstance(meta, dict):
-        via_paths = meta.get("via_account_paths")
-        if isinstance(via_paths, dict):
-            for shape in via_paths.values():
+        for key in ("via_account_paths", "member_paths", WAYPOINT_CONTAINERS_META_KEY):
+            nested = meta.get(key)
+            shapes = nested.values() if isinstance(nested, dict) else nested if isinstance(nested, list) else ()
+            for shape in shapes:
                 if isinstance(shape, dict) and isinstance(shape.get("steps"), list):
                     decorate_display_record(graph, shape, _caches=caches)
 
@@ -11384,6 +12148,26 @@ def _node_domain_sid(node: dict[str, Any]) -> str | None:
     return head
 
 
+def _node_is_tier0_frontier(node: dict[str, Any]) -> bool:
+    """Whether the route walk closes a route at this Tier 0 node (the two-phase frontier).
+
+    Every Tier 0 node except one that is Tier 0 BY CONTROL
+    (``compromise_class.node_is_tier0_by_control``: an admin grant on a Tier 0
+    host, no Tier 0 group). Its Tier 0 lives in that grant edge, which is the
+    route's next step toward the domain, so the walk continues through it as it
+    did before the holder was graded Tier 0: a route that reaches the holder still
+    runs to the domain, and the route set does not change. The holder stays Tier 0
+    everywhere else (inventory, route starts, high-value targets).
+    """
+    if not _node_is_tier0(node):
+        return False
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        node_is_tier0_through_control_only,
+    )
+
+    return not node_is_tier0_through_control_only(node)
+
+
 def _node_is_tier0(node: dict[str, Any]) -> bool:
     # Tier-label SSOT: consult the node's stamped, membership-aware
     # ``privilege_tier`` label FIRST. This is a strict superset of the legacy
@@ -11508,9 +12292,20 @@ def _node_high_value_rank(node: dict[str, Any]) -> int:
 
 
 def _node_target_priority_class(node: dict[str, Any]) -> str:
-    """Return BH-backed target criticality for one node."""
-    if _node_is_tier0(node):
+    """Return BH-backed target criticality for one node.
+
+    A node Tier 0 BY CONTROL ranks as the target its own identity makes it, not
+    ``tierzero`` (:func:`_node_is_tier0_frontier`): the route walk passes through
+    it to what its grant controls, so the route set is the one its pre-control
+    tier gave, and the Tier-0-source prune never strips that grant edge.
+    """
+    if _node_is_tier0_frontier(node):
         return "tierzero"
+    if _node_is_tier0(node):
+        # Tier 0 by control: ranked by its own high-value flag alone, as before
+        # its grant was graded (still Tier 0 for route starts and inventories).
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        return "highvalue" if (node.get("highvalue") or props.get("highvalue")) else "pivot"
     if _node_is_effectively_high_value(node):
         return "highvalue"
     return "pivot"
@@ -11709,20 +12504,6 @@ def build_snapshot_label_to_node(
     return result
 
 
-def is_collectable_computers_scope_node(node: dict[str, Any] | None) -> bool:
-    """Return True for the synthetic host-scope node used by native collection."""
-    if not isinstance(node, dict):
-        return False
-    props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
-    return (
-        bool(props.get("synthetic"))
-        and str(props.get("scope_kind") or "").strip().lower()
-        == "collectable_computers"
-        and str(props.get("target_selector") or "").strip().lower()
-        == "all_collectable_computers"
-    )
-
-
 def trim_trailing_memberof_edges(
     rec: dict[str, Any],
     *,
@@ -11781,6 +12562,30 @@ def trim_trailing_memberof_edges(
     return trimmed
 
 
+def stamp_record_target_priority(
+    record: dict[str, Any], target_node: Mapping[str, Any] | None
+) -> None:
+    """Stamp the target-criticality fields of a record from its terminal node.
+
+    The fields the search writes for every route it emits
+    (``target_priority_class``, ``target_priority_rank``, ``target_terminal_class``,
+    ``is_tier_zero``, ``target_is_high_value``); re-applied when a rule changes
+    the route's terminal. An unknown terminal reads as a pivot.
+    """
+    if isinstance(target_node, Mapping):
+        node = dict(target_node)
+        priority_class = _node_target_priority_class(node)
+        priority_rank = _node_target_priority_rank(node)
+        terminal_class = _node_target_terminal_class(node)
+    else:
+        priority_class, priority_rank, terminal_class = "pivot", 100, "pivot"
+    record["target_priority_class"] = priority_class
+    record["target_priority_rank"] = priority_rank
+    record["target_terminal_class"] = terminal_class
+    record["is_tier_zero"] = priority_class == "tierzero"
+    record["target_is_high_value"] = priority_class in {"tierzero", "highvalue"}
+
+
 def record_terminal_is_hv(
     rec: dict[str, Any],
     label_to_node: dict[str, Any],
@@ -11794,14 +12599,47 @@ def record_terminal_is_hv(
     return _node_target_priority_class(tgt_node) != "pivot"
 
 
+def memberof_targets_by_source(graph: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Index a graph's ``MemberOf`` edges: source id -> group ids, in edge order.
+
+    Built ONCE by a caller that promotes many paths over the same graph, then
+    handed to ``_try_promote_target_via_membership_edges`` so each promotion reads
+    only its target's own memberships instead of walking every edge of the graph
+    (that per-path scan was ~98% of a large domain's attack-path time). It keeps
+    exactly the edges the scan would have looked at (a dict, a ``memberof``
+    relation, a non-empty ``to``), in their order of appearance, so the promotion
+    loop and its ``break`` see the same sequence. The index is a snapshot of the
+    graph it was built from: build it where the paths are walked, never cache it
+    across calls, because the runtime and the planner's simulated graphs mutate.
+    """
+    index: dict[str, list[str]] = {}
+    edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        if str(edge.get("relation") or "").strip().lower() != "memberof":
+            continue
+        to_id = str(edge.get("to") or "")
+        if not to_id:
+            continue
+        index.setdefault(str(edge.get("from") or ""), []).append(to_id)
+    return index
+
+
 def _try_promote_target_via_membership_edges(
     graph: dict[str, Any],
     path: AttackPath,
     *,
     required_rank: int,
     mode: str,
+    memberof_index: Mapping[str, list[str]] | None = None,
 ) -> AttackPath | None:
-    """Promote a non-high-value User/Computer target via MemberOf edges in the graph."""
+    """Promote a non-high-value User/Computer target via MemberOf edges in the graph.
+
+    ``memberof_index`` is ``memberof_targets_by_source(graph)`` built once by a
+    caller promoting many paths over the same, unchanged graph; without it the
+    index is built for this one call (the same single pass over the edges).
+    """
     nodes_map = graph.get("nodes") if isinstance(graph.get("nodes"), dict) else {}
     edges = graph.get("edges") if isinstance(graph.get("edges"), list) else []
     if not isinstance(nodes_map, dict) or not isinstance(edges, list):
@@ -11814,18 +12652,11 @@ def _try_promote_target_via_membership_edges(
     if str(target_node.get("kind") or "") not in {"User", "Computer"}:
         return None
 
+    if memberof_index is None:
+        memberof_index = memberof_targets_by_source(graph)
     best_rank = 0
     best_group_id: str | None = None
-    for edge in edges:
-        if not isinstance(edge, dict):
-            continue
-        if str(edge.get("from") or "") != target_id:
-            continue
-        if str(edge.get("relation") or "").strip().lower() != "memberof":
-            continue
-        to_id = str(edge.get("to") or "")
-        if not to_id:
-            continue
+    for to_id in memberof_index.get(target_id, ()):
         group_node = nodes_map.get(to_id)
         if not isinstance(group_node, dict):
             continue

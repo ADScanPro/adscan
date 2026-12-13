@@ -45,6 +45,8 @@ quality gain.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.rendered_reports import KIT_POINTER_FILENAME
 from adscan_core.workspace_retention import DELIVERABLES_DIRNAME
 from adscan_core.async_bridge import run_on_new_loop
@@ -57,7 +59,9 @@ from adscan_core.report_options import (
     REPORT_EMIT_VALUES,
     REPORT_LANGUAGES,
     REPORT_ONLY_ALIASES,
+    LEGACY_ONLY_NOTICE,
     RETIRED_REPORT_ONLY_NOTICE,
+    legacy_only_requested,
     retired_only_requested,
     REPORT_THEMES,
     add_report_arguments,
@@ -143,7 +147,11 @@ class _KitItem:
     slug: str
     filename: str
     title: str
-    bonus_key: str | None  # None → executive assessment (separate generator).
+    bonus_key: str | None  # None → assessment report (separate generator).
+    #: The SAR render profile for an assessment item (``bonus_key is None``):
+    #: ``"executive"`` or ``"technical"``. ``None`` for bonuses and for a
+    #: legacy single-document assessment, which renders the ``"full"`` profile.
+    report_profile: str | None = None
     cover_title: str = ""
     cover_subtitle: str = ""
     #: The language THIS document renders in. A kit requested in a language a
@@ -154,23 +162,34 @@ class _KitItem:
 
 
 _KIT: tuple[_KitItem, ...] = (
-    # Slug stays ``executive`` so existing callers (``--only executive``,
-    # the web Celery task's selection dict, every customer-side script)
-    # keep working. The artefact itself is now the *full* assessment
-    # (executive section + technical section + attack paths) — the
-    # ``executive`` profile shipped an attack-path-stripped variant
-    # that operators were already supplementing manually with the full
-    # ``report.pdf``. See ``_render_assessment_async`` for the bake.
+    # The Security Assessment Report was split (2026-12-05) into an Executive
+    # Report and a Technical Report: one scan context, two render profiles
+    # (``executive`` / ``technical``) of the same premium template. Together
+    # they carry exactly what the single SAR carried. The legacy ``--only
+    # executive``/``report`` names render BOTH (see ``REPORT_ONLY_ALIASES``),
+    # so a pinned script never silently receives one document alone.
     _KitItem(
-        "executive",
-        "Security_Assessment_Report.pdf",
-        "Security Assessment Report",
+        "executive-report",
+        "AD_Executive_Report.pdf",
+        "Executive Report",
         None,
-        cover_title="Active Directory Security Assessment",
+        report_profile="executive",
+        cover_title="Active Directory Executive Report",
         cover_subtitle=(
-            "End-to-end analysis of the attack paths and privilege escalations "
-            "identified across the internal environment, with a prioritised "
-            "remediation roadmap."
+            "The posture verdict, the routes that matter and the decisions to "
+            "take, for the committee and the CISO."
+        ),
+    ),
+    _KitItem(
+        "technical-report",
+        "AD_Technical_Report.pdf",
+        "Technical Report",
+        None,
+        report_profile="technical",
+        cover_title="Active Directory Technical Report",
+        cover_subtitle=(
+            "Every validated route and finding with its evidence, the exact "
+            "fix and how to verify it, for the team that remediates."
         ),
     ),
     _KitItem(
@@ -255,7 +274,7 @@ DEFAULT_DELIVERABLE_SLUGS: tuple[str, ...] = DELIVERABLE_SLUGS
 # the public vocabulary drifts ahead of the internal slug — never rename
 # the slug itself in this codebase.
 # The retired ``checklist`` name lives in ``RETIRED_REPORT_ONLY`` (report_options).
-_ONLY_ALIASES: dict[str, str] = dict(REPORT_ONLY_ALIASES)
+_ONLY_ALIASES: dict[str, tuple[str, ...]] = dict(REPORT_ONLY_ALIASES)
 
 
 # ---------------------------------------------------------------------------
@@ -403,7 +422,7 @@ def _pick_client_logo_host_path(workspace_dir: Path) -> str:
 
     shim = _LogoImportShell(workspace_dir)
     picked = (
-        select_host_file_via_gui(
+        _prompt_events.ask_as("deliver.pick_client_logo_host_path", select_host_file_via_gui)(
             shim,
             title="Select the client logo (host file)",
             initial_dir=str(Path.home()),
@@ -476,7 +495,7 @@ def _prefill_client_logo(args: argparse.Namespace) -> None:
             return
         from adscan_core.rich_output import confirm_ask
 
-        if not confirm_ask("Add a client logo to the report cover?", default=False):
+        if not _prompt_events.ask_as("deliver.prefill_client_logo", confirm_ask)("Add a client logo to the report cover?", default=False):
             return
         picked = _pick_client_logo_host_path(workspace)
         if picked:
@@ -764,7 +783,7 @@ def _resolve_deliverables(
     from adscan_core.rich_output import questionary_checkbox_values
 
     labels = [DELIVERABLE_LABELS[slug] for slug in DELIVERABLE_SLUGS]
-    selected_labels = questionary_checkbox_values(
+    selected_labels = _prompt_events.ask_as("deliver.resolve_deliverables", questionary_checkbox_values)(
         title="Select the deliverables to generate (all selected by default):",
         options=labels,
         default_values=None,  # None → ALL pre-selected / auto-all non-interactively.
@@ -788,6 +807,7 @@ def _resolve_deliverables(
 def _partition_unsupportable_items(
     items: tuple[_KitItem, ...],
     workspace_dir: Path,
+    selected_frameworks: list[str] | None = None,
 ) -> tuple[tuple[_KitItem, ...], tuple[dict[str, str], ...]]:
     """Split the selection into what this workspace can fill and what it cannot.
 
@@ -821,30 +841,47 @@ def _partition_unsupportable_items(
         on any single check's failure that one check leaves its artefact in place.
     """
     from adscan_core.reporting.kit_documents import (  # noqa: PLC0415
+        COVERAGE_NO_FRAMEWORK_REASON,
         COVERAGE_NOT_PRODUCED_REASON,
         PASSWORD_HYGIENE_NOT_PRODUCED_REASON,
+        REASON_NO_CONTROL_AREA_MAPPED,
+        REASON_NO_FRAMEWORK_SELECTED,
+        REASON_NO_PASSWORD_POPULATION,
         kit_skip_record,
     )
 
     kept = items
     skipped: list[dict[str, str]] = []
 
-    # Coverage Report — dropped when the scan mapped no control AREA at all
-    # (``has_coverage_data`` is "verified or needs-attention", not "verified").
+    # Coverage Report — dropped when no compliance framework was selected (no
+    # controls to map), and otherwise when the scan mapped no control AREA at
+    # all (``has_coverage_data`` is "verified or needs-attention", not
+    # "verified").
     if any(item.slug == "coverage-matrix" for item in kept):
         try:
-            from adscan_internal.pro.reporting.coverage_report_databinding import (
-                build_coverage_report_databinding,
-            )
-
-            context = build_coverage_report_databinding(workspace_dir)
-            if not context.get("has_coverage_data"):
+            drop_reason: tuple[str, str] | None = None
+            if not selected_frameworks:
                 print_info(
-                    "Skipping the AD Control Coverage Report: this scan mapped "
-                    "no control area to report on."
+                    "Skipping the AD Control Coverage Report: no compliance "
+                    "framework was selected."
                 )
+                drop_reason = (COVERAGE_NO_FRAMEWORK_REASON, REASON_NO_FRAMEWORK_SELECTED)
+            else:
+                from adscan_internal.pro.reporting.coverage_report_databinding import (
+                    build_coverage_report_databinding,
+                )
+
+                context = build_coverage_report_databinding(workspace_dir)
+                if not context.get("has_coverage_data"):
+                    print_info(
+                        "Skipping the AD Control Coverage Report: this scan mapped "
+                        "no control area to report on."
+                    )
+                    drop_reason = (COVERAGE_NOT_PRODUCED_REASON, REASON_NO_CONTROL_AREA_MAPPED)
+            if drop_reason is not None:
+                reason, code = drop_reason
                 skipped.extend(
-                    kit_skip_record(it.slug, it.title, COVERAGE_NOT_PRODUCED_REASON)
+                    kit_skip_record(it.slug, it.title, reason, code)
                     for it in kept
                     if it.slug == "coverage-matrix"
                 )
@@ -869,7 +906,8 @@ def _partition_unsupportable_items(
                 # had recovered one by Kerberoasting (release gate 14.0.0).
                 print_info(password_hygiene_skip_reason(workspace_dir))
                 skipped.extend(
-                    kit_skip_record(it.slug, it.title, PASSWORD_HYGIENE_NOT_PRODUCED_REASON)
+                    kit_skip_record(it.slug, it.title, PASSWORD_HYGIENE_NOT_PRODUCED_REASON,
+                                    REASON_NO_PASSWORD_POPULATION)
                     for it in kept
                     if it.slug == "password-hygiene"
                 )
@@ -884,9 +922,14 @@ def _partition_unsupportable_items(
 def _drop_unsupportable_items(
     items: tuple[_KitItem, ...],
     workspace_dir: Path,
+    selected_frameworks: list[str] | None = None,
 ) -> tuple[_KitItem, ...]:
-    """``items`` minus what this workspace has no data to fill (see the partition)."""
-    return _partition_unsupportable_items(items, workspace_dir)[0]
+    """``items`` minus what this workspace has no data to fill (see the partition).
+
+    ``selected_frameworks`` is the compliance selection the render uses; without
+    one the Coverage Report has no controls to map and is dropped.
+    """
+    return _partition_unsupportable_items(items, workspace_dir, selected_frameworks)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1035,7 +1078,7 @@ def _resolve_theme(args: argparse.Namespace) -> str:
     try:
         from questionary import select  # type: ignore[import-untyped]
 
-        label = select(
+        label = _prompt_events.ask_as("deliver.resolve_theme", select)(
             "Report theme:",
             choices=list(_THEME_PICKER_MAP.keys()),
         ).ask()
@@ -1237,8 +1280,15 @@ async def _render_assessment_async(
     cover_subtitle: str = "",
     is_sample: bool = False,
     language: str = REPORT_DEFAULT_LANGUAGE,
+    report_profile: str = "full",
 ) -> int:
-    """Render the Security Assessment Report PDF in a worker thread.
+    """Render an assessment report PDF (a profile of the SAR) in a worker thread.
+
+    ``report_profile`` selects the composition: ``"executive"`` (the Executive
+    Report), ``"technical"`` (the Technical Report), or ``"full"`` (both, the
+    legacy single document). One scan context renders each; the ``data`` export
+    (``report_model.json``) is written once per kit, by the technical/full
+    render, never by the executive one.
 
     ``language`` is the language the report renders in; the whole render (PDF,
     HTML twin, data export) runs inside that language's scope. Scan artifacts
@@ -1357,7 +1407,7 @@ async def _render_assessment_async(
         pdf_bytes = generate_report_pdf(
             report_data,
             metadata=metadata,
-            report_profile="full",
+            report_profile=report_profile,
             frameworks=fw,
             # White-label slot only (the customer's own firm mark). ADscan's
             # own cover mark comes from the shared brand SSOT inside the
@@ -1389,7 +1439,7 @@ async def _render_assessment_async(
         html_str = generate_report_html(
             report_data,
             metadata=metadata,
-            report_profile="full",
+            report_profile=report_profile,
             frameworks=fw,
             logo_path=None,
             renderer="cytoscape",
@@ -1416,7 +1466,7 @@ async def _render_assessment_async(
         # kit). Reuses the SAME ``report_data``/``metadata``/``workspace_dir``/
         # ``fw`` already in scope from the PDF/HTML render above — one
         # derivation, three output formats.
-        if "data" in emit:
+        if "data" in emit and report_profile != "executive":
             from adscan_internal.services.report_branding import (
                 entitlement_enabled,
             )
@@ -1609,6 +1659,7 @@ async def _render_kit(
                     cover_subtitle=item.cover_subtitle,
                     is_sample=is_sample,
                     language=item.language,
+                    report_profile=item.report_profile or "full",
                 )
             )
         else:
@@ -1761,6 +1812,7 @@ def _generate_affected_assets_appendix(
     *,
     staging_dir: Path,
     workspace_dir: Path,
+    language: str | None = None,
 ) -> tuple[str, ...]:
     """Write the consolidated affected-assets appendix into ``staging_dir``.
 
@@ -1800,7 +1852,14 @@ def _generate_affected_assets_appendix(
         # Compute + inject attack paths the same way the assessment report does,
         # so the appendix's correlated assets match the PDF exactly.
         ensure_report_attack_paths(report_data, workspace_dir)
-        result = write_affected_assets_appendix(report_data, output_dir=staging_dir)
+        # Written in the kit's language, like the control-evidence exports: the
+        # finding titles and status labels are worded at write time. Only the
+        # write runs in the scope, so nothing a translated render persists
+        # reaches the workspace. Column names and enum tokens stay stable.
+        from adscan_core.reporting.i18n import report_language_scope  # noqa: PLC0415
+
+        with report_language_scope(language):
+            result = write_affected_assets_appendix(report_data, output_dir=staging_dir)
         print_info_debug(
             f"Affected-assets appendix: {int(result['row_count'])} rows "
             f"→ {result['csv_filename']}, {result['json_filename']}"
@@ -1852,6 +1911,7 @@ def _generate_endpoint_defense_appendix(
     *,
     staging_dir: Path,
     workspace_dir: Path,
+    language: str | None = None,
 ) -> tuple[str, ...]:
     """Write the per-host endpoint-defense appendix into ``staging_dir``.
 
@@ -1884,7 +1944,13 @@ def _generate_endpoint_defense_appendix(
             if isinstance(raw, dict)
             else {}
         )
-        result = write_endpoint_defense_appendix(report_data, output_dir=staging_dir)
+        # Written in the kit's language (state, capability and tier labels), the
+        # same way as the control-evidence exports; see the affected-assets
+        # appendix above.
+        from adscan_core.reporting.i18n import report_language_scope  # noqa: PLC0415
+
+        with report_language_scope(language):
+            result = write_endpoint_defense_appendix(report_data, output_dir=staging_dir)
         if result is None:
             return ()
         print_info_debug(
@@ -2224,7 +2290,7 @@ def collect_kit_bundle(
     engagement: str | None = None,
     include_navigator: bool = True,
     branding: str = "cobrand",
-    report_stem: str = "Security_Assessment_Report",
+    report_stems: tuple[str, ...] = ("Security_Assessment_Report",),
     frameworks: list[str] | None = None,
     language: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -2253,8 +2319,10 @@ def collect_kit_bundle(
             --no-navigator``).
         branding: The resolved ``BrandingPosture`` value. Under
             ``"whitelabel"`` the Navigator layer and page carry no product name.
-        report_stem: The report PDF's filename without its extension, which the
-            HTML twin shares (it follows the report's language).
+        report_stems: Each report PDF's filename without its extension, which
+            its HTML twin shares (it follows the report's language). Since the
+            SAR split there are two (the Executive and the Technical report),
+            and each gets its own twin; ``report_model.json`` is still one file.
         frameworks: The selected compliance frameworks, for the export by
             control ID (``control_evidence.*``, ``corrective_plan.csv``).
         language: The kit language the export's labels are written in.
@@ -2279,6 +2347,7 @@ def collect_kit_bundle(
     appendix = _generate_affected_assets_appendix(
         staging_dir=stage.root,
         workspace_dir=workspace_dir,
+        language=language,
     )
 
     # Per-host endpoint-defense appendix. The report tables only the hosts
@@ -2290,6 +2359,7 @@ def collect_kit_bundle(
     appendix += _generate_endpoint_defense_appendix(
         staging_dir=stage.root,
         workspace_dir=workspace_dir,
+        language=language,
     )
 
     # The export by control ID for the client's GRC tool (control_evidence.json
@@ -2314,7 +2384,7 @@ def collect_kit_bundle(
     # describing another scan ended up in every kit.
     report_outputs = tuple(
         name
-        for name in (f"{report_stem}.html", "report_model.json")
+        for name in (*(f"{stem}.html" for stem in report_stems), "report_model.json")
         if stage.produced(name)
     )
     # Verify the best-effort channels ONCE, here, so the ZIP and the manifest
@@ -2451,6 +2521,8 @@ def _write_manifest(
     gaps: Mapping[str, Mapping[str, Any]] | None = None,
     language: str = REPORT_DEFAULT_LANGUAGE,
     skipped: tuple[Mapping[str, str], ...] = (),
+    requested: tuple[str, ...] = (),
+    notices: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Write ``manifest.json`` next to the ZIP describing the deliverable.
 
@@ -2487,7 +2559,22 @@ def _write_manifest(
     carries the ``sha256`` the kit's ``kit-integrity.json`` recorded, the ZIP
     its ``zip_sha256``, and ``integrity`` names the in-kit manifest and the
     signature state (``unsigned`` until the electronic seal exists).
+
+    ``manifest_version`` 5 (2026-12-05, the SAR split) adds ``requested`` (the
+    deliverable slugs the operator asked for, legacy aliases resolved, so a
+    reader knows what was wanted before the conditional partition), ``notices``
+    (the one-line legacy/retired-alias messages that applied, client-facing),
+    and a ``reason_code`` on each ``skipped`` record (a stable machine token
+    beside the prose so an integrator can branch on the cause). Since 5 the
+    manifest is a registered output contract (``kit_manifest`` in
+    ``adscan_core/engagement/output_formats.py``, schema
+    ``kit_manifest.v5.json``) and carries the ``schema_version`` marker; a
+    reader that gates on a version uses ``is_readable_marker``.
     """
+    from adscan_core.engagement.output_formats import (  # noqa: PLC0415
+        SCHEMA_VERSION_KEY,
+        output_marker,
+    )
     from adscan_core.reporting.deliverable_section_gap import manifest_completeness
     from adscan_core.reporting.kit_integrity import (  # noqa: PLC0415
         INTEGRITY_MANIFEST_NAME,
@@ -2572,7 +2659,13 @@ def _write_manifest(
         # v4 added the per-file ``sha256`` (from the kit's integrity manifest),
         # ``zip_sha256`` and the ``integrity`` block. Additive: nothing branches
         # on the version, a reader decides on the presence of the field.
-        "manifest_version": 4,
+        # v5 added ``requested``, ``notices`` and the per-skip ``reason_code``
+        # (the SAR split). Additive, same rule.
+        "manifest_version": 5,
+        # The output-contract marker (``adscan.kit_manifest/5``), stamped from
+        # the registry so the schema, the lock and this writer move together.
+        # ``manifest_version`` stays for readers that predate the marker.
+        SCHEMA_VERSION_KEY: output_marker("kit_manifest"),
         # Per RUN, not per day: two kits built the same day are two different
         # kits, and a day-granular id made two manifests claim to describe the
         # same one. The DB keys kit rows on their own UUID, so nothing breaks;
@@ -2582,12 +2675,20 @@ def _write_manifest(
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "language": language,
         "selection": selection,
+        # v5: the slugs the operator asked for (legacy aliases resolved), so a
+        # reader knows what was wanted before the conditional partition dropped
+        # any of them.
+        "requested": list(requested),
+        # v5: the client-facing one-line notices that applied (legacy/retired
+        # ``--only`` alias). Empty for a current selection.
+        "notices": list(notices),
         "zip": str(zip_path),
         "files": files,
         "extras": extra_files,
         # The selected documents this workspace had no data for, each with the
-        # engine's reason (``_partition_unsupportable_items``). Additive: a
-        # reader that predates it sees the same files as before.
+        # engine's reason (``_partition_unsupportable_items``) and, since v5, a
+        # ``reason_code``. Additive: a reader that predates it sees the same
+        # files as before.
         "skipped": [dict(entry) for entry in skipped],
     }
     if digests:
@@ -3035,13 +3136,22 @@ async def run_deliver(args: argparse.Namespace) -> int:
         print_pro_upsell("deliver", "direct_invocation", lane=resolve_cta_lane())
         return 2
 
+    _only_raw = getattr(args, "only", None)
     try:
-        items = _parse_only(getattr(args, "only", None))
+        items = _parse_only(_only_raw)
     except ValueError as exc:
         print_error(str(exc))
         return 2
-    if retired_only_requested(getattr(args, "only", None)):
+    # The slugs the operator asked for (legacy aliases resolved) and the
+    # client-facing notices that applied, recorded in the manifest (v5).
+    requested_slugs: tuple[str, ...] = tuple(parse_only_slugs(_only_raw))
+    kit_notices: list[str] = []
+    if retired_only_requested(_only_raw):
         print_warning(RETIRED_REPORT_ONLY_NOTICE)
+        kit_notices.append(RETIRED_REPORT_ONLY_NOTICE)
+    if legacy_only_requested(_only_raw):
+        print_warning(LEGACY_ONLY_NOTICE)
+        kit_notices.append(LEGACY_ONLY_NOTICE)
 
     try:
         emit = _parse_emit(getattr(args, "emit", None))
@@ -3072,7 +3182,12 @@ async def run_deliver(args: argparse.Namespace) -> int:
 
     with render_of_recorded_run(workspace_dir):
         return await _run_deliver_in_workspace(
-            args, workspace_dir=workspace_dir, items=items, emit=emit
+            args,
+            workspace_dir=workspace_dir,
+            items=items,
+            emit=emit,
+            requested=requested_slugs,
+            notices=tuple(kit_notices),
         )
 
 
@@ -3082,6 +3197,8 @@ async def _run_deliver_in_workspace(
     workspace_dir: Path,
     items: tuple[_KitItem, ...],
     emit: tuple[str, ...],
+    requested: tuple[str, ...] = (),
+    notices: tuple[str, ...] = (),
 ) -> int:
     """Render the kit for a resolved workspace (the body of :func:`run_deliver`)."""
     # Reconcile the workspace's findings against its attack graph ONCE, before
@@ -3103,7 +3220,18 @@ async def _run_deliver_in_workspace(
     # the report cover co-brands; no other workspace reuses it. Best-effort; never blocks delivery.
     _resolve_and_persist_client_logo(args, workspace_dir)
 
-    items, skipped_items = _partition_unsupportable_items(items, workspace_dir)
+    # Resolve the compliance scope BEFORE the partition so the Coverage Report
+    # is dropped when no framework was selected (nothing to map controls to).
+    try:
+        compliance_scope = _resolve_compliance_scope(args, workspace_dir=workspace_dir)
+    except ValueError as exc:
+        print_error(str(exc))
+        return 2
+    frameworks = list(compliance_scope.frameworks)
+
+    items, skipped_items = _partition_unsupportable_items(
+        items, workspace_dir, selected_frameworks=frameworks
+    )
     # The platform's kit view counts and names what is produced from this, while
     # the render runs (``adscan_core/reporting/kit_documents.py``).
     progress = _KitProgress(workspace_dir, items=items, skipped=skipped_items)
@@ -3130,19 +3258,17 @@ async def _run_deliver_in_workspace(
     report_language = next(
         (item.language for item in items if item.bonus_key is None), language
     )
-    # The headline artefact is the Security Assessment Report under the name
-    # its language gives it (``manifest.json`` stays the published contract).
+    # The headline artefact is the Executive Report under the name its language
+    # gives it, falling back to the Technical Report, then the canonical name
+    # (``manifest.json`` stays the published contract).
     headline_name = next(
-        (item.filename for item in items if item.slug == "executive"),
-        output_filename("executive", report_language),
+        (item.filename for item in items if item.slug == "executive-report"),
+        next(
+            (item.filename for item in items if item.slug == "technical-report"),
+            output_filename("executive-report", report_language),
+        ),
     )
 
-    try:
-        compliance_scope = _resolve_compliance_scope(args, workspace_dir=workspace_dir)
-    except ValueError as exc:
-        print_error(str(exc))
-        return 2
-    frameworks = list(compliance_scope.frameworks)
     # Use the client name as the workspace display name when provided so the
     # cover title reads "Acme Corp Security Report" rather than the internal
     # workspace directory name (e.g. "Goad-example").
@@ -3338,7 +3464,11 @@ async def _run_deliver_in_workspace(
             engagement=engagement,
             include_navigator=not getattr(args, "no_navigator", False),
             branding=branding,
-            report_stem=Path(headline_name).stem,
+            # Every report rendered in this kit carries its own HTML twin.
+            report_stems=tuple(
+                Path(item.filename).stem for item in items if item.bonus_key is None
+            )
+            or (Path(headline_name).stem,),
             frameworks=frameworks,
             language=language,
         )
@@ -3391,6 +3521,8 @@ async def _run_deliver_in_workspace(
                 gaps=kit_gaps,
                 language=language,
                 skipped=skipped_items,
+                requested=requested,
+                notices=notices,
             )
             _announce_kit_manifest(stage)
         except Exception as exc:  # noqa: BLE001 — manifest is best-effort but logged

@@ -35,12 +35,13 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from adscan_core.reporting.i18n.formatting import format_int
+from adscan_core.reporting.i18n.formatting import format_int, format_list
 from adscan_core.reporting.i18n.languages import SOURCE_LANGUAGE
 from adscan_core.reporting.i18n.runtime import (
     active_report_language,
     gettext,
     gettext_noop,
+    ngettext,
     pgettext,
     pgettext_noop,
     report_language_scope,
@@ -95,6 +96,21 @@ REASON_CONTINUATION_STOPPED = "continuation_stopped"
 #: :func:`settle_continued_recovery_coverage`. Counted in accounts; the sentence
 #: names the accounts left (``total - examined``).
 REASON_CONTINUATION_ENDED_EARLY = "continuation_ended_early"
+
+#: Reason of a document review that could not read some of the documents it
+#: had in front of it: protected with a password, damaged or incomplete, or
+#: larger than the size the review reads. Counted in documents; the entry
+#: carries the breakdown under :data:`UNREAD_DOCUMENTS_KEY`.
+REASON_DOCUMENTS_UNREADABLE = "documents_unreadable"
+
+#: Key of a :data:`REASON_DOCUMENTS_UNREADABLE` entry holding the breakdown
+#: ``{"protected": n, "damaged": n, "too_large": n}`` (since
+#: ``technical_report.json`` 2.51), so the sentence is derived in the report
+#: language from the fields, never read back from stored English.
+UNREAD_DOCUMENTS_KEY = "unread_documents"
+
+#: The kinds of unread document, in the order the sentence names them.
+UNREAD_DOCUMENT_KINDS: tuple[str, ...] = ("protected", "damaged", "too_large")
 
 #: Key of a stage entry naming the run that recorded the stop (since
 #: ``technical_report.json`` 2.7). A stop of the graph build is not retried by the
@@ -165,6 +181,13 @@ STAGE_PASSWORD_RECOVERY = "password_recovery"
 #: only in part, counted in accounts: recorded when more accounts read the
 #: file than are named one by one (``share_effective_readers``).
 STAGE_SHARE_FILE_READERS = "share_file_readers"
+#: The reading of the DOCUMENTS the review of network shares copied (Office,
+#: OpenDocument, PDF), counted in documents: recorded when some could not be read
+#: because they are protected with a password, damaged or incomplete, or larger
+#: than the size the review reads. The credential scanner returns nothing for
+#: those, so without this entry they read as reviewed with nothing found. Since
+#: ``technical_report.json`` 2.51.
+STAGE_SHARE_DOCUMENT_READING = "share_document_reading"
 #: The remediation planner's own memory stage (``remediation_plan``): the plan a
 #: client generates on demand, and the scan-end pass that surfaces the routes the
 #: configure view offers. Neither declares a gap here: a generated plan states
@@ -219,6 +242,7 @@ _STAGE_LABELS: dict[str, str] = {
     STAGE_SHARE_FILE_LISTING: gettext_noop("The file listing of network shares"),
     STAGE_SHARE_CONTENT_REVIEW: gettext_noop("The review of file contents on network shares"),
     STAGE_SHARE_CONTENT_ANALYSIS: gettext_noop("The analysis of files copied from network shares"),
+    STAGE_SHARE_DOCUMENT_READING: gettext_noop("The reading of documents copied from network shares"),
     STAGE_PASSWORD_RECOVERY: gettext_noop("Offline password recovery"),
     STAGE_SHARE_FILE_READERS: gettext_noop("Naming the accounts that can read a share file"),
     STAGE_REMEDIATION_PLAN: gettext_noop("Measuring the impact of each remediation"),
@@ -454,7 +478,68 @@ def _view_summary(stages: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _reason_statement(stage: Any, reason: Any, examined: int | None, total: int | None) -> str:
+def unread_documents_counts(entry: Any) -> dict[str, int]:
+    """The ``{"protected", "damaged", "too_large"}`` counts an entry carries (zeros when absent)."""
+    raw = entry.get(UNREAD_DOCUMENTS_KEY) if isinstance(entry, Mapping) else None
+    raw = raw if isinstance(raw, Mapping) else {}
+    return {kind: _non_negative_int(raw.get(kind)) or 0 for kind in UNREAD_DOCUMENT_KINDS}
+
+
+def unread_documents_statement(
+    *, protected: int, damaged: int, too_large: int, total: int | None = None
+) -> str:
+    """The client sentence for documents the share review could not read.
+
+    Names how many and why, never a document, a host or ADscan's own limit as a
+    finding: a protected document was not shown to hold nothing, only not read.
+    """
+    parts: list[str] = []
+    if protected > 0:
+        parts.append(trn("{n} protected with a password", "{n} protected with a password", protected))
+    if damaged > 0:
+        parts.append(trn("{n} damaged or incomplete", "{n} damaged or incomplete", damaged))
+    if too_large > 0:
+        parts.append(
+            trn(
+                "{n} larger than the size the review reads",
+                "{n} larger than the size the review reads",
+                too_large,
+            )
+        )
+    unread = max(0, protected) + max(0, damaged) + max(0, too_large)
+    if not parts:
+        return ""
+    whole = _non_negative_int(total)
+    if whole is not None and whole > unread:
+        lead = trn(
+            "The review of file contents on network shares could not read {n} of {total} documents: {kinds}.",
+            "The review of file contents on network shares could not read {n} of {total} documents: {kinds}.",
+            unread,
+            total=format_int(whole),
+            kinds=format_list(parts),
+        )
+    else:
+        lead = trn(
+            "The review of file contents on network shares could not read {n} document: {kinds}.",
+            "The review of file contents on network shares could not read {n} documents: {kinds}.",
+            unread,
+            kinds=format_list(parts),
+        )
+    tail = ngettext(
+        "Its contents were not evaluated, so this assessment does not show whether it holds further exposure.",
+        "Their contents were not evaluated, so this assessment does not show whether they hold further exposure.",
+        unread,
+    )
+    return join_sentences([lead, tail])
+
+
+def _reason_statement(
+    stage: Any,
+    reason: Any,
+    examined: int | None,
+    total: int | None,
+    entry: Mapping[str, Any] | None = None,
+) -> str:
     """The sentence a stage entry derives from its REASON, or ``""`` when none applies.
 
     Password recovery that continues after the scan states its own boundary:
@@ -462,9 +547,15 @@ def _reason_statement(stage: Any, reason: Any, examined: int | None, total: int 
     person. Neither sentence calls a password strong; a password not yet
     recovered is only not shown weak.
     """
+    token = str(reason or "").strip().lower()
+    if (
+        str(stage or "").strip().lower() == STAGE_SHARE_DOCUMENT_READING
+        and token == REASON_DOCUMENTS_UNREADABLE
+    ):
+        counts = unread_documents_counts(entry)
+        return unread_documents_statement(**counts, total=total)
     if str(stage or "").strip().lower() != STAGE_PASSWORD_RECOVERY:
         return ""
-    token = str(reason or "").strip().lower()
     accounts = _non_negative_int(total)
     if accounts is None:
         accounts = _non_negative_int(examined) or 0
@@ -522,14 +613,14 @@ def _recorded_statement(entry: Mapping[str, Any], examined: int | None, total: i
     stage = str(entry.get("stage") or "").strip().lower()
     unit = entry.get("unit")
     reason = entry.get("reason")
-    if _reason_statement(stage, reason, examined, total):
+    if _reason_statement(stage, reason, examined, total, entry):
         if active_report_language() == SOURCE_LANGUAGE:
-            return recorded or _reason_statement(stage, reason, examined, total)
+            return recorded or _reason_statement(stage, reason, examined, total, entry)
         with report_language_scope(SOURCE_LANGUAGE):
-            english = _reason_statement(stage, reason, examined, total)
+            english = _reason_statement(stage, reason, examined, total, entry)
         if recorded and recorded != english:
             return recorded
-        return _reason_statement(stage, reason, examined, total)
+        return _reason_statement(stage, reason, examined, total, entry)
     if not recorded:
         return stage_statement(stage=stage, unit=unit, examined=examined, total=total)
     if active_report_language() == SOURCE_LANGUAGE:
@@ -549,19 +640,27 @@ def _stage_entry(
     total: Any,
     reason: Any,
     statement: Any = None,
+    details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one normalized stage entry, statement included.
 
     ``examined`` is kept as ``None`` when the stage's progress is unknown.
+    ``details`` are extra fields a reason's sentence is derived from
+    (:data:`UNREAD_DOCUMENTS_KEY`); they never replace a normalized field.
     """
 
     done = _non_negative_int(examined)
     whole = _non_negative_int(total)
     if whole is not None and done is not None and whole < done:
         whole = done
+    extra = {
+        str(key): value
+        for key, value in dict(details or {}).items()
+        if str(key) not in {"stage", "unit", "examined", "total", "reason", "statement"}
+    }
     text = (
         str(statement or "").strip()
-        or _reason_statement(stage, reason, done, whole)
+        or _reason_statement(stage, reason, done, whole, extra)
         or stage_statement(stage=stage, unit=unit, examined=done, total=whole)
     )
     return {
@@ -571,6 +670,7 @@ def _stage_entry(
         "total": whole,
         "reason": str(reason or REASON_MEMORY).strip().lower() or REASON_MEMORY,
         "statement": text,
+        **extra,
     }
 
 
@@ -582,6 +682,7 @@ def build_resource_coverage(
     total: Any = None,
     reason: Any = REASON_MEMORY,
     statement: Any = None,
+    details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the ``resource_coverage`` block for one stage that stopped.
 
@@ -596,6 +697,8 @@ def build_resource_coverage(
             (attack-path discovery carries the ``attack_path_coverage`` sentence
             here, so one gap is never stated twice in two ways). Default: the
             sentence :func:`stage_statement` derives.
+        details: Extra fields recorded on the entry, from which a reason derives
+            its sentence (the unread-document breakdown).
 
     Returns:
         ``{"complete": False, "stages": [<entry>]}``. Each entry carries the
@@ -614,6 +717,7 @@ def build_resource_coverage(
                 total=total,
                 reason=reason,
                 statement=statement,
+                details=details,
             )
         ],
     }
@@ -996,6 +1100,11 @@ __all__ = [
     "REASON_CONTINUATION_STOPPED",
     "REASON_CONTINUES_AFTER_SCAN",
     "REASON_DISK_LIMIT",
+    "REASON_DOCUMENTS_UNREADABLE",
+    "UNREAD_DOCUMENTS_KEY",
+    "UNREAD_DOCUMENT_KINDS",
+    "unread_documents_counts",
+    "unread_documents_statement",
     "REASON_LISTING_INCOMPLETE",
     "REASON_LISTING_LIMIT",
     "REASON_MEMORY",
@@ -1007,6 +1116,7 @@ __all__ = [
     "STAGE_MSSQL_POST_AUTH",
     "STAGE_SHARE_CONTENT_ANALYSIS",
     "STAGE_SHARE_CONTENT_REVIEW",
+    "STAGE_SHARE_DOCUMENT_READING",
     "STAGE_SHARE_FILE_LISTING",
     "STAGE_SHARE_MAPPING",
     "STAGE_COLLECTION",

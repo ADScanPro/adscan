@@ -15,6 +15,7 @@ def _upsert_derived_edge(
     relation: str,
     notes: dict[str, Any],
     edge_index: "attack_graph_service.EdgeUpsertIndex",
+    status: str = "discovered",
 ) -> int:
     edge = attack_graph_service.upsert_edge(
         graph,
@@ -23,7 +24,7 @@ def _upsert_derived_edge(
         to_id=to_id,
         relation=relation,
         edge_type="native_derived",
-        status="discovered",
+        status=status,
         notes=notes,
         log_creation=False,
     )

@@ -115,25 +115,36 @@ def _doc(
 REPORT_DOCUMENTS: Mapping[str, ReportDocument] = {
     doc.slug: doc
     for doc in (
+        # The Security Assessment Report was split (2026-12-05) into an
+        # Executive Report and a Technical Report. Both render from the same
+        # premium template (two profiles of it) and the same SAR modules, so
+        # each prints a subset of the copy guard 9 already proved complete in
+        # all three languages; neither adds a message the SAR did not carry.
         _doc(
-            "executive",
-            "Security Assessment Report",
+            "executive-report",
+            "Executive Report",
             templates=(f"{_TEMPLATES}/premium/report.html",),
             modules=(
                 *(f"{_PRO}/{name}.py" for name in _SAR_MODULES),
                 "adscan_internal/services/report_attack_paths.py",
             ),
             filenames={
-                "en": "Security_Assessment_Report.pdf",
-                "es": "Informe_Evaluacion_Seguridad.pdf",
-                "zh-TW": "Security_Assessment_Report_zh-TW.pdf",
+                "en": "AD_Executive_Report.pdf",
+                "es": "Informe_Ejecutivo_AD.pdf",
+                "zh-TW": "AD_Executive_Report_zh-TW.pdf",
             },
-            # Its Spanish waited on the shared copy rather than on this
-            # document: the SAR prints ``password_hygiene.py`` (its companion
-            # headline) and ``password_policy_display.py`` (the observed-knob
-            # values), and guard 9 was right to refuse the claim while either
-            # read English, because a claim is a promise that none of the
-            # document does.
+            languages=("en", "es", "zh-TW"),
+        ),
+        _doc(
+            "technical-report",
+            "Technical Report",
+            templates=(f"{_TEMPLATES}/premium/report.html",),
+            modules=tuple(f"{_PRO}/{name}.py" for name in _SAR_MODULES),
+            filenames={
+                "en": "AD_Technical_Report.pdf",
+                "es": "Informe_Tecnico_AD.pdf",
+                "zh-TW": "AD_Technical_Report_zh-TW.pdf",
+            },
             languages=("en", "es", "zh-TW"),
         ),
         _doc(
@@ -224,9 +235,9 @@ REPORT_DOCUMENTS: Mapping[str, ReportDocument] = {
 #: language finished.
 LANGUAGE_ROLLOUT: Mapping[str, str] = {
     "zh-TW": (
-        "Phase 1: the Progress Report, then the LITE exposure report and the executive pages of "
-        "the Security Assessment Report. Phase 2: the rest of the SAR, the Playbook and the bonus "
-        "documents (docs/superpowers/specs/2026-11-18-zh-tw-review-packet.md)."
+        "Phase 1: the Progress Report, then the LITE exposure report and the Executive Report. "
+        "Phase 2: the Technical Report, the Playbook and the bonus documents "
+        "(docs/superpowers/specs/2026-11-18-zh-tw-review-packet.md)."
     ),
 }
 

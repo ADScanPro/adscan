@@ -61,7 +61,7 @@ class ShareMappingService(BaseService):
     ) -> dict[str, Any]:
         """Merge one spider_plus run into a consolidated mapping JSON.
 
-        With ``candidates_only`` (the rclone and CIFS mappings) the map holds
+        With ``candidates_only`` (the share-reader mapping) the map holds
         candidate files only (the files a later phase could read, see
         :mod:`adscan_internal.services.share_mapping_bounds`), so its size
         follows the candidates and not the size of the estate. Host files are

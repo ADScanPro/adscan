@@ -363,11 +363,14 @@ def export_sidecars(store: GraphStore, graph: Mapping[str, Any], domain_dir: str
         graph=graph,
         domain=domain,
     )
+    from adscan_internal.services.object_reach import object_reach_by_sid  # noqa: PLC0415
+
     write_inventory_files(
         os.path.join(domain_dir, INVENTORY_DIRNAME),
         domain=domain,
         result=result,
         run_id=str(graph.get(ARTIFACT_RUN_ID_KEY) or ""),
+        object_reach_by_sid=object_reach_by_sid(graph),
     )
 
 

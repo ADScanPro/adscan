@@ -58,6 +58,11 @@ CAPTURE_KERBEROAST = "kerberoasting"
 CAPTURE_ASREPROAST = "asreproasting"
 CAPTURE_TIMEROAST = "timeroasting"
 CAPTURE_HELD_HASH = "offline_crack"
+#: A password-protected document the share review copied. Its "account" in the
+#: hash file is the document's label, not a directory account: the drain routes
+#: these results to the document record and the password candidates, never to
+#: the harvest review, the credential testing table or the hygiene figures.
+CAPTURE_SHARE_DOCUMENT = "share_document"
 
 # Mirrors captured_credential_policy.CrackPolicy's status vocabulary plus the
 # two states a policy alone cannot express: "captured" (not yet classified /

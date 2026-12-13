@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from collections.abc import Callable
 from dataclasses import dataclass
 import os
@@ -130,7 +132,7 @@ def run_session_preflight(
                 docs_placement=config.docs_placement,
                 track_docs_link_shown=deps.track_docs_link_shown,
             )
-            proceed_anyway = deps.confirm_ask(
+            proceed_anyway = _prompt_events.ask_as("session_preflight.run_session_preflight", deps.confirm_ask)(
                 "Start ADscan anyway (NOT recommended / potentially unsafe)?",
                 False,
             )

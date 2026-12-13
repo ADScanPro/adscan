@@ -31,6 +31,10 @@ _FULL_CONTROL_MASK = 0x000F01FF
 
 _ACCESS_ALLOWED_ACE_TYPE = 0x00
 _ACCESS_ALLOWED_OBJECT_ACE_TYPE = 0x05
+_ACCESS_DENIED_ACE_TYPE = 0x01
+_ACCESS_DENIED_OBJECT_ACE_TYPE = 0x06
+#: The Apply-Group-Policy extended right (security filtering of a GPO).
+APPLY_GROUP_POLICY_RIGHT_GUID = "edacfd8f-ffb3-11d1-b41d-00a0c968f939"
 
 # AceFlags bits (MS-DTYP §2.4.4.1)
 _ACE_INHERIT_ONLY = 0x08
@@ -383,6 +387,59 @@ class ACLParser:
                 continue
 
         return edges
+
+    def apply_group_policy_trustees(self, sd_bytes: bytes) -> dict[str, list[str]] | None:
+        """Who a GPO applies to (security filtering), from its security descriptor.
+
+        A GPO applies to a computer only when the computer's token holds the
+        Apply Group Policy extended right on it (with Read), and no Deny of that
+        right. Returns ``{"allow": [sid...], "deny": [sid...]}`` from the
+        object's own (and inherited) ACEs: an object ACE on the right, or an
+        unscoped ACE that grants every extended right (control access, generic
+        all). ``None`` when the descriptor cannot be parsed: security filtering
+        is then unknown, never "applies to everyone". A fact on the GPO node,
+        never an edge.
+        """
+        if not sd_bytes:
+            return None
+        try:
+            from winacl.dtyp.security_descriptor import SECURITY_DESCRIPTOR  # type: ignore
+
+            sd = SECURITY_DESCRIPTOR.from_bytes(sd_bytes)
+        except Exception as exc:  # noqa: BLE001
+            print_info_debug(f"acl_parser: GPO security filter not parsed: {exc}")
+            return None
+        dacl = getattr(sd, "Dacl", None)
+        if not dacl:
+            return None
+        allow: list[str] = []
+        deny: list[str] = []
+        for ace in getattr(dacl, "aces", []) or []:
+            ace_type = self._ace_type(ace)
+            if ace_type not in (
+                _ACCESS_ALLOWED_ACE_TYPE,
+                _ACCESS_ALLOWED_OBJECT_ACE_TYPE,
+                _ACCESS_DENIED_ACE_TYPE,
+                _ACCESS_DENIED_OBJECT_ACE_TYPE,
+            ):
+                continue
+            if self._ace_flags(ace) & _ACE_INHERIT_ONLY:
+                continue
+            mask = self._ace_mask(ace) or 0
+            trustee = self._trustee_sid(ace)
+            if not trustee:
+                continue
+            if ace_type in (_ACCESS_ALLOWED_OBJECT_ACE_TYPE, _ACCESS_DENIED_OBJECT_ACE_TYPE):
+                guid = (self._object_type_guid(ace) or "").lower()
+                if guid and guid != APPLY_GROUP_POLICY_RIGHT_GUID:
+                    continue
+            if not mask & (_ADS_RIGHT_DS_CONTROL_ACCESS | _ADS_RIGHT_GENERIC_ALL):
+                continue
+            target = deny if ace_type in (_ACCESS_DENIED_ACE_TYPE, _ACCESS_DENIED_OBJECT_ACE_TYPE) else allow
+            sid = trustee.upper()
+            if sid not in target:
+                target.append(sid)
+        return {"allow": allow, "deny": deny}
 
     def _classify_object_ace(
         self,

@@ -7,8 +7,9 @@ unusable. Everything else a transport can fail with (a blocked protocol, a
 missing channel binding, a clock, an etype, a service rejecting a ticket, a
 timeout) says nothing about the secret, and the correct credential behind it
 must reach the fallback that recovers it. This module turns each transport's
-failure into one of five verdicts so that distinction is made once, here, and
-not re-derived at every seam:
+failure into one of these verdicts so that distinction is made once, here, and
+not re-derived at every seam (the sixth, ``SERVICE_NOT_READY``, is about the
+domain controller rather than the attempt):
 
 ``SUCCESS``
     The domain validated the secret. The DC resets ``badPwdCount`` to zero.
@@ -27,6 +28,13 @@ not re-derived at every seam:
 ``UNKNOWN``
     The transport cannot tell which of the above happened. Not counted and not
     marked: guessing "wrong secret" here would withhold a correct credential.
+``SERVICE_NOT_READY``
+    The domain controller answered that its authentication service is not
+    available (``KDC_ERR_SVC_UNAVAILABLE``, 29): it is still starting, or resumed
+    in a bad state. It did not judge the secret. Not counted and not marked, and
+    the guard remembers it for the realm, so a refusal another protocol gets
+    from that domain controller in the next minutes is not read as a wrong
+    secret either (``auth_attempt_guard.record_service_not_ready``).
 
 Protocol facts this table rests on:
 
@@ -37,7 +45,8 @@ Protocol facts this table rests on:
   must change. ``KDC_ERR_ETYPE_NOSUPP`` (14), ``KDC_ERR_PADATA_TYPE_NOSUPP`` (16),
   ``KRB_AP_ERR_SKEW`` (37), ``KDC_ERR_C_PRINCIPAL_UNKNOWN`` (6),
   ``KDC_ERR_WRONG_REALM`` (68) and ``KDC_ERR_CLIENT_NOT_TRUSTED`` (62, PKINIT)
-  are about the request, not the secret. A service rejecting a TICKET (AP-REQ:
+  are about the request, not the secret. ``KDC_ERR_SVC_UNAVAILABLE`` (29) is the
+  KDC declining to judge anything at all (its service is not available yet). A service rejecting a TICKET (AP-REQ:
   ``KRB_AP_ERR_TKT_EXPIRED`` 32, ``KRB_AP_ERR_MODIFIED`` 41 for a wrong SPN, a
   ``SEC_E_LOGON_DENIED`` after a valid TGT) never reaches the account's password
   check at all.
@@ -95,13 +104,14 @@ __all__ = [
 
 
 class AuthOutcome(str, Enum):
-    """The five verdicts the lockout guard acts on."""
+    """The verdicts the lockout guard acts on."""
 
     SUCCESS = "success"
     WRONG_SECRET = "wrong_secret"
     ACCOUNT_STATE = "account_state"
     METHOD_OR_CONFIG = "method_or_config"
     UNKNOWN = "unknown"
+    SERVICE_NOT_READY = "service_not_ready"
 
 
 @dataclass(frozen=True)
@@ -146,6 +156,9 @@ _KERBEROS_AS_TABLE: dict[str, AuthVerdict] = {
     "KDC_ERR_WRONG_REALM": _verdict(AuthOutcome.METHOD_OR_CONFIG, "wrong realm"),
     "KDC_ERR_CLIENT_NOT_TRUSTED": _verdict(AuthOutcome.METHOD_OR_CONFIG, "certificate not trusted"),
     "KDC_ERR_POLICY": _verdict(AuthOutcome.METHOD_OR_CONFIG, "KDC policy rejects the request"),
+    "KDC_ERR_SVC_UNAVAILABLE": _verdict(
+        AuthOutcome.SERVICE_NOT_READY, "the domain controller's Kerberos service is not available yet"
+    ),
 }
 _KERBEROS_CODE_NAMES = {
     24: "KDC_ERR_PREAUTH_FAILED",
@@ -162,6 +175,7 @@ _KERBEROS_CODE_NAMES = {
     68: "KDC_ERR_WRONG_REALM",
     62: "KDC_ERR_CLIENT_NOT_TRUSTED",
     12: "KDC_ERR_POLICY",
+    29: "KDC_ERR_SVC_UNAVAILABLE",
 }
 
 

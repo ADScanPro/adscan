@@ -38,6 +38,8 @@ one reappears in front of a known directory-writing helper.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from functools import lru_cache
 from typing import Any
 
@@ -145,6 +147,7 @@ def _state_policy_answer(statement: str | None, *, consented: bool) -> None:
     print_info(statement)
 
 
+@_prompt_events.names_prompt
 def confirm_directory_change(
     shell: Any,
     prompt: str,

@@ -60,6 +60,7 @@ from adscan_internal.services.collector.share_collector import (
     ShareCollectorConfig,
     _ShareInfo,
     mask_to_edge_kinds,
+    parse_sd_aces,
     shares_acl_fully_read,
 )
 from adscan_internal.services.collector.share_ntfs_verification import (
@@ -1783,6 +1784,32 @@ def _build_member_of_closure(
     return build_sid_group_closure(member_of_pairs, should_stop=should_stop)
 
 
+def _share_access_candidates(share: _ShareInfo) -> list[tuple[str, int, bool]]:
+    """Principals to grade on one share: ``(sid, raw_mask, named_only_by_ntfs)``.
+
+    The share's own ACEs always. When BOTH layers were read, also every
+    principal the folder's NTFS DACL names and the share ACL does not: effective
+    access is share ∩ NTFS, so the population that can actually read is often
+    named only by the folder (a default NETLOGON grants Everyone on the share and
+    Authenticated Users on the folder; the intersection is Authenticated Users,
+    which the share ACL never names). Those extra principals are emitted only
+    with their computed intersection.
+    """
+    rows: list[tuple[str, int, bool]] = [
+        (str(sid), int(mask or 0), False) for sid, mask in share.aces
+    ]
+    if not (share.share_sd_bytes and share.ntfs_sd_bytes):
+        return rows
+    seen = {str(sid).strip().upper() for sid, _mask, _ntfs in rows}
+    for sid, mask in share.ntfs_read_set or parse_sd_aces(share.ntfs_sd_bytes):
+        sid_u = str(sid).strip().upper()
+        if not sid_u or sid_u in seen:
+            continue
+        seen.add(sid_u)
+        rows.append((sid_u, int(mask or 0), True))
+    return rows
+
+
 def _resolve_share_verification(
     share: _ShareInfo,
     *,
@@ -1938,7 +1965,7 @@ def _merge_host_into_graph(
             sd_source_counts[share.sd_source] = (
                 sd_source_counts.get(share.sd_source, 0) + 1
             )
-            for sid_str, mask in share.aces:
+            for sid_str, mask, ntfs_only in _share_access_candidates(share):
                 sid_upper = sid_str.strip().upper()
                 if sid_upper in NON_GRANTEE_SIDS:
                     # Creator Owner / Creator Group / Owner Rights are owner/creator
@@ -1976,6 +2003,12 @@ def _merge_host_into_graph(
                 # lead is preserved (recall).
                 # effective ⊆ raw (it is an intersection), so this only ever
                 # downgrades/drops edges — never invents one.
+                if ntfs_only and effective_mask is None:
+                    # A principal named only by the folder's DACL is an edge only
+                    # when both layers were intersected for it: its share-level
+                    # grant was never read on its own, so a raw folder ACE is no
+                    # lead for it.
+                    continue
                 kind_mask = effective_mask if effective_mask is not None else mask
                 for relation in mask_to_edge_kinds(kind_mask):
                     notes: dict[str, Any] = {

@@ -13,7 +13,12 @@ Unix tools, ISO-2022-JP from mail (detected by its escape sequence).
 from __future__ import annotations
 
 from adscan_core.directory_locale.locales import _east_asian, _sources
-from adscan_core.directory_locale.model import DirectoryLocale, account, password
+from adscan_core.directory_locale.model import (
+    DirectoryLocale,
+    account,
+    concept,
+    password,
+)
 from adscan_core.directory_locale.scripts import HAN, KANA
 
 LOCALE = DirectoryLocale(
@@ -31,6 +36,19 @@ LOCALE = DirectoryLocale(
         account("ログインid"),
         account("アカウント名"),
     ),
+    concepts=(
+        concept(
+            "pin",
+            "暗証番号",
+            "pin番号",
+            "個人識別番号",
+            sources=(_sources.WIKTIONARY_PIN,),
+        ),
+        concept("access_code", "アクセス コード", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("credentials", "資格情報", "認証情報", "サインイン情報", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("passphrase", "パスフレーズ", "パス フレーズ", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("secret_key", "秘密鍵", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+    ),
     legacy_encodings=("cp932", "euc_jp", "iso2022_jp"),
     colon_marks=_east_asian.COLON_MARKS,
     equals_marks=_east_asian.EQUALS_MARKS,
@@ -45,5 +63,6 @@ LOCALE = DirectoryLocale(
         _sources.PYTHON_CODECS,
         "Half-width forms: Unicode Halfwidth and Fullwidth Forms block, "
         "https://www.unicode.org/charts/PDF/UFF00.pdf",
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

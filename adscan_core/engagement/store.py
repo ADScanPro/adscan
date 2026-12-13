@@ -42,6 +42,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from adscan_core.engagement.model import (
     STATUS_OBJECT_REMOVED,
+    STATUS_SUPERSEDED,
     STATUS_OPEN,
     STATUS_REMEDIATED,
     STATUS_REOPENED,
@@ -91,6 +92,9 @@ class LedgerItem:
     object_id: Optional[str] = None
     label: str = ""
     legacy_alias: str = ""
+    #: A successor of a retired finding key that covers what the retired key
+    #: covered (``finding_succession.successor_continues_retired``).
+    continues_retired: bool = False
 
 
 def store_path(workspace_dir: Any) -> Path:
@@ -263,6 +267,7 @@ _STATUS_AFTER: Mapping[Transition, Optional[str]] = {
     Transition.REOPENED: STATUS_REOPENED,
     Transition.REMEDIATED: STATUS_REMEDIATED,
     Transition.OBJECT_REMOVED: STATUS_OBJECT_REMOVED,
+    Transition.SUPERSEDED: STATUS_SUPERSEDED,
     Transition.STILL_PRESENT: None,  # unchanged
     Transition.NOT_REEVALUATED: None,
     Transition.TERMINAL_UNCHANGED: None,
@@ -490,14 +495,38 @@ class EngagementStore:
                     f"Run {run.run_id} decided {transition.value!r} for an item the ledger does "
                     f"not hold ({result.item_id}); nothing was applied."
                 )
+            first_seen_run = run.run_id
+            if result.predecessor_item_id:
+                # The successor of a retired item continues its history: it was
+                # first seen when the retired item was, so time to remediate is
+                # measured from the original report, not from the key change.
+                before = conn.execute(
+                    "SELECT first_seen_run FROM items WHERE item_id=?",
+                    (result.predecessor_item_id,),
+                ).fetchone()
+                if before is not None and before["first_seen_run"]:
+                    first_seen_run = before["first_seen_run"]
             conn.execute(
                 "INSERT INTO items (item_id, kind, key, domain_id, object_id, label, legacy_alias, "
                 "status, last_vantage, first_seen_run, last_seen_run, last_verified_run, "
                 "last_verified_at, evaluation_state, evaluation_reason) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-                (meta.item_id, meta.kind, meta.key, meta.domain_id, meta.object_id, meta.label,
-                 meta.legacy_alias, STATUS_OPEN, int(run.vantage), run.run_id, run.run_id,
-                 run.run_id, at, EVALUATED),
+                (
+                    meta.item_id,
+                    meta.kind,
+                    meta.key,
+                    meta.domain_id,
+                    meta.object_id,
+                    meta.label,
+                    meta.legacy_alias,
+                    STATUS_OPEN,
+                    int(run.vantage),
+                    first_seen_run,
+                    run.run_id,
+                    run.run_id,
+                    at,
+                    EVALUATED,
+                ),
             )
             self._event(conn, run, result, None, STATUS_OPEN, at)
             return 1
@@ -510,7 +539,7 @@ class EngagementStore:
             )
             return 0
         new_status = _STATUS_AFTER.get(transition) or row["status"]
-        present = transition not in (Transition.REMEDIATED, Transition.OBJECT_REMOVED)
+        present = transition not in (Transition.REMEDIATED, Transition.OBJECT_REMOVED, Transition.SUPERSEDED)
         conn.execute(
             "UPDATE items SET status=?, last_verified_run=?, last_verified_at=?, "
             "evaluation_state=?, evaluation_reason=NULL, "

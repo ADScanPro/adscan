@@ -49,6 +49,16 @@
 .PARAMETER SkipHashCheck
     Bypass the sha256 gate (dev only; NEVER in CI).
 
+.PARAMETER SecretEngineWheelhouse
+    Directory holding the adscan_secret_engine win_amd64 wheel and its SHA256SUMS,
+    built with MSVC by native/share_secrets/scripts/build_wheel_windows.ps1 (private
+    Windows CI). The wheel is verified against SHA256SUMS and installed into site\.
+
+.PARAMETER Release
+    A release bundle: refuse to build without -SecretEngineWheelhouse. A release
+    never ships without the compiled share secret engine; only a development bundle
+    may, and its engine then reports itself unavailable.
+
 .EXAMPLE
     pwsh scripts\build_adscan_windows.ps1 -PythonSha256 <real-hash>
 
@@ -67,7 +77,9 @@ param(
     [string]$PythonSha256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
     [switch]$OneFile,
     [switch]$OneDir,
-    [switch]$SkipHashCheck
+    [switch]$SkipHashCheck,
+    [string]$SecretEngineWheelhouse = "",
+    [switch]$Release
 )
 
 Set-StrictMode -Version Latest
@@ -75,6 +87,14 @@ $ErrorActionPreference = "Stop"
 
 function Write-Step { param([string]$Message) Write-Host "==> $Message" -ForegroundColor Cyan }
 function Fail { param([string]$Message) Write-Error $Message; exit 1 }
+
+# A release bundle never ships without the compiled share secret engine: refuse
+# before anything is downloaded or built.
+if ($Release -and -not $SecretEngineWheelhouse) {
+    Fail ("Release bundle refused: no -SecretEngineWheelhouse. A release must carry the compiled " +
+          "share secret engine; build it with native\share_secrets\scripts\build_wheel_windows.ps1 " +
+          "and pass its directory. Only a development bundle (no -Release) may be built without it.")
+}
 
 # --------------------------------------------------------------------------
 # Pinned third-party tool binaries (Phase 4).
@@ -97,10 +117,6 @@ $HashcatSha256  = "9fa86e1bfd5dd898d3c83aa38a67b08db1ba5d2f5252dffa2af44a8c62585
 $JohnUrl    = "https://www.openwall.com/john/k/john-1.9.0-jumbo-1-win64.7z"
 $JohnSha256 = "ce05a898b72bb30c3c4f703e3ffcf25966c1b1801eb7e095030b44092ef92eaf"
 
-# rclone 1.75.0 (https://github.com/rclone/rclone/releases/tag/v1.75.0)
-$RcloneVersion = "1.75.0"
-$RcloneUrl     = "https://github.com/rclone/rclone/releases/download/v$RcloneVersion/rclone-v$RcloneVersion-windows-amd64.zip"
-$RcloneSha256  = "203581f0a7baeae873f2347483a798c79e2eaf5c384a4e9d866aa374f1c89ac0"
 
 # kerbrute 1.0.3 (bare .exe — https://github.com/ropnop/kerbrute/releases/tag/v1.0.3)
 $KerbruteVersion = "1.0.3"
@@ -316,6 +332,26 @@ try {
         Remove-Item -Recurse -Force $ImpacketExamples
     }
 
+    # Share secret engine: the PINNED compiled wheel, verified against the
+    # SHA256SUMS written from its pin. Its source is private and never built here.
+    if ($SecretEngineWheelhouse) {
+        Write-Step "Install the verified share secret engine wheel into site\"
+        $SumsFile = Join-Path $SecretEngineWheelhouse "SHA256SUMS"
+        if (-not (Test-Path $SumsFile)) { Fail "No SHA256SUMS in $SecretEngineWheelhouse." }
+        $Pinned = (Get-Content $SumsFile | Select-Object -First 1) -split "\s+"
+        if ($Pinned.Count -lt 2 -or $Pinned[1] -notlike "adscan_secret_engine-*-cp312-abi3-win_amd64.whl") {
+            Fail "SHA256SUMS in $SecretEngineWheelhouse does not name a win_amd64 abi3 adscan_secret_engine wheel."
+        }
+        $EngineWheel = Join-Path $SecretEngineWheelhouse $Pinned[1]
+        if (-not (Test-Path $EngineWheel)) { Fail "Pinned wheel $($Pinned[1]) is not in $SecretEngineWheelhouse." }
+        $Actual = (Get-FileHash -Algorithm SHA256 $EngineWheel).Hash.ToLowerInvariant()
+        if ($Actual -ne $Pinned[0].ToLowerInvariant()) { Fail "Secret engine wheel does not match its pin ($Actual)." }
+        & $BuildPy -m pip install --no-index --no-deps --target $SiteDir $EngineWheel
+        if ($LASTEXITCODE -ne 0) { Fail "pip install of the secret engine wheel failed (exit $LASTEXITCODE)." }
+    } else {
+        Write-Step "Development bundle without -SecretEngineWheelhouse: it carries no share secret engine"
+    }
+
     # -- (c) Copy vendor\ and the engine source (LITE: exclude pro\) ---------
     Write-Step "Copy vendored native stack"
     New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
@@ -484,22 +520,13 @@ print("compressed %s -> %s (%d -> %d bytes)" % (
     if (-not (Test-Path (Join-Path $JohnOut "john-1.9.0-jumbo-1-win64\run\john.exe"))) {
         Fail "john.exe not found under $JohnOut\...\run after extraction."
     }
-
-    # rclone (.zip) -> tools\rclone\rclone.exe (flattened out of the versioned
-    # subdir so the launcher finds tools\rclone\rclone.exe).
-    Write-Step "Stage rclone $RcloneVersion"
-    $RcloneArchive = Join-Path $DlDir "rclone-v$RcloneVersion-windows-amd64.zip"
-    Get-PinnedFile -Url $RcloneUrl -OutFile $RcloneArchive -Sha256 $RcloneSha256 -Label "rclone $RcloneVersion"
-    $RcloneOut = Join-Path $ToolsDir "rclone"
-    if (Test-Path $RcloneOut) { Remove-Item -Recurse -Force $RcloneOut }
-    New-Item -ItemType Directory -Force -Path $RcloneOut | Out-Null
-    $RcloneTmp = Join-Path $DlDir "rclone-extract"
-    if (Test-Path $RcloneTmp) { Remove-Item -Recurse -Force $RcloneTmp }
-    Expand-Archive -Path $RcloneArchive -DestinationPath $RcloneTmp -Force
-    $RcloneExe = Join-Path $RcloneTmp "rclone-v$RcloneVersion-windows-amd64\rclone.exe"
-    if (-not (Test-Path $RcloneExe)) { Fail "rclone.exe not found in $RcloneArchive after extraction." }
-    Copy-Item -Force $RcloneExe (Join-Path $RcloneOut "rclone.exe")
-    Remove-Item -Recurse -Force $RcloneTmp
+    # The in-process hash extractors (services/cracking/artifact_hash_extract.py)
+    # replaced every ``*2john`` converter; John's own binary, john.conf, rules and
+    # charsets stay for the Windows CPU cracking fallback. Drop the converter
+    # scripts so no ``*2john`` ships (structural test:
+    # tests/unit/test_no_2john_converters_in_runtime.py).
+    Get-ChildItem -Path (Join-Path $JohnOut "john-1.9.0-jumbo-1-win64\run") -Filter "*2john*" |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 
     # kerbrute (bare .exe) -> tools\kerbrute\kerbrute.exe (no archive).
     Write-Step "Stage kerbrute $KerbruteVersion"

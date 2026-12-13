@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from adscan_core.engagement.contract import ContractError, schema_tag, validate
+from adscan_core.report_options import CI_DEFAULT_ONLY
 
 PLAN_SCHEMA_NAME = "run_plan"
 PLAN_SCHEMA_TAG = schema_tag(PLAN_SCHEMA_NAME)
@@ -115,7 +116,9 @@ _CI_FIELDS: tuple[_Field, ...] = (
     _Field(("scan", "environment_languages"), "environment_languages"),
     _Field(("scan", "environment_languages_mode"), "environment_languages_mode"),
     _Field(("report", "generate"), "generate_report", _BOOL, False),
-    _Field(("report", "only"), "only", _SLUGS, "report"),
+    # The ci parser's own default (``adscan_core.report_options``), so a plan that
+    # omits it and the flags that leave it alone describe the same run.
+    _Field(("report", "only"), "only", _SLUGS, CI_DEFAULT_ONLY),
     _Field(("report", "format"), "report_format", _VALUE, "pdf"),
     _Field(("report", "frameworks"), "frameworks", _CSV),
     _Field(("report", "engine"), "report_engine"),
@@ -185,7 +188,27 @@ _SCOPE_FLAG_DESTS = (
     "scope_dc_access",
     "scope_domains",
 )
-_UNREPRESENTABLE_DESTS = {"deliver": ("output",), "scan": ("output", *_SCOPE_FLAG_DESTS)}
+#: The cleanup-account flags (``adscan_core.cleanup_account_cli``): a plan names
+#: the cleanup account by reference in ``scan.scan_config.cleanup_credential``
+#: (its secret in an ``ADSCAN_*`` variable), never a value of its own.
+_CLEANUP_FLAG_DESTS = ("cleanup_username", "cleanup_password", "cleanup_domain")
+_UNREPRESENTABLE_DESTS = {
+    "deliver": ("output",),
+    "scan": ("output", *_SCOPE_FLAG_DESTS, *_CLEANUP_FLAG_DESTS),
+    "doctor": _CLEANUP_FLAG_DESTS,
+}
+
+def _unrepresentable_reason(dest: str) -> str:
+    """Why a flag has no place in a plan, and where a plan carries it instead."""
+    if dest in _SCOPE_FLAG_DESTS:
+        return "a plan carries the engagement scope in scan.scan_config.asset_scope"
+    if dest in _CLEANUP_FLAG_DESTS:
+        return (
+            "a plan names the cleanup account in scan.scan_config.cleanup_credential "
+            "(its secret in an ADSCAN_* variable), or the run passes ADSCAN_CLEANUP_*"
+        )
+    return "a plan writes only inside the workspace; drop the flag or move the output"
+
 
 _KIND_FIELDS: dict[str, tuple[_Field, ...]] = {
     "scan": _CI_FIELDS,
@@ -448,11 +471,7 @@ class RunPlan:
                 raise ContractError(
                     "not_representable",
                     f"/{dest}",
-                    (
-                        "a plan carries the engagement scope in scan.scan_config.asset_scope"
-                        if dest in _SCOPE_FLAG_DESTS
-                        else "a plan writes only inside the workspace; drop the flag or move the output"
-                    ),
+                    _unrepresentable_reason(dest),
                 )
         has_user = bool(getattr(ns, "username", None))
         has_secret = bool(getattr(ns, "password", None))

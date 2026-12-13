@@ -218,6 +218,9 @@ services:
       # writes is the one the host's Docker mounts into the engine
       # (adscan_core/secret_handoff.py). Never a container-private folder.
       ADSCAN_SECRET_HANDOFF_DIR: ${ADSCAN_WEB_SECRET_HANDOFF_DIR:?}
+      # The `recovery` service below runs this console's long cracks: scans
+      # record them in the workspace's job store instead of cracking them.
+      ADSCAN_PASSWORD_RECOVERY_SERVICE: "1"
     # HOME exists in the container as a private, empty, throwaway directory
     # at the host's path (tmpfs), so the launcher and the tools it calls can
     # write their caches there; nothing of the host home is mounted except
@@ -258,6 +261,42 @@ services:
       backend:
         condition: service_healthy
     stop_grace_period: 60s
+
+  # The password recovery service (adscan_runner.recovery_service): one process
+  # that runs every long password-recovery pass and the crack-time measurement,
+  # through the launcher, which starts its engine with the GPU and NO network.
+  # Same path identity as the worker; it never reads the console's database,
+  # Redis or secrets (no env_file), and needs no host-helper session and no
+  # credential hand-over (it passes no secret to the engine).
+  recovery:
+    labels: *home-label
+    image: ${ADSCAN_WEB_WORKER_IMAGE:?}
+    command: ["recovery"]
+    restart: unless-stopped
+    network_mode: host
+    user: *host-user
+    group_add:
+      - "${ADSCAN_DOCKER_SOCKET_GID:?}"
+    environment:
+      HOME: ${ADSCAN_HOST_HOME:?}
+      ADSCAN_HOME: ${ADSCAN_HOST_ADSCAN_HOME:?}
+      USER: ${ADSCAN_HOST_USER:?}
+      LOGNAME: ${ADSCAN_HOST_USER:?}
+      ADSCAN_CLI_PATH: adscan --no-update-check
+      ADSCAN_PRO_ENGINE_IMAGE: ${ADSCAN_WEB_ENGINE_IMAGE:-}
+      ADSCAN_HOST_RUNTIME_CONTRACT: ${ADSCAN_HOST_RUNTIME_CONTRACT:?}
+    tmpfs:
+      - "${ADSCAN_HOST_HOME:?}:uid=${ADSCAN_UID:?},gid=${ADSCAN_GID:?},mode=0700"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${ADSCAN_HOST_ADSCAN_HOME:?}:${ADSCAN_HOST_ADSCAN_HOME:?}
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    # The engine ends its running pass on SIGTERM; jobs resume at the next start.
+    stop_grace_period: 180s
 
 volumes:
   postgres_data:

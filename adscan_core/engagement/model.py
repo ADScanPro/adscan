@@ -30,6 +30,11 @@ class Transition(str, Enum):
     REOPENED = "reopened"
     NOT_REEVALUATED = "not_reevaluated"
     TERMINAL_UNCHANGED = "terminal_unchanged"
+    #: The item's key was RETIRED and replaced by successor keys that this run
+    #: produced (``adscan_core.engagement.finding_succession``). Not a fix:
+    #: nothing about the weakness changed, the finding was re-expressed. Closed,
+    #: never counted as remediated.
+    SUPERSEDED = "superseded"
     #: The item is absent because the run read the object it acts on as
     #: deleted (in the Recycle Bin). Not a fix: nothing about the item's own
     #: condition was observed to change.
@@ -59,6 +64,13 @@ STATUS_FALSE_POSITIVE = "false_positive"
 #: Closed because the object it acts on is no longer in the directory. Neither
 #: open (there is nothing left to act on) nor remediated (no fix was observed).
 STATUS_OBJECT_REMOVED = "object_removed"
+#: Closed because the finding key was retired and replaced by successor keys
+#: this run produced (``adscan_core.engagement.finding_succession``). Not a fix:
+#: the weakness is re-expressed under new keys, never remediated.
+STATUS_SUPERSEDED = "superseded"
+#: ``ItemResult.reason`` of a ``NEW`` item that is the successor of a retired key
+#: the previous run held open: first seen under this key, but not a new weakness.
+REASON_SUCCEEDS_RETIRED = "succeeds_retired_finding"
 TERMINAL_STATUSES = frozenset({STATUS_ACCEPTED, STATUS_FALSE_POSITIVE})
 STATUS_ACTIVE = "active"  # attack paths (findings use STATUS_OPEN)
 ACTIVE_STATUSES = frozenset({STATUS_OPEN, STATUS_ACTIVE, STATUS_REOPENED})
@@ -113,6 +125,10 @@ class Observed:
     key: str
     domain_id: str
     object_id: Optional[str] = None
+    #: For a successor of a retired finding key: whether this run's finding
+    #: covers what the retired key covered (``finding_succession``). Only such a
+    #: successor continues the retired item's history.
+    continues_retired: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +138,9 @@ class ItemResult:
     item_id: str
     transition: Transition
     reason: str = ""
+    #: For a successor that continues a retired item: the retired item, whose
+    #: first sighting the successor keeps (time to remediate stays honest).
+    predecessor_item_id: str = ""
 
 
 #: :meth:`DirectoryPresence.absence` verdicts.

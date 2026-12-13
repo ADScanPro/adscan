@@ -6,6 +6,8 @@ so the main CLI stays a thin orchestrator.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from collections.abc import Sequence
 from dataclasses import dataclass
 import os
@@ -113,7 +115,7 @@ def _prompt_for_new_workspace_name(shell: WorkspaceShell) -> str:
         pass
 
     default_name = _default_workspace_name(shell.workspaces_dir)
-    answer = prompt_ask(
+    answer = _prompt_events.ask_as("workspaces.new_workspace_name", prompt_ask)(
         "Enter name for a new workspace",
         default=default_name,
         shell=shell,
@@ -133,7 +135,7 @@ def _confirm_workspace_delete(workspace_name: str) -> bool:
         f"Deleting workspace '{marked_workspace_name}' will permanently remove its local data."
     )
     print_instruction("Type the exact workspace name to confirm deletion.")
-    confirmation = Prompt.ask(
+    confirmation = _prompt_events.ask_as("workspaces.confirm_workspace_delete", Prompt.ask)(
         Text("Workspace name: ", style="input"),
         default="",
         show_default=False,
@@ -294,7 +296,7 @@ def prompt_workspace_policy(shell: Any, *, title: str = "Scan policy for this wo
     choices = workspace_policy_choices()
     if not choices:
         return None
-    selection = shell._questionary_select(title, [workspace_policy_label(p) for p in choices])
+    selection = _prompt_events.ask_as("workspaces.prompt_workspace_policy", shell._questionary_select)(title, [workspace_policy_label(p) for p in choices])
     if selection is None:
         return None
     return choices[int(selection)]
@@ -634,7 +636,7 @@ def _confirm_typed_workspace_name(shell: Any, workspace_name: str) -> bool:
     Non-interactive runs resolve to an empty answer, so they never confirm.
     """
     print_instruction("Type the workspace name to confirm.")
-    confirmation = str(prompt_ask("Workspace name", default="", shell=shell) or "").strip()
+    confirmation = str(_prompt_events.ask_as("workspaces.confirm_typed_workspace_name", prompt_ask)("Workspace name", default="", shell=shell) or "").strip()
     return confirmation == workspace_name
 
 
@@ -699,7 +701,7 @@ def workspace_select(shell: WorkspaceShell) -> None:
 
     create_option = "[ + Create new workspace ]"
     workspace_options = workspaces + [create_option]
-    selected_idx = shell._questionary_select("Select a workspace:", workspace_options)
+    selected_idx = _prompt_events.ask_as("workspaces.workspace_select", shell._questionary_select)("Select a workspace:", workspace_options)
     if selected_idx is None:
         return
 
@@ -745,6 +747,22 @@ def workspace_select(shell: WorkspaceShell) -> None:
             shell.current_workspace or "", "workspace"
         )
         print_success(f"Workspace '{marked_workspace_name}' selected.")
+        _announce_password_recovery_left(shell)
+
+
+def _announce_password_recovery_left(shell: WorkspaceShell) -> None:
+    """Say when an earlier session left password recovery in this workspace. Never raises."""
+    try:
+        from adscan_internal.services.password_recovery.recover import (  # noqa: PLC0415
+            session_notice,
+        )
+
+        line = session_notice(shell)
+        if line:
+            print_info(line)
+    except Exception as exc:  # noqa: BLE001 - a notice never blocks opening a workspace
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def workspace_show(shell: WorkspaceShell) -> None:

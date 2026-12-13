@@ -4,7 +4,8 @@ Labels: Kennwort and Passwort (Wiktionary 'password') with their plurals;
 Benutzername (Wiktionary 'username'). German writes compounds as one word
 (Standardkennwort, Initialpasswort, Benutzerkennwort), so the labels join on
 the left; a right boundary stays, so Kennwortrichtlinie ("password policy") is
-not read as a label. Deliberately absent: Schlüssel ("key").
+not read as a label. Schlüssel ("key") is deliberately absent from the labels;
+it is a word of the secret_key concept, which only the share rule compiler reads.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from adscan_core.directory_locale.model import (
     DirectoryLocale,
     LanguageEvidence,
     account,
+    concept,
     password,
 )
 from adscan_core.directory_locale.scripts import LATIN
@@ -29,6 +31,35 @@ LOCALE = DirectoryLocale(
         password("passwort", joins_left=True),
         password("passwörter", joins_left=True),
         account("benutzername"),
+    ),
+    concepts=(
+        concept(
+            "pin",
+            "geheimzahl",
+            "pin-code",
+            "pin-nummer",
+            sources=(_sources.WIKTIONARY_PIN,),
+            joins_left=True,
+        ),
+        concept(
+            "secret_key",
+            "schlüssel",
+            sources=(_sources.WIKTIONARY_KEY,),
+            joins_left=True,
+        ),
+        concept(
+            "credentials",
+            "anmeldedaten",
+            sources=(_sources.WIKTIONARY_CREDENTIALS,),
+            joins_left=True,
+        ),
+        concept(
+            "access_code",
+            "zugangscode",
+            sources=(_sources.WIKTIONARY_ACCESS_CODE,),
+            joins_left=True,
+        ),
+        concept("passphrase", "passphrase", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
     ),
     legacy_encodings=("cp1252", "latin_1"),
     scanner_rule="DE Kennwort Inline",
@@ -140,5 +171,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_USERNAME,
         _sources.SCANNER_RULES,
         _sources.PRODUCTION_DETECTOR,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

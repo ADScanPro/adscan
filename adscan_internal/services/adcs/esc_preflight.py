@@ -1,5 +1,7 @@
 """Pre-flight Rich UX panel and confirmation for ESC exploitation flows."""
 from __future__ import annotations
+
+from adscan_core import prompt_events as _prompt_events
 from typing import TYPE_CHECKING
 from rich.box import ROUNDED
 from rich.panel import Panel
@@ -253,4 +255,4 @@ def print_esc_preflight(
         (title_text, "bold"),
     )
     console.print(Panel(body, title=title, border_style=border, box=ROUNDED, padding=(0, 1)))
-    return confirm_ask("  Proceed?", default=True)
+    return _prompt_events.ask_as("esc_preflight.print_esc_preflight", confirm_ask)("  Proceed?", default=True)

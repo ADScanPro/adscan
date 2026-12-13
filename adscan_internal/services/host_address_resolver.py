@@ -29,6 +29,8 @@ address. It is import-light: heavy / shell-coupled helpers are imported lazily.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import ipaddress
 import os
 import time
@@ -925,7 +927,7 @@ def _prompt_operator_for_ip(*, host: str) -> Optional[str]:
     """
     host_masked = mark_sensitive(host, "domain")
     while True:
-        answer = prompt_ask(
+        answer = _prompt_events.ask_as("host_address_resolver.prompt_operator_for_ip", prompt_ask)(
             f'IP address for {host_masked} (or "skip")',
             default="skip",
         )

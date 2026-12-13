@@ -10,10 +10,12 @@ from adscan_core.graph_store.interface import (
     GraphStore,
     GraphStoreError,
     GraphStoreFrozenError,
+    GraphStoreLockedError,
     GraphStoreVersionError,
     UnitWriter,
     graph_store_dir,
     graph_store_exists,
+    open_ephemeral_graph_store,
     open_graph_store,
 )
 from adscan_core.graph_store.records import (
@@ -39,6 +41,7 @@ __all__ = (
     "GraphStore",
     "GraphStoreError",
     "GraphStoreFrozenError",
+    "GraphStoreLockedError",
     "GraphStoreVersionError",
     "ObjectRecord",
     "OverlayOp",
@@ -48,5 +51,6 @@ __all__ = (
     "UnitWriter",
     "graph_store_dir",
     "graph_store_exists",
+    "open_ephemeral_graph_store",
     "open_graph_store",
 )

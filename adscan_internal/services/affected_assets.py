@@ -2392,6 +2392,13 @@ def _render_single_entity_row(
     text = _entity_display(entity)
     if not text:
         return None
+    location = str(entity.get("location") or "").strip()
+    if location and str(entity.get("type") or "").strip().lower() == "template":
+        # A template is one instance per authority: named with it, in the
+        # report language, through the one AD CS instance wording.
+        from adscan_core.reporting.adcs_step_instances import instance_label  # noqa: PLC0415
+
+        text = instance_label({"template": text, "ca": location}) or text
     return AffectedAssetDisplayRow(
         kind="bullet",
         text=text,
@@ -2955,6 +2962,7 @@ def build_affected_notes_display_entries(
     # derivation, shared with the LITE report and the web.
     from adscan_core.reporting.file_evidence import (  # noqa: PLC0415
         file_evidence_lines,
+        file_evidence_method_line,
         file_evidence_omitted_line,
     )
 
@@ -2964,6 +2972,9 @@ def build_affected_notes_display_entries(
     omitted = file_evidence_omitted_line(details)
     if omitted:
         entries.append(("bullet", omitted))
+    method = file_evidence_method_line(details)
+    if method:
+        entries.append(("bullet", method))
     if notes.get("share_path") and not evidence_lines:
         entries.append(("bullet", tr("Share: {share}", share=notes["share_path"])))
     if notes.get("artifact"):

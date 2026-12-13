@@ -86,6 +86,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core import telemetry, tier
 from adscan_core.credential_origins import NOT_RECOVERED_ORIGINS, ORIGIN_ADSCAN_PROVISIONED
 from adscan_core.reporting.execution_failure_explanations import (
@@ -1150,7 +1151,7 @@ def _account_names(domain_dir: Path) -> frozenset[str]:
     """
     names: set[str] = set()
     for filename in ("users.json", "computers.json"):
-        payload = _read_json(str(domain_dir / "inventory" / filename))
+        payload = _read_json(str(inventory_file_in_dir(domain_dir, filename)))
         records = payload.get("records") if isinstance(payload, dict) else None
         for record in records or []:
             if not isinstance(record, dict):
@@ -1478,7 +1479,7 @@ def _inventory_rows(
         if stats.get(key) is not None:
             rows.append((label, str(stats[key])))
 
-    index = _read_json(str(domain_dir / "inventory" / "index.json"))
+    index = _read_json(str(inventory_file_in_dir(domain_dir, "index.json")))
     if isinstance(index, dict):
         totals = index.get("totals")
         if isinstance(totals, dict):
@@ -1553,7 +1554,7 @@ def _dc_operating_system(domain_dir: Path) -> str | None:
     front-matter omits the field) when neither is available, rather than a
     silently-wrong value.
     """
-    payload = _read_json(str(domain_dir / "inventory" / "computers.json"))
+    payload = _read_json(str(inventory_file_in_dir(domain_dir, "computers.json")))
     records = payload.get("records") if isinstance(payload, dict) else None
     if not isinstance(records, list):
         return None

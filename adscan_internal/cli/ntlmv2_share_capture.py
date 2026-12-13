@@ -12,6 +12,8 @@ graph-driven attack step can reuse it without touching this file.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import shlex
 from typing import Any
 
@@ -184,13 +186,13 @@ def run_capture_ntlm_share_drop(shell: Any, args: str) -> None:
             "vector; the primary '.url' vector triggers on a plain folder browse, while "
             ".library-ms triggers in the Libraries view."
         )
-        if not confirm_ask("Proceed with the .library-ms fallback bait?", default=False):
+        if not _prompt_events.ask_as("ntlmv2_share_capture.run_capture_ntlm_share_drop.proceed_library_ms_fallback", confirm_ask)("Proceed with the .library-ms fallback bait?", default=False):
             print_info("[~] NTLM share-drop capture cancelled by operator (file-type approval).")
             return
 
     # ── Identifiable-ADscan filename prompt with default ─────────────────────
     default_name = parsed["filename"] or default_bait_filename(file_type)
-    filename = prompt_ask(
+    filename = _prompt_events.ask_as("ntlmv2_share_capture.run_capture_ntlm_share_drop.bait_filename_identifiable_cleaned", prompt_ask)(
         "Bait filename (identifiable to ADscan; cleaned up after capture)",
         default=default_name,
     ).strip() or default_name

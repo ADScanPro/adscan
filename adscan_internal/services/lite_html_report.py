@@ -225,13 +225,21 @@ from adscan_core.reporting.reach_claim import (
     reaches_full_compromise_clause,
     ordinary_accounts_reach_sentence,
     tier0_reach_sub_phrase,
+    unlisted_reach_sentence,
     validated_accounts_sentence,
 )
 from adscan_core.reporting.severity_methodology import severity_methodology_view
 from adscan_core.reporting.share_credential_verification import (
     source_verification_label_for_step,
 )
-from adscan_core.reporting.technical_report import _get_technical_report_path
+from adscan_core.reporting.finding_confidence import (
+    SEVERITY_ONCE_CONFIRMED_FIELD,
+    once_confirmed_line,
+)
+from adscan_core.reporting.technical_report import (
+    _get_technical_report_path,
+    method_changed_in_report,
+)
 from adscan_core.reporting.time_to_compromise import (
     AssessmentDuration,
     TimeToCompromise,
@@ -241,11 +249,12 @@ from adscan_core.reporting.time_to_compromise import (
 )
 from adscan_core.reporting.unauthenticated_reach import (
     UNAUTHENTICATED_REACH_BADGE,
-    UNAUTHENTICATED_REACH_SO_WHAT,
     path_is_unauthenticated_reachable,
     step_is_unauthenticated_reachable,
+    step_reached_via,
     unauthenticated_domain_breaker_present,
     unauthenticated_headline,
+    unauthenticated_reach_view,
 )
 from adscan_core.reporting.i18n import active_report_language
 from adscan_core.reporting.vuln_catalog_meta import VULN_CATALOG_META, vuln_category, vuln_title
@@ -259,6 +268,7 @@ from adscan_internal.services.adcs_path_display import (
     extract_adcs_template_names,
 )
 from adscan_core.reporting.file_evidence import (
+    file_evidence_method_line,
     file_evidence_omitted_line,
     file_evidence_view,
 )
@@ -320,6 +330,7 @@ from adscan_internal.services.environment_change_ledger import (
     EnvironmentChangeResolution,
     resolve_environment_changes,
 )
+from adscan_internal.services.client_exposure_figures import aggregate_reach_completeness
 from adscan_internal.services.exposure_score_service import (
     DomainUserReach,
     aggregate_tier0_population,
@@ -574,6 +585,16 @@ class FindingRow:
     #: there is nothing to reconcile and the card stays one chip.
     baseline_severity: str = ""
     baseline_score: Optional[float] = None
+    #: The worst instance's ADscan vector when the per-instance model graded
+    #: the finding (``adscan_core.severity_model``), printed under the chip.
+    severity_vector: str = ""
+    #: The grading method and the reach sentence, for the free report's method
+    #: notice and "n of N" line (review items B4 / B7).
+    severity_method: str = ""
+    severity_reach: str = ""
+    #: The grade a finding held at its evidence band takes once the client
+    #: confirms it, in the shared wording (finding_confidence.once_confirmed_line).
+    once_confirmed: str = ""
     #: The files this finding was read out of, each named well enough for the
     #: client's administrator to open it on their own server: a scan may keep no
     #: copy of them (the Production-sensitive default), so the finding carries
@@ -583,6 +604,7 @@ class FindingRow:
     files: tuple[dict[str, Any], ...] = ()
     #: One line for the files the cap left out of ``files`` (``""`` when none).
     files_omitted_line: str = ""
+    files_method_line: str = ""
     #: Which constrained-delegation shape the finding carries
     #: (constrained_delegation SSOT view), ``""`` for every other finding.
     delegation_variant_heading: str = ""
@@ -1258,6 +1280,20 @@ class LiteReportModel:
 # --- Pure builders ----------------------------------------------------------
 
 
+def _severity_method_label(method: object) -> str:
+    """The grading method in words for the free report (review item B7)."""
+    from adscan_core.severity_model.words import method_label  # noqa: PLC0415
+
+    return method_label(method)
+
+
+def _severity_reach_line(reach: object) -> str:
+    """The "n of N standard accounts" line for the free report (review item B4)."""
+    from adscan_core.severity_model.words import reach_sentence  # noqa: PLC0415
+
+    return reach_sentence(dict(reach) if isinstance(reach, dict) else None)
+
+
 def _finding_mitre(key: str) -> tuple[dict[str, str], ...]:
     """Return the ATT&CK technique cells for a finding key (LITE slice)."""
     meta = VULN_CATALOG_META.get(str(key)) or {}
@@ -1702,8 +1738,15 @@ def _collect_findings(
                 score=rating.score if rating is not None else None,
                 baseline_severity=baseline_band,
                 baseline_score=baseline_score,
+                severity_vector=str(finding.get("adscan_severity_vector") or ""),
+                severity_method=_severity_method_label(finding.get("adscan_severity_method")),
+                severity_reach=_severity_reach_line(finding.get("adscan_severity_reach")),
+                once_confirmed=once_confirmed_line(
+                    key, severity, finding.get(SEVERITY_ONCE_CONFIRMED_FIELD)
+                ),
                 files=tuple(file_evidence_view(finding.get("details"))),
                 files_omitted_line=file_evidence_omitted_line(finding.get("details")),
+                files_method_line=file_evidence_method_line(finding.get("details")),
                 delegation_variant_heading=(_variant or {}).get("heading", ""),
                 delegation_variant_label=(_variant or {}).get("label", ""),
                 poisoning_outcome=(
@@ -1855,7 +1898,10 @@ def _with_source_verification(narrative: str, step: dict[str, Any]) -> str:
     # The SO-WHAT for a CISO: this step needed NO credential (proven over a null
     # session). Gated to the proven attribute only; absent => unchanged.
     if step_is_unauthenticated_reachable(step):
-        badge = f"{gettext(UNAUTHENTICATED_REACH_BADGE)}. {gettext(UNAUTHENTICATED_REACH_SO_WHAT)}"
+        # The SO-WHAT of the step's own origin (a share read, a capture on the
+        # segment, network access alone), from the same view the PRO report reads.
+        so_what = unauthenticated_reach_view(reached_via=step_reached_via(step))["so_what"]
+        badge = f"{gettext(UNAUTHENTICATED_REACH_BADGE)}. {so_what}"
         narrative = badge if not narrative else join_sentences((narrative.rstrip(), badge))
     return narrative
 
@@ -1957,7 +2003,7 @@ def _step_status_reason(step: dict[str, Any], relation: str) -> str:
         view = step_status_reason_view(step.get("status"), details, relation=relation)
     if not isinstance(view, dict) or not view.get("has_reason"):
         return ""
-    if not is_attempted_step_status(step.get("status")):
+    if not is_attempted_step_status(step.get("status"), details):
         return ""
     return str(view.get("client_note") or "")
 
@@ -2059,6 +2105,7 @@ def _build_path_rows(
     than dropped, so the counts have to match it.
     """
     from adscan_core.reporting.cross_domain_reach import also_reaches_domains_line
+    from adscan_core.reporting.route_step_actor import number_proving_paths
     from adscan_internal.services.attack_graph_core import fold_origin_stories
     from adscan_internal.services.report_attack_paths import (
         build_origin_footholds_summary,
@@ -2094,7 +2141,15 @@ def _build_path_rows(
     policy_extra_routes = policy_cut_tail[:MAX_POLICY_CUT_EXTRA_PATHS]
     rendered_slice.extend(policy_extra_routes)
     rendered_routes = len(rendered_slice)
-    folded_slice = fold_origin_stories([dict(p) for p in rendered_slice])
+    folded_slice = [
+        p for p in fold_origin_stories([dict(p) for p in rendered_slice]) if isinstance(p, dict)
+    ]
+    # A step this route reused from another route names the printed route that
+    # proved it ("Proven on Path 06"), by this document's own numbering.
+    number_proving_paths(
+        [(position, path) for position, path in enumerate(folded_slice, 1)],
+        number_of=lambda n: f"{n:02d}",
+    )
 
     rows: list[AttackPathRow] = []
     for path in folded_slice:
@@ -3270,6 +3325,13 @@ _HARDENING_REASON_PHRASES: dict[str, str] = {
     "reflection": gettext_noop(
         "the single-domain-controller topology mitigates NTLM self-relay"
     ),
+    # AD CS relay to a certification authority on the domain's only DC
+    # (``relay_status_constants.ADCS_SELF_RELAY_CLIENT_SENTENCE``).
+    "also hosts the certificate authority": gettext_noop(
+        "Not exploitable in this topology: the domain's only domain controller also "
+        "hosts the certificate authority, and a host's authentication cannot be "
+        "relayed back to itself."
+    ),
 }
 
 
@@ -3667,6 +3729,15 @@ def build_report_model(
         reach_awaiting_wait=reach_awaiting_wait,
         partial_routes=sum(v.entry_proven for v in domain_verdicts),
     )
+    # The accounts the figure counts through their reach with no listed route,
+    # declared after it (the shared derivation the paid report and the web use):
+    # the report never claims a route it cannot show.
+    _unlisted = aggregate_reach_completeness(domains, "domain_breaker")
+    _unlisted_line = unlisted_reach_sentence(
+        int(_unlisted.get("count") or 0), _unlisted.get("accounts") or []
+    )
+    if verdict_reach and _unlisted_line:
+        verdict_reach = f"{verdict_reach} {_unlisted_line}"
     # The headline exposure figure, LABELLED distinctly from the posture score.
     # Resolved from the SAME shared DomainUserReach SSOT and the SAME branch the
     # verdict prose leads with (ordinary share when the Tier split reconciled,
@@ -3851,6 +3922,7 @@ def build_report_model(
         # the absence as the assessor's decision when one was recorded.
         severity_methodology=severity_methodology_view(
             no_framework_applies=_no_framework_decision(technical_report),
+            method_changed=method_changed_in_report(technical_report),
         ),
         # Endpoint defense, merged across domains by the shared SSOT. The free
         # report carries the two statements and the per-state counts; the
@@ -5314,6 +5386,10 @@ ul.hardening-list > li {
 /* The published severity method. Two columns, same hairline table as the tier
    legend it sits beside, so the reference pages read as one register. */
 .sevmeth-table { table-layout: fixed; }
+.sevmeth-sub { font-size: 10pt; margin: 5mm 0 2mm; }
+.sevmeth-grid { margin-top: 3mm; font-size: 7.5pt; }
+.sevmeth-grid caption { text-align: left; font-weight: 700; padding-bottom: 1mm; }
+.sevmeth-grid td.mono, .ds-fineprint .mono { font-family: var(--font-mono); }
 .sevmeth-table th.col-sevmeth-k { width: 26%; }
 .sevmeth-table th.col-sevmeth-b { width: 74%; }
 .tier-label { font-weight: 700; color: var(--text); line-height: 1.35; }
@@ -6034,6 +6110,55 @@ ul.hardening-list > li {
       <b>{% trans %}What follows from it.{% endtrans %}</b>{{ sentence_gap }}{% for rule in m.severity_methodology.finding.rules %}{{ rule }}{{ sentence_gap if not loop.last }}{% endfor %}
     </div>
     {% endif %}
+    {% set _inst = m.severity_methodology.instance %}
+    {% if _inst %}
+    {# The per-instance model, the same block the paid report prints, so a
+       printed vector recomputes from this document alone. #}
+    <h3 class="sevmeth-sub">{{ _inst.heading }}</h3>
+    <div class="ds-fineprint">{{ _inst.lead }}{{ sentence_gap }}{{ _inst.composition }}</div>
+    <table class="adscan-table sevmeth-table">
+      <thead>
+        <tr>
+          <th class="col-sevmeth-k">{% trans %}Input{% endtrans %}</th>
+          <th class="col-sevmeth-b">{% trans %}What it reads{% endtrans %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in _inst.inputs %}
+        <tr>
+          <td><div class="tier-label">{{ item.name }}</div></td>
+          <td class="tier-meaning">{{ item.body }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% for line in _inst.formula %}<div class="ds-fineprint">{{ line }}</div>{% endfor %}
+    <div class="ds-fineprint">{% for rule in _inst.rules %}{{ rule }}{{ sentence_gap if not loop.last }}{% endfor %}</div>
+    <div class="ds-fineprint">{{ _inst.not_graded }}</div>
+    {% for table in _inst.tables %}
+    <table class="adscan-table sevmeth-grid">
+      <caption>{{ table.title }}</caption>
+      <thead><tr>{% for col in table.columns %}<th>{{ col }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for row in table.rows %}
+        <tr>{% for cell in row %}<td{% if loop.index0 == 1 %} class="mono"{% endif %}>{{ cell }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endfor %}
+    {% if _inst.examples %}
+    <h3 class="sevmeth-sub">{{ _inst.examples_heading }}</h3>
+    {% for ex in _inst.examples %}
+    <div class="ds-fineprint"><span class="mono">{{ ex.vector }}</span>{{ sentence_gap }}{% for line in ex.lines %}{{ line }}{{ sentence_gap if not loop.last }}{% endfor %}</div>
+    {% endfor %}
+    {% endif %}
+    <div class="ds-fineprint">{{ _inst.version }}</div>
+    {% endif %}
+    {% if m.severity_methodology.method_change %}
+    <div class="ds-fineprint">
+      <b>{{ m.severity_methodology.method_change.heading }}{{ full_stop }}</b>{{ sentence_gap }}{{ m.severity_methodology.method_change.body }}
+    </div>
+    {% endif %}
     {# The paid report's "why no CVSS column appears" annex is deliberately NOT
        rendered here. It defends the absence of a score column against a
        regulated reader's expectation, which is a question the paid audit
@@ -6307,25 +6432,28 @@ ul.hardening-list > li {
             {% if f.files %}
             <ul class="finding-files">
               {%- for file in f.files %}
-              <li><code>{{ file.locator }}</code>{{ file.suffix }}{{ full_stop }}{{ sentence_gap }}{{ file.reason }}{% if file.readers and file.readers.line %}{{ sentence_gap }}{{ file.readers.line }}{% endif %}</li>
+              <li><code>{{ file.locator }}</code>{{ file.suffix }}{{ full_stop }}{{ sentence_gap }}{{ file.reason }}{% if file.summary %}{{ sentence_gap }}{{ file.summary }}{% endif %}{% if file.likelihood %}{{ sentence_gap }}{{ file.likelihood }}{% endif %}{% if file.readers and file.readers.line %}{{ sentence_gap }}{{ file.readers.line }}{% endif %}{% if file.owner %}{{ sentence_gap }}{{ file.owner }}{% endif %}{% if file.action %}{{ sentence_gap }}{{ file.action }}{% endif %}</li>
               {%- endfor %}
               {%- if f.files_omitted_line %}<li class="finding-files-more">{{ f.files_omitted_line }}</li>{% endif -%}
+              {%- if f.files_method_line %}<li class="finding-files-more">{{ f.files_method_line }}</li>{% endif -%}
             </ul>
             {% endif %}
           </td>
-          {# The grade the finding is COUNTED at, with the figure behind it, and
-             the baseline beneath it when this directory's own conditions raised
-             the rating. The severity annex in this document promises exactly
-             that pairing, and the pair is also the cheapest answer to "why is
-             this Critical": the reader sees the lift instead of being told one
-             happened. Both numerics are read from the rating the scan persisted,
-             never recomputed here, so they are the same figures the paid report
-             prints. An artifact written before the rating existed carries no
-             score and renders the band alone. #}
+          {# The band the finding is COUNTED at, its ADscan vector, and the
+             baseline band beneath it when this directory's own conditions raised
+             the rating. No number is printed: the annex states the 0 to 100
+             scale and the vector recomputes the score, so a 0 to 10 figure here
+             would contradict it (auditor review 3, N4; spec decision 4). #}
           <td>
-            <span class="chip {{ f.severity }}">{{ f.severity_label|lower }}{% if f.score is not none %} {{ format_decimal(f.score, 1) }}{% endif %}</span>
-            {% if f.baseline_severity and f.baseline_score is not none %}
-            <div class="finding-baseline-ref">{% trans band=f.baseline_severity_label|lower, score=format_decimal(f.baseline_score, 1) %}baseline {{ band }} {{ score }}{% endtrans %}</div>
+            <span class="chip {{ f.severity }}">{{ f.severity_label|lower }}</span>
+            {% if f.severity_vector %}
+            <div class="finding-baseline-ref" translate="no">{{ f.severity_vector }}</div>
+            {% endif %}
+            {% if f.severity_reach %}<div class="finding-baseline-ref">{{ f.severity_reach }}</div>{% endif %}
+            {% if f.severity_method %}<div class="finding-baseline-ref">{{ f.severity_method }}</div>{% endif %}
+            {% if f.once_confirmed %}<div class="finding-baseline-ref">{{ f.once_confirmed }}</div>{% endif %}
+            {% if f.baseline_severity and not f.severity_vector %}
+            <div class="finding-baseline-ref">{% trans band=f.baseline_severity_label|lower %}catalog baseline {{ band }}{% endtrans %}</div>
             {% endif %}
           </td>
           <td>

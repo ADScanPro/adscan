@@ -31,6 +31,15 @@ MESSAGES: dict[str, Message] = {
     "partly proven": "demostrada en parte",
     "attempted, not completed": "intentada, no completada",
     "not walked end to end": "no recorrida de principio a fin",
+    'later steps proven on another route': "pasos posteriores demostrados en otra ruta",
+    'ADscan recovered the password of {names}. The later steps of this route were proven on another route and not run again here.': {
+        "one": "ADscan recuperó la contraseña de {names}. Los pasos posteriores de esta ruta se demostraron en otra ruta y no se volvieron a ejecutar aquí.",
+        "other": "ADscan recuperó las contraseñas de {names}. Los pasos posteriores de esta ruta se demostraron en otra ruta y no se volvieron a ejecutar aquí.",
+    },
+    'Through {names}, the later steps of this route were proven on another route and not run again here.': {
+        "one": "A través de {names}, los pasos posteriores de esta ruta se demostraron en otra ruta y no se volvieron a ejecutar aquí.",
+        "other": "A través de {names}, los pasos posteriores de esta ruta se demostraron en otra ruta y no se volvieron a ejecutar aquí.",
+    },
     "{lead}: {names}.": "{lead}: {names}.",
     "{n} more": "{n} más",
     "{n} account can open this route once its password is recovered.": {

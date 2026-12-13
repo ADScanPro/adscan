@@ -5,6 +5,8 @@ This module handles ACE enumeration and other BloodHound operations.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from typing import TYPE_CHECKING, Any, Protocol
@@ -2648,7 +2650,7 @@ def run_show_attack_paths(
 
                 if hasattr(shell, "_questionary_select"):
                     flat_with_exit = flat[:-1] + ["Exit"]
-                    sel = shell._questionary_select("Select an action:", flat_with_exit)
+                    sel = _prompt_events.ask_as("attack_graph_reports.run_show_attack_paths.interactive_detail_loop.select_action", shell._questionary_select)("Select an action:", flat_with_exit)
                     if sel is None or sel >= len(flat_with_exit) - 1:
                         return
                     if sel < len(attack_paths):
@@ -2668,7 +2670,7 @@ def run_show_attack_paths(
                             return
                     continue
 
-                raw = Prompt.ask("Select (0 to exit)", default="1")
+                raw = _prompt_events.ask_as("attack_graph_reports.run_show_attack_paths.interactive_detail_loop.select_0_exit", Prompt.ask)("Select (0 to exit)", default="1")
                 try:
                     n = int(raw)
                 except ValueError:
@@ -3579,7 +3581,7 @@ def _process_aces_for_exploitation(
                 password = shell.domains_data[domain]["credentials"][username]
 
             if "forcechangepassword" in acl:
-                respuesta = confirm_directory_change(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_forcechangepassword_privilege", confirm_directory_change)(
                     shell,
                     "Do you want to exploit the ForceChangePassword privilege on "
                     f"{display_name}?",
@@ -3601,7 +3603,7 @@ def _process_aces_for_exploitation(
                         f"WriteSPN exploitation is only supported for user/computer targets (got {target_type})."
                     )
                 else:
-                    respuesta = confirm_directory_change(
+                    respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_writespn_targeted_kerberoast", confirm_directory_change)(
                         shell,
                         "Do you want to exploit WriteSPN (Targeted Kerberoast) on "
                         f"{display_name}?",
@@ -3624,7 +3626,7 @@ def _process_aces_for_exploitation(
                 if target_type in ("user", "computer"):
                     if not ace.get("target_enabled", True):
                         print_warning(f"Target user {display_name} is disabled.")
-                        enable_respuesta = confirm_directory_change(
+                        enable_respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.try_enable_account_first", confirm_directory_change)(
                             shell, "Do you want to try to enable the account first?",
                             change_class=CHANGE_CLASS_ACCOUNT_ENABLED,
                         )
@@ -3642,7 +3644,7 @@ def _process_aces_for_exploitation(
                             )
                             continue
 
-                    respuesta = confirm_directory_change(
+                    respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_genericall_genericwrite_privilege", confirm_directory_change)(
                         shell,
                         "Do you want to exploit the GenericAll/GenericWrite "
                         f"privilege on {display_name}?",
@@ -3660,7 +3662,7 @@ def _process_aces_for_exploitation(
                     # The technique is OU inheritance abuse, and only GenericAll
                     # can add the inheritable entry (GenericWrite has no
                     # WRITE_DAC).
-                    respuesta = "genericall" in acl and confirm_directory_change(
+                    respuesta = "genericall" in acl and _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_genericall_privilege", confirm_directory_change)(
                         shell,
                         "Do you want to exploit the GenericAll "
                         f"privilege on {display_name}?",
@@ -3675,7 +3677,7 @@ def _process_aces_for_exploitation(
                             target_domain,
                         )
                 elif target_type == "group":
-                    respuesta = confirm_directory_change(
+                    respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_genericall_genericwrite_privilege_2", confirm_directory_change)(
                         shell,
                         "Do you want to exploit the GenericAll/GenericWrite "
                         f"privilege on {display_name}?",
@@ -3684,7 +3686,7 @@ def _process_aces_for_exploitation(
                     if respuesta:
                         marked_username = mark_sensitive(username, "user")
                         changed_username = strip_sensitive_markers(
-                            Prompt.ask(
+                            _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.enter_user_add", Prompt.ask)(
                                 "Enter the user you want to add: ",
                                 default=marked_username,
                             )
@@ -3699,7 +3701,7 @@ def _process_aces_for_exploitation(
                         )
 
             if "addself" in acl:
-                respuesta = confirm_directory_change(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_addself_privilege", confirm_directory_change)(
                     shell,
                     f"Do you want to exploit the AddSelf privilege on {display_name}?",
                     check_id="step:addself",
@@ -3715,7 +3717,7 @@ def _process_aces_for_exploitation(
                     )
 
             if "addmember" in acl:
-                respuesta = confirm_directory_change(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_addmember_privilege", confirm_directory_change)(
                     shell,
                     f"Do you want to exploit the AddMember privilege on {display_name}?",
                     check_id="step:addmember",
@@ -3723,7 +3725,7 @@ def _process_aces_for_exploitation(
                 if respuesta:
                     marked_username = mark_sensitive(username, "user")
                     changed_username = strip_sensitive_markers(
-                        Prompt.ask(
+                        _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.enter_user_add_2", Prompt.ask)(
                             "Enter the user you want to add: ",
                             default=marked_username,
                         )
@@ -3738,7 +3740,7 @@ def _process_aces_for_exploitation(
                     )
 
             if "readgmsapassword" in acl:
-                respuesta = Confirm.ask(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_readgmsapassword_privilege", Confirm.ask)(
                     "Do you want to exploit the ReadGMSAPassword privilege on "
                     f"{display_name}?",
                     default=True,
@@ -3749,7 +3751,7 @@ def _process_aces_for_exploitation(
                     )
 
             if "readlapspassword" in acl:
-                respuesta = Confirm.ask(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_readlapspassword_privilege", Confirm.ask)(
                     "Do you want to exploit the ReadLAPSPassword privilege on "
                     f"{display_name}?",
                     default=True,
@@ -3766,7 +3768,7 @@ def _process_aces_for_exploitation(
                     marked_destino = mark_sensitive(
                         target_username, "domain" if target_type == "domain" else "user"
                     )
-                    respuesta = confirm_directory_change(
+                    respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_writedacl_privilege", confirm_directory_change)(
                         shell,
                         "Do you want to exploit the WriteDacl privilege on "
                         f"{marked_destino}?",
@@ -3792,7 +3794,7 @@ def _process_aces_for_exploitation(
                         elif (
                             writedacl_ok
                             and target_type == "user"
-                            and confirm_directory_change(
+                            and _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.writedacl_applied_exploit_genericall", confirm_directory_change)(
                                 shell,
                                 "WriteDacl applied. Do you want to exploit GenericAll on "
                                 f"{marked_destino} now?",
@@ -3810,7 +3812,7 @@ def _process_aces_for_exploitation(
                         elif (
                             writedacl_ok
                             and target_type == "group"
-                            and confirm_directory_change(
+                            and _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.writedacl_applied_add_member", confirm_directory_change)(
                                 shell,
                                 "WriteDacl applied. Do you want to add a member to "
                                 f"{marked_destino} now?",
@@ -3819,7 +3821,7 @@ def _process_aces_for_exploitation(
                         ):
                             marked_username = mark_sensitive(username, "user")
                             changed_username = strip_sensitive_markers(
-                                Prompt.ask(
+                                _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.enter_user_add_3", Prompt.ask)(
                                     "Enter the user you want to add: ",
                                     default=marked_username,
                                 )
@@ -3836,7 +3838,7 @@ def _process_aces_for_exploitation(
             if "writeowner" in acl:
                 target_type = ace.get("tipodestino", "").lower()
                 if target_type in ("group", "user"):
-                    respuesta = confirm_directory_change(
+                    respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_writeowner_privilege", confirm_directory_change)(
                         shell,
                         "Do you want to exploit the WriteOwner privilege on "
                         f"{display_name}?",
@@ -3855,7 +3857,7 @@ def _process_aces_for_exploitation(
                         )
                         if writeowner_ok:
                             marked_destino = mark_sensitive(target_username, "user")
-                            writedacl_respuesta = confirm_directory_change(
+                            writedacl_respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.writeowner_applied_successfully_try", confirm_directory_change)(
                                 shell,
                                 "WriteOwner applied successfully. Do you want to "
                                 f"try WriteDacl on {marked_destino} now?",
@@ -3873,7 +3875,7 @@ def _process_aces_for_exploitation(
 
             if "dcsync" in acl:
                 marked_destino = mark_sensitive(target_username, "domain")
-                respuesta = Confirm.ask(
+                respuesta = _prompt_events.ask_as("attack_graph_reports.process_aces_for_exploitation.exploit_dcsync_privilege_domain", Confirm.ask)(
                     "Do you want to exploit the DCSync privilege on domain "
                     f"{marked_destino}?",
                     default=True,
@@ -4228,7 +4230,7 @@ def ask_for_users(shell: BloodHoundShell, target_domain: str) -> None:
         run_users(shell, target_domain)
     else:
         marked_target_domain = mark_sensitive(target_domain, "domain")
-        if Confirm.ask(
+        if _prompt_events.ask_as("attack_graph_reports.users", Confirm.ask)(
             f"Do you want to enumerate users for the domain {marked_target_domain} from the collected graph?",
             default=True,
         ):
@@ -4742,52 +4744,71 @@ def _load_workspace_user_list(
         return []
 
 
+_SPRAWL_POSTURE: dict[str, str] = {
+    "critical": "Critical: Tier 0 concentration far above what this domain's size explains",
+    "high": "High: Tier 0 concentration well above what this domain's size explains",
+    "medium": "Medium: Tier 0 concentration above what this domain's size explains",
+    "low": "Low: Tier 0 concentration slightly above what this domain's size explains",
+    "none": "Controlled: Tier 0 concentration is plausible for this domain's size",
+}
+
+
 def _calculate_control_exposure_sprawl(
     *,
-    enabled_users: list[str],
-    control_exposed_users: list[str],
+    population_accounts: list[str],
+    tier_by_account: dict[str, str],
+    client_declared: set[str] | None = None,
+    tier0_by_control: dict[str, str] | None = None,
 ) -> dict[str, object]:
-    """Calculate control-exposure sprawl metrics from two user inventories."""
-    enabled_unique = sorted(
-        {str(user).strip() for user in enabled_users if str(user).strip()}
+    """Grade Tier 0 concentration with the privileged-population model (one SSOT).
+
+    ``population_accounts`` is the account population (``resolve_account_population``),
+    ``tier_by_account`` the stamped tier of each (the shared account grader), so the
+    count reads the same tiers as every other surface, client overrides included.
+    The verdict carries every input so the methodology annex can recompute it.
+    """
+    from adscan_core.reporting.privilege_population_model import (  # noqa: PLC0415
+        BAND_ORDER,
+        concentration,
     )
-    enabled_keys = {normalize_samaccountname(user) for user in enabled_unique}
-    enabled_keys.discard(None)  # type: ignore[arg-type]
 
-    privileged_unique = sorted(
-        {str(user).strip() for user in control_exposed_users if str(user).strip()}
-    )
-    privileged_in_enabled: list[str] = []
-    for user in privileged_unique:
-        normalized = normalize_samaccountname(user)
-        if normalized and normalized in enabled_keys:
-            privileged_in_enabled.append(user)
-
-    enabled_count = len(enabled_unique)
-    privileged_count = len(privileged_in_enabled)
-    ratio = (privileged_count / enabled_count) if enabled_count else 0.0
-
-    if privileged_count >= 20 or ratio >= 0.20:
-        posture = "Critical: Control-exposure identity sprawl"
-        exceeds_threshold = True
-    elif privileged_count >= 10 or ratio >= 0.10:
-        posture = "High: Control-exposed identity concentration is elevated"
-        exceeds_threshold = True
-    elif privileged_count >= 5 and ratio >= 0.05:
-        posture = "Moderate: Control-exposed identity footprint should be reduced"
-        exceeds_threshold = True
-    else:
-        posture = "Controlled: No material control-exposure sprawl detected"
-        exceeds_threshold = False
-
+    population = sorted({str(u).strip().lower() for u in population_accounts if str(u).strip()})
+    total = len(population)
+    tiers = {name: str(tier_by_account.get(name) or "tier2") for name in population}
+    tier0_users = sorted(n for n, t in tiers.items() if t.startswith("tier0"))
+    tier0_direct = [n for n in tier0_users if tiers[n] == "tier0_direct"]
+    tier1_users = [n for n, t in tiers.items() if t == "tier1"]
+    ordinary = total - len(tier0_users) - len(tier1_users)
+    verdict_t0 = concentration(len(tier0_users), "tier0", total, ordinary=ordinary)
+    verdict_direct = concentration(len(tier0_direct), "tier0_direct", total)
+    verdict_t1 = concentration(len(tier1_users), "tier1", total)
+    band = max(verdict_t0.band, verdict_direct.band, key=BAND_ORDER.index)
+    ratio = (len(tier0_users) / total) if total else 0.0
+    declared = sorted(n for n in tier0_users if n in (client_declared or set()))
+    # Tier 0 by control: an admin grant on a Tier 0 host, in no Tier 0 group. Counted
+    # like any Tier 0 account; listed with the host so the client reviews each one
+    # the way it reviews a Domain Admins member.
+    by_control = [
+        {"account": n, "host": (tier0_by_control or {})[n]}
+        for n in tier0_users
+        if n in (tier0_by_control or {})
+    ]
     return {
-        "enabled_user_count": enabled_count,
-        "control_exposure_count": privileged_count,
+        "enabled_user_count": total,
+        "control_exposure_count": len(tier0_users),
         "control_exposure_ratio": round(ratio, 4),
         "control_exposure_percentage": round(ratio * 100, 2),
-        "control_exposure_users": privileged_in_enabled or None,
-        "exceeds_threshold": exceeds_threshold,
-        "posture": posture,
+        "control_exposure_users": tier0_users or None,
+        "exceeds_threshold": band != "none",
+        "posture": _SPRAWL_POSTURE[band],
+        "band": band,
+        "concentration": {
+            "tier0": verdict_t0.as_dict(),
+            "tier0_direct": verdict_direct.as_dict(),
+            "tier1": verdict_t1.as_dict(),
+        },
+        "client_declared_tier0": declared or None,
+        "tier0_by_control": by_control or None,
     }
 
 
@@ -4803,8 +4824,9 @@ def _render_control_exposure_sprawl_summary(
     posture = str(metrics.get("posture") or "Unknown")
     privileged_users = metrics.get("control_exposure_users") or []
 
-    critical = percentage >= 20 or privileged_count >= 20
-    high = bool(metrics.get("exceeds_threshold")) and not critical
+    band = str(metrics.get("band") or "none")
+    critical = band == "critical"
+    high = band in {"high", "medium"}
     border_style, glyph, posture_style = _severity_palette(
         critical_hit=critical,
         high_hit=high,
@@ -4817,7 +4839,7 @@ def _render_control_exposure_sprawl_summary(
     # not weight them equally with the ratio.
     headline = Text()
     headline.append(f"{percentage:.2f}%  ", style=f"bold {posture_style.split()[-1]}")
-    headline.append("of enabled users carry control exposure\n", style="default")
+    headline.append("of enabled accounts are Tier 0\n", style="default")
     headline.append("Domain  ", style="dim")
     headline.append(
         f"{mark_sensitive(domain, 'domain')}", style=f"bold {ADSCAN_PRIMARY}"
@@ -4863,10 +4885,21 @@ def _render_control_exposure_sprawl_summary(
             severity=COLOR_CRIMSON if critical else COLOR_AMBER,
         ),
         Text(
-            "Users sourced from control_exposure_identities.txt.",
+            "Accounts graded Tier 0 in the account population.",
             style=COLOR_MUTED,
         ),
     )
+    tier0_verdict = (metrics.get("concentration") or {}).get("tier0") or {}
+    if tier0_verdict:
+        table.add_row(
+            Text("Expected for this size", style="default"),
+            Text(f"{float(tier0_verdict.get('expected') or 0):.1f}", style="bold"),
+            Text(
+                f"Tier 0 accounts are {float(tier0_verdict.get('ratio') or 0):.1f}x what a domain of "
+                f"{enabled_count} accounts plausibly needs (band: {band}).",
+                style=COLOR_MUTED,
+            ),
+        )
     table.add_row(
         Text("Control exposure ratio", style="default"),
         Text(
@@ -4942,60 +4975,162 @@ def _render_control_exposure_sprawl_summary(
 
 
 def run_tier0_highvalue_sprawl(shell: BloodHoundShell, domain: str) -> None:
-    """Assess control-exposure identity concentration using current inventories."""
+    """Assess Tier 0 concentration against the domain's size (privileged-population model)."""
     marked_domain = mark_sensitive(domain, "domain")
-    print_info(
-        f"Assessing control-exposure identity concentration on domain {marked_domain}"
-    )
+    print_info(f"Assessing Tier 0 concentration on domain {marked_domain}")
     try:
-        enabled_users = _load_workspace_user_list(
-            shell,
-            domain=domain,
-            filename="enabled_users.txt",
+        from adscan_internal.services.account_population import (  # noqa: PLC0415
+            resolve_account_population,
         )
-        if not enabled_users:
-            print_info_debug(
-                "[identity-sprawl] enabled_users.txt missing or empty; querying BloodHound."
-            )
-            enabled_users = shell._get_graph_service().get_users(domain=domain)
-            shell._write_user_list_file(domain, "enabled_users.txt", enabled_users)
-
-        control_exposed_users = _load_workspace_user_list(
-            shell,
-            domain=domain,
-            filename=CONTROL_EXPOSURE_IDENTITIES_FILENAME,
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            classify_accounts_by_privilege_tier,
+            load_attack_graph,
         )
-        if not control_exposed_users:
-            print_info_debug(
-                "[identity-sprawl] control_exposure_identities.txt missing or empty; rebuilding identity risk snapshot."
-            )
-            snapshot = load_or_build_identity_risk_snapshot(shell, domain)
-            control_exposed_users = (
-                snapshot.get("control_exposure_identities")
-                if isinstance(snapshot, dict)
-                else []
-            )
-            if not isinstance(control_exposed_users, list):
-                control_exposed_users = []
-            shell._write_user_list_file(
-                domain,
-                CONTROL_EXPOSURE_IDENTITIES_FILENAME,
-                control_exposed_users,
-            )
 
+        population = resolve_account_population(shell, domain)
+        if not population.available:
+            print_warning(
+                f"Tier 0 concentration not assessed on {marked_domain}: the account population could not be read."
+            )
+            return
+        accounts = population.sorted_accounts()
+        _breakdown, tier_map = classify_accounts_by_privilege_tier(shell, domain, accounts)
+        tier_by_account = {str(k).strip().lower(): str(v) for k, v in (tier_map or {}).items()}
+        graph = load_attack_graph(shell, domain)
         metrics = _calculate_control_exposure_sprawl(
-            enabled_users=enabled_users,
-            control_exposed_users=control_exposed_users,
+            population_accounts=accounts,
+            tier_by_account=tier_by_account,
+            client_declared=_client_declared_tier0_accounts(graph),
+            tier0_by_control=_tier0_by_control_accounts(graph),
         )
-        execute_tier0_highvalue_sprawl(
-            shell,
-            domain=domain,
-            metrics=metrics,
-        )
+        execute_tier0_highvalue_sprawl(shell, domain=domain, metrics=metrics)
     except Exception as exc:
         telemetry.capture_exception(exc)
-        print_error("Failed to assess control-exposure identity concentration.")
+        print_error("Failed to assess Tier 0 concentration.")
         print_exception(show_locals=False, exception=exc)
+
+
+def run_privileged_group_standing_members(shell: BloodHoundShell, domain: str) -> None:
+    """Report standing members of the groups Microsoft says must stay empty.
+
+    Spec ``2026-12-08-tier-policy-and-privilege-concentration-ssot`` section 7;
+    detection in ``services/privileged_group_standing_members``. The built-in
+    Administrator in Schema/Enterprise Admins of the forest root and the designated
+    cleanup account in Enterprise Admins are observations, never the finding.
+    """
+    marked_domain = mark_sensitive(domain, "domain")
+    try:
+        from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+            record_technical_finding,
+            retract_technical_finding,
+        )
+        from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+            load_attack_graph,
+        )
+        from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
+            cleanup_account_names,
+        )
+        from adscan_internal.services.graph_queries.inventories import (  # noqa: PLC0415
+            get_account_population_nodes,
+        )
+        from adscan_internal.services.privileged_group_standing_members import (  # noqa: PLC0415
+            has_finding,
+            standing_members,
+        )
+
+        graph = load_attack_graph(shell, domain)
+        if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), dict):
+            print_info_debug(f"[standing-members] no graph for {marked_domain}")
+            return
+        population_objects = {id(n) for n in get_account_population_nodes(graph, domain)}
+        population_ids = [k for k, n in graph["nodes"].items() if id(n) in population_objects]
+        groups = standing_members(
+            graph, population_ids=population_ids, cleanup_names=cleanup_account_names()
+        )
+        found = has_finding(groups)
+        populated_nesting = any(
+            member.get("population") for group in groups for member in group.members
+        )
+        details = {
+            "groups": [group.as_dict() for group in groups],
+            # Flat list the affected-assets derivation reads: one record per
+            # standing member, qualified by the group it sits in.
+            "standing_members": [
+                {**member, "group": group.label} for group in groups for member in group.members
+            ],
+            "member_count": sum(len(group.members) for group in groups),
+            "observation_count": sum(len(group.observations) for group in groups),
+        }
+        if not found:
+            retract_technical_finding(shell, domain, key="privileged_group_standing_members")
+        record_technical_finding(
+            shell,
+            domain,
+            key="privileged_group_standing_members",
+            value=found,
+            severity="critical" if populated_nesting else None,
+            details=details,
+        )
+        for group in groups:
+            for member in group.members:
+                print_warning(
+                    f"{mark_sensitive(member['member'], 'user')} is a standing member of "
+                    f"{mark_sensitive(group.label, 'user')}, a group that should stay empty."
+                )
+            for observation in group.observations:
+                print_info_verbose(
+                    f"{mark_sensitive(observation['member'], 'user')} in "
+                    f"{mark_sensitive(group.label, 'user')}: observation ({observation['reason']})."
+                )
+        if not found:
+            print_info(f"No standing members in the groups that should stay empty on {marked_domain}.")
+    except Exception as exc:
+        telemetry.capture_exception(exc)
+        print_exception(show_locals=False, exception=exc)
+        print_error("Failed to check the groups that should stay empty.")
+
+
+def _tier0_by_control_accounts(graph: object) -> dict[str, str]:
+    """sAMAccountName -> host, for the accounts that are Tier 0 by control.
+
+    Read from the stamps the tier finalisation left (``node_is_tier0_by_control``
+    and the host its ``tier_admin_floor`` names), never re-derived from edges.
+    """
+    from adscan_core.reporting.tier_basis import tier_control_of  # noqa: PLC0415
+    from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+        node_is_tier0_by_control,
+    )
+
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    out: dict[str, str] = {}
+    for node in (nodes or {}).values() if isinstance(nodes, dict) else ():
+        if not isinstance(node, dict) or str(node.get("kind") or "").lower() != "user":
+            continue
+        if not node_is_tier0_by_control(node):
+            continue
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        name = str(props.get("samaccountname") or "").strip().lower()
+        host, _group = tier_control_of(props)
+        if name:
+            out[name] = host
+    return out
+
+
+def _client_declared_tier0_accounts(graph: object) -> set[str]:
+    """sAMAccountNames whose Tier 0 comes from the client's own override."""
+    from adscan_core.tier_override import OVERRIDE_PROPERTY  # noqa: PLC0415
+
+    nodes = graph.get("nodes") if isinstance(graph, dict) else None
+    out: set[str] = set()
+    for node in (nodes or {}).values() if isinstance(nodes, dict) else ():
+        props = node.get("properties") if isinstance(node, dict) else None
+        if not isinstance(props, dict) or not isinstance(props.get(OVERRIDE_PROPERTY), dict):
+            continue
+        if str(props.get("privilege_tier") or "").startswith("tier0"):
+            name = str(props.get("samaccountname") or "").strip().lower()
+            if name:
+                out.add(name)
+    return out
 
 
 def run_pwdneverexpires(shell: BloodHoundShell, domain: str) -> None:
@@ -5287,36 +5422,34 @@ def execute_tier0_highvalue_sprawl(
         }
         shell.update_report_field(domain, "control_exposure_sprawl", value)
         try:
-            from adscan_core.reporting.technical_report import record_technical_finding
+            from adscan_core.reporting.privilege_population_model import (  # noqa: PLC0415
+                band_severity,
+            )
+            from adscan_core.reporting.technical_report import (  # noqa: PLC0415
+                record_technical_finding,
+                retract_technical_finding,
+            )
 
+            # The detector used to write ``control_exposure_sprawl``, a key the
+            # catalog does not know (title, knowledge and compliance mapping live
+            # under ``tier0_highvalue_sprawl``). Write the catalog key and drop the
+            # legacy one a previous run left in this workspace.
+            retract_technical_finding(shell, domain, key="control_exposure_sprawl")
+            if not metrics.get("exceeds_threshold"):
+                # A re-derived verdict owns this finding: a plausible count now
+                # retires a finding an earlier run (or the old flat rule) left.
+                retract_technical_finding(shell, domain, key="tier0_highvalue_sprawl")
             record_technical_finding(
                 shell,
                 domain,
-                key="control_exposure_sprawl",
+                key="tier0_highvalue_sprawl",
                 value=bool(metrics.get("exceeds_threshold")),
+                severity=band_severity(str(metrics.get("band") or "none")),
                 details=value,
                 evidence=[
                     {
                         "type": "artifact",
-                        "summary": "Enabled user inventory used for sprawl baseline",
-                        "artifact_path": domain_relpath(
-                            shell.domains_dir,
-                            domain,
-                            "enabled_users.txt",
-                        ),
-                    },
-                    {
-                        "type": "artifact",
-                        "summary": "Control-exposure identity inventory",
-                        "artifact_path": domain_relpath(
-                            shell.domains_dir,
-                            domain,
-                            CONTROL_EXPOSURE_IDENTITIES_FILENAME,
-                        ),
-                    },
-                    {
-                        "type": "artifact",
-                        "summary": "Control-exposed identities within enabled-user baseline",
+                        "summary": "Tier 0 accounts within the account population",
                         "artifact_path": domain_relpath(
                             shell.domains_dir,
                             domain,
@@ -5405,16 +5538,10 @@ def execute_tier0_highvalue_sprawl(
 #  3. ESCALATE BY CONCENTRATION, never de-escalate. When the SAME kind of access
 #     is held broadly, a single ordinary credential is more likely all that
 #     stands between the attacker and the control plane, so concentration raises
-#     the band ONE step. The cutoff is PingCastle's P-AdminNum admin-sprawl
-#     trigger: >10% of enabled accounts OR >50 principals. Concentration ONLY
-#     escalates — a large absolute count must never read as sub-HIGH, and a count
-#     below the cutoff never lowers a presence severity. [Engineering judgment:
-#     PingCastle's line grades GRANTED admin count; here it is applied by analogy
-#     to REACHABLE access — a related but distinct quantity.]
-#
-# Tune the two concentration knobs together; the presence bands are structural.
-_TIER0_ACCESS_CONCENTRATION_RATIO = 0.10  # >10% of enabled accounts (PingCastle P-AdminNum)
-_TIER0_ACCESS_CONCENTRATION_COUNT = 50  # OR >50 principals (PingCastle P-AdminNum)
+#     the band ONE step. The cutoff is the privileged-population model's
+#     (``privilege_population_model.access_is_concentrated``): more holders than a
+#     role-sized group of Tier 0 could be, for this domain's size. Concentration
+#     ONLY escalates; a count below the cutoff never lowers a presence severity.
 
 # Access strengths grouped by what the reached access GRANTS. Kept as a display/
 # bucketing grouping, NOT a re-derivation of control strength — the SSOT is
@@ -5485,11 +5612,12 @@ def _calculate_tier0_access_exposure(
         return (len(principals) / enabled_count) if enabled_count else 0.0
 
     def _is_concentrated(principals: set[str]) -> bool:
-        """PingCastle P-AdminNum admin-sprawl trigger: >10% enabled OR >50."""
-        count = len(principals)
-        return count > _TIER0_ACCESS_CONCENTRATION_COUNT or (
-            _ratio(principals) > _TIER0_ACCESS_CONCENTRATION_RATIO
+        """More holders than a role could explain (privileged-population model)."""
+        from adscan_core.reporting.privilege_population_model import (  # noqa: PLC0415
+            access_is_concentrated,
         )
+
+        return access_is_concentrated(len(principals), enabled_count)
 
     session_ratio = _ratio(session_principals)
     sqlaccess_ratio = _ratio(sqlaccess_principals)
@@ -5604,7 +5732,7 @@ def _render_tier0_access_exposure_summary(
     if records:
         # Group by (target, relation, target_role) so the graded list reads by
         # asset and access means, ordered strongest-control-first.
-        _strength_rank = {"full": 4, "session": 3, "conditional_exec": 2, "low": 1}
+        _strength_rank = {"full": 4, "conditional_exec": 3, "session": 2, "low": 1}
         grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         for record in records:
             key = (
@@ -5735,40 +5863,11 @@ def _persist_and_render_tier0_access_exposure(
             ),
         }
         shell.update_report_field(domain, "tier0_access_exposure", value)
-
-        try:
-            from adscan_core.reporting.technical_report import record_technical_finding
-
-            record_technical_finding(
-                shell,
-                domain,
-                key="tier0_access_exposure",
-                value=bool(block.get("detected")),
-                details=value,
-                evidence=[
-                    {
-                        "type": "artifact",
-                        "summary": "Non-privileged principals with access to a Tier-0 asset",
-                        "artifact_path": domain_relpath(
-                            shell.domains_dir,
-                            domain,
-                            "tier0_access_exposure.txt",
-                        ),
-                    },
-                ],
-            )
-        except Exception as exc:  # pragma: no cover
-            if not handle_optional_report_service_exception(
-                exc,
-                action="Technical finding sync",
-                debug_printer=print_info_debug,
-                prefix="[tier0-access]",
-            ):
-                telemetry.capture_exception(exc)
-                print_exception(exception=exc)
-                print_info_debug(
-                    f"[tier0-access] Failed to persist technical finding: {exc}"
-                )
+        # The block stays as a summary view (CLI panel, report block, the web's
+        # Tier 0 access panel). It is no longer a finding: since 2026-12-07 each
+        # access edge that crosses a tier is its own finding, built from the graph
+        # (cross_tier_local_admin / _remote_session / _sql_admin / _sql_login),
+        # and finding_succession.py keeps the history continuous.
 
         print_info_debug(
             f"[tier0-access] Wrote Tier-0 access artifact to "
@@ -5796,7 +5895,8 @@ def run_dc_access(shell: BloodHoundShell, domain: str) -> None:
     materialized attack graph for every access edge (AdminTo / CanPSRemote /
     CanRDP / ExecuteDCOM / SQLAdmin / SQLAccess) from a NON-Tier-0 principal onto
     a Tier-0 asset (a DC, an ADCS CA, an Exchange server), persists the
-    ``tier0_access_exposure`` block, records the concentration technical finding,
+    ``tier0_access_exposure`` summary block (a view; the findings are the per-edge
+    cross-tier access findings built from the graph),
     and renders the graded CLI panel. A Tier-2 principal with such reach stays
     Tier 2 — only its REACH is Tier 0.
 
@@ -6088,7 +6188,7 @@ def ask_for_computers(shell: BloodHoundShell, target_domain: str) -> None:
         run_computers(shell, target_domain)
     else:
         marked_target_domain = mark_sensitive(target_domain, "domain")
-        answer = Confirm.ask(
+        answer = _prompt_events.ask_as("attack_graph_reports.computers", Confirm.ask)(
             f"Do you want to enumerate computers for the domain {marked_target_domain} from the collected graph?"
         )
         if answer:
@@ -6117,7 +6217,7 @@ def run_computers(shell: BloodHoundShell, target_domain: str) -> None:
         run_computers_without_laps(shell, target_domain)
     else:
         marked_target_domain = mark_sensitive(target_domain, "domain")
-        if Confirm.ask(
+        if _prompt_events.ask_as("attack_graph_reports.run_computers", Confirm.ask)(
             f"Do you want to enumerate computers with/without LAPS for the domain {marked_target_domain}?"
         ):
             run_computers_with_laps(shell, target_domain)

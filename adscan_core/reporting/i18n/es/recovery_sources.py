@@ -46,6 +46,19 @@ MESSAGES: dict[str, Message] = {
         "other": "{n} de las {total} contraseñas recuperadas con cracking offline figuran en {where}, "
         "tal cual o como una variante cercana.",
     },
+    "The password recovered offline in this scan appears in {where}, as written or as a close variant.":
+        "La contraseña recuperada con cracking offline en este análisis figura en {where}, tal cual o "
+        "como una variante cercana.",
+    "All {total} passwords recovered offline in this scan appear in {where}, as written or as a close variant.":
+        "Las {total} contraseñas recuperadas con cracking offline en este análisis figuran en "
+        "{where}, tal cual o como una variante cercana.",
+    "{n} of the {total} passwords recovered offline in this scan appears in {where}, as written or as a close "
+    "variant.": {
+        "one": "{n} de las {total} contraseñas recuperadas con cracking offline en este análisis figura en "
+        "{where}, tal cual o como una variante cercana.",
+        "other": "{n} de las {total} contraseñas recuperadas con cracking offline en este análisis figuran en "
+        "{where}, tal cual o como una variante cercana.",
+    },
     "{n} of them appears exactly as written and {variant} as a variant.": {
         "one": "{n} de ellas figura exactamente tal cual y {variant} como variante.",
         "other": "{n} de ellas figuran exactamente tal cual y {variant} como variante.",

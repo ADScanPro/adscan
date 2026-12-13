@@ -774,6 +774,11 @@ CVSS_RULES: dict[str, VulnCvssDefinition] = {
             ),
         ],
     ),
+    "privileged_group_standing_members": VulnCvssDefinition(
+        finding_type=FindingType.POSTURE,
+        cvss_vector=None,
+        elevation_rules=[],
+    ),
     "tier0_highvalue_sprawl": VulnCvssDefinition(
         finding_type=FindingType.POSTURE,
         cvss_vector=None,

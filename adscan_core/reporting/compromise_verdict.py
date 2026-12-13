@@ -60,6 +60,8 @@ Stdlib only, so the CLI, both report tiers and the web backend share it.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, PROVEN_STATUSES
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -220,9 +222,9 @@ _REASON_ORDER = (
 #: the engine vocabulary (``path_state`` / ``exposure_score_service``) and the
 #: web tiers (``exposure_kpis_view``). Any token not listed is NOT an attempt:
 #: an unknown status can never support "held".
-_PROVEN = frozenset({"success", "exploited", "domain_compromised"})
+_PROVEN = FULLY_EXECUTED_PATH_STATUSES
 _ENTRY_PROVEN = frozenset({"partial"})
-_ATTEMPTED = frozenset({"attempted", "failed", "error", "post_ex_failed", "blocked"})
+_ATTEMPTED = FAILED_STATUSES | {"blocked"}
 _CLOSED = frozenset({"closed_by_configuration", "not_vulnerable"})
 _NON_STATUS_KEYS = frozenset({"total", "exposure_total", "safety_withheld"})
 
@@ -812,7 +814,11 @@ def outside_scope_domains_of(records: Iterable[Any]) -> list[str]:
             continue
         steps = record.get("steps")
         if isinstance(steps, list):
-            found.update(split_route_at_scope(steps).out_domains)
+            split = split_route_at_scope(steps)
+            found.update(split.out_domains)
+            # A route stopped by a certification authority of an out-of-scope
+            # domain passes through that domain to obtain its certificate.
+            found.update(domain for _ca, domain in split.out_authorities if domain)
     return sorted(found)
 
 
@@ -940,7 +946,7 @@ _UNSTATED_STEP_REASONS = frozenset(
         "post_compromise_phase_off",
     }
 )
-_PROVEN_STEP = frozenset({"success", "succeeded", "exploited", "domain_compromised"})
+_PROVEN_STEP = PROVEN_STATUSES
 _STRUCTURAL_STEP_RELATIONS = frozenset({"memberof", "contains", "trustedby"})
 
 

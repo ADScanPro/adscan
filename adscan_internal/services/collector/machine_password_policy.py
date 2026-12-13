@@ -23,8 +23,8 @@ unparseable template returns ``None`` and never breaks collection.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Iterable
+from dataclasses import dataclass, field
+from typing import Any, Iterable
 
 from adscan_core import telemetry
 from adscan_core.rich_output import print_info_debug
@@ -61,6 +61,42 @@ class MachinePasswordPolicy:
         return self.unread_gpos == 0
 
 
+#: States of one GPO's security template read.
+TEMPLATE_READ = "read"
+#: The GPO has no GptTmpl.inf: it sets no security option (a definite answer).
+TEMPLATE_ABSENT = "absent"
+#: The template could not be read (access denied, a transport error, the cap).
+TEMPLATE_UNREAD = "unread"
+
+
+@dataclass(frozen=True)
+class GpoSecurityTemplate:
+    """What one GPO's SYSVOL security template (GptTmpl.inf) says, per GPO.
+
+    Kept per GPO because which GPO wins a setting depends on where the GPO is
+    linked (the graph build resolves that per computer), never on a merge of
+    every template. ``privilege_rights`` holds only the logon rights
+    (:data:`LOGON_RIGHTS`).
+    """
+
+    guid: str
+    label: str
+    state: str  # TEMPLATE_READ / TEMPLATE_ABSENT / TEMPLATE_UNREAD
+    privilege_rights: dict[str, tuple[str, ...]]
+    reason: str = ""
+    #: ``[Group Membership]`` (Restricted Groups), from
+    #: :func:`parse_gpttmpl_group_membership`: ``{"members": {group: principals},
+    #: "memberof": {principal: groups}}``. Empty when the template sets none.
+    group_membership: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
+    #: The GPO's ``Machine\Preferences\Groups\Groups.xml`` read: one of the
+    #: ``TEMPLATE_*`` states, or ``""`` when it was not attempted.
+    preferences_state: str = ""
+    preferences_reason: str = ""
+    #: The local-group items of that file, in file order
+    #: (:func:`adscan_internal.services.gpo_local_groups.parse_groups_xml`, as dicts).
+    local_group_preferences: tuple[dict[str, Any], ...] = ()
+
+
 #: NT status names meaning "this GPO has no security template" (a definite
 #: answer: the GPO sets no security option), as opposed to a read refused or cut.
 _ABSENT_TEMPLATE_MARKERS = (
@@ -88,25 +124,143 @@ def _decode_inf(data: bytes) -> str:
     return data.decode("latin-1", errors="replace")
 
 
-def parse_gpttmpl_registry_values(text: str) -> dict[str, str]:
-    """Return the ``[Registry Values]`` section as ``{lowercased_key: raw_value}``.
+def parse_gpttmpl_section(text: str, section: str) -> dict[str, str]:
+    """Return one ``[section]`` of a GptTmpl.inf as ``{lowercased_key: raw_value}``.
 
-    Values keep their raw ``TYPE,DATA`` form (e.g. ``4,30`` = REG_DWORD 30).
+    The security template is an INF file: ``[Section]`` headers, then
+    ``key = value`` lines. Keys are case-folded; values keep their raw text.
+    A section that appears twice is merged, the later line winning.
     """
+    wanted = section.strip().casefold()
     values: dict[str, str] = {}
     in_section = False
     for raw in text.splitlines():
         line = raw.strip()
-        if not line:
+        if not line or line.startswith(";"):
             continue
         if line.startswith("[") and line.endswith("]"):
-            in_section = line[1:-1].strip().casefold() == "registry values"
+            in_section = line[1:-1].strip().casefold() == wanted
             continue
         if not in_section or "=" not in line:
             continue
         key, _, value = line.partition("=")
         values[key.strip().casefold()] = value.strip()
     return values
+
+
+def parse_gpttmpl_registry_values(text: str) -> dict[str, str]:
+    """Return the ``[Registry Values]`` section as ``{lowercased_key: raw_value}``.
+
+    Values keep their raw ``TYPE,DATA`` form (e.g. ``4,30`` = REG_DWORD 30).
+    """
+    return parse_gpttmpl_section(text, "Registry Values")
+
+
+#: The user rights a security template can assign that decide whether an
+#: account may sign in to a computer, and how (``[Privilege Rights]``).
+LOGON_RIGHTS: frozenset[str] = frozenset(
+    {
+        "seinteractivelogonright",
+        "sedenyinteractivelogonright",
+        "seremoteinteractivelogonright",
+        "sedenyremoteinteractivelogonright",
+        "senetworklogonright",
+        "sedenynetworklogonright",
+        "sebatchlogonright",
+        "sedenybatchlogonright",
+        "seservicelogonright",
+        "sedenyservicelogonright",
+    }
+)
+
+
+def parse_privilege_right_entries(raw: str) -> tuple[str, ...]:
+    """Split one ``[Privilege Rights]`` value into its principals.
+
+    A principal is written ``*S-1-5-32-555`` (a SID) or by name
+    (``CONTOSO\\Helpdesk``, ``Remote Desktop Users``). A SID keeps its
+    upper-cased ``S-1-...`` form without the star; a name is kept as written.
+    An empty value (``SeRemoteInteractiveLogonRight =``) is the right assigned
+    to nobody, which is a setting, not an absence: it returns ``()``.
+    """
+    entries: list[str] = []
+    for part in str(raw or "").split(","):
+        token = part.strip().strip('"').strip()
+        if not token:
+            continue
+        if token.startswith("*"):
+            token = token[1:].strip().upper()
+        entries.append(token)
+    return tuple(entries)
+
+
+def parse_gpttmpl_privilege_rights(
+    text: str, *, rights: frozenset[str] = LOGON_RIGHTS
+) -> dict[str, tuple[str, ...]]:
+    """Return the logon rights a template sets, ``{lowercased_right: principals}``.
+
+    Only the rights in ``rights`` are kept, so what the collector stores stays
+    small whatever else the template carries. A right present with no principal
+    maps to ``()`` (assigned to nobody).
+    """
+    section = parse_gpttmpl_section(text, "Privilege Rights")
+    return {
+        key: parse_privilege_right_entries(value)
+        for key, value in section.items()
+        if key in rights
+    }
+
+
+def _principal_token(raw: str) -> str:
+    """One Restricted Groups principal or group: ``S-1-...`` upper-cased, a name as written."""
+    token = str(raw or "").strip().strip('"').strip()
+    if token.startswith("*"):
+        token = token[1:].strip().upper()
+    return token
+
+
+def parse_gpttmpl_group_membership(text: str) -> dict[str, dict[str, tuple[str, ...]]]:
+    """Return the ``[Group Membership]`` section (Restricted Groups).
+
+    ``<group>__Members = a,b`` REPLACES the local group's membership with the
+    list (an empty list empties it); ``<principal>__Memberof = g1,g2`` ADDS the
+    principal to each group. Returns ``{"members": {group: principals},
+    "memberof": {principal: groups}}``; a group or principal is ``S-1-...``
+    (upper-cased, no star) or a name as written. Empty when the section is absent.
+    """
+    members: dict[str, tuple[str, ...]] = {}
+    memberof: dict[str, tuple[str, ...]] = {}
+    for raw in _section_lines(text, "Group Membership"):
+        key, _, value = raw.partition("=")
+        name, sep, kind = key.strip().rpartition("__")
+        if not sep or not name.strip():
+            continue
+        subject = _principal_token(name)
+        values = parse_privilege_right_entries(value)
+        if kind.strip().casefold() == "members":
+            members[subject] = values
+        elif kind.strip().casefold() == "memberof":
+            memberof[subject] = values
+    if not members and not memberof:
+        return {}
+    return {"members": members, "memberof": memberof}
+
+
+def _section_lines(text: str, section: str) -> list[str]:
+    """The ``key = value`` lines of one INF section, keys with their original case."""
+    wanted = section.strip().casefold()
+    lines: list[str] = []
+    in_section = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line[1:-1].strip().casefold() == wanted
+            continue
+        if in_section and "=" in line:
+            lines.append(line)
+    return lines
 
 
 def _dword(raw: str | None) -> int | None:
@@ -142,6 +296,58 @@ def normalize_gpo_guid(value: str) -> str | None:
     return match.group(0).upper() if match else None
 
 
+async def _read_group_preferences(machine, *, dc_unc_host: str, domain_fqdn: str, guid: str):
+    """Read (or take the shared parse of) one GPO's GPP ``Groups.xml``.
+
+    One read per file in the session: when the GPP credential harvester already
+    parsed it, its record is reused; when this read is first, the parse (local
+    group items and any ``cpassword``) is recorded for the harvester
+    (:mod:`adscan_internal.services.sysvol_policy_reads`). Never raises.
+    """
+    from adscan_internal.services.gpo_local_groups import (  # noqa: PLC0415
+        FILE_ABSENT,
+        FILE_READ,
+        FILE_UNREAD,
+        parse_groups_xml,
+    )
+    from adscan_internal.services.gpp_credential_harvester import (  # noqa: PLC0415
+        cpassword_leaks_from_text,
+    )
+    from adscan_internal.services.smb_transport import read_unc_file_bytes  # noqa: PLC0415
+    from adscan_internal.services.sysvol_policy_reads import (  # noqa: PLC0415
+        GroupsXmlRead,
+        groups_xml_relative_path,
+        record_groups_xml,
+        recorded_groups_xml,
+    )
+
+    shared = recorded_groups_xml(domain_fqdn, guid)
+    if shared is not None:
+        return shared
+    unc = f"\\\\{dc_unc_host}\\SYSVOL\\{domain_fqdn}\\" + groups_xml_relative_path(guid)
+    try:
+        data = await read_unc_file_bytes(machine, unc, max_bytes=_PER_FILE_MAX_BYTES)
+    except Exception as read_exc:  # noqa: BLE001 — classified below
+        if is_absent_template_error(read_exc):
+            read = GroupsXmlRead(state=FILE_ABSENT)
+            record_groups_xml(domain_fqdn, guid, read)
+            return read
+        print_info_debug(f"gpo-local-groups: Groups.xml not read: {read_exc}")
+        return GroupsXmlRead(state=FILE_UNREAD, reason="read_failed")
+    try:
+        items = tuple(item.as_dict() for item in parse_groups_xml(bytes(data or b"")))
+    except ValueError as parse_exc:
+        print_info_debug(f"gpo-local-groups: Groups.xml not parsed: {parse_exc}")
+        return GroupsXmlRead(state=FILE_UNREAD, reason="parse_failed")
+    text = bytes(data or b"").decode("utf-8", errors="ignore")
+    leaks = cpassword_leaks_from_text(
+        unc, text, source_share="SYSVOL", source_target=dc_unc_host
+    )
+    read = GroupsXmlRead(state=FILE_READ, preference_items=items, cpassword_leaks=leaks)
+    record_groups_xml(domain_fqdn, guid, read)
+    return read
+
+
 async def read_machine_password_policy(
     *,
     smb_config,
@@ -149,6 +355,7 @@ async def read_machine_password_policy(
     domain_fqdn: str,
     gpo_specs: Iterable[tuple[str, str]],
     max_gpos: int = _MAX_GPOS,
+    templates_out: list[GpoSecurityTemplate] | None = None,
 ) -> MachinePasswordPolicy | None:
     """Read each GPO's SYSVOL GptTmpl.inf over SMB and aggregate the machine policy.
 
@@ -157,6 +364,10 @@ async def read_machine_password_policy(
         dc_unc_host: host portion for the SYSVOL UNC (matches ``smb_config``'s target).
         domain_fqdn: dotted domain used in the SYSVOL path.
         gpo_specs: iterable of ``(label, guid_or_path)`` for every collected GPO.
+        templates_out: when given, receives one :class:`GpoSecurityTemplate` per
+            GPO (read, absent or unread with the reason), from the same read of
+            each file, so the logon-right derivation needs no second pass over
+            SYSVOL.
 
     Returns:
         The aggregated :class:`MachinePasswordPolicy`, or ``None`` when there was
@@ -188,12 +399,48 @@ async def read_machine_password_policy(
     # Templates beyond the cap are never opened: a declared part of the gap.
     unread = max(0, len(specs) - max_gpos)
 
+    def _record(
+        guid: str,
+        label: str,
+        state: str,
+        rights=None,
+        reason: str = "",
+        *,
+        membership=None,
+        preferences=None,
+    ) -> None:
+        if templates_out is not None:
+            pref = preferences
+            templates_out.append(
+                GpoSecurityTemplate(
+                    guid=guid,
+                    label=label,
+                    state=state,
+                    privilege_rights=dict(rights or {}),
+                    reason=reason,
+                    group_membership=dict(membership or {}),
+                    preferences_state=pref.state if pref is not None else "",
+                    preferences_reason=pref.reason if pref is not None else "",
+                    local_group_preferences=tuple(pref.preference_items) if pref is not None else (),
+                )
+            )
+
+    for label, guid in specs[max_gpos:]:
+        _record(guid, label, TEMPLATE_UNREAD, reason="gpo_read_cap")
+
     try:
         async with smb_machine_with_fallback(smb_config) as machine:
             for label, guid in specs[:max_gpos]:
                 unc = (
                     f"\\\\{dc_unc_host}\\SYSVOL\\{domain_fqdn}\\Policies\\{guid}"
                     "\\MACHINE\\Microsoft\\Windows NT\\SecEdit\\GptTmpl.inf"
+                )
+                preferences = (
+                    await _read_group_preferences(
+                        machine, dc_unc_host=dc_unc_host, domain_fqdn=domain_fqdn, guid=guid
+                    )
+                    if templates_out is not None
+                    else None
                 )
                 try:
                     data = await read_unc_file_bytes(
@@ -204,14 +451,27 @@ async def read_machine_password_policy(
                     # option); any other failure leaves this GPO unread.
                     if not is_absent_template_error(read_exc):
                         unread += 1
+                        _record(
+                            guid, label, TEMPLATE_UNREAD, reason="read_failed",
+                            preferences=preferences,
+                        )
                         print_info_debug(
                             f"machine-pwd-policy: GPO template not read: {read_exc}"
                         )
+                    else:
+                        _record(guid, label, TEMPLATE_ABSENT, preferences=preferences)
                     continue
                 inspected += 1
-                max_age, disable, refuse = extract_machine_password_settings(
-                    _decode_inf(data)
+                text = _decode_inf(data)
+                _record(
+                    guid,
+                    label,
+                    TEMPLATE_READ,
+                    parse_gpttmpl_privilege_rights(text),
+                    membership=parse_gpttmpl_group_membership(text),
+                    preferences=preferences,
                 )
+                max_age, disable, refuse = extract_machine_password_settings(text)
                 if disable or refuse or max_age is not None:
                     source_gpos.append(label)
                 if disable or refuse:
@@ -224,6 +484,11 @@ async def read_machine_password_policy(
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
         print_info_debug(f"machine-pwd-policy: SYSVOL read failed: {exc}")
+        if templates_out is not None:
+            recorded = {template.guid for template in templates_out}
+            for label, guid in specs:
+                if guid not in recorded:
+                    _record(guid, label, TEMPLATE_UNREAD, reason="sysvol_unreachable")
         return None
 
     if inspected == 0:
@@ -244,6 +509,7 @@ def collect_machine_password_policy_sync(
     dc_unc_host: str,
     domain_fqdn: str,
     gpo_specs: Iterable[tuple[str, str]],
+    templates_out: list[GpoSecurityTemplate] | None = None,
 ) -> MachinePasswordPolicy | None:
     """Synchronous wrapper: run the async SYSVOL read in a fresh event loop.
 
@@ -260,6 +526,7 @@ def collect_machine_password_policy_sync(
                 dc_unc_host=dc_unc_host,
                 domain_fqdn=domain_fqdn,
                 gpo_specs=specs,
+                templates_out=templates_out,
             )
         )
     except Exception as exc:  # noqa: BLE001 — best-effort, never break collection

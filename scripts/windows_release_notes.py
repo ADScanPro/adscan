@@ -13,7 +13,10 @@ decide whether to trust it:
 * where the audit password list lives (a separate, SHA-256-pinned asset) and
   how to prepare an offline host.
 
-A second mode renders the notes of the audit wordlist's own release.
+Other modes: the notes of the audit wordlist's own release (``wordlist``), the
+curated CHANGELOG section of a version (``changelog``), and the body shown while
+the Windows files of a published release are missing because their build failed
+(``pending``).
 
 Stdlib only: it runs on the GitHub Windows runner with the build Python, before
 any dependency is installed, and imports nothing from the engine except the
@@ -29,7 +32,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,14 +89,15 @@ COMPONENTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ("tools/john/",),
     ),
     (
-        "rclone",
-        "share content review",
-        ("tools/rclone/",),
-    ),
-    (
         "kerbrute and PKINITtools",
         "Kerberos user discovery and certificate authentication",
         ("tools/kerbrute/", "tools/PKINITtools/"),
+    ),
+    (
+        # Label and reason drafted by adscan-draft (adscan-writing), used as-is.
+        "share secret engine",
+        "password and key search in files on network shares",
+        ("adscan_secret_engine/",),
     ),
     (
         "rockyou password list",
@@ -181,8 +187,14 @@ def render_windows_section(
     components: list[ComponentSize],
     onedir_total: int,
     asset,
+    engine: Optional[dict] = None,
 ) -> str:
-    """The Windows download section, as Markdown."""
+    """The Windows download section, as Markdown.
+
+    ``engine`` is the private build's ``engine-build.json`` (see
+    ``windows_release_engine.py``): the one compiled component whose source is
+    not public, named with the SHA-256 the build accepted it under.
+    """
     lines: list[str] = ["## Windows download", ""]
     files = [f for f in (zip_file, exe_file) if f is not None]
     if zip_file is not None:
@@ -271,6 +283,17 @@ def render_windows_section(
         "attestation is how to confirm a copy came from this repository.",
         "",
     ]
+    if engine:
+        lines += [
+            ENGINE_PARAGRAPH.replace("{engine_version}", str(engine["engine_version"])),
+            "",
+            f"SHA-256 of `{engine['wheel']}`",
+            "",
+            "```",
+            str(engine["sha256"]),
+            "```",
+            "",
+        ]
     del version  # rendered by the caller's title; kept for a stable signature
     return "\n".join(lines)
 
@@ -298,6 +321,63 @@ def render_wordlist_release(asset) -> str:
     )
 
 
+#: Client-facing text drafted by adscan-draft (skill adscan-writing) from a brief
+#: and passed by a judge; used as the writer returned it. Change it through the
+#: writer, never by hand. ``{engine_version}`` is filled by the renderer.
+ENGINE_PARAGRAPH = (
+    "This release bundles the share secret engine version {engine_version} to find "
+    "credentials in network share files. It is the only component in the Windows "
+    "build whose source code is not public. The build installs it only if its SHA-256 "
+    "matches the recorded value, and the build provenance attestation covers it "
+    "inside the Windows files."
+)
+PENDING_NOTICE = (
+    "The Windows files for this release are not attached yet because the Windows "
+    "build failed. They will appear on this page once the build runs again and "
+    "succeeds."
+)
+
+#: Marks the pending note in a release body, so the workflow can tell whether a
+#: later body rewrite removed it. An HTML comment: invisible on the release page.
+PENDING_MARKER = "<!-- adscan:windows-build-pending -->"
+
+
+def changelog_section(text: str, version: str) -> str:
+    """One version's curated CHANGELOG section, empty subsections dropped.
+
+    Moved here from the workflow's inline script (unchanged), which mirrors the
+    public ``release-notes.yml`` extractor, so the body this workflow writes
+    starts with the text that workflow sets.
+    """
+    ver = re.escape(version)
+    match = re.search(
+        r"^## \[" + ver + r"\][^\n]*\n(.*?)(?=^## \[|^\[Unreleased\]:|\Z)",
+        text,
+        re.S | re.M,
+    )
+    body = match.group(1).strip("\n") if match else ""
+    out: list[str] = []
+    blocks = re.split(r"(?m)^(### .+)$", body)
+    it = iter(blocks[1:])
+    for header, content in zip(it, it):
+        if content.strip():
+            out.append(header.strip() + "\n" + content.strip("\n"))
+    return "\n\n".join(out).strip()
+
+
+def render_pending_section() -> str:
+    """Shown in place of the Windows section while the Windows build is missing."""
+    return "\n".join(
+        [
+            PENDING_MARKER,
+            "## Windows download",
+            "",
+            PENDING_NOTICE,
+            "",
+        ]
+    )
+
+
 def write_sha256sums(files: list[AssetFile], dest: Path) -> None:
     dest.write_text(
         "".join(f"{f.sha256}  {f.name}\n" for f in files), encoding="utf-8"
@@ -316,11 +396,40 @@ def main(argv: Optional[list[str]] = None) -> int:
     win.add_argument("--onedir", type=Path, required=True, help="the folder build (dist/adscan)")
     win.add_argument("--out", type=Path, required=True)
     win.add_argument("--sha256sums", type=Path, help="also write a SHA256SUMS.txt here")
+    win.add_argument("--engine-handoff", type=Path, help="engine-build.json of the bundled secret engine")
 
     wl = sub.add_parser("wordlist", help="notes of the audit wordlist release")
     wl.add_argument("--out", type=Path, required=True)
 
+    cl = sub.add_parser("changelog", help="one version's curated CHANGELOG section")
+    cl.add_argument("--version", required=True)
+    cl.add_argument("--changelog", type=Path, default=REPO_ROOT / "CHANGELOG.md")
+    cl.add_argument("--out", type=Path, required=True)
+
+    pe = sub.add_parser("pending", help="release body while the Windows build is missing")
+    pe.add_argument("--changelog-notes", type=Path, help="curated CHANGELOG section to put first")
+    pe.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
+
+    if args.mode == "changelog":
+        section = changelog_section(args.changelog.read_text(encoding="utf-8"), args.version)
+        if not section:
+            print(
+                f"No CHANGELOG section for {args.version}; refusing an empty-notes release.",
+                file=sys.stderr,
+            )
+            return 1
+        args.out.write_text(section, encoding="utf-8")
+        return 0
+
+    if args.mode == "pending":
+        head = ""
+        if args.changelog_notes and args.changelog_notes.is_file():
+            head = args.changelog_notes.read_text(encoding="utf-8").strip() + "\n\n"
+        args.out.write_text(head + render_pending_section(), encoding="utf-8")
+        return 0
+
     asset = _load_asset_module().AUDIT_WORDLIST
 
     if args.mode == "wordlist":
@@ -339,6 +448,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         components=components,
         onedir_total=total,
         asset=asset,
+        engine=(
+            json.loads(args.engine_handoff.read_text(encoding="utf-8"))
+            if args.engine_handoff
+            else None
+        ),
     )
     head = ""
     if args.changelog_notes and args.changelog_notes.is_file():

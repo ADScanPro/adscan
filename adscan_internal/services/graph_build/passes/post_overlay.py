@@ -12,14 +12,20 @@ read, called through their single implementations:
    (``attack_graph_core.enrich_foreign_dc_nodes_from_inventory``), then the
    membership-aware privilege-tier stamp of any node that lacks one
    (synthetic, foreign-endpoint and overlay nodes; collected nodes are stamped
-   when they are built), then Tier 0 by delegation for a group whose members
+   when they are built), then the tier finalisation
+   (``tier_finalization.finalize_privilege_tiers``: the admin-grant floor over
+   the final edge set and the client's tier overrides), then Tier 0 by delegation for a group whose members
    are all Tier 0 (``compromise_class.stamp_tier0_by_delegation``);
-3. edge classification (``attack_graph_service.classify_graph_edges``);
+3. one execution status for the two sources of an AS-REP roasting step
+   (``graph_build.passes.roasting.sync_asrep_source_twins``), then edge
+   classification (``attack_graph_service.classify_graph_edges``);
 4. the Tier-0-source prune;
 5. the AD CS display contract (``attack_graph_findings.stamp_adcs_edge_display_contract``);
 6. no technique text on an edge (``attack_graph.json`` format 2: it is rendered
    when read, by ``edge_knowledge``);
-7. stable edge order ``(from, relation, to)`` and node-id order.
+7. stable edge order ``(from, relation, to)`` and node-id order;
+8. each object's Compromise Reach (``object_reach.stamp_object_reach``), the
+   root ``object_reach`` block, over the final edges and tiers.
 
 Every step is idempotent, so running them twice equals running them once.
 Secret redaction is not a step: the store never holds a secret (the write seam
@@ -31,7 +37,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from adscan_core.tier_override import EMPTY_TIER_OVERRIDES, TierOverrideSet
 from adscan_internal.services import attack_graph_core, attack_graph_service
+from adscan_internal.services.tier_finalization import finalize_privilege_tiers
 
 
 def _sort_key(edge: Any) -> tuple[str, str, str]:
@@ -41,13 +49,19 @@ def _sort_key(edge: Any) -> tuple[str, str, str]:
 
 
 def run_post_overlay(
-    graph: dict[str, Any], *, domains_data: Mapping[str, Mapping[str, Any]]
+    graph: dict[str, Any],
+    *,
+    domains_data: Mapping[str, Mapping[str, Any]],
+    tier_overrides: TierOverrideSet = EMPTY_TIER_OVERRIDES,
+    domain: str = "",
 ) -> dict[str, int]:
     """Run the post-overlay passes on ``graph`` in place; returns per-step counts.
 
     ``domains_data`` is every domain's recorded facts (the build context's
     ``domains_data_for_passes()``), not this domain's entry alone: the AD CS
     display contract reads the trusts recorded on both ends of an edge.
+    ``tier_overrides`` is the client's tier corrections (the build context's
+    ``tier_overrides``), applied by the tier-finalisation step.
     """
     from adscan_internal.services.attack_graph_findings import (  # noqa: PLC0415
         stamp_adcs_edge_display_contract,
@@ -69,6 +83,10 @@ def run_post_overlay(
         bool(attack_graph_core.enrich_foreign_dc_nodes_from_inventory(graph, domains_data))
     )
     attack_graph_core._backfill_privilege_tier(graph)  # noqa: SLF001
+    # The tier-finalisation step: the admin-grant floor over the FINAL edge set
+    # (a grant derived after collection floors too) and the client's tier
+    # overrides, before anything below reads a tier.
+    counts.update(finalize_privilege_tiers(graph, tier_overrides, domain=domain).counts())
     # A group whose transitive members are all Tier 0 is Tier 0 by delegation:
     # graded before classification, the prune and the finding gate read tiers.
     from adscan_internal.services.compromise_class import (  # noqa: PLC0415
@@ -84,6 +102,17 @@ def run_post_overlay(
     )
 
     counts["arrival_classes_stamped"] = stamp_arrival_classes(graph)
+    # A step the domain's topology makes impossible stays closed over an attempt
+    # an earlier run recorded on it; a success recorded on it wins instead.
+    counts["topology_closes_settled"] = settle_topology_closed_edges(graph)
+    # One AS-REP roasting step is drawn from two sources (the no-credential
+    # entry and Authenticated Users) and has one outcome, whichever source the
+    # execution was recorded on.
+    from adscan_internal.services.graph_build.passes.roasting import (  # noqa: PLC0415
+        sync_asrep_source_twins,
+    )
+
+    counts["asrep_source_twins_synced"] = sync_asrep_source_twins(graph)
     counts["classified"] = attack_graph_service.classify_graph_edges(graph)
     counts["tier0_source_pruned"] = attack_graph_service._prune_tier0_source_attack_edges(  # noqa: SLF001
         graph
@@ -95,7 +124,67 @@ def run_post_overlay(
     counts["knowledge_dropped"] = attack_graph_core.drop_format1_edge_knowledge(graph)
     sort_edges(graph)
     sort_nodes(graph)
+    # Last: each object's Compromise Reach over the final edge set and the final
+    # tiers (``object_reach``: one deriver, recomputed on every build).
+    from adscan_internal.services.object_reach import stamp_object_reach  # noqa: PLC0415
+
+    counts["object_reach"] = stamp_object_reach(graph)
     return counts
+
+
+#: Edge statuses that record a real, successful execution. A topology close
+#: never overrides one: if the step ran, the topology reading was wrong.
+_EXECUTED_EDGE_STATUSES = frozenset({"success", "succeeded", "exploited", "domain_compromised"})
+
+#: Note keys a topology close writes on an edge (removed when the step ran).
+_TOPOLOGY_CLOSE_NOTE_KEYS = (
+    "close_reason_code",
+    "blocked_reason",
+    "client_safe_reason",
+    "relay_endpoint_hosts",
+)
+
+
+def settle_topology_closed_edges(graph: dict[str, Any]) -> int:
+    """Give every topology-closed step its final status after the overlay.
+
+    A derivation pass marks a step ``closed_by_configuration`` with a topology
+    reason (``relay_status_constants.TOPOLOGY_CLOSE_REASON_CODES``), decided from
+    the directory on every build. The overlay then replays what earlier runs
+    recorded, and its rank rule lets an ``attempted`` outrank the close. That
+    attempt could only fail in this topology, so the close is restored and the
+    recorded status is kept in ``status_before_topology_close``. A successful
+    execution is the opposite case: the step ran, so it keeps its status and
+    loses the close notes. Returns how many edges changed.
+    """
+    from adscan_internal.services.relay_status_constants import (  # noqa: PLC0415
+        CLOSE_REASON_CODE_KEY,
+        CONFIGURATION_CLOSE_STATUS,
+        TOPOLOGY_CLOSE_REASON_CODES,
+    )
+
+    changed = 0
+    for edge in graph.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        notes = edge.get("notes")
+        if not isinstance(notes, dict):
+            continue
+        if str(notes.get(CLOSE_REASON_CODE_KEY) or "") not in TOPOLOGY_CLOSE_REASON_CODES:
+            continue
+        status = str(edge.get("status") or "").strip().lower()
+        if status == CONFIGURATION_CLOSE_STATUS:
+            continue
+        if status in _EXECUTED_EDGE_STATUSES:
+            for key in _TOPOLOGY_CLOSE_NOTE_KEYS:
+                notes.pop(key, None)
+            changed += 1
+            continue
+        if status not in {"", "discovered", "theoretical"}:
+            notes["status_before_topology_close"] = status
+        edge["status"] = CONFIGURATION_CLOSE_STATUS
+        changed += 1
+    return changed
 
 
 def sort_nodes(graph: dict[str, Any]) -> None:

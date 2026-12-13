@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core import auth_attempt_guard as guard
 from adscan_core.rich_output import print_info_debug
 from adscan_internal.rich_output import mark_sensitive
@@ -360,6 +361,12 @@ def _domain_file(shell: Any, domain: str, *parts: str) -> str:
     return os.path.join(workspace, domains_dir, domain, *parts)
 
 
+def _inventory_file(shell: Any, domain: str, filename: str) -> str:
+    """``inventory/<filename>`` of the domain, its export brought up to the store first."""
+    domain_dir = _domain_file(shell, domain)
+    return str(inventory_file_in_dir(domain_dir, filename)) if domain_dir else ""
+
+
 def _names_in_text_list(path: str) -> set[str]:
     if not path or not os.path.exists(path):
         return set()
@@ -372,7 +379,7 @@ def _names_in_text_list(path: str) -> set[str]:
 
 def _inventory_names(shell: Any | None, domain: str) -> Optional[set[str]]:
     """Normalized sAMAccountNames of the user inventory, ``None`` when there is none."""
-    path = _domain_file(shell, domain, "inventory", "users.json") if shell is not None else ""
+    path = _inventory_file(shell, domain, "users.json") if shell is not None else ""
     payload = _read_json(path)
     records = payload.get("records") if isinstance(payload, dict) else None
     if not isinstance(records, list) or not records:
@@ -426,7 +433,7 @@ def is_builtin_guest_account(
     if not name:
         return False
     if shell is not None and domain:
-        payload = _read_json(_domain_file(shell, domain, "inventory", "users.json"))
+        payload = _read_json(_inventory_file(shell, domain, "users.json"))
         records = payload.get("records") if isinstance(payload, dict) else None
         sources: list[Any] = [records if isinstance(records, list) else []]
         unauth_path = _domain_file(shell, domain, "users.json")

@@ -1,6 +1,6 @@
 """Filename-aware multilingual credential extractor.
 
-Complements CredSweeper by covering three classes of files CredSweeper cannot
+Complements the share secret engine by covering three classes of files its line rules cannot
 structurally handle:
 
 1. Bare-string files — filename is the signal, content has no keyword anchor
@@ -11,7 +11,7 @@ structurally handle:
 3. Binary files with a high-value filename — e.g. ``contraseñas.docx``.
    Content cannot be decoded as text; the filename signal is emitted as a
    ``filename_aware/binary_flag`` finding so the operator is alerted.
-   CredSweeper's document phase may extract the content independently, but
+   The engine's document phase may extract the content independently, but
    lacks the filename signal that this module provides.
 
 Vault/container formats (``.kdbx``, ``.rdp``, ``.gpg``, ``.pfx``) are
@@ -106,9 +106,9 @@ class IndicatorReason(Enum):
 
     BINARY_UNPARSEABLE = "binary_unparseable"
     """Filename matches a STRONG-tier pattern but the content cannot be decoded
-    as text (e.g. ``contraseñas.docx`` ZIP container). CredSweeper's document
+    as text (e.g. ``contraseñas.docx`` ZIP container). The engine's document
     phase may extract content downstream; this indicator surfaces the filename
-    signal that CredSweeper alone lacks."""
+    signal that the engine's line rules alone lack."""
 
     FILENAME_MATCH_NO_EXTRACTION = "filename_match_no_extraction"
     """Filename matches a STRONG-tier pattern, content is text and non-empty,
@@ -268,7 +268,7 @@ _DEFAULT_MIN_SCORE: float = 0.2
 class SecretIntelligenceService:
     """Filename-aware multilingual credential extractor.
 
-    Runs independently of CredSweeper and covers the structural blind spots
+    Runs independently of the share secret engine's line rules and covers the structural blind spots
     described in the module docstring. Instantiate and call ``analyze_path()``.
 
     Vault/container formats (``.kdbx``, ``.rdp``, ``.gpg``, ``.pfx``) are
@@ -288,7 +288,7 @@ class SecretIntelligenceService:
     ) -> SecretIntelligenceResult:
         """Walk ``root`` recursively and produce findings + review indicators.
 
-        Designed to coexist with CredSweeper output — the two engines cover
+        Designed to coexist with the share secret engine's output — the two engines cover
         non-overlapping signal classes. Findings feed the credential pipeline;
         indicators feed the operator review queue and never become attack paths.
 
@@ -349,8 +349,8 @@ class SecretIntelligenceService:
 
         Three exit shapes:
 
-        1. No filename signal → empty findings, empty indicators (CredSweeper's
-           content-based pipeline covers these files).
+        1. No filename signal → empty findings, empty indicators (the share secret
+           engine's content-based pipeline covers these files).
         2. Filename STRONG, content not text → empty findings, one
            ``BINARY_UNPARSEABLE`` indicator.
         3. Filename STRONG, content text → bare-string + multi-line extraction.
@@ -360,7 +360,7 @@ class SecretIntelligenceService:
         """
         tier_lang = self._classify_filename(path)
         if tier_lang is None:
-            # No filename signal — CredSweeper (content-based) covers this
+            # No filename signal — the share secret engine (content-based) covers this
             return [], []
 
         content = self._safe_read(path)
@@ -397,6 +397,10 @@ class SecretIntelligenceService:
     # ------------------------------------------------------------------
     # Filename classification
     # ------------------------------------------------------------------
+
+    def claims_file_name(self, name: str) -> bool:
+        """Whether :meth:`analyze_path` reads a file of this name (a STRONG name)."""
+        return self._classify_filename(Path(str(name))) is not None
 
     def _classify_filename(self, path: Path) -> Optional[str]:
         """Return the matching language-pack key for STRONG tier, or None.
@@ -488,13 +492,13 @@ class SecretIntelligenceService:
         """Scan for narrative keywords and grab the value from nearby lines.
 
         When a STRONG-tier file contains a label like ``"Cambiada a"`` followed by
-        a bare value on a later line, CredSweeper misses it because the two pieces
+        a bare value on a later line, the line rules miss it because the two pieces
         of information appear on different lines. This method bridges that gap.
 
         Same-line ``keyword: value`` patterns are deliberately NOT handled here —
-        they are CredSweeper custom rules' responsibility (multilingual single-line
-        patterns live in ``custom_config.yaml`` with ``use_ml: false``). This method
-        focuses exclusively on the cross-line case that CredSweeper structurally
+        they are the engine's locale rules' responsibility (multilingual single-line
+        patterns are the engine's locale rules). This method
+        focuses exclusively on the cross-line case that line rules structurally
         cannot reach.
 
         Args:

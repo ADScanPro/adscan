@@ -104,7 +104,10 @@ def show_crack_time_estimates(shell: Any) -> None:
     except Exception:  # noqa: BLE001 -- no active policy: the audit wordlist
         profile = cte.WORDLIST_REAL_WORLD
     view = cte.crack_time_view(
-        estimate_set, wordlist_profile=profile, status=cte.load_calibration_status()
+        estimate_set,
+        wordlist_profile=profile,
+        status=cte.load_calibration_status(),
+        host_gpu=cte.load_host_gpu_observation(),
     )
     get_console().print(build_crack_time_renderable(view))
     if estimate_set is None:

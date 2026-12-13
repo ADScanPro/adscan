@@ -261,24 +261,26 @@ class SMBFile:
 			data, remaining, err = await self.__connection.read(self.tree_id, self.file_id, offset = offset, length = size)
 			return data, err
 			
+		# ADSCAN PATCH (2026-12-10): request exactly what was asked for, at most
+		# MaxReadSize per READ, and stop at EOF. The upstream loop asked the server for
+		# MaxReadSize on EVERY call and discarded the excess (a 4 KiB ranged read moved
+		# 1 MiB), and for size > MaxReadSize issued one extra full chunk beyond the
+		# request. Measured: 5,093 MB on the wire to read 10.5 MB of registry-hive cells.
+		# A short non-empty reply (SMB 2.0.2 caps a READ at 64 KiB) is followed by the
+		# next READ; an empty reply is EOF (connection.read maps END_OF_FILE to b'').
+		# Locked by tests/unit/vendor/test_aiosmb_file_read_exact_length.py.
 		buffer = b''
-		if size > self.__connection.MaxReadSize:
-			i = size // self.__connection.MaxReadSize
-			for _ in range(i+1):
-				data, remaining, err = await self.__connection.read(self.tree_id, self.file_id, offset = offset, length = self.__connection.MaxReadSize)
-				if err is not None:
-					return None, err
-				offset += len(data)
-				buffer += data
-				
-			return buffer[:size], err
-		else:
-			data, remaining, err = await self.__connection.read(self.tree_id, self.file_id, offset = offset, length = self.__connection.MaxReadSize)
+		while len(buffer) < size:
+			length = min(size - len(buffer), self.__connection.MaxReadSize)
+			data, remaining, err = await self.__connection.read(self.tree_id, self.file_id, offset = offset, length = length)
 			if err is not None:
 				return None, err
+			if not data:
+				break
+			offset += len(data)
 			buffer += data
-				
-			return buffer[:size], err
+
+		return buffer, None
 
 	async def __write(self, data:bytes, position_in_file:int = 0):
 		"""

@@ -47,6 +47,7 @@ __all__ = [
     "RELOCATED_DIRNAME",
     "SEALED_DIRNAME",
     "SEALED_SUFFIX",
+    "ROOT_SECRET_DIR_NAMES",
     "SECRET_DIR_NAMES",
     "SealedFileInfo",
     "clear_secret_files",
@@ -80,6 +81,10 @@ DOMAINS_DIRNAME = "domains"
 #: at the workspace root and under every ``domains/<domain>/``. Everything in
 #: them is sealed, whatever its name.
 SECRET_DIR_NAMES: tuple[str, ...] = ("kerberos", "cracking")
+#: Secret directories that exist only at the workspace root, never per domain.
+#: ``recovery_vault`` holds the password recovery job store's hash lines and
+#: unapplied recoveries (``adscan_core.password_recovery_store.VAULT_DIRNAME``).
+ROOT_SECRET_DIR_NAMES: tuple[str, ...] = ("recovery_vault",)
 #: Inside a ``kerberos`` secret directory: ticket files whose writer names a
 #: path outside any secret directory.
 RELOCATED_DIRNAME = "relocated"
@@ -120,7 +125,7 @@ def secret_dir_of(relative: str) -> Optional[str]:
     parts = normalize_relpath(relative).split("/")
     if parts[0] == SEALED_DIRNAME:
         return None
-    if parts[0] in SECRET_DIR_NAMES and len(parts) > 1:
+    if parts[0] in SECRET_DIR_NAMES + ROOT_SECRET_DIR_NAMES and len(parts) > 1:
         return parts[0]
     if parts[0] == DOMAINS_DIRNAME and len(parts) > 3 and parts[2] in SECRET_DIR_NAMES:
         return "/".join(parts[:3])
@@ -157,6 +162,7 @@ def secret_dirs(root: str | os.PathLike[str]) -> list[str]:
     out = list(SECRET_DIR_NAMES)
     for domain in _domain_names(base):
         out.extend(f"{DOMAINS_DIRNAME}/{domain}/{name}" for name in SECRET_DIR_NAMES)
+    out.extend(ROOT_SECRET_DIR_NAMES)
     return out
 
 

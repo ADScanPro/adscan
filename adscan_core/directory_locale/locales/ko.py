@@ -14,7 +14,12 @@ superset of EUC-KR.
 from __future__ import annotations
 
 from adscan_core.directory_locale.locales import _east_asian, _sources
-from adscan_core.directory_locale.model import DirectoryLocale, account, password
+from adscan_core.directory_locale.model import (
+    DirectoryLocale,
+    account,
+    concept,
+    password,
+)
 from adscan_core.directory_locale.scripts import HANGUL
 
 LOCALE = DirectoryLocale(
@@ -29,6 +34,12 @@ LOCALE = DirectoryLocale(
         account("사용자명"),
         account("사용자 이름"),
     ),
+    concepts=(
+        concept("pin", "개인식별번호", "pin 번호", sources=(_sources.WIKTIONARY_PIN,)),
+        concept("access_code", "액세스 코드", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("credentials", "자격 증명", "로그인 정보", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+        concept("secret_key", "비밀 키", sources=(_sources.MICROSOFT_TERMINOLOGY,)),
+    ),
     legacy_encodings=("cp949", "euc_kr"),
     colon_marks=_east_asian.COLON_MARKS,
     equals_marks=_east_asian.EQUALS_MARKS,
@@ -38,5 +49,6 @@ LOCALE = DirectoryLocale(
         _sources.WIKTIONARY_USERNAME,
         "Wiktionary, '아이디': https://en.wiktionary.org/wiki/%EC%95%84%EC%9D%B4%EB%94%94",
         _sources.PYTHON_CODECS,
+        _sources.MICROSOFT_TERMINOLOGY,
     ),
 )

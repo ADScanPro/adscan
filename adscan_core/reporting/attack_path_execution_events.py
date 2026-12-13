@@ -156,6 +156,13 @@ def not_needed_reason(notes: Mapping[str, Any] | None) -> str:
 #: A certificate step: no account could be established, by the CA itself, to
 #: revoke the certificate there (reversible by construction, § 5.1).
 NOT_EXECUTED_REVERSAL_NOT_PROVEN: Final[str] = "reversal_not_proven"
+#: A certificate step whose every authority belongs to another domain and was
+#: never contacted from this domain's collection. Nobody asked the CA whether a
+#: certificate could be revoked, so "no account could be confirmed to revoke"
+#: would be a second, weaker reason beside the true one (gate 15.1.0, ESC14 on a
+#: parent-domain CA). Derived from the step's own publishing authorities by
+#: :func:`declined_reason`, never stamped by a caller.
+NOT_EXECUTED_AUTHORITY_NOT_CONTACTED: Final[str] = "authority_not_contacted"
 #: A directory change: the policy allows no manual cleanup and the cleanup
 #: account could not be confirmed to undo it in that domain.
 NOT_EXECUTED_REVERT_NOT_PERMITTED: Final[str] = "revert_not_permitted"
@@ -190,6 +197,17 @@ DECLINED_REASONS: Final[Mapping[str, Mapping[str, str]]] = {
             "The weakness is still reported. An account holding \"Issue and Manage "
             "Certificates\" on the CA closes this gap."
         ),
+    },
+    NOT_EXECUTED_AUTHORITY_NOT_CONTACTED: {
+        "label": gettext_noop(
+            "Not executed: the certificate authority belongs to another domain and was "
+            "not contacted from this domain's collection."
+        ),
+        "headline": gettext_noop(
+            "Not run. The certificate authority belongs to another domain and is assessed "
+            "with that domain, so ADscan requested no certificate from it here."
+        ),
+        "detail": gettext_noop("The weakness is still reported."),
     },
     NOT_EXECUTED_ASSESSMENT_START_CREDENTIAL: {
         # Same wording as the route-gap label of this reason, so one translation.
@@ -283,17 +301,31 @@ def declined_reason(notes: Mapping[str, Any] | None, reasons: Any = ()) -> str:
     """The "declined before acting" reason of a step, or ``""``.
 
     Read from the step's notes (``not_executed_reason``) or, when a branch
-    reported it as the step's reason, from ``reasons``.
+    reported it as the step's reason, from ``reasons``. The ONE derivation every
+    surface reads: a certificate step recorded as ``reversal_not_proven`` whose
+    every authority was never contacted (another domain's CA) resolves to
+    :data:`NOT_EXECUTED_AUTHORITY_NOT_CONTACTED`, so the chip and the AD CS
+    data-gap note state the same single reason.
     """
+    reason = ""
     if isinstance(notes, Mapping):
-        reason = str(notes.get(NOT_EXECUTED_REASON_KEY) or "").strip().lower()
-        if reason in DECLINED_REASONS:
-            return reason
-    for item in reasons or ():
-        token = str(item or "").strip().lower()
+        token = str(notes.get(NOT_EXECUTED_REASON_KEY) or "").strip().lower()
         if token in DECLINED_REASONS:
-            return token
-    return ""
+            reason = token
+    if not reason:
+        for item in reasons or ():
+            token = str(item or "").strip().lower()
+            if token in DECLINED_REASONS:
+                reason = token
+                break
+    if reason == NOT_EXECUTED_REVERSAL_NOT_PROVEN and isinstance(notes, Mapping):
+        from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+            authorities_never_contacted,
+        )
+
+        if authorities_never_contacted(notes):
+            return NOT_EXECUTED_AUTHORITY_NOT_CONTACTED
+    return reason
 
 
 def _translated(text: Any) -> str:
@@ -536,6 +568,7 @@ __all__ = [
     "DECLINED_REASONS",
     "NOT_EXECUTED_REASON_KEY",
     "NOT_EXECUTED_REVERSAL_NOT_PROVEN",
+    "NOT_EXECUTED_AUTHORITY_NOT_CONTACTED",
     "NOT_EXECUTED_REVERT_NOT_PERMITTED",
     "declined_explanation",
     "declined_reason",

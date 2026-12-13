@@ -21,6 +21,7 @@ decision. Stdlib only.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import is_proven_status
 from typing import Any, Iterable, Mapping
 
 from adscan_core.reporting.i18n import (
@@ -68,6 +69,12 @@ NOTE_SCOPE_KIND_KEY = "engagement_scope_kind"
 #: Step / edge note key naming the excluded object of an asset refusal.
 NOTE_SCOPE_OBJECT_KEY = "engagement_scope_object"
 SCOPE_KIND_ASSET = "asset"
+#: The step depends on a certification authority of a domain outside the scope
+#: (requesting a certificate writes into that CA's database). The step's own
+#: ends are inside the scope, so the route never LEFT the scope there: it
+#: stopped at a dependency. ``NOTE_SCOPE_OBJECT_KEY`` names the CA and
+#: ``NOTE_SCOPE_DOMAIN_KEY`` its domain.
+SCOPE_KIND_AUTHORITY = "authority"
 #: Graph glue that never runs (membership expansion).
 _STRUCTURAL_RELATIONS = frozenset({"memberof", "contains"})
 
@@ -96,6 +103,7 @@ _DECIDED_BY_PHRASE: dict[str, str] = {
 _SURFACE_PHRASE: dict[str, str] = {
     "mssql_linked_server": gettext_noop("an SQL Server linked server"),
     "mssqllinkedserver": gettext_noop("an SQL Server linked server"),
+    "adcs_certificate_authority": gettext_noop("a certificate request"),
 }
 
 #: Client names of the cross-domain techniques a withheld route would have used.
@@ -296,6 +304,28 @@ def scope_note(domain: str = "") -> dict[str, str]:
     return note
 
 
+def authority_scope_note(ca_name: str, domain: str) -> dict[str, str]:
+    """The note of a step kept out because its certification authority is outside the scope.
+
+    Same reason and label as every scope refusal; the kind, the CA and its
+    domain let the route split read it as a dependency, never as a domain the
+    route went into (:func:`split_route_at_scope`).
+    """
+    note = scope_note(domain)
+    note[NOTE_SCOPE_KIND_KEY] = SCOPE_KIND_AUTHORITY
+    if str(ca_name or "").strip():
+        note[NOTE_SCOPE_OBJECT_KEY] = str(ca_name).strip()
+    return note
+
+
+def is_authority_scope_note(notes: Any) -> bool:
+    """True when step / edge notes record a certification authority outside the scope."""
+    return (
+        is_outside_scope_note(notes)
+        and str(notes.get(NOTE_SCOPE_KIND_KEY) or "").strip().lower() == SCOPE_KIND_AUTHORITY
+    )
+
+
 #: Step / edge note key saying which of the two asset-scope outcomes kept the
 #: step from running. Absent means :data:`SCOPE_OUTCOME_EXCLUDED`, so a note
 #: written before the key existed reads as it always did.
@@ -451,6 +481,10 @@ class RouteScopeSplit:
     within the scope and left alone as a precaution. They are kept apart from
     ``out_objects`` (the client's own exclusions) because the two are stated
     differently, and like them they never add a domain.
+
+    ``out_authorities`` are the ``(CA, domain)`` pairs of certification
+    authorities outside the scope a step depended on. The step's own ends are in
+    scope, so like an asset boundary they never add a domain the route LEFT.
     """
 
     __slots__ = (
@@ -460,6 +494,7 @@ class RouteScopeSplit:
         "out_objects",
         "domain_boundary",
         "unconfirmed_objects",
+        "out_authorities",
     )
 
     def __init__(
@@ -470,12 +505,14 @@ class RouteScopeSplit:
         out_objects: tuple[str, ...] = (),
         domain_boundary: int | None = None,
         unconfirmed_objects: tuple[str, ...] = (),
+        out_authorities: tuple[tuple[str, str], ...] = (),
     ):
         self.boundary = boundary
         self.out_domains = out_domains
         self.returns = returns
         self.out_objects = out_objects
         self.unconfirmed_objects = unconfirmed_objects
+        self.out_authorities = out_authorities
         self.domain_boundary = boundary if domain_boundary is None and out_domains else domain_boundary
 
     @property
@@ -521,16 +558,27 @@ def split_route_at_scope(steps: Iterable[Any]) -> RouteScopeSplit:
     out: list[str] = []
     objects: list[str] = []
     unconfirmed: list[str] = []
+    authorities: list[tuple[str, str]] = []
     seen_objects: set[str] = set()
     for index, step in enumerate(ordered):
         if not isinstance(step, Mapping):
             continue
         status = str(step.get("status") or "").strip().lower()
         details = step.get("details")
-        if status == "success" or not is_outside_scope_note(details):
+        if is_proven_status(status) or not is_outside_scope_note(details):
             continue
         if boundary is None:
             boundary = index
+        if is_authority_scope_note(details):
+            # A certification authority of an out-of-scope domain the step
+            # needed: a dependency, never a domain the route went into.
+            pair = (
+                str((details or {}).get(NOTE_SCOPE_OBJECT_KEY) or "").strip(),
+                _clean((details or {}).get(NOTE_SCOPE_DOMAIN_KEY)),
+            )
+            if any(pair) and pair not in authorities:
+                authorities.append(pair)
+            continue
         if is_asset_scope_note(details):
             # An excluded host or account inside an in-scope domain: never a
             # domain the route left (the route-split trap).
@@ -559,8 +607,10 @@ def split_route_at_scope(steps: Iterable[Any]) -> RouteScopeSplit:
     returns = True
     if terminal is not None:
         terminal_details = terminal.get("details")
-        terminal_noted = is_outside_scope_note(terminal_details) and not is_asset_scope_note(
-            terminal_details
+        terminal_noted = (
+            is_outside_scope_note(terminal_details)
+            and not is_asset_scope_note(terminal_details)
+            and not is_authority_scope_note(terminal_details)
         )
         terminal_domain = step_target_domain(terminal)
         if terminal_noted or (terminal_domain and terminal_domain in out):
@@ -572,6 +622,7 @@ def split_route_at_scope(steps: Iterable[Any]) -> RouteScopeSplit:
         tuple(objects),
         domain_boundary=domain_boundary,
         unconfirmed_objects=tuple(unconfirmed),
+        out_authorities=tuple(authorities),
     )
 
 
@@ -644,8 +695,39 @@ def route_scope_cut(
     )
 
 
+def authority_dependency_sentence(authorities: Iterable[Any]) -> str:
+    """The route note naming the certification authorities outside the scope it needs.
+
+    ``authorities`` are ``(CA, domain)`` pairs (:attr:`RouteScopeSplit.out_authorities`).
+    ``""`` when there are none.
+    """
+    pairs = [
+        (str(name or "").strip(), _clean(domain))
+        for name, domain in (authorities or ())
+        if str(name or "").strip() or _clean(domain)
+    ]
+    if not pairs:
+        return ""
+    clauses = [
+        tr("{ca}, in {domain}", ca=name, domain=domain) if name and domain else (name or domain)
+        for name, domain in pairs
+    ]
+    return trn(
+        "This route depends on the certification authority {where}, a domain outside the engagement scope, "
+        "so it was not executed from that point on.",
+        "This route depends on the certification authorities {where}, domains outside the engagement scope, "
+        "so it was not executed from that point on.",
+        len(clauses),
+        where=_join(clauses),
+    )
+
+
 def crossing_sentence(
-    domains: Iterable[str], objects: Iterable[str] = (), unconfirmed: Iterable[str] = ()
+    domains: Iterable[str],
+    objects: Iterable[str] = (),
+    unconfirmed: Iterable[str] = (),
+    *,
+    authorities: Iterable[Any] = (),
 ) -> str:
     """The route note of a route that leaves the scope and comes back.
 
@@ -653,8 +735,17 @@ def crossing_sentence(
     ``unconfirmed`` those the engine could not confirm as within the scope. When
     the route crosses no out-of-scope domain, the sentence names them instead
     (never the in-scope domain they sit in), each population in its own words.
+    ``authorities`` (``(CA, domain)`` pairs) are certification authorities of an
+    out-of-scope domain a step needed: stated first, in their own sentence.
     """
-    names = [d for d in (_clean(x) for x in domains or ()) if d]
+    dependency = authority_dependency_sentence(authorities)
+    domains, objects, unconfirmed = tuple(domains or ()), tuple(objects or ()), tuple(unconfirmed or ())
+    names = [d for d in (_clean(x) for x in domains) if d]
+    if dependency and not names and not objects and not unconfirmed:
+        return dependency
+    if dependency:
+        rest = crossing_sentence(domains, objects, unconfirmed)
+        return f"{dependency} {rest}"
     excluded = asset_objects_display(objects)
     unsure = asset_objects_display(unconfirmed)
     if not names and (excluded or unsure):

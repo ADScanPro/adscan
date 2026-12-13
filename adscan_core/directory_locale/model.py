@@ -101,6 +101,47 @@ def account(text: str, *, joins_left: bool = False, joins_right: bool = False) -
 
 
 @dataclass(frozen=True)
+class ConceptVocabulary:
+    """A locale's words for one credential concept beyond its labels.
+
+    The concepts (``adscan_core.directory_locale.concepts``) are what the share
+    secret engine's language-dependent rules are written against: a rule template
+    names a concept, and the compiler instantiates it from every locale's words.
+    These words are read ONLY by that compiler, never by :func:`vocabulary`, so a
+    word that also means *key* (the ``secret_key`` concept) can be declared here
+    without reaching the description detector, which must not see it.
+
+    Attributes:
+        concept: A name from ``concepts.CONCEPTS``.
+        labels: The words, as :class:`CredentialLabel` (text lower case, join flags).
+        sources: Where each word was checked; at least one.
+    """
+
+    concept: str
+    labels: tuple[CredentialLabel, ...]
+    sources: tuple[str, ...]
+
+
+def concept(
+    name: str,
+    *words: str,
+    sources: tuple[str, ...],
+    joins_left: bool = False,
+    joins_right: bool = False,
+) -> ConceptVocabulary:
+    """A locale's words for one concept (``joins_left`` for compounding languages such as
+    German, ``joins_right`` for suffixing ones such as Basque)."""
+    return ConceptVocabulary(
+        concept=name,
+        labels=tuple(
+            CredentialLabel(text=word, kind=PASSWORD, joins_left=joins_left, joins_right=joins_right)
+            for word in words
+        ),
+        sources=sources,
+    )
+
+
+@dataclass(frozen=True)
 class LanguageEvidence:
     """What in a directory says its people write in this language.
 
@@ -184,6 +225,10 @@ class DirectoryLocale:
         evidence: What in a directory points to this language, for the
             environment language profile. See :class:`LanguageEvidence`.
         sources: Where the vocabulary was checked, one entry per word list.
+        concepts: Words for the credential concepts beyond ``labels`` (PIN,
+            passphrase, secret key, credentials, access code), each with its
+            source. Read only by the share secret engine's rule compiler; see
+            :class:`ConceptVocabulary`.
     """
 
     code: str
@@ -206,6 +251,7 @@ class DirectoryLocale:
     password_pack: LocalePack | None = None
     evidence: LanguageEvidence = LanguageEvidence()
     sources: tuple[str, ...] = ()
+    concepts: tuple[ConceptVocabulary, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.code or not self.labels:
@@ -219,6 +265,26 @@ class DirectoryLocale:
                 raise ValueError(f"{self.code}: label {label.text!r} must be written in lower case")
         if not self.sources:
             raise ValueError(f"{self.code}: cite where the vocabulary was checked")
+        seen_concepts: set[str] = set()
+        for entry in self.concepts:
+            if entry.concept in seen_concepts:
+                raise ValueError(
+                    f"{self.code}: concept {entry.concept!r} declared twice"
+                )
+            seen_concepts.add(entry.concept)
+            if not entry.labels or not entry.sources:
+                raise ValueError(
+                    f"{self.code}: concept {entry.concept!r} needs words and a cited source"
+                )
+            for label in entry.labels:
+                if (
+                    not label.text
+                    or label.text != label.text.strip()
+                    or label.text != label.text.lower()
+                ):
+                    raise ValueError(
+                        f"{self.code}: concept word {label.text!r} must be trimmed lower case"
+                    )
         if not self.filename_pack:
             object.__setattr__(self, "filename_pack", f"{self.family}_password")
 

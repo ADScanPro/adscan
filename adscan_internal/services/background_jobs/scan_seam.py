@@ -9,6 +9,8 @@ secondary subworkspaces but is not a primary scan entry).
 """
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 import os
@@ -216,7 +218,7 @@ def maybe_launch_writeshare_bait_job(
             pass
         else:
             _render_writeshare_bait_consent_panel(scope, len(targets))
-            consent = confirm_ask(
+            consent = _prompt_events.ask_as("scan_seam.maybe_launch_writeshare_bait_job", confirm_ask)(
                 f"Plant NTLMv2 bait on {len(targets)} writable share(s) on {scope}?",
                 default=enabled,
             )
@@ -907,7 +909,10 @@ def settle_and_apply_background_cracks(shell: Any) -> None:
         drain = getattr(shell, "_drain_and_render_background_notifications", None)
         if callable(drain):
             drain()
-        hand_over_running_cracks(shell)
+        handed_over = hand_over_running_cracks(shell)
+        if handed_over is None:
+            _announce_recovery_left_without_owner(shell)
+        _declare_recovery_left_to_the_service(shell)
         # The whole recovery picture, once: what the stages in the scan flow
         # and the stage that ran in the background recovered between them, and
         # whether every stage ran to the end. Mid-scan the operator was only
@@ -918,6 +923,48 @@ def settle_and_apply_background_cracks(shell: Any) -> None:
 
         render_recovery_summary_at_scan_end(shell)
     except Exception as exc:  # noqa: BLE001 — a settle never blocks scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _announce_recovery_left_without_owner(shell: Any) -> None:
+    """Say what recovery a run with no owner leaves, and how to resume it.
+
+    A run the platform owns (its continuation or its password recovery
+    service) resumes the work itself, so only a plain unattended run prints the
+    ``adscan recover`` line. Never raises.
+    """
+    try:
+        from adscan_core import scan_continuation  # noqa: PLC0415
+        from adscan_internal.services.password_recovery import routing, summary  # noqa: PLC0415
+
+        if scan_continuation.owner_declared() or routing.service_owner_declared():
+            return
+        summary.announce_recovery_left(shell)
+    except Exception as exc:  # noqa: BLE001 - a summary line never blocks scan end
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _declare_recovery_left_to_the_service(shell: Any) -> None:
+    """State in this scan's report that the service continues its open recovery jobs.
+
+    The report is written now, never held for recovery (spec 2026-12-09
+    section 16): the accounts the recovery service still works on are declared
+    through ``resource_coverage`` ("continues after the assessment"), and the
+    platform issues a new report version when they settle. Only a run the
+    service owns; a plain run prints the ``adscan recover`` line instead.
+    Never raises.
+    """
+    try:
+        from adscan_internal.services.password_recovery import routing  # noqa: PLC0415
+        from adscan_internal.services.password_recovery.coverage import (  # noqa: PLC0415
+            declare_store_coverage,
+        )
+
+        if routing.service_owner_declared():
+            declare_store_coverage(shell)
+    except Exception as exc:  # noqa: BLE001 - a coverage line never blocks scan end
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
 
@@ -1314,7 +1361,7 @@ def offer_wait_for_running_cracks_at_exit(shell: Any) -> None:
             print_info(f"  {line}", spacing="none")
         budget_seconds = policy_settings.background_crack_wait_minutes(shell) * 60
         wait_by_default = total is not None and total <= budget_seconds
-        choice = questionary_select_index(
+        choice = _prompt_events.ask_as("scan_seam.offer_wait_for_running_cracks_at_exit", questionary_select_index)(
             title="Exit now or wait for the cracks to finish?",
             options=[_EXIT_WAIT_LABEL, _EXIT_STOP_LABEL],
             default_idx=0 if wait_by_default else 1,
@@ -1420,7 +1467,7 @@ def reconcile_jobs_at_scan_end(shell: Any) -> None:
             f"{j.kind}@{j.scope} ({int(j.result_summary.get('captured', 0))} captured)"
             for j in listeners
         )
-        keep = confirm_ask(
+        keep = _prompt_events.ask_as("scan_seam.reconcile_jobs_at_scan_end", confirm_ask)(
             f"Poisoning still capturing: {summary}. Keep capturing?",
             default=True,
         )

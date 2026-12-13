@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Callable
+from typing import Any, Callable
 import io
 import os
 import re
@@ -20,6 +20,7 @@ import zipfile
 from adscan_internal.file_content_type import detect_file_content_type
 from adscan_internal.integrations.impacket.parsers import parse_secretsdump_output
 from adscan_internal.services.base_service import BaseService
+from adscan_internal.services.office_artifact_service import OfficeArtifactService
 
 
 CommandExecutor = Callable[..., subprocess.CompletedProcess[str] | None]
@@ -97,10 +98,22 @@ class ShareFileAnalyzerService(BaseService):
         remote_path: str | None = None,
         file_bytes: bytes,
         truncated: bool,
+        zip_file_object: Any = None,
     ) -> ShareFileAnalyzerResult:
-        """Analyze one file with deterministic analyzers when applicable."""
+        """Analyze one file with deterministic analyzers when applicable.
+
+        ``zip_file_object`` is the whole archive as a seekable file object (a
+        remote share file read in ranges): the ZIP analysis reads its central
+        directory and the members it needs from there instead of from
+        ``file_bytes``, which may be a truncated prefix.
+        """
         effective_source_path = str(source_path or remote_path or "").strip()
         lowered_path = effective_source_path.lower()
+        if zip_file_object is not None:
+            return self._analyze_zip_archive_from_path(
+                source_path=effective_source_path,
+                archive_source=zip_file_object,
+            )
         if not file_bytes:
             return ShareFileAnalyzerResult(
                 handled=False,
@@ -174,15 +187,11 @@ class ShareFileAnalyzerService(BaseService):
                 notes=[],
             )
         if lowered_path.endswith(_OFFICE_ENCRYPTED_EXTENSIONS):
-            try:
-                encrypted = False
-                with zipfile.ZipFile(io.BytesIO(file_bytes)):
-                    pass
-            except zipfile.BadZipFile:
-                encrypted = True
-            except Exception:
-                encrypted = False
-            if encrypted:
+            # The one detector (office_artifact_service): a document that is not
+            # a valid zip is not therefore encrypted (a cut copy, a Word 97 file).
+            if OfficeArtifactService.is_encrypted_bytes(
+                file_bytes, suffix=Path(lowered_path).suffix, partial=truncated
+            ):
                 return ShareFileAnalyzerResult(
                     handled=True,
                     continue_with_ai=False,
@@ -542,10 +551,11 @@ class ShareFileAnalyzerService(BaseService):
         self,
         *,
         source_path: str,
+        archive_source: Any = None,
     ) -> ShareFileAnalyzerResult:
-        """Analyze local ZIP archives and process embedded DMP entries."""
+        """Analyze a ZIP archive (a local path, or ``archive_source``) and its DMP entries."""
         try:
-            archive = zipfile.ZipFile(source_path)
+            archive = zipfile.ZipFile(archive_source if archive_source is not None else source_path)
         except Exception as exc:  # noqa: BLE001
             return ShareFileAnalyzerResult(
                 handled=True,
@@ -915,12 +925,21 @@ class ShareFileAnalyzerService(BaseService):
 
     @staticmethod
     def _resolve_max_dmp_entry_bytes() -> int | None:
-        """Return max ZIP-embedded DMP bytes; ``None`` means unlimited."""
+        """The largest ZIP-embedded memory dump extracted and parsed.
+
+        The memory-dump size SSOT (``resolve_memory_dump_max_bytes``), so a dump
+        inside an archive is bounded like one on a share. ``ADSCAN_AI_DMP_MAX_BYTES``
+        (bytes, older name) still overrides it when set to a positive value.
+        """
+        from adscan_internal.services.smb_sensitive_file_policy import (  # noqa: PLC0415
+            resolve_memory_dump_max_bytes,
+        )
+
         raw = os.getenv("ADSCAN_AI_DMP_MAX_BYTES", "0").strip()
         try:
             value = int(raw)
         except ValueError:
-            return None
-        if value <= 0:
-            return None
-        return max(1024 * 1024, value)
+            value = 0
+        if value > 0:
+            return max(1024 * 1024, value)
+        return resolve_memory_dump_max_bytes()

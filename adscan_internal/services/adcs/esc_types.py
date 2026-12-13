@@ -54,6 +54,11 @@ class EscConfig:
     min_key_size: Optional[int] = None  # msPKI-Minimal-Key-Size from template LDAP
     nt_hash: Optional[str] = None
     use_kerberos: bool = False
+    #: ESC8 only: whether the NTLM relay may fall back to the Kerberos variant
+    #: when the NTLM attempt fails because NTLM is disabled on the target. The
+    #: Kerberos variant writes a DNS record, so a policy that refuses it sets
+    #: this False, and the NTLM-blocked failure stays an honest "attempted".
+    esc8_allow_kerberos_fallback: bool = True
     ccache_path: Optional[str] = None
     aes_key: Optional[str] = None
     target_upn: str = ""

@@ -54,6 +54,12 @@ from adscan_core.rich_output import print_exception, print_warning
 
 _KIND = "cracking"
 
+#: Hash families whose "account" is a directory principal with a password epoch,
+#: so an unchanged earlier-recovered password can be reused instead of re-cracked
+#: (spec 5.3 rule 1). NetNTLM captures are modelled by the poisoning routes and
+#: are out of this reuse path.
+_REUSE_FAMILIES: frozenset[str] = frozenset({"kerberoast", "asreproast", "timeroast", "nt"})
+
 
 def _count_hashes(hash_file: Optional[str]) -> Optional[int]:
     """Non-empty line count of ``hash_file``, or ``None`` when unreadable.
@@ -150,6 +156,29 @@ def enqueue_cracking_job(
         if existing is not None:
             return existing.id
 
+        # Rule 1 (spec 5.3): an unchanged password an earlier assessment
+        # recovered is REUSED, not cracked again. Only on the foreground thread
+        # (the reuse authenticates through add_credential) and only for a
+        # directory-account hash family. A verified reuse marks the step and
+        # ends here with no crack job; a rejected one invalidated the stale
+        # password and falls through to cracking.
+        from adscan_internal.services.cracking.crack_outcome import (  # noqa: PLC0415
+            crack_family,
+        )
+
+        if (
+            threading.current_thread() is threading.main_thread()
+            and crack_family(mode_str) in _REUSE_FAMILIES
+        ):
+            from adscan_internal.services.cracking import password_reuse as _reuse  # noqa: PLC0415
+
+            reuse_outcome = _reuse.try_reuse(
+                shell, domain=domain, user=user, mode=mode_str,
+                capture_origin=str(capture_origin or ""),
+            )
+            if reuse_outcome.applies and reuse_outcome.verified:
+                return None
+
         # The machine-vs-user crack policy applies ONLY to NetNTLM. Roast hashes
         # are always user/service accounts (a machine account is never
         # Kerberoastable / AS-REP-roastable), so they always get a wordlist job.
@@ -169,6 +198,18 @@ def enqueue_cracking_job(
                     registry, domain, user, version, hash_file, capture_origin
                 )
                 return None
+
+        # The machine-level password recovery service owns this workspace's
+        # cracks: record the per-account jobs and start no thread here. The
+        # service runs them and writes recoveries to the outbox the drain applies.
+        from adscan_internal.services.password_recovery import routing as recovery_routing  # noqa: PLC0415
+
+        if recovery_routing.service_owner_declared():
+            keys = recovery_routing.record_jobs_for_hash_file(
+                shell, domain=domain, hash_file=hash_file, mode=mode_str,
+                effort=str(effort or ""), capture_origin=str(capture_origin or ""),
+            )
+            return f"{recovery_routing.SERVICE_JOB_PREFIX}{keys[0]}" if keys else None
 
         wordlists_dir = _wordlists_dir(shell)
         # A crack is about to run for this domain, so the deliverable must be
@@ -199,6 +240,7 @@ def enqueue_cracking_job(
             effort_tiers = _resolve_effort_tiers(
                 shell, effort, workspace_type=workspace_type, domain=domain,
                 wordlists_dir=wordlists_dir, mode=mode_str, hash_file=hash_file,
+                credit_probe_recoveries=not _is_document_origin(capture_origin),
             )
             if effort_tiers:
                 runtime_kwargs["effort_tiers"] = effort_tiers
@@ -239,6 +281,12 @@ def enqueue_cracking_job(
             registry.mark(job.id, state="failed")
             return None
         registry.attach_runtime(job.id, runtime)
+        # The same crack, recorded per account in the workspace's job store, so
+        # what it leaves untried survives this session and can be resumed.
+        recovery_routing.record_jobs_for_hash_file(
+            shell, domain=domain, hash_file=hash_file, mode=mode_str,
+            effort=max_effort, capture_origin=str(capture_origin or ""),
+        )
         return job.id
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
@@ -456,10 +504,19 @@ def _declare_wide_candidates_untried(
         print_exception(exception=exc)
 
 
+def _is_document_origin(capture_origin: Optional[str]) -> bool:
+    """Whether the hashes are protected documents rather than accounts."""
+    from adscan_internal.services.credential_harvest_record import (  # noqa: PLC0415
+        CAPTURE_SHARE_DOCUMENT,
+    )
+
+    return str(capture_origin or "").strip().lower() == CAPTURE_SHARE_DOCUMENT
+
+
 def _resolve_effort_tiers(
     shell: Any, effort: str, *, workspace_type: str, domain: str,
     wordlists_dir: str, mode: Optional[str] = None,
-    hash_file: Optional[str] = None,
+    hash_file: Optional[str] = None, credit_probe_recoveries: bool = True,
 ) -> Optional[list]:
     """Resolve the effort ladder via the benchmark-aware SSOT. Best-effort —
     a benchmark/resolve failure returns None so the caller falls back to the
@@ -478,8 +535,11 @@ def _resolve_effort_tiers(
             wordlists_dir=wordlists_dir, benchmark=benchmark,
             cap_reference_mode=mode, hash_count=_count_hashes(hash_file),
             achieved=load_cached_achieved_rates(),
+            # A probe's recoveries are credited to the domain's accounts; a
+            # document file holds no account, so its probe credits nothing.
             rate_provider=make_achieved_rate_provider(
-                shell, hash_file=hash_file, domain=domain, lane_mode=mode
+                shell, hash_file=hash_file,
+                domain=domain if credit_probe_recoveries else None, lane_mode=mode,
             ),
         )
     except Exception as exc:  # noqa: BLE001

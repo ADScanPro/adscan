@@ -119,6 +119,7 @@ _COVERAGE: dict[str, Message] = {
         "other": "{n} comprobaciones de vulnerabilidad",
     },
     "{n} collection step": {"one": "{n} paso de recopilación", "other": "{n} pasos de recopilación"},
+    "{n} other check": {"one": "{n} comprobación más", "other": "{n} comprobaciones más"},
     "{n} technique": {"one": "{n} técnica", "other": "{n} técnicas"},
     "{n} detection": {"one": "{n} detección", "other": "{n} detecciones"},
     "This assessment ran under {policy}, which excluded no check.": (
@@ -421,6 +422,7 @@ _REVERT_VERDICTS: dict[str, Message] = {
 #: label is the subject of «el paso «…»», so it reads as a noun phrase.
 _STOPPED_STEPS: dict[str, Message] = {
     "Audit wordlist download": "Descarga del diccionario de auditoría",
+    "Cracking protected documents": "Cracking de documentos protegidos",
     "Credential cracking": "Cracking de credenciales",
     "DC candidate discovery": "Descubrimiento de controladores de dominio candidatos",
     "DPAPI bulk dump": "Volcado masivo de DPAPI",
@@ -432,12 +434,16 @@ _STOPPED_STEPS: dict[str, Message] = {
     "Local credential reuse check": "Comprobación de reutilización de credenciales locales",
     "Measuring remediation impact": "Medición del impacto de la remediación",
     "Owned account privilege check": "Comprobación de privilegios de las cuentas obtenidas",
+    "Password recovery": "Recuperación de contraseñas",
     "Password recovery after the assessment": "Recuperación de contraseñas posterior a la evaluación",
     "Preparing the remediation choices": "Preparación de las opciones de remediación",
     "SAM bulk dump": "Volcado masivo de SAM",
     "Simulating the selected remediation": "Simulación de la remediación seleccionada",
     "Waiting for a user to browse a baited folder": "Espera a que un usuario abra una carpeta señuelo",
     "Waiting for background password cracks": "Espera al cracking de contraseñas en segundo plano",
+    "Waiting for the domain controller to finish starting": (
+        "Espera a que el controlador de dominio termine de arrancar"
+    ),
     "Waiting for the target user to log on": "Espera a que el usuario objetivo inicie sesión",
     "Waiting for Group Policy to apply on the target": (
         "Espera a que la directiva de grupo se aplique en el objetivo"

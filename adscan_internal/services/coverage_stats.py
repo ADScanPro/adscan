@@ -30,6 +30,11 @@ import re
 from typing import Any
 
 from adscan_internal.services.attack_step_catalog import ATTACK_STEP_CATALOG
+from adscan_internal.services.coverage_families import (
+    export_families,
+    export_states,
+    state_for_support_kind,
+)
 
 # ``context`` entries are pure attack-graph pivots (membership / credential-reuse
 # plumbing), not a detect/exploit technique a customer sees as coverage. This is
@@ -326,6 +331,9 @@ def build_technique_inventory() -> list[dict[str, Any]]:
                 or "",
                 "support_kind": support_kind,
                 "support_label": SUPPORT_KIND_LABELS.get(support_kind, "Detected"),
+                # The matrix's state for this technique (coverage_families), so
+                # the site colours and groups a row exactly as the PDF does.
+                "state": state_for_support_kind(support_kind),
                 "vuln_key": getattr(entry, "vuln_key", None) or "",
                 "detection_event_ids": [
                     str(event_id)
@@ -335,6 +343,29 @@ def build_technique_inventory() -> list[dict[str, Any]]:
         )
     rows.sort(key=lambda r: (r["category_label"], r["display_name"]))
     return rows
+
+
+def build_family_state_tables() -> dict[str, list[dict[str, Any]]]:
+    """The technique families and states, as the coverage matrix presents them.
+
+    ``families`` holds every customer-facing category (the same
+    ``STEP_CATEGORY_EXCLUDE`` filter as :func:`build_technique_inventory`), in
+    the matrix order: ``coverage_families.FAMILY_ORDER`` first, then any other
+    category in catalog order, exactly as ``scripts/export_coverage_matrix.py``
+    orders its sections. ``states`` is the four states with labels and colours.
+    Both come from ``coverage_families``, the module the matrix imports, so the
+    PDF and the site cannot name or colour them differently.
+    """
+    categories = [
+        getattr(entry, "category", None)
+        for entry in ATTACK_STEP_CATALOG.values()
+    ]
+    return {
+        "families": export_families(
+            c for c in categories if c and c not in STEP_CATEGORY_EXCLUDE
+        ),
+        "states": export_states(),
+    }
 
 
 # The severity ladder the published inventory is ordered by, worst first. The

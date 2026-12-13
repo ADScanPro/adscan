@@ -7,6 +7,8 @@ privileged account on that RODC using ``bloodyAD``.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_internal.services.ledger_guard import ledger_or_warn
 
 from pathlib import Path
@@ -694,7 +696,7 @@ def _maybe_select_ready_rodc_object_control_path(
     selected_idx = None
     if hasattr(shell, "_questionary_select"):
         try:
-            selected_idx = shell._questionary_select(
+            selected_idx = _prompt_events.ask_as("rodc_escalation.maybe_select_ready_rodc_object_control_path.select_attack_path_rodc", shell._questionary_select)(
                 "Select the attack path to use for RODC PRP control:",
                 options,
                 default_idx=0,
@@ -706,13 +708,13 @@ def _maybe_select_ready_rodc_object_control_path(
                 },
             )
         except TypeError:
-            selected_idx = shell._questionary_select(
+            selected_idx = _prompt_events.ask_as("rodc_escalation.maybe_select_ready_rodc_object_control_path.select_attack_path_rodc_2", shell._questionary_select)(
                 "Select the attack path to use for RODC PRP control:",
                 options,
                 default_idx=0,
             )
     if selected_idx is None:
-        selected_choice = Prompt.ask(
+        selected_choice = _prompt_events.ask_as("rodc_escalation.maybe_select_ready_rodc_object_control_path.select_continue_rodc_prp", Prompt.ask)(
             "Select how to continue with RODC PRP control (or 0 to cancel)",
             choices=[str(index) for index in range(0, len(options))],
             default="1",
@@ -962,7 +964,7 @@ def _select_rodc_policy_actor(
                 border_style="blue",
                 expand=False,
             )
-            selected_key = Prompt.ask(
+            selected_key = _prompt_events.ask_as("rodc_escalation.select_rodc_policy_actor", Prompt.ask)(
                 "Principal to use for the RODC LDAP policy phase",
                 choices=list(option_map.keys()),
                 default="1",
@@ -1772,7 +1774,7 @@ def _maybe_run_rodc_key_list_after_prp(
         rodc_number=rodc_number,
     )
 
-    if not getattr(shell, "auto", False) and not Confirm.ask(
+    if not getattr(shell, "auto", False) and not _prompt_events.ask_as("rodc_escalation.maybe_run_rodc_key_list_after_prp", Confirm.ask)(
         "Forge the per-RODC golden ticket and run Kerberos Key List now for "
         f"{mark_sensitive(target_user, 'user')} while PRP is active?",
         default=True,
@@ -2133,7 +2135,7 @@ def offer_rodc_escalation(
                     "Only continue if you are explicitly authorized to make temporary AD changes in this environment."
                 ),
             )
-            if not Confirm.ask(
+            if not _prompt_events.ask_as("rodc_escalation.offer_rodc_escalation", Confirm.ask)(
                 "Proceed with the RODC follow-up now?",
                 default=False,
             ):

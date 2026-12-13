@@ -23,6 +23,8 @@ Design constraints:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any, Literal, Union
 
@@ -259,7 +261,7 @@ def prompt_frontdoor_choice(
     # Refresh starts clean under the current scope.
     first = resumable[0]
     default_idx = 1 if _scope_changed(first) and first.scope_change.may_add_assets else 0
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("start_resume_frontdoor.prompt_frontdoor_choice", questionary_select_index)(
         title="How do you want to proceed?",
         options=options,
         default_idx=default_idx,
@@ -285,7 +287,7 @@ def prompt_credential_reuse(
         f"{mark_sensitive(chosen.username, 'user')}   (recommended)",
         "Use a different credential",
     ]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("start_resume_frontdoor.prompt_credential_reuse", questionary_select_index)(
         title=f"Credential for {mark_sensitive(chosen.domain, 'domain')}",
         options=options,
         default_idx=0,
@@ -324,7 +326,7 @@ def maybe_prompt_phase_preset(shell: Any) -> None:
     if is_non_interactive(shell):
         return
 
-    scope_idx = questionary_select_index(
+    scope_idx = _prompt_events.ask_as("start_resume_frontdoor.maybe_prompt_phase_preset.phase_scope_run", questionary_select_index)(
         title="Phase scope for this run",
         options=["Run all phases", "Run only selected phases…"],
         default_idx=0,
@@ -346,7 +348,7 @@ def maybe_prompt_phase_preset(shell: Any) -> None:
         return
 
     labels = [phase.title for phase in optional_phases]
-    selected_labels = questionary_checkbox_values(
+    selected_labels = _prompt_events.ask_as("start_resume_frontdoor.maybe_prompt_phase_preset.select_phases_run", questionary_checkbox_values)(
         title="Select the phases to run",
         options=labels,
         default_values=labels,  # all pre-checked — deselect to skip

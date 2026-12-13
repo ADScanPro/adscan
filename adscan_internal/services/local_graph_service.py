@@ -6,6 +6,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core.kerberos_roasting import (
     AccountSignals,
     is_asrep_roastable,
@@ -73,13 +74,7 @@ class LocalGraphService:
 
     def _inventory_path(self, domain: str, filename: str) -> str:
         domains_dir = str(getattr(self._shell, "domains_dir", "domains") or "domains")
-        return domain_subpath(
-            self._workspace_cwd(),
-            domains_dir,
-            domain,
-            "inventory",
-            filename,
-        )
+        return str(inventory_file_in_dir(domain_subpath(self._workspace_cwd(), domains_dir, domain), filename))
 
     def _inventory_records(self, domain: str, filename: str) -> list[dict[str, Any]]:
         cache_key = (str(domain or "").casefold(), filename)

@@ -27,6 +27,8 @@ Design: docs/superpowers/specs/2026-11-06-saved-pace-profiles-design.md.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import argparse
 import shlex
 from dataclasses import dataclass, replace
@@ -499,7 +501,7 @@ def use_profile(shell: Any, name: str) -> bool:
         return False
     if (
         saved.profile.level == PacingLevel.FAST
-        and not confirm_ask(f"{fast_pace_notice()} Use the profile '{saved.name}'?", False)
+        and not _prompt_events.ask_as("pace_profile_cmd.use_profile", confirm_ask)(f"{fast_pace_notice()} Use the profile '{saved.name}'?", False)
     ):
         print_info("The scan pace is unchanged.")
         return False
@@ -535,7 +537,7 @@ def _cmd_delete(ctx: ProfileContext, args: argparse.Namespace) -> None:
     saved = store.find_profile(args.target, ctx.workspace_dir, scope=scope)
     if saved is None:
         raise SavedPaceProfileError(f"No pace profile named '{args.target}'.")
-    if not getattr(args, "yes", False) and not confirm_ask(
+    if not getattr(args, "yes", False) and not _prompt_events.ask_as("pace_profile_cmd.cmd_delete", confirm_ask)(
         f"Delete the pace profile '{saved.name}' ({SCOPE_LABELS[saved.scope]})?", False
     ):
         print_info("The profile was kept.")

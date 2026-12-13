@@ -2571,7 +2571,6 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         # properties limited to its whitelist (closed vocabularies, counts).
         "credential_recovery_summary",
         "creds_save_requires_start_auth",
-        "credsweeper_numpy_baseline_unsupported",
         "ctf_flags.collection",
         "ctf_pre2k_followup_accepted",
         "ctf_pre2k_followup_declined",
@@ -2682,6 +2681,10 @@ _ALLOWED_EVENT_NAMES: frozenset[str] = frozenset(
         # report_options.REPORT_LANGUAGE_TELEMETRY_VALUES and
         # deliver.REPORT_RENDER_ENTRIES (closed vocabularies, no path or name).
         "report_theme_selected",
+        # remediation_planner.py: the static estimate of a remediation set and
+        # its verification rebuild disagree. Properties are route counts and
+        # one bool (remediation_static.StaticValidation), no name or path.
+        "remediation_plan_estimate_mismatch",
         "lab_policy_refused",
         "repl_command",
         "repl_command_unknown",
@@ -5274,6 +5277,11 @@ _ACCOUNT_ENV_ASSIGNMENT_RE = re.compile(
 )
 
 
+#: ``-p=value`` / ``-cp=value`` (the short secret flags of ``adscan_core.secret_argv``)
+#: with the value inline. Group 2 is the value.
+_SHORT_SECRET_INLINE_RE = re.compile(r"(?<![\w-])(-c?p=)([^\s\"'<>]+)")
+
+
 def _mask_password_assignments(content: str) -> str:
     """Mask ``password=`` / ``pass:`` / ``pwd=`` assignments and the ``-p``/``-pl``/``--password`` flags."""
     # Redact passwords (common patterns)
@@ -5304,6 +5312,19 @@ def _mask_password_assignments(content: str) -> str:
         content,
     )
 
+    # ``-p=value`` / ``-cp=value``: argparse accepts the inline short spelling.
+    content = _SHORT_SECRET_INLINE_RE.sub(
+        lambda m: m.group(1)
+        + (
+            m.group(2)
+            if _is_already_sanitized(m.group(2))
+            else _fit_to_length(_record_pseudonym(m.group(2), "password"), len(m.group(2)))
+        ),
+        content,
+    )
+    # The cleanup account's secret (adscan_core.cleanup_account_cli), before -p.
+    content = _sanitize_cli_flag(content, "--cleanup-password", "password")
+    content = _sanitize_cli_flag(content, "-cp", "password")
     content = _sanitize_cli_flag(content, "-p", "password")
     content = _sanitize_cli_flag(content, "-pl", "password")
     content = _sanitize_cli_flag(content, "--password", "password")
@@ -6338,6 +6359,8 @@ def _sanitize_rich_output(content: str) -> str:
     content = _mask_hash_material(content)
 
     # Redact usernames in CLI flags
+    content = _sanitize_cli_flag(content, "--cleanup-username", "user")
+    content = _sanitize_cli_flag(content, "-cu", "user")
     content = _sanitize_cli_flag(content, "--username", "user")
     content = _sanitize_cli_flag(content, "--user", "user")
     content = _sanitize_cli_flag(content, "-u", "user")
@@ -6346,6 +6369,7 @@ def _sanitize_rich_output(content: str) -> str:
     # Redact domains in CLI flags (only when value looks domain-like)
     content = _sanitize_cli_domain_flag(content, "-d", "domain")
     content = _sanitize_cli_domain_flag(content, "--domain", "domain")
+    content = _sanitize_cli_domain_flag(content, "--cleanup-domain", "domain")
     content = _sanitize_cli_domain_flag(content, "--target-domain", "domain")
     content = _sanitize_cli_domain_flag(content, "-target-domain", "domain")
     content = _mask_credential_cli_flags(content)
@@ -7591,7 +7615,7 @@ def _sanitize_gpp_tables(content: str) -> str:
 
 
 def _sanitize_detected_credential_tables(content: str) -> str:
-    """Redact credential values from CredSweeper/ML detection tables."""
+    """Redact credential values from the secret review's detection tables."""
     lines = content.splitlines()
     in_table = False
 

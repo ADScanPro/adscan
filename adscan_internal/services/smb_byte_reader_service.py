@@ -801,6 +801,42 @@ class SMBPersistentRangedReader:
         loop.call_soon_threadsafe(queue.put_nowait, (int(offset), int(length), result_future))
         return result_future.result(timeout=self._timeout)
 
+    def seekable_file(
+        self,
+        *,
+        name: str = "",
+        size: int | None = None,
+        pacer: Any = None,
+        should_stop: Any = None,
+        max_fetch_bytes: int | None = None,
+    ) -> Any:
+        """This file as a seekable, read-only file object with a bounded block cache.
+
+        Reads follow the ``smb.share_read`` bandwidth (``pacer``, the active scan
+        pace by default) and stop when the operator stops the step
+        (``should_stop``, the scan control by default). The cache holds at most
+        :data:`~adscan_internal.services.share_remote_file.REMOTE_CACHE_BLOCKS`
+        blocks. See :class:`~adscan_internal.services.share_remote_file.SeekableRemoteFile`.
+        """
+        from adscan_internal.services.share_reader import (  # noqa: PLC0415
+            ReadPacer,
+            default_stop,
+            resolve_share_pace,
+        )
+        from adscan_internal.services.share_remote_file import SeekableRemoteFile  # noqa: PLC0415
+
+        size = int(size if size and size > 0 else (self._size or 0))
+        if pacer is None:
+            pacer = ReadPacer(resolve_share_pace())
+        return SeekableRemoteFile(
+            size=size,
+            fetch=self.read_range,
+            name=name or self._unc,
+            max_fetch_bytes=max_fetch_bytes,
+            should_stop=should_stop if should_stop is not None else default_stop,
+            before_fetch=pacer.before_read_blocking,
+        )
+
     def _run_loop(self) -> None:
         """Background thread entry: own loop, run the serving coroutine."""
         loop = asyncio.new_event_loop()

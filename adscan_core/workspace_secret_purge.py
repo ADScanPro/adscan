@@ -1340,6 +1340,22 @@ def removed_credential_principals(workspace_dir: str | os.PathLike[str]) -> dict
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
+def _stop_password_recovery(*roots: Path) -> None:
+    """End the open password-recovery jobs whose hash lists the purge removed.
+
+    The vault (``recovery_vault/``) is secret-class and deleted above; a job
+    left open would be picked up with nothing to crack. It ends ``stopped``
+    with the reason ``secrets_removed``, never ``exhausted``.
+    """
+    from adscan_core.password_recovery_store import RecoveryStore  # noqa: PLC0415
+
+    for root in roots:
+        try:
+            RecoveryStore(root).stop_open_jobs("secrets_removed")
+        except OSError:
+            continue
+
+
 def purge_workspace_secrets(
     workspace_dir: str | os.PathLike[str],
     *,
@@ -1408,6 +1424,7 @@ def purge_workspace_secrets(
         _purge_graph_stores(entry.path, matcher, result, prefix=f"{entry.name}/")
         _purge_tree(entry.path, matcher, options, result, prefix=f"{entry.name}/")
         result.execution_workspaces_purged.append(entry.name)
+    _stop_password_recovery(root, *(entry.path for entry in executions))
 
     result.remaining.extend(dict(item) for item in options.external_remaining)
     record = {

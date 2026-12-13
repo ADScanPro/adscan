@@ -76,6 +76,20 @@ _WORKSPACE_CAPABILITIES: dict[str, tuple[str, str, str]] = {
         "assessment once you have fixed them, without a new scan. Each one comes back "
         "as fixed, still present or not re-checked.",
     ),
+    "recover": (
+        "PASSWORD RECOVERY",
+        "Password recovery",
+        "'adscan recover' runs remaining password recovery until every wordlist and "
+        "rule of the effort is tried or you stop it. It applies recovered passwords to "
+        "the workspace and exits 0 when nothing is left, 3 otherwise.",
+    ),
+    "tier": (
+        "TIER CORRECTIONS",
+        "Tier corrections",
+        "'adscan execute tier' records your team's correction of the Privilege Tier ADscan "
+        "assessed for an account, server or group. Findings, attack paths and the "
+        "report then use your tier, and the report states who set it and why.",
+    ),
     "engagement": (
         "ENGAGEMENT HISTORY",
         "Engagement history",

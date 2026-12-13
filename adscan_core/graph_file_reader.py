@@ -36,6 +36,8 @@ from adscan_core.graph_compact import load_graph_file
 _LIVE_READER_MODULE = "adscan_internal.services.graph_live_reader"
 #: File name of the export inside the domain directory.
 GRAPH_FILENAME = "attack_graph.json"
+#: Directory of the store's inventory export (``inventory/*.json``) in a domain directory.
+INVENTORY_DIRNAME = "inventory"
 
 #: Parsed exports, keyed by ``(path, size, mtime_ns)``. Two entries: a report that
 #: alternates between two domains must not re-parse on every reader. Each one is
@@ -69,6 +71,47 @@ def ensure_export_fresh_in_dir(domain_dir: str | os.PathLike[str]) -> None:
 
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
+
+
+def ensure_sidecars_current_in_dir(domain_dir: str | os.PathLike[str]) -> None:
+    """Bring the sidecars of ``domain_dir`` (``memberships.json``, ``inventory/*.json``)
+    up to the store when a live session in this process holds it open.
+
+    The sidecars are exports of the store, written when the graph is exported; an
+    interactive session exports when a reader asks, so after a runtime write a
+    sidecar lags the store. Cheap when current (no store query when the session
+    committed no write since its last check). Does nothing without the engine
+    (the web backend reads the files as they are) or when no session holds the
+    store. A failure is reported and the caller reads the file as it stands.
+    """
+    try:
+        module = importlib.import_module(_LIVE_READER_MODULE)
+    except ImportError:
+        return
+    try:
+        module.ensure_sidecars_current_for_domain_dir(os.fspath(domain_dir))
+    except Exception as exc:  # noqa: BLE001 - the reader falls back to the file as it stands
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def inventory_dir_in(domain_dir: str | os.PathLike[str]) -> Path:
+    """The domain's ``inventory`` directory, its export brought up to the store first.
+
+    Every engine reader of a store-exported ``inventory/*.json`` file names it
+    through this function or :func:`inventory_file_in_dir`
+    (``tests/unit/services/test_inventory_readers_follow_the_store.py``).
+    """
+    ensure_sidecars_current_in_dir(domain_dir)
+    return Path(domain_dir) / INVENTORY_DIRNAME
+
+
+def inventory_file_in_dir(domain_dir: str | os.PathLike[str], filename: str) -> Path:
+    """``inventory/<filename>`` of ``domain_dir``, its export brought up to the store first."""
+    return inventory_dir_in(domain_dir) / filename
 
 
 def _parse(path: Path) -> dict[str, Any] | None:
@@ -122,6 +165,10 @@ __all__ = (
     "GRAPH_FILENAME",
     "clear_memo",
     "ensure_export_fresh_in_dir",
+    "INVENTORY_DIRNAME",
+    "ensure_sidecars_current_in_dir",
+    "inventory_dir_in",
+    "inventory_file_in_dir",
     "read_domain_graph",
     "read_graph_in_dir",
 )

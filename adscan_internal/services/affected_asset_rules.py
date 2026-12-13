@@ -33,7 +33,7 @@ domain the account lives in.
 
 **Every finding key gets an explicit rule.** A key with no rule used to fall
 through to a last-resort scan that emitted whatever list the details happened to
-carry — which is how CredSweeper detector names ("CMD ConvertTo-SecureString")
+carry — which is how the secret review's detector names ("CMD ConvertTo-SecureString")
 reached a client PDF as "affected assets". That scan is now opt-in per rule
 (:attr:`AssetRule.scan_details_lists`) and off by default, so an unmapped key
 degrades to the domain object: vague, but never wrong. A wrong asset is worse
@@ -412,8 +412,8 @@ NON_CATALOG_RULE_KEYS: frozenset[str] = frozenset(
         "ldap_user_description_password_leak",
         # Emitted by the null-session probe alongside ``smb_null_domain``.
         "smb_null_session",
-        # Emitted by the Tier-0 identity concentration check. The catalog knows
-        # it as ``tier0_highvalue_sprawl``; the detector still writes this key.
+        # Written by the Tier 0 concentration check before 15.2; read from an
+        # older workspace. The check now writes ``tier0_highvalue_sprawl``.
         "control_exposure_sprawl",
     }
 )
@@ -698,15 +698,6 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         target=TargetMode.NONE,
         scope=Scope.PER_PRINCIPAL,
     ),
-    # --- Accounts whose password an earlier scan recovered, still unchanged ----
-    # The affected objects are the ACCOUNTS, each with the date its password was
-    # first recovered (``known_since``), oldest first: the date is the finding.
-    "password_known_not_rotated": AssetRule(
-        source=SourceMode.NONE,
-        target=TargetMode.NONE,
-        scope=Scope.PER_PRINCIPAL,
-        record_qualifier="known_since",
-    ),
     # --- Directory replication to a tenant that is not the organization's -----
     # The affected object is the SYNC ACCOUNT, not the domain: what the client
     # confirms or revokes is that one account's replication grant. The engine
@@ -763,6 +754,22 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         representation=Representation.PAIRING,
         role_labels=(("source", "holder"), ("target", "at-risk")),
     ),
+    # --- Cross-tier access (since 2026-12-07, successors of tier0_access_exposure)
+    # PAIRING: the principal that holds the access (the object to change) ->
+    # the host or SQL Server instance it reaches (where the access lives). One
+    # pair per access edge, so the client removes exactly that right.
+    **{
+        _key: _attack_step_rule(
+            representation=Representation.PAIRING,
+            role_labels=(("source", "holder"), ("target", "access-location")),
+        )
+        for _key in (
+            "cross_tier_local_admin",
+            "cross_tier_remote_session",
+            "cross_tier_sql_admin",
+            "cross_tier_sql_login",
+        )
+    },
     # --- Shadow credentials --------------------------------------------------
     # PAIRING: the holder who can write ``msDS-KeyCredentialLink`` -> the target
     # object whose key material they can forge. The detector records one entry per
@@ -1047,9 +1054,8 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         target=TargetMode.NONE,
         scope=Scope.HOST_SCOPED,
     ),
-    # Live key for the Tier-0 identity concentration check (catalog name:
-    # ``tier0_highvalue_sprawl``). The affected accounts are the control-exposed
-    # identities the check intersected out of the enabled-user baseline.
+    # Legacy key of the Tier 0 concentration check (an older workspace); the
+    # check now writes ``tier0_highvalue_sprawl``, resolved the same way below.
     "control_exposure_sprawl": AssetRule(
         source=SourceMode.NONE,
         target=TargetMode.NONE,
@@ -1123,8 +1129,8 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
     # producer-side gap worth closing at its source; until then a vague-but-true
     # asset beats a fabricated one.
     #   * krbtgt_pass — the age check persists a boolean verdict only.
-    #   * tier0_highvalue_sprawl — the catalog key has no detector; the live
-    #     ``control_exposure_sprawl`` above carries the accounts.
+    #   * tier0_highvalue_sprawl — the Tier 0 concentration check; its
+    #     ``control_exposure_users`` are the Tier 0 accounts of the population.
     #   * gpp_autologin — persists a status flag; the SYSVOL path and the account
     #     go to the separate per-credential finding. The artifact/secret extras
     #     are declared so the moment the detector persists them they surface.
@@ -1148,6 +1154,20 @@ AFFECTED_ASSET_RULES: dict[str, AssetRule] = {
         target=TargetMode.NONE,
         scope=Scope.HOST_SCOPED,
         record_containers=("tier0_targets", "exposed_principals"),
+    ),
+    # Standing members of the groups that should stay empty. The producer
+    # (``run_privileged_group_standing_members``) persists one flat record per
+    # standing member under ``standing_members`` (member, kind, sid, group);
+    # the member is the affected object and the group it sits in qualifies it.
+    # Observations (the forest root's Administrator, the cleanup account) are
+    # never in that list, so they never read as affected.
+    "privileged_group_standing_members": AssetRule(
+        source=SourceMode.NONE,
+        target=TargetMode.NONE,
+        scope=Scope.HOST_SCOPED,
+        record_containers=("standing_members",),
+        record_name_field="member",
+        record_qualifier="group",
     ),
     "gpp_autologin": AssetRule(
         source=SourceMode.NONE,

@@ -76,6 +76,11 @@ DATUM_AUDIT_FINDINGS = "audit_findings"
 DATUM_SHADOW_CREDENTIAL_FINDINGS = "shadow_credential_findings"
 DATUM_TRUST_POSTURE_FINDINGS = "trust_posture_findings"
 DATUM_MACHINE_PASSWORD_POLICY = "machine_password_policy"
+#: One record per GPO (key: its policy GUID, upper, no braces): the logon rights
+#: its SYSVOL security template assigns, or why the template was not read. Read
+#: by the builtin remote-access pass to settle Remote Desktop onto a domain
+#: controller from the right that decides it.
+DATUM_GPO_SECURITY_TEMPLATES = "gpo_security_templates"
 
 _ADCS_OBJECT_KINDS = frozenset({"CertTemplate", "EnterpriseCA", "RootCA", "AIACA", "NTAuthStore"})
 _SHARE_ACCESS_RELATIONS = frozenset({"readshare", "writeshare", "fullcontrolshare"})
@@ -276,6 +281,11 @@ def _directory_result_data(result: CollectionResult) -> list[DatumRecord]:
         body = _dataclass_body(machine_policy)
         if body is not None:
             data.append(DatumRecord(kind=DATUM_MACHINE_PASSWORD_POLICY, key=DOMAIN_POLICY_KEY, body=body))
+    for template in getattr(result, "gpo_security_templates", None) or ():
+        body = _dataclass_body(template)
+        guid = str(getattr(template, "guid", "") or "").strip("{}").upper()
+        if body is not None and guid:
+            data.append(DatumRecord(kind=DATUM_GPO_SECURITY_TEMPLATES, key=guid, body=body))
     return data
 
 
@@ -596,6 +606,7 @@ __all__ = (
     "STAGE_LEGACY_IMPORT",
     "UnitContent",
     "DATUM_AUDIT_FINDINGS",
+    "DATUM_GPO_SECURITY_TEMPLATES",
     "DATUM_MACHINE_PASSWORD_POLICY",
     "DATUM_PASSWORD_COMPLIANCE",
     "DATUM_PSOS",

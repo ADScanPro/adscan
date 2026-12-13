@@ -27,6 +27,8 @@ Design: docs/superpowers/specs/2026-11-04-scan-policy-checks-by-family-design.md
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
@@ -993,7 +995,7 @@ def check_consented(
         return False
     from adscan_core.rich_output import confirm_ask  # noqa: PLC0415
 
-    return bool(confirm_ask(prompt, default=policy_active(shell)))
+    return bool(_prompt_events.ask_as("scan_policy_enforcement.check_consented", confirm_ask)(prompt, default=policy_active(shell)))
 
 
 __all__ = (

@@ -183,6 +183,48 @@ def register_auth_attempt_guard_for_shell(shell: Any) -> None:
         print_exception(exception=exc)
 
     _register_engagement_scope_for_shell(shell)
+    _register_own_signin_recorder_for_shell(shell)
+
+
+def _register_own_signin_recorder_for_shell(shell: Any) -> None:
+    """Record the sign-ins ADscan makes as directory accounts (``adscan_core.own_signins``).
+
+    A stale-account finding must not be cleared by the logon our own sign-in
+    stamps on the account, so each accepted sign-in as a domain account is kept
+    with the last logon the directory showed before it.
+    """
+    import time as _time  # noqa: PLC0415
+
+    try:
+        from adscan_core import own_signins  # noqa: PLC0415
+        from adscan_core.auth_attempt_guard import register_success_sink  # noqa: PLC0415
+
+        def _sink(realm: str, principal: str) -> None:
+            if is_host_scoped_realm(realm):
+                return
+            domain = _domain_for_realm(shell, realm)
+            root = getattr(shell, "current_workspace_dir", None)
+            if domain is None or not root:
+                return
+            account = str(principal or "").split("\\")[-1].split("@")[0]
+            if not account:
+                return
+            now = _time.time()
+            if own_signins.recently_recorded(domain, account, now):
+                return
+            baseline = None
+            try:
+                node = shell._get_graph_service().get_user_node_by_samaccountname(domain, account)
+                props = (node or {}).get("properties") if isinstance(node, dict) else None
+                baseline = (props or {}).get("lastlogon") if isinstance(props, dict) else None
+            except Exception:  # noqa: BLE001 - an unknown baseline is simply not graded from
+                baseline = None
+            own_signins.record_signin(root, domain, account, now, baseline_filetime=baseline)
+
+        register_success_sink(_sink)
+    except Exception as exc:  # noqa: BLE001 - the finding then reads the directory value
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def _register_engagement_scope_for_shell(shell: Any) -> None:

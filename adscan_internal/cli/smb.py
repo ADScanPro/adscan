@@ -10,21 +10,20 @@ extraction operations (dumps), see `dumps.py`.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_async_sync, run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
 from adscan_core.scan_control import scan_control
-from adscan_core.scan_control.isolation import terminal_isolated_subprocess_kwargs
 from adscan_core.scan_control.fanout import SweepCoverage
 from adscan_internal.services.engagement_scope import (
     Contact,
-    asset_scope_recorded,
     partition_targets_in_scope,
     require_host_in_scope,
 )
 from adscan_internal.services.engagement_scope_targets import (
     host_contact_gate,
     prepare_targets_for_scope,
-    subprocess_targets_in_scope,
 )
 from adscan_internal.services.sweep_stop import (
     announce_not_checked,
@@ -36,14 +35,10 @@ from adscan_internal.services.sweep_stop import (
 
 from typing import Any, Callable
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import json
-import dataclasses
 import os
 import re
-import shlex
 import threading
 import traceback
 import shutil
@@ -104,11 +99,10 @@ from adscan_internal.services.smb_guest_auth_service import (
     is_guest_sign_in_request,
     resolve_smb_guest_username,
 )
-from adscan_internal.services.credsweeper_service import (
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC,
-    CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT,
-    get_default_credsweeper_jobs,
-    get_default_credsweeper_timeout,
+from adscan_internal.services.secret_review_service import (
+    SECRET_REVIEW_PROFILE_FILESYSTEM_DOC,
+    SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT,
+    SecretReviewService,
 )
 from adscan_internal.services.smb_exclusion_policy import (
     filter_share_map_by_global_smb_exclusions,
@@ -118,35 +112,37 @@ from adscan_internal.services.smb_exclusion_policy import (
     prune_excluded_walk_dirs,
 )
 from adscan_internal.services.smb_sensitive_file_policy import (
-    DEFAULT_SMB_SENSITIVE_FILE_PROFILE,
     SMB_SENSITIVE_FILE_PROFILE_TEXT_ONLY,  # noqa: F401  re-exported for consumers/tests
     SMB_SENSITIVE_BENCHMARK_SCOPE_ALL_SUPPORTED,
     SMB_SENSITIVE_BENCHMARK_SCOPE_BINARY_ONLY,
     SMB_SENSITIVE_BENCHMARK_SCOPE_DOCUMENTS_DEPTH_EXPERIMENTAL,
     SMB_SENSITIVE_BENCHMARK_SCOPE_TEXT_ONLY,
+    MEMORY_DUMP_MAX_MB_ENV,
     SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
     SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS,
     SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
-    get_manspider_phase_extensions,
     get_production_sensitive_scan_phase_sequence,
     get_sensitive_phase_definition,
     get_sensitive_phase_extensions,
     get_sensitive_phase_max_file_size_bytes,
     get_sensitive_file_extensions,
-    resolve_effective_sensitive_extension,
+    resolve_memory_dump_max_bytes,
 )
-from adscan_internal.services.rclone_tuning_service import (
-    RcloneTuning,
-    choose_rclone_tuning,
+from adscan_internal.services.share_document_readability import (
+    UNREAD_DAMAGED,
+    UNREAD_PROTECTED,
+    announce_unread_documents,
+    assess_copied_documents,
+    office_recovery_hooks,
+    record_unread_documents,
+    recover_protected_documents,
+    settle_inline_document_cracks,
 )
 from adscan_internal.services.share_content_retention import (
     RetentionResult,
     ShareContentBudget,
     announce_budget_reached,
-    bytes_under,
     discard_analysed_copy,
-    download_reached_budget,
-    rclone_disk_bound_args,
     record_share_content_outcome,
     resolve_download_budget_bytes,
     retain_reviewed_content,
@@ -156,7 +152,7 @@ from adscan_internal.services.share_content_retention import (
 from adscan_internal.services.loot_credential_analysis_service import (
     ENGINE_AI as _SMB_LOOT_ANALYSIS_ENGINE_AI,
     ENGINE_BOTH as _SMB_LOOT_ANALYSIS_ENGINE_BOTH,
-    ENGINE_CREDSWEEPER as _SMB_LOOT_ANALYSIS_ENGINE_CREDSWEEPER,
+    ENGINE_SECRET_REVIEW as _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW,
     merge_grouped_credential_findings as _merge_grouped_credential_findings,
     run_loot_credential_analysis,
     select_loot_credential_analysis_engine as _select_loot_credential_analysis_engine,
@@ -487,9 +483,8 @@ def _share_targets_in_scope(
     """A share operation's hosts and host->shares map, narrowed to the scope.
 
     Both are filtered with ONE partition (one operator line), so the hosts list
-    and the map can never disagree about an excluded host. Everything handed to
-    a child process (rclone, a CIFS mount, the legacy spider) is built from the
-    result, because an in-process check cannot see what a child connects to.
+    and the map can never disagree about an excluded host. Every target the
+    share reader is handed is built from the result.
     """
     map_hosts = list(share_map.keys()) if isinstance(share_map, dict) else []
     candidates = list(
@@ -632,7 +627,7 @@ def _select_dev_cache_action(
         "Reuse cached results (default)",
         "Refresh now",
     ]
-    selected_idx = selector(prompt_title, options, default_idx=0)
+    selected_idx = _prompt_events.ask_as("smb.select_dev_cache_action", selector)(prompt_title, options, default_idx=0)
     if selected_idx is None:
         return "auto"
     if selected_idx == 1:
@@ -813,7 +808,6 @@ def _resolve_smb_rclone_phase_cache_paths(
             phase,
         ),
         "loot_dir": os.path.join(cache_root_abs, "loot"),
-        "credsweeper_dir": os.path.join(cache_root_abs, "credsweeper"),
         "manifest_path": os.path.join(cache_root_abs, "phase_cache_manifest.json"),
     }
 
@@ -1219,7 +1213,7 @@ def run_null_shares(shell: Any, *, domain: str) -> None:
 
     # Every credential the post-enum hunt below finds/stores was read over
     # THIS null session — mark the ambient scope so the share-secret
-    # provenance producers (CredSweeper/rclone hunt, AI triage) source their
+    # provenance producers (share-secret review, AI triage) source their
     # edge from the token-filtered read-set and stamp reached_via, instead of
     # silently defaulting to the ordinary authenticated attribution.
     with credential_less_share_read_scope(REACHED_VIA_NULL_SESSION):
@@ -1392,7 +1386,7 @@ def _maybe_override_guest_smb_targets(
         option_actions.append("legacy_file")
 
     default_idx = 0
-    selected_idx = selector(
+    selected_idx = _prompt_events.ask_as("smb.maybe_override_guest_smb_targets.guest_smb_target_scope", selector)(
         "Guest SMB target scope:",
         option_labels,
         default_idx=default_idx,
@@ -1427,7 +1421,7 @@ def _maybe_override_guest_smb_targets(
             pdc_ip=pdc_ip or None,
         )
         while True:
-            raw_input = Prompt.ask(
+            raw_input = _prompt_events.ask_as("smb.maybe_override_guest_smb_targets.enter_smb_target_ranges", Prompt.ask)(
                 Text(
                     "Enter SMB target ranges/IPs (comma/space-separated)",
                     style="cyan",
@@ -1981,7 +1975,7 @@ def run_smb_descriptions(shell: Any, *, domain: str) -> None:
     NetExec stdout was previously fed straight into
     :func:`parse_smb_user_descriptions`; here we synthesise an equivalent
     text block from the native SAMR records so the downstream Rich rendering
-    and CredSweeper integration stay byte-identical with the legacy path.
+    and the description review stay byte-identical with the legacy path.
     """
 
     from adscan_internal.services.native_samr_service import (
@@ -2065,33 +2059,32 @@ def run_smb_descriptions(shell: Any, *, domain: str) -> None:
 
     _display_user_descriptions_with_rich(shell, user_descriptions)
 
-    if getattr(shell, "credsweeper_path", None):
-        workspace_cwd = shell._get_workspace_cwd()
-        smb_dir = domain_path(workspace_cwd, shell.domains_dir, domain, shell.smb_dir)
-        os.makedirs(smb_dir, exist_ok=True)
-        descriptions_file = os.path.join(smb_dir, "smb_descriptions.log")
-        with open(descriptions_file, "w", encoding="utf-8") as desc_file:
-            for user, desc in sorted(user_descriptions.items()):
-                desc_file.write(f"{user}  {desc}\n")
-        print_info_verbose(
-            f"[smb-desc] Saved SMB descriptions to {descriptions_file} for password analysis"
-        )
-        from adscan_internal.cli.ldap import _analyze_descriptions_for_passwords
+    workspace_cwd = shell._get_workspace_cwd()
+    smb_dir = domain_path(workspace_cwd, shell.domains_dir, domain, shell.smb_dir)
+    os.makedirs(smb_dir, exist_ok=True)
+    descriptions_file = os.path.join(smb_dir, "smb_descriptions.log")
+    with open(descriptions_file, "w", encoding="utf-8") as desc_file:
+        for user, desc in sorted(user_descriptions.items()):
+            desc_file.write(f"{user}  {desc}\n")
+    print_info_verbose(
+        f"[smb-desc] Saved SMB descriptions to {descriptions_file} for password analysis"
+    )
+    from adscan_internal.cli.ldap import _analyze_descriptions_for_passwords
 
-        cred_fields = {
-            sam: {"description": desc}
-            for sam, desc in user_descriptions.items()
-            if desc
-        }
-        if cred_fields:
-            try:
-                _analyze_descriptions_for_passwords(
-                    shell, descriptions_file, cred_fields, domain
-                )
-            except Exception as analysis_exc:  # noqa: BLE001
-                telemetry.capture_exception(analysis_exc)
-                print_exception(exception=analysis_exc)
-                print_warning(f"SMB description analysis failed: {analysis_exc}")
+    cred_fields = {
+        sam: {"description": desc}
+        for sam, desc in user_descriptions.items()
+        if desc
+    }
+    if cred_fields:
+        try:
+            _analyze_descriptions_for_passwords(
+                shell, descriptions_file, cred_fields, domain
+            )
+        except Exception as analysis_exc:  # noqa: BLE001
+            telemetry.capture_exception(analysis_exc)
+            print_exception(exception=analysis_exc)
+            print_warning(f"SMB description analysis failed: {analysis_exc}")
 
     try:
         log_path_abs = domain_path(
@@ -3538,7 +3531,7 @@ def local_credential_reuse_consented(shell: Any, *, prompt: str) -> bool:
             "[local_reuse] no scan policy in force: the reuse check defaults to "
             "skip and runs only on an explicit yes."
         )
-    return bool(confirm_ask(prompt, default=enabled_by_policy))
+    return bool(_prompt_events.ask_as("smb.local_credential_reuse_consented", confirm_ask)(prompt, default=enabled_by_policy))
 
 
 def run_local_cred_reuse(
@@ -4253,7 +4246,7 @@ def run_ask_for_smb_gpp(shell: Any, *, domain: str) -> None:
         run_gpp_autologin(shell, target_domain=domain)
         return
 
-    if confirm_operation(
+    if _prompt_events.ask_as("smb.run_ask_for_smb_gpp", confirm_operation)(
         operation_name="GPP Credential Hunt",
         description=_GPP_WALKER_DESCRIPTION,
         context=_gpp_confirm_context(shell, domain=domain),
@@ -4293,7 +4286,7 @@ def run_ask_for_smb_gpp_autologin(shell: Any, *, domain: str) -> None:
         run_gpp_autologin(shell, target_domain=domain)
         return
 
-    if confirm_operation(
+    if _prompt_events.ask_as("smb.run_ask_for_smb_gpp_autologin", confirm_operation)(
         operation_name="GPP Autologon Hunt",
         description=_GPP_WALKER_DESCRIPTION,
         context=_gpp_confirm_context(shell, domain=domain),
@@ -4333,7 +4326,7 @@ def run_ask_for_smb_gpp_passwords(shell: Any, *, domain: str) -> None:
         run_gpp_passwords(shell, target_domain=domain)
         return
 
-    if confirm_operation(
+    if _prompt_events.ask_as("smb.run_ask_for_smb_gpp_passwords", confirm_operation)(
         operation_name="GPP cpassword Hunt",
         description=_GPP_WALKER_DESCRIPTION,
         context=_gpp_confirm_context(shell, domain=domain),
@@ -4633,7 +4626,7 @@ def run_ask_for_smb_shares_write(
         else f"{num_shares} shares"
     )
 
-    if confirm_operation(
+    if _prompt_events.ask_as("smb.run_ask_for_smb_shares_write", confirm_operation)(
         operation_name="Upload NTLM Capture Files",
         description="Uploads malicious files to writable shares to capture NTLM hashes",
         context={
@@ -4697,7 +4690,7 @@ def _offer_share_credential_hunt(
     credential: str,
     view_set: Any,
 ) -> None:
-    """Offer credential hunt (rclone + credsweeper) when readable/writable shares exist.
+    """Offer credential hunt (share reader + share-secret review) when readable/writable shares exist.
 
     Central hook called after every native share enumeration so all paths
     (authenticated, null session, guest, attack-path followup) get the same
@@ -4733,7 +4726,7 @@ def _offer_share_credential_hunt(
         )
         if is_read or is_write:
             readable_names.append(v.name)
-            # Store the full permission picture so the rclone download
+            # Store the full permission picture so the share download
             # selector (which filters on "read") doesn't skip shares that
             # are only writable — WRITE access implies READ on Windows.
             if is_read and is_write:
@@ -4824,7 +4817,7 @@ def _offer_share_credential_hunt(
     # CI auto-resolve order: loot (READ, read-only) first, bait (WRITE) second.
     # Loot is safe to auto-run unattended; the bait executor still no-ops in CI.
     default_order = [action_hunt, action_bait]
-    chosen = questionary_ordered_selection(
+    chosen = _prompt_events.ask_as("smb.offer_share_credential_hunt", questionary_ordered_selection)(
         title=(
             f"Post-enum share actions on {mark_sensitive(host, 'hostname')} — "
             "pick actions in the order to run them"
@@ -5151,7 +5144,7 @@ def run_ntlmv2_capture_for_writable_shares(
     # non-interactive confirm resolves to this default → auto-all), audit
     # defaults to NO (explicit opt-in on a real client). Audit + non-interactive
     # already returned above, so this confirm is interactive-audit or any CTF.
-    if not confirm_ask(
+    if not _prompt_events.ask_as("smb.run_ntlmv2_capture_for_writable_shares.drop_ntlm_capture_bait", confirm_ask)(
         "Drop an NTLM-capture bait on the writable share(s) to harvest hashes "
         "when a privileged user browses them? Writable folders will then be "
         "enumerated (SMB2 MxAc) to choose drop targets.",
@@ -5206,7 +5199,7 @@ def run_ntlmv2_capture_for_writable_shares(
             # CTF interactive: show the folders, default-select ALL (trimmable).
             _render_ntlm_bait_targets_panel(targets, target_host)
             options = [_ntlm_bait_target_label(t.share, t.directory_path) for t in targets]
-            chosen_labels = questionary_checkbox_values(
+            chosen_labels = _prompt_events.ask_as("smb.run_ntlmv2_capture_for_writable_shares.ctf_select_writable_folders", questionary_checkbox_values)(
                 title="CTF: select writable folders to bait (all pre-selected)",
                 options=options,
                 default_values=options,
@@ -5229,7 +5222,7 @@ def run_ntlmv2_capture_for_writable_shares(
             for t in targets
             if _ntlm_bait_is_browse_likely(t.directory_path)
         ]
-        chosen_labels = questionary_checkbox_values(
+        chosen_labels = _prompt_events.ask_as("smb.run_ntlmv2_capture_for_writable_shares.audit_select_writable_folders", questionary_checkbox_values)(
             title="Audit: select writable folders to bait (browse-likely pre-selected)",
             options=options,
             default_values=preselect,
@@ -5258,7 +5251,7 @@ def run_ntlmv2_capture_for_writable_shares(
             remaining = [t for t in targets if t.key not in dropped_keys]
             if not remaining:
                 return []
-            if not confirm_ask(
+            if not _prompt_events.ask_as("smb.run_ntlmv2_capture_for_writable_shares.additional_targets_provider.no_capture_yet_drop", confirm_ask)(
                 f"No capture yet. Drop in {len(remaining)} additional writable "
                 "folder(s)?",
                 default=False,
@@ -5267,7 +5260,7 @@ def run_ntlmv2_capture_for_writable_shares(
             options = [
                 _ntlm_bait_target_label(t.share, t.directory_path) for t in remaining
             ]
-            chosen_labels = questionary_checkbox_values(
+            chosen_labels = _prompt_events.ask_as("smb.run_ntlmv2_capture_for_writable_shares.additional_targets_provider.select_additional_writable_folders", questionary_checkbox_values)(
                 title="Select additional writable folders to bait",
                 options=options,
                 default_values=options,
@@ -5399,7 +5392,7 @@ def _offer_crack_for_captured_netntlm(
     from adscan_internal.cli.cracking import crack_captured_netntlm  # noqa: PLC0415
 
     count = len(captures)
-    if not confirm_ask(
+    if not _prompt_events.ask_as("smb.offer_crack_for_captured_netntlm", confirm_ask)(
         f"Crack the captured NTLM hash{'es' if count != 1 else ''} now with hashcat?",
         default=True,
     ):
@@ -5412,6 +5405,38 @@ def _offer_crack_for_captured_netntlm(
         telemetry.capture_exception(exc)
         print_error("Error cracking the captured NTLM hash(es).")
         print_exception(show_locals=False, exception=exc)
+
+
+#: The share analysis methods. Every one reads the shares through the aiosmb
+#: share reader; they differ in whether a full share map is built first and in
+#: which review runs on what was read.
+SHARE_ANALYSIS_METHOD_DIRECT = "deterministic_direct"
+SHARE_ANALYSIS_METHOD_MAPPED = "deterministic_mapped"
+SHARE_ANALYSIS_METHOD_AI_MAPPED = "ai_share_reader"
+DETERMINISTIC_SHARE_ANALYSIS_METHODS = frozenset(
+    {SHARE_ANALYSIS_METHOD_DIRECT, SHARE_ANALYSIS_METHOD_MAPPED}
+)
+#: Method ids of earlier releases (named after the retired rclone, CIFS mount
+#: and spider transports), read as the method that replaced each one.
+_LEGACY_SHARE_ANALYSIS_METHODS = {
+    "deterministic_rclone_direct": SHARE_ANALYSIS_METHOD_DIRECT,
+    "deterministic_rclone_mapped": SHARE_ANALYSIS_METHOD_MAPPED,
+    "deterministic_cifs": SHARE_ANALYSIS_METHOD_MAPPED,
+    "deterministic_manspider": SHARE_ANALYSIS_METHOD_DIRECT,
+    "ai_rclone": SHARE_ANALYSIS_METHOD_AI_MAPPED,
+    "ai_cifs": SHARE_ANALYSIS_METHOD_AI_MAPPED,
+}
+#: Internal backend ids of the deterministic share scan.
+_SHARE_BACKEND_DIRECT = "reader_direct"
+_SHARE_BACKEND_MAPPED = "reader_mapped"
+
+
+def canonical_share_analysis_method(selected_method: str | None) -> str | None:
+    """The current id of one share analysis method; earlier ids are aliases."""
+    if selected_method is None:
+        return None
+    method = str(selected_method).strip()
+    return _LEGACY_SHARE_ANALYSIS_METHODS.get(method.lower(), method)
 
 
 def ask_for_smb_shares_read(
@@ -5480,22 +5505,14 @@ def ask_for_smb_shares_read(
         "share_tree_map.json",
     )
     marked_output_rel = mark_sensitive(output_rel, "path")
-    cifs_output_rel = domain_relpath(
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "cifs",
-        "share_tree_map.json",
-    )
-    marked_cifs_output_rel = mark_sensitive(cifs_output_rel, "path")
-    rclone_output_rel = domain_relpath(
+    reader_output_rel = domain_relpath(
         shell.domains_dir,
         domain,
         shell.smb_dir,
         "rclone",
         "share_tree_map.json",
     )
-    marked_rclone_output_rel = mark_sensitive(rclone_output_rel, "path")
+    marked_reader_output_rel = mark_sensitive(reader_output_rel, "path")
 
     availability = AIBackendAvailabilityService().get_availability()
     selected_method = _select_post_mapping_sensitive_data_method(
@@ -5508,6 +5525,7 @@ def ask_for_smb_shares_read(
     if selected_method is None:
         print_info("SMB sensitive-data analysis skipped by user.")
         return
+    selected_method = canonical_share_analysis_method(selected_method)
 
     if shell.auto:
         selected_method = _resolve_default_deterministic_share_analysis_method(
@@ -5517,12 +5535,7 @@ def ask_for_smb_shares_read(
             password=password,
         )
 
-    if selected_method in {
-        "deterministic_rclone_direct",
-        "deterministic_rclone_mapped",
-        "deterministic_cifs",
-        "deterministic_manspider",
-    }:
+    if selected_method in DETERMINISTIC_SHARE_ANALYSIS_METHODS:
         workspace_cwd = shell._get_workspace_cwd()
         _run_post_mapping_sensitive_data_workflow(
             shell,
@@ -5542,12 +5555,11 @@ def ask_for_smb_shares_read(
             triage_username=username,
             triage_password=password,
             selected_method=selected_method,
-            cifs_mount_root=_resolve_cifs_mount_root(shell=shell, domain=domain),
         )
         return
 
     if selected_method == "ai":
-        if not confirm_operation(
+        if not _prompt_events.ask_as("smb.smb_shares_read.smb_share_tree_mapping", confirm_operation)(
             operation_name="SMB Share Tree Mapping (native walk + AI)",
             description=(
                 "Builds a reusable SMB share tree map with a native recursive SMB "
@@ -5579,47 +5591,11 @@ def ask_for_smb_shares_read(
         )
         return
 
-    if selected_method == "ai_cifs":
-        mount_root = _resolve_cifs_mount_root(shell=shell, domain=domain)
-        marked_mount_root = mark_sensitive(mount_root, "path")
-        if not confirm_operation(
-            operation_name="SMB Share Tree Mapping (CIFS + AI)",
+    if selected_method == SHARE_ANALYSIS_METHOD_AI_MAPPED:
+        if not _prompt_events.ask_as("smb.smb_shares_read.smb_share_tree_mapping_2", confirm_operation)(
+            operation_name="SMB Share Tree Mapping (share reader + AI)",
             description=(
-                "Builds SMB share tree metadata from local CIFS mounts, then runs "
-                "AI triage over the consolidated mapping."
-            ),
-            context={
-                "Domain": domain,
-                "PDC": pdc,
-                "Username": username,
-                "Readable Shares": str(num_shares),
-                "Hosts": str(num_hosts),
-                "CIFS Mount Root": marked_mount_root,
-                "Output": marked_cifs_output_rel,
-            },
-            default=True,
-            icon="🗺️",
-            show_panel=True,
-        ):
-            return
-        run_smb_share_tree_mapping_with_cifs(
-            shell,
-            domain=domain,
-            shares=shares,
-            username=username,
-            password=password,
-            hosts=hosts,
-            share_map=share_map,
-            cifs_mount_root=mount_root,
-            selected_method="ai_cifs",
-        )
-        return
-
-    if selected_method == "ai_rclone":
-        if not confirm_operation(
-            operation_name="SMB Share Tree Mapping (rclone + AI)",
-            description=(
-                "Builds SMB share tree metadata with rclone lsjson over SMB, then "
+                "Builds SMB share tree metadata with the native SMB share reader, then "
                 "runs AI triage over the consolidated mapping."
             ),
             context={
@@ -5628,14 +5604,14 @@ def ask_for_smb_shares_read(
                 "Username": username,
                 "Readable Shares": str(num_shares),
                 "Hosts": str(num_hosts),
-                "Output": marked_rclone_output_rel,
+                "Output": marked_reader_output_rel,
             },
             default=True,
             icon="🗺️",
             show_panel=True,
         ):
             return
-        run_smb_share_tree_mapping_with_rclone(
+        run_smb_share_tree_mapping_with_share_reader(
             shell,
             domain=domain,
             shares=shares,
@@ -5643,7 +5619,7 @@ def ask_for_smb_shares_read(
             password=password,
             hosts=hosts,
             share_map=share_map,
-            selected_method="ai_rclone",
+            selected_method=SHARE_ANALYSIS_METHOD_AI_MAPPED,
         )
         return
 
@@ -5664,235 +5640,32 @@ def _count_grouped_credential_findings(
     return total_findings, len({path for path in file_paths if path})
 
 
-def _resolve_credsweeper_artifacts_dir(
+def _review_share_path_with_scope(
     *,
-    shell: Any,
-    domain: str,
-    purpose: str,
-) -> str:
-    """Return writable workspace directory for CredSweeper JSON artifacts."""
-    workspace_cwd = shell._get_workspace_cwd()
-    return domain_path(
-        workspace_cwd,
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "credsweeper",
-        "artifacts",
-        purpose,
-    )
-
-
-def _run_credsweeper_path_scan_with_scope(
-    *,
-    credsweeper_service: Any,
-    credsweeper_path: str,
     path_to_scan: str,
-    json_output_dir: str,
     benchmark_scope: str,
-    candidate_files: int | None = None,
-    jobs: int | None = None,
-    find_by_ext: bool = False,
 ) -> dict[str, list[tuple[str, float | None, str, int, str]]]:
-    """Run one CredSweeper path scan with scope-aware document semantics."""
-    common_kwargs = {
-        "credsweeper_path": credsweeper_path,
-        "json_output_dir": json_output_dir,
-        "include_custom_rules": True,
-        "rules_profile": CREDSWEEPER_RULES_PROFILE_FILESYSTEM_TEXT,
-        "custom_ml_threshold": "0.0",
-        "jobs": jobs,
-        "find_by_ext": find_by_ext,
-        "timeout": get_default_credsweeper_timeout(candidate_files=candidate_files),
-    }
-    if benchmark_scope == SMB_SENSITIVE_BENCHMARK_SCOPE_BINARY_ONLY:
-        common_kwargs["rules_profile"] = CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC
-        common_kwargs["timeout"] = get_default_credsweeper_timeout(
-            doc=True,
-            candidate_files=candidate_files,
+    """Review one copied loot path for secrets, with scope-aware document semantics."""
+    review = SecretReviewService()
+
+    def _text() -> dict[str, list[tuple[str, float | None, str, int, str]]]:
+        return review.analyze_path(
+            path_to_scan, rules_profile=SECRET_REVIEW_PROFILE_FILESYSTEM_TEXT, include_custom_rules=True
         )
-        return credsweeper_service.analyze_path_with_options(
-            path_to_scan,
-            doc=True,
-            **common_kwargs,
+
+    def _documents() -> dict[str, list[tuple[str, float | None, str, int, str]]]:
+        return review.analyze_path(
+            path_to_scan, rules_profile=SECRET_REVIEW_PROFILE_FILESYSTEM_DOC, doc=True, include_custom_rules=True
         )
-    if benchmark_scope == SMB_SENSITIVE_BENCHMARK_SCOPE_DOCUMENTS_DEPTH_EXPERIMENTAL:
-        common_kwargs["rules_profile"] = CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC
-        common_kwargs["timeout"] = get_default_credsweeper_timeout(
-            doc=True,
-            depth=True,
-            candidate_files=candidate_files,
-        )
-        return credsweeper_service.analyze_path_with_options(
-            path_to_scan,
-            doc=True,
-            depth=True,
-            **common_kwargs,
-        )
+
+    if benchmark_scope in {
+        SMB_SENSITIVE_BENCHMARK_SCOPE_BINARY_ONLY,
+        SMB_SENSITIVE_BENCHMARK_SCOPE_DOCUMENTS_DEPTH_EXPERIMENTAL,
+    }:
+        return _documents()
     if benchmark_scope == SMB_SENSITIVE_BENCHMARK_SCOPE_ALL_SUPPORTED:
-        text_findings = credsweeper_service.analyze_path_with_options(
-            path_to_scan,
-            doc=False,
-            **common_kwargs,
-        )
-        common_kwargs["rules_profile"] = CREDSWEEPER_RULES_PROFILE_FILESYSTEM_DOC
-        common_kwargs["timeout"] = get_default_credsweeper_timeout(
-            doc=True,
-            candidate_files=candidate_files,
-        )
-        doc_findings = credsweeper_service.analyze_path_with_options(
-            path_to_scan,
-            doc=True,
-            **common_kwargs,
-        )
-        return _merge_grouped_credential_findings(text_findings, doc_findings)
-    return credsweeper_service.analyze_path_with_options(
-        path_to_scan,
-        doc=False,
-        **common_kwargs,
-    )
-
-
-def _ensure_rclone_available(shell: Any) -> str | None:
-    """Validate rclone availability and return its resolved executable path."""
-    rclone_path = _resolve_rclone_path(shell)
-    version_result = shell.run_command(
-        f"{shlex.quote(rclone_path)} version",
-        timeout=30,
-        ignore_errors=True,
-    )
-    if version_result is None or int(getattr(version_result, "returncode", 1)) != 0:
-        print_warning(
-            "rclone is not configured or not available. Skipping rclone benchmark."
-        )
-        return None
-    return rclone_path
-
-
-def _build_rclone_include_args(
-    *,
-    extensions: tuple[str, ...],
-) -> str:
-    """Build repeated rclone include filters for one shared extension whitelist."""
-    patterns: list[str] = []
-    seen: set[str] = set()
-    for extension in extensions:
-        normalized = str(extension or "").strip().casefold()
-        if not normalized.startswith("."):
-            continue
-        pattern = f"*{normalized}"
-        if pattern in seen:
-            continue
-        seen.add(pattern)
-        patterns.append(f"--include {shlex.quote(pattern)}")
-    return " ".join(patterns)
-
-
-def _build_rclone_copy_command(
-    *,
-    rclone_path: str,
-    remote: str,
-    destination_dir: str,
-    extensions: tuple[str, ...],
-    tuning: RcloneTuning,
-    max_size_bytes: int | None = None,
-    max_transfer_bytes: int | None = None,
-    resume: bool = False,
-) -> str:
-    """Build one rclone copy command for a filtered SMB share download.
-
-    ``max_transfer_bytes`` bounds what this copy may write (the phase's disk
-    budget, share_content_retention); rclone exits with code 8 when it stopped
-    there. ``resume`` skips the files an earlier bounded round already copied.
-    """
-    include_args = _build_rclone_include_args(extensions=extensions)
-    destination_arg = shlex.quote(str(destination_dir))
-    command_parts = [
-        shlex.quote(rclone_path),
-        "copy",
-        shlex.quote(remote),
-        destination_arg,
-        "--checkers",
-        str(max(1, int(tuning.checkers))),
-        "--transfers",
-        str(max(1, int(tuning.transfers))),
-        "--buffer-size",
-        shlex.quote(str(tuning.buffer_size)),
-        "--ignore-times",
-        # Loot copy is best-effort: cap retries so a deterministic
-        # "Network Name Not Found" (share absent / access denied) is not
-        # re-attempted 3x with ~20s backoff each. At host scale that default
-        # 3x high-level retry dominated multi-hour runs (a paying audit aborted
-        # at 2h38m). --low-level-retries 2 keeps a small allowance for a genuine
-        # transient file-read blip on a share that does exist.
-        "--retries",
-        "1",
-        "--low-level-retries",
-        "1",
-    ]
-    if include_args:
-        command_parts.append(include_args)
-    if isinstance(max_size_bytes, int) and max_size_bytes > 0:
-        max_size_mb = max(1, int(max_size_bytes // (1024 * 1024)))
-        command_parts.extend(["--max-size", f"{max_size_mb}M"])
-    bwlimit = getattr(tuning, "bwlimit_mibps", None)
-    if bwlimit:
-        # Scan pacing bandwidth cap (MiB/s, rclone's ``M`` suffix is MiB).
-        command_parts.extend(["--bwlimit", f"{float(bwlimit):g}M"])
-    if max_transfer_bytes is not None:
-        command_parts.extend(rclone_disk_bound_args(max_transfer_bytes))
-    if resume:
-        command_parts.append("--ignore-existing")
-    return " ".join(command_parts)
-
-
-def _build_rclone_copy_files_from_command(
-    *,
-    rclone_path: str,
-    remote: str,
-    destination_dir: str,
-    files_from_path: str,
-    tuning: RcloneTuning,
-    max_size_bytes: int | None = None,
-    max_transfer_bytes: int | None = None,
-    resume: bool = False,
-) -> str:
-    """Build one rclone copy command constrained by files-from manifest.
-
-    ``max_transfer_bytes`` and ``resume``: see :func:`_build_rclone_copy_command`.
-    """
-    destination_arg = shlex.quote(str(destination_dir))
-    files_from_arg = shlex.quote(str(files_from_path))
-    command_parts = [
-        shlex.quote(rclone_path),
-        "copy",
-        shlex.quote(remote),
-        destination_arg,
-        "--files-from-raw",
-        files_from_arg,
-        "--checkers",
-        str(max(1, int(tuning.checkers))),
-        "--transfers",
-        str(max(1, int(tuning.transfers))),
-        "--buffer-size",
-        shlex.quote(str(tuning.buffer_size)),
-        "--ignore-times",
-        "--no-traverse",
-        # Best-effort loot: cap retries so an absent/denied share is not
-        # re-attempted 3x with ~20s backoff each (see _build_rclone_copy_command).
-        "--retries",
-        "1",
-        "--low-level-retries",
-        "1",
-    ]
-    if isinstance(max_size_bytes, int) and max_size_bytes > 0:
-        max_size_mb = max(1, int(max_size_bytes // (1024 * 1024)))
-        command_parts.extend(["--max-size", f"{max_size_mb}M"])
-    if max_transfer_bytes is not None:
-        command_parts.extend(rclone_disk_bound_args(max_transfer_bytes))
-    if resume:
-        command_parts.append("--ignore-existing")
-    return " ".join(command_parts)
+        return _merge_grouped_credential_findings(_text(), _documents())
+    return _text()
 
 
 def _share_review_reads_every_file_name(selected_method: str | None) -> bool:
@@ -5903,7 +5676,7 @@ def _share_review_reads_every_file_name(selected_method: str | None) -> bool:
     selects, so its mapping keeps every file name up to a total for the run
     (the same rule as the file review on a database server).
     """
-    return str(selected_method or "").strip().lower() in {"ai_rclone", "ai_cifs"}
+    return canonical_share_analysis_method(selected_method) == SHARE_ANALYSIS_METHOD_AI_MAPPED
 
 
 def _run_share_mapping_stage(
@@ -5917,8 +5690,7 @@ def _run_share_mapping_stage(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
     """Run one share mapping and its merge under the share-mapping memory stage.
 
-    Every mapping backend that lists whole share trees (rclone, CIFS) goes
-    through here: past the stage line the mapping stops, keeps what it mapped
+    Every share mapping that lists whole share trees goes through here: past the stage line the mapping stops, keeps what it mapped
     and declares the shares it did not reach, and a share whose listing was cut
     short is recorded as a coverage gap. The state of each share's listing
     lives in the domain's SMB folder, one level above the backend's own folder.
@@ -5938,7 +5710,7 @@ def _run_share_mapping_stage(
     )
 
 
-def _generate_rclone_mapping(
+def _generate_share_reader_mapping(
     *,
     shell: Any,
     domain: str,
@@ -5950,25 +5722,14 @@ def _generate_rclone_mapping(
     run_output_abs: str,
     aggregate_map_abs: str,
 ) -> dict[str, Any]:
-    """Generate one fresh rclone mapping and merge it into an aggregate JSON."""
-    from adscan_internal.services.rclone_share_mapping_service import (
-        RcloneShareMappingService,
+    """Generate one fresh share-reader mapping and merge it into an aggregate JSON."""
+    from adscan_internal.cli.share_read_session import (  # noqa: PLC0415
+        prepare_share_read_session,
     )
     from adscan_internal.services.share_mapping_service import ShareMappingService
-
-    rclone_path = _ensure_rclone_available(shell)
-    if not rclone_path:
-        return {"success": False}
-    if not _is_rclone_supported_for_smb_auth(
-        shell,
-        domain=domain,
-        username=username,
-    ):
-        print_warning_debug(
-            "Skipping rclone mapping because SMB null-session auth is not supported "
-            "by the rclone SMB backend."
-        )
-        return {"success": False}
+    from adscan_internal.services.share_tree_mapping_service import (  # noqa: PLC0415
+        ShareTreeMappingService,
+    )
 
     os.makedirs(run_output_abs, exist_ok=True)
     share_map_hosts = 0
@@ -5993,7 +5754,7 @@ def _generate_rclone_mapping(
             share_map_hosts += 1
             share_map_pairs += readable_pairs
 
-    target_pairs = _resolve_cifs_host_share_targets(
+    target_pairs = _resolve_share_host_share_targets(
         shell=shell,
         domain=domain,
         hosts=hosts,
@@ -6002,38 +5763,29 @@ def _generate_rclone_mapping(
     )
     fallback_used = not (isinstance(share_map, dict) and bool(share_map_pairs))
     print_info_debug(
-        "rclone mapping target resolution: "
+        "share mapping target resolution: "
         f"source={'share_map' if not fallback_used else 'hosts_x_shares_fallback'} "
         f"resolved_targets={len(target_pairs)} share_map_hosts={share_map_hosts} "
         f"share_map_pairs={share_map_pairs} fallback_used={fallback_used} "
         f"hosts={len(hosts)} shares={len(shares)}"
     )
-    transport_auth, refusal = _rclone_transport_auth_or_refusal(
-        shell,
-        domain=domain,
-        username=username,
-        password=password,
+    session = prepare_share_read_session(
+        shell, domain=domain, username=username, password=password
     )
-    if transport_auth is None:
-        print_warning(f"Skipping rclone SMB mapping: {refusal}")
+    if session.aborted:
+        print_warning(f"Skipping the SMB share mapping: {session.abort_reason}.")
         return {"success": False}
-    transport_username, transport_password, transport_domain = transport_auth
-    rclone_service = RcloneShareMappingService()
+    mapping_service = ShareTreeMappingService()
     run_id = Path(run_output_abs).name
     share_mapping_service = ShareMappingService()
     held_outcomes: dict[str, Any] = {}
 
     def _generate(stage: Any) -> dict[str, Any]:
-        result = rclone_service.generate_host_metadata_json(
+        result = mapping_service.generate_host_metadata_json(
+            shell=shell,
+            session=session,
             run_output_dir=run_output_abs,
             host_share_targets=target_pairs,
-            username=transport_username,
-            password=transport_password,
-            domain=transport_domain,
-            command_executor=shell.run_command,
-            rclone_path=rclone_path,
-            timeout_seconds=1200,
-            shell=shell,
             stage=stage,
         )
         held_outcomes.update(result.get("share_outcomes") or {})
@@ -6073,26 +5825,6 @@ def _generate_rclone_mapping(
     }
 
 
-def _write_rclone_files_from_manifest(
-    *,
-    manifest_dir: str,
-    host: str,
-    share: str,
-    remote_paths: list[str],
-) -> str:
-    """Write one files-from-raw manifest for a host/share exact download."""
-    os.makedirs(manifest_dir, exist_ok=True)
-    manifest_name = f"{_slugify_token(host)}__{_slugify_token(share)}.txt"
-    manifest_path = os.path.join(manifest_dir, manifest_name)
-    with open(manifest_path, "w", encoding="utf-8") as handle:
-        for remote_path in remote_paths:
-            normalized = str(remote_path or "").strip().replace("\\", "/")
-            if not normalized:
-                continue
-            handle.write(normalized + "\n")
-    return manifest_path
-
-
 def _report_share_progress(done: int, total: int) -> None:
     """Tell the running scan-control step how far the share hunt got."""
     step = scan_control().current_step()
@@ -6100,7 +5832,169 @@ def _report_share_progress(done: int, total: int) -> None:
         step.progress(done=done, total=total)
 
 
-def _run_rclone_copy_loot_download(
+def _extension_selector(extensions: tuple[str, ...]) -> Callable[[Any], bool]:
+    """Select listed share files by suffix (case-insensitive), skipping excluded paths."""
+    suffixes = tuple(
+        dict.fromkeys(
+            str(extension or "").strip().casefold()
+            for extension in extensions
+            if str(extension or "").strip().startswith(".")
+        )
+    )
+
+    def _select(entry: Any) -> bool:
+        relpath = str(getattr(entry, "relpath", "") or "")
+        if not relpath or is_globally_excluded_smb_relative_path(relpath):
+            return False
+        return not suffixes or relpath.casefold().endswith(suffixes)
+
+    return _select
+
+
+def _copy_failure(target_count: int) -> dict[str, Any]:
+    return {"success": False, "copied_targets": 0, "failed_targets": target_count}
+
+
+def _run_share_copy(
+    *,
+    shell: Any,
+    domain: str,
+    username: str,
+    password: str,
+    targets: list[tuple[str, str, list[str] | None]],
+    loot_dir: str,
+    select: Callable[[Any], bool] | None,
+    operation_label: str,
+    max_size_bytes: int | None,
+    disk_budget_bytes: int | None,
+    show_progress: bool,
+    review: Any = None,
+) -> dict[str, Any]:
+    """Copy share files with the aiosmb share reader (``services/share_reader``).
+
+    With ``review`` (``services/share_stream_review``) the files are read into
+    memory and written only when the review keeps them.
+
+    One sign-in per host (the first connection opens alone), one pre-minted
+    ticket for the sweep, the engagement scope asked per host right before it
+    is contacted, files claimed from the phase's disk budget one by one, and the
+    ``smb.share_read`` pace.
+    """
+    from adscan_internal.cli.share_read_session import (  # noqa: PLC0415
+        prepare_share_read_session,
+    )
+    from adscan_internal.services.share_reader import copy_shares_sync  # noqa: PLC0415
+
+    # A share map may have been written under an earlier scope: a host
+    # excluded now gets no new contact, whatever the map holds.
+    allowed_hosts = {
+        host.lower()
+        for host in _smb_hosts_in_scope(
+            shell,
+            list(dict.fromkeys(str(host) for host, _share, _paths in targets)),
+            domain=domain,
+            surface=_SHARE_SCOPE_SURFACE,
+            what="SMB share download",
+        )
+    }
+    targets = [t for t in targets if str(t[0]).strip().lower() in allowed_hosts]
+    session = prepare_share_read_session(
+        shell, domain=domain, username=username, password=password
+    )
+    if session.aborted:
+        print_warning(
+            f"Skipping the share {operation_label}: {session.abort_reason}."
+        )
+        return _copy_failure(len(targets))
+    budget = (
+        ShareContentBudget(disk_budget_bytes) if disk_budget_bytes is not None else None
+    )
+    completed = [0, 0, 0]  # done, copied, failed
+
+    def _run(on_share_done: Callable[[Any], None] | None) -> dict[str, Any]:
+        return copy_shares_sync(
+            shell,
+            targets,
+            domain=domain,
+            open_machine_for=session.open_machine_for,
+            loot_dir=loot_dir,
+            select=select,
+            budget=budget,
+            max_size_bytes=max_size_bytes,
+            on_share_done=on_share_done,
+            review=review,
+        )
+
+    pump = getattr(review, "pump", None)
+    if pump is not None:
+        # The review hands per-file work back to this thread (it prints and may
+        # prompt), so the read runs in a worker thread and no live dashboard holds
+        # the screen meanwhile; the step's progress still moves.
+        def _on_share_done_pumped(outcome: Any) -> None:
+            del outcome
+            completed[0] += 1
+            done = completed[0]
+            pump.submit(lambda: _report_share_progress(done, len(targets)))
+
+        summary = pump.run(lambda: _run(_on_share_done_pumped if show_progress else None))
+    elif show_progress and targets:
+        # Live fetch progress: an X / N shares bar + rate + ETA. Display only and
+        # fail-open (live_progress yields None on any dashboard failure).
+        from adscan_internal.services.loot_progress import live_progress  # noqa: PLC0415
+        from adscan_core.tui.progress_dashboard import ProgressDashboardConfig  # noqa: PLC0415
+
+        with live_progress(
+            ProgressDashboardConfig(
+                title=f"SMB Share Exposure · Fetch ({operation_label})",
+                total=len(targets),
+                unit="shares",
+                last_item_type="hostname",
+            )
+        ) as fetch_dashboard:
+
+            def _on_share_done(outcome: Any) -> None:
+                completed[0] += 1
+                if outcome.status in {"copied", "partial"}:
+                    completed[1] += 1
+                elif outcome.status == "failed":
+                    completed[2] += 1
+                _report_share_progress(completed[0], len(targets))
+                if fetch_dashboard is not None:
+                    fetch_dashboard.update(
+                        done=completed[0],
+                        success=completed[1],
+                        error=completed[2],
+                        last=f"{outcome.host}\\{outcome.share}",
+                    )
+
+            summary = _run(_on_share_done)
+    else:
+        summary = _run(None)
+    report_host_errors_count = report_host_errors_from_summary(summary, operation_label)
+    print_info_debug(
+        f"share {operation_label}: targets={len(targets)} "
+        f"copied={summary['copied_targets']} partial={summary['partial_targets']} "
+        f"failed={summary['failed_targets']} files={summary['files_copied']} "
+        f"bytes={summary['bytes_written']} host_errors={report_host_errors_count}"
+    )
+    summary.pop("host_errors", None)
+    return summary
+
+
+def report_host_errors_from_summary(summary: dict[str, Any], operation_label: str) -> int:
+    """Log the hosts whose share copy raised; returns how many did."""
+    errors = summary.get("host_errors") or []
+    for host, error in errors:
+        telemetry.capture_exception(error)
+        print_exception(exception=error)
+        print_warning_debug(
+            f"share {operation_label} could not read "
+            f"{mark_sensitive(str(host), 'hostname')}: {type(error).__name__}"
+        )
+    return len(errors)
+
+
+def _run_share_copy_loot_download(
     *,
     shell: Any,
     domain: str,
@@ -6113,259 +6007,35 @@ def _run_rclone_copy_loot_download(
     operation_label: str = "benchmark",
     max_size_bytes: int | None = None,
     disk_budget_bytes: int | None = None,
+    review: Any = None,
 ) -> dict[str, Any]:
-    """Download matching SMB share files with rclone into one local loot tree.
+    """Copy each share's files whose suffix is in ``extensions`` into ``loot_dir``.
 
     ``disk_budget_bytes`` bounds what the copies may hold on disk at once
-    (share_content_retention): the parallel copies share it, and a share whose
-    copy stopped at its slice is returned in ``budget_cut_shares`` so the phase
-    declares it. ``None`` copies without a bound (a benchmark).
+    (share_content_retention): each file's size is claimed before it is read,
+    and a share with files left unread is returned in ``budget_cut_shares`` so
+    the phase declares it. ``None`` copies without a bound (a benchmark).
+    ``mostly_small_files`` is kept for callers; the pace comes from
+    ``smb.share_read``.
     """
-    from adscan_internal.services.rclone_share_mapping_service import (
-        RcloneShareMappingService,
-    )
-
-    # rclone is a child process: the pairs handed to it are its only gate.
-    _allowed_hosts = {
-        host.lower()
-        for host in _smb_hosts_in_scope(
-            shell,
-            list(dict.fromkeys(str(host) for host, _share in target_pairs)),
-            domain=domain,
-            surface=_SHARE_SCOPE_SURFACE,
-            what="SMB share download",
-        )
-    }
-    target_pairs = [
-        pair for pair in target_pairs if str(pair[0]).strip().lower() in _allowed_hosts
-    ]
-    # One rclone child per pair, and the downloads can run for a long time: the
-    # partition above is from their start, so each host is asked about again
-    # immediately before its child is started.
-    download_gate = host_contact_gate(
-        shell,
-        list(dict.fromkeys(str(host).strip() for host, _share in target_pairs)),
-        surface=_SHARE_SCOPE_SURFACE,
-        what="SMB share download",
-        domain=str(domain or "").strip() or None,
-    )
-
-    rclone_path = _ensure_rclone_available(shell)
-    if not rclone_path:
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(target_pairs),
-        }
-    if not _is_rclone_supported_for_smb_auth(
-        shell,
+    del mostly_small_files
+    return _run_share_copy(
+        shell=shell,
         domain=domain,
         username=username,
         password=password,
-    ):
-        print_warning_debug(
-            f"Skipping rclone {operation_label}: "
-            f"{_get_rclone_unsupported_smb_auth_reason(shell, domain=domain, username=username, password=password)}"
-        )
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(target_pairs),
-        }
-
-    service = RcloneShareMappingService()
-    transport_auth, refusal = _rclone_transport_auth_or_refusal(
-        shell,
-        domain=domain,
-        username=username,
-        password=password,
-    )
-    if transport_auth is None:
-        print_warning(f"Skipping rclone {operation_label}: {refusal}")
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(target_pairs),
-        }
-    transport_username, transport_password, transport_domain = transport_auth
-    obscured_password = service.obscure_password(
-        command_executor=shell.run_command,
-        rclone_path=rclone_path,
-        password=transport_password,
-    )
-    if transport_password and obscured_password == "":
-        print_warning(
-            f"rclone could not obscure the SMB password. Skipping rclone {operation_label}."
-        )
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(target_pairs),
-        }
-
-    tuning = choose_rclone_tuning(
-        target_count=len(target_pairs),
-        mostly_small_files=mostly_small_files,
-    )
-    budget = (
-        ShareContentBudget(disk_budget_bytes, workers=tuning.target_workers)
-        if disk_budget_bytes is not None
-        else None
-    )
-    reviewed_shares: list[tuple[str, str]] = []
-    budget_cut_shares: list[tuple[str, str]] = []
-    copied_targets = 0
-    failed_targets = 0
-    partial_targets = 0
-    stopped_targets = 0
-    outside_scope_targets = 0
-    print_info_debug(
-        f"rclone {operation_label} tuning: "
-        f"targets={len(target_pairs)} workers={tuning.target_workers} "
-        f"transfers={tuning.transfers} checkers={tuning.checkers} "
-        f"buffer_size={tuning.buffer_size}"
+        targets=[(host, share, None) for host, share in target_pairs],
+        loot_dir=loot_dir,
+        select=_extension_selector(extensions),
+        operation_label=operation_label,
+        max_size_bytes=max_size_bytes,
+        disk_budget_bytes=disk_budget_bytes,
+        show_progress=True,
+        review=review,
     )
 
-    def _download_one_target(target: tuple[str, str]) -> dict[str, Any]:
-        host, share = target
-        # Scan control checkpoint: an operator "stop this step" (or a skipped
-        # phase / stopped scan) launches no new download; in-flight ones drain.
-        if scan_control().should_stop():
-            return {"status": "stopped", "host": host, "share": share, "rc": None}
-        # Engagement scope, immediately before the child is handed this host.
-        if not download_gate.admits(str(host).strip()):
-            return {"status": "outside_scope", "host": host, "share": share, "rc": None}
-        remote = service.build_smb_remote(
-            host=host,
-            share=share,
-            username=transport_username,
-            obscured_password=obscured_password,
-            domain=transport_domain,
-        )
-        target_loot_dir = os.path.join(loot_dir, host, share)
-        os.makedirs(target_loot_dir, exist_ok=True)
-        def _command(max_transfer_bytes: int | None, resume: bool, single: bool) -> str:
-            return _build_rclone_copy_command(
-                rclone_path=rclone_path,
-                remote=remote,
-                destination_dir=target_loot_dir,
-                extensions=extensions,
-                tuning=dataclasses.replace(tuning, transfers=1) if single else tuning,
-                max_size_bytes=max_size_bytes,
-                max_transfer_bytes=max_transfer_bytes,
-                resume=resume,
-            )
 
-        rclone_env = service.build_rclone_env(obscured_password)
-        run_kwargs: dict[str, Any] = {
-            "timeout": 1200,
-            "ignore_errors": True,
-            # rclone never reads the terminal: keep it out of Ctrl+C's reach so
-            # the operator menu can let it finish (scan control plane).
-            **terminal_isolated_subprocess_kwargs(),
-        }
-        if rclone_env is not None:
-            run_kwargs["env"] = rclone_env
-        result, reached = _run_share_copy_within_budget(
-            run=lambda command: shell.run_command(command, **run_kwargs),
-            build_command=_command,
-            target_loot_dir=target_loot_dir,
-            budget=budget,
-            transfers=tuning.transfers,
-            debug_label=(
-                f"rclone {operation_label} download command: "
-                f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')}"
-            ),
-        )
-        return _classify_share_copy(
-            result,
-            host=host,
-            share=share,
-            target_loot_dir=target_loot_dir,
-            budget_reached=reached,
-        )
-
-    if target_pairs:
-        # Live fetch progress: an X / N shares bar + rate + ETA over the
-        # rclone copy fan-out. DISPLAY-ONLY and fail-open — every completion
-        # is still counted/logged identically whether or not the live surface
-        # builds (live_progress yields None on any dashboard failure).
-        from adscan_internal.services.loot_progress import live_progress
-        from adscan_core.tui.progress_dashboard import ProgressDashboardConfig
-
-        completed = 0
-        with ThreadPoolExecutor(max_workers=tuning.target_workers) as executor, live_progress(
-            ProgressDashboardConfig(
-                title=f"SMB Share Exposure · Fetch ({operation_label})",
-                total=len(target_pairs),
-                unit="shares",
-                last_item_type="hostname",
-            )
-        ) as fetch_dashboard:
-            futures = {
-                executor.submit(_download_one_target, target): target
-                for target in target_pairs
-            }
-            for future in as_completed(futures):
-                result = future.result()
-                status = str(result.get("status", "failed"))
-                host = str(result.get("host", ""))
-                share = str(result.get("share", ""))
-                rc = result.get("rc")
-                if status == "stopped":
-                    stopped_targets += 1
-                    continue
-                if status == "outside_scope":
-                    # Not contacted: neither copied nor failed.
-                    outside_scope_targets += 1
-                    continue
-                reviewed_shares.append((host, share))
-                if result.get("budget_reached"):
-                    budget_cut_shares.append((host, share))
-                if status == "budget_reached":
-                    continue
-                completed += 1
-                _report_share_progress(completed, len(target_pairs))
-                if status == "copied":
-                    copied_targets += 1
-                elif status == "partial":
-                    partial_targets += 1
-                    copied_targets += 1
-                    print_warning_debug(
-                        f"rclone {operation_label} target returned non-zero after partial download: "
-                        f"host={host} share={share} rc={rc}"
-                    )
-                else:
-                    failed_targets += 1
-                    print_warning_debug(
-                        f"rclone {operation_label} target download failed: "
-                        f"host={host} share={share} rc={rc}"
-                    )
-                if fetch_dashboard is not None:
-                    try:
-                        fetch_dashboard.update(
-                            done=completed,
-                            success=copied_targets,
-                            error=failed_targets,
-                            last=f"{host}\\{share}" if host else None,
-                        )
-                    except Exception:  # noqa: BLE001 -- render must not abort the fetch
-                        pass
-
-    return {
-        "success": copied_targets > 0 or (not target_pairs),
-        "copied_targets": copied_targets,
-        "partial_targets": partial_targets,
-        "failed_targets": failed_targets,
-        "stopped_targets": stopped_targets,
-        "outside_scope_targets": outside_scope_targets,
-        "reviewed_shares": reviewed_shares,
-        "budget_cut_shares": budget_cut_shares,
-        "disk_budget_bytes": budget.total if budget is not None else None,
-    }
-
-
-def _run_rclone_copy_mapped_loot_download(
+def _run_share_copy_mapped_loot_download(
     *,
     shell: Any,
     domain: str,
@@ -6373,329 +6043,38 @@ def _run_rclone_copy_mapped_loot_download(
     password: str,
     grouped_remote_paths: dict[tuple[str, str], list[str]],
     loot_dir: str,
-    manifest_dir: str,
+    manifest_dir: str | None = None,
     mostly_small_files: bool = True,
     operation_label: str = "mapped benchmark",
     max_size_bytes: int | None = None,
     disk_budget_bytes: int | None = None,
+    review: Any = None,
 ) -> dict[str, Any]:
-    """Download exact remote paths with rclone using files-from manifests.
+    """Copy exact remote paths (from a share mapping) into ``loot_dir``.
 
-    ``disk_budget_bytes`` bounds what the copies may hold on disk at once
-    (share_content_retention): the parallel copies share it, and a share whose
-    copy stopped at its slice is returned in ``budget_cut_shares`` so the phase
-    declares it. ``None`` copies without a bound (a benchmark).
+    ``disk_budget_bytes``: see :func:`_run_share_copy_loot_download`.
+    ``manifest_dir`` and ``mostly_small_files`` are kept for callers.
     """
-    from adscan_internal.services.rclone_share_mapping_service import (
-        RcloneShareMappingService,
-    )
-
-    # rclone is a child process, and the paths come from a share map that may
-    # have been written under an earlier scope: a host excluded now gets no new
-    # contact, whatever the map holds.
-    _allowed_hosts = {
-        host.lower()
-        for host in _smb_hosts_in_scope(
-            shell,
-            list(dict.fromkeys(str(host) for host, _share in grouped_remote_paths)),
-            domain=domain,
-            surface=_SHARE_SCOPE_SURFACE,
-            what="SMB share download",
-        )
-    }
-    grouped_remote_paths = {
-        key: paths
-        for key, paths in grouped_remote_paths.items()
-        if str(key[0]).strip().lower() in _allowed_hosts
-    }
-    # One rclone child per (host, share): each host is asked about again
-    # immediately before its child is started.
-    download_gate = host_contact_gate(
-        shell,
-        list(dict.fromkeys(str(host).strip() for host, _share in grouped_remote_paths)),
-        surface=_SHARE_SCOPE_SURFACE,
-        what="SMB share download",
-        domain=str(domain or "").strip() or None,
-    )
-
-    rclone_path = _ensure_rclone_available(shell)
-    if not rclone_path:
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(grouped_remote_paths),
-        }
-    if not _is_rclone_supported_for_smb_auth(
-        shell,
+    del manifest_dir, mostly_small_files
+    return _run_share_copy(
+        shell=shell,
         domain=domain,
         username=username,
         password=password,
-    ):
-        print_warning_debug(
-            f"Skipping rclone {operation_label}: "
-            f"{_get_rclone_unsupported_smb_auth_reason(shell, domain=domain, username=username, password=password)}"
-        )
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(grouped_remote_paths),
-        }
-
-    service = RcloneShareMappingService()
-    transport_auth, refusal = _rclone_transport_auth_or_refusal(
-        shell,
-        domain=domain,
-        username=username,
-        password=password,
+        targets=[
+            (host, share, [p for p in paths if not is_globally_excluded_smb_relative_path(
+                str(p or "").replace("\\", "/").strip("/")
+            )])
+            for (host, share), paths in grouped_remote_paths.items()
+        ],
+        loot_dir=loot_dir,
+        select=None,
+        operation_label=operation_label,
+        max_size_bytes=max_size_bytes,
+        disk_budget_bytes=disk_budget_bytes,
+        show_progress=False,
+        review=review,
     )
-    if transport_auth is None:
-        print_warning(f"Skipping rclone {operation_label}: {refusal}")
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(grouped_remote_paths),
-        }
-    transport_username, transport_password, transport_domain = transport_auth
-    obscured_password = service.obscure_password(
-        command_executor=shell.run_command,
-        rclone_path=rclone_path,
-        password=transport_password,
-    )
-    if transport_password and obscured_password == "":
-        print_warning(
-            f"rclone could not obscure the SMB password. Skipping rclone {operation_label}."
-        )
-        return {
-            "success": False,
-            "copied_targets": 0,
-            "failed_targets": len(grouped_remote_paths),
-        }
-
-    tuning = choose_rclone_tuning(
-        target_count=len(grouped_remote_paths),
-        mostly_small_files=mostly_small_files,
-    )
-    budget = (
-        ShareContentBudget(disk_budget_bytes, workers=tuning.target_workers)
-        if disk_budget_bytes is not None
-        else None
-    )
-    reviewed_shares: list[tuple[str, str]] = []
-    budget_cut_shares: list[tuple[str, str]] = []
-    copied_targets = 0
-    failed_targets = 0
-    partial_targets = 0
-    outside_scope_targets = 0
-    print_info_debug(
-        f"rclone {operation_label} tuning: "
-        f"targets={len(grouped_remote_paths)} workers={tuning.target_workers} "
-        f"transfers={tuning.transfers} checkers={tuning.checkers} "
-        f"buffer_size={tuning.buffer_size}"
-    )
-
-    def _download_one_target(
-        target: tuple[tuple[str, str], list[str]],
-    ) -> dict[str, Any]:
-        (host, share), remote_paths = target
-        if not remote_paths:
-            return {"status": "skipped", "host": host, "share": share, "rc": 0}
-        if scan_control().should_stop():
-            return {"status": "stopped", "host": host, "share": share, "rc": None}
-        # Engagement scope, immediately before the child is handed this host.
-        if not download_gate.admits(str(host).strip()):
-            return {"status": "outside_scope", "host": host, "share": share, "rc": None}
-        remote = service.build_smb_remote(
-            host=host,
-            share=share,
-            username=transport_username,
-            obscured_password=obscured_password,
-            domain=transport_domain,
-        )
-        manifest_path = _write_rclone_files_from_manifest(
-            manifest_dir=manifest_dir,
-            host=host,
-            share=share,
-            remote_paths=remote_paths,
-        )
-        target_loot_dir = os.path.join(loot_dir, host, share)
-        os.makedirs(target_loot_dir, exist_ok=True)
-        def _command(max_transfer_bytes: int | None, resume: bool, single: bool) -> str:
-            return _build_rclone_copy_files_from_command(
-                rclone_path=rclone_path,
-                remote=remote,
-                destination_dir=target_loot_dir,
-                files_from_path=manifest_path,
-                tuning=dataclasses.replace(tuning, transfers=1) if single else tuning,
-                max_size_bytes=max_size_bytes,
-                max_transfer_bytes=max_transfer_bytes,
-                resume=resume,
-            )
-
-        rclone_env = service.build_rclone_env(obscured_password)
-        run_kwargs: dict[str, Any] = {
-            "timeout": 1200,
-            "ignore_errors": True,
-            # rclone never reads the terminal: keep it out of Ctrl+C's reach so
-            # the operator menu can let it finish (scan control plane).
-            **terminal_isolated_subprocess_kwargs(),
-        }
-        if rclone_env is not None:
-            run_kwargs["env"] = rclone_env
-        result, reached = _run_share_copy_within_budget(
-            run=lambda command: shell.run_command(command, **run_kwargs),
-            build_command=_command,
-            target_loot_dir=target_loot_dir,
-            budget=budget,
-            transfers=tuning.transfers,
-            debug_label=(
-                f"rclone {operation_label} download command: "
-                f"host={mark_sensitive(host, 'host')} share={mark_sensitive(share, 'share')}"
-            ),
-        )
-        return _classify_share_copy(
-            result,
-            host=host,
-            share=share,
-            target_loot_dir=target_loot_dir,
-            budget_reached=reached,
-        )
-
-    if grouped_remote_paths:
-        with ThreadPoolExecutor(max_workers=tuning.target_workers) as executor:
-            futures = {
-                executor.submit(_download_one_target, item): item
-                for item in grouped_remote_paths.items()
-            }
-            for future in as_completed(futures):
-                result = future.result()
-                status = str(result.get("status", "failed"))
-                host = str(result.get("host", ""))
-                share = str(result.get("share", ""))
-                rc = result.get("rc")
-                if status == "outside_scope":
-                    # Not contacted: neither copied nor failed.
-                    outside_scope_targets += 1
-                    continue
-                if status not in {"skipped", "stopped"}:
-                    reviewed_shares.append((host, share))
-                if result.get("budget_reached"):
-                    budget_cut_shares.append((host, share))
-                if status == "budget_reached":
-                    continue
-                if status in {"copied", "skipped", "stopped"}:
-                    if status == "copied":
-                        copied_targets += 1
-                    continue
-                if status == "partial":
-                    partial_targets += 1
-                    copied_targets += 1
-                    print_warning_debug(
-                        f"rclone {operation_label} target returned non-zero after partial download: "
-                        f"host={host} share={share} rc={rc}"
-                    )
-                    continue
-                failed_targets += 1
-                print_warning_debug(
-                    f"rclone {operation_label} target download failed: "
-                    f"host={host} share={share} rc={rc}"
-                )
-
-    return {
-        "success": copied_targets > 0 or (not grouped_remote_paths),
-        "copied_targets": copied_targets,
-        "partial_targets": partial_targets,
-        "failed_targets": failed_targets,
-        "outside_scope_targets": outside_scope_targets,
-        "reviewed_shares": reviewed_shares,
-        "budget_cut_shares": budget_cut_shares,
-        "disk_budget_bytes": budget.total if budget is not None else None,
-    }
-
-
-def _run_share_copy_within_budget(
-    *,
-    run: Callable[[str], Any],
-    build_command: Callable[[int | None, bool, bool], str],
-    target_loot_dir: str,
-    budget: ShareContentBudget | None,
-    transfers: int,
-    debug_label: str,
-) -> tuple[Any, bool]:
-    """Copy one share's candidate files while the phase's disk budget allows.
-
-    ``build_command(max_transfer_bytes, resume, single)`` builds the rclone copy
-    and ``run`` starts it (the caller's, after it asked the engagement scope).
-    Each round takes a slice of the budget. In ``cautious`` mode rclone checks a
-    file against the bytes already done, not those in flight, so its parallel
-    transfers could each start one file: a round with ``transfers`` parallel
-    copies hands rclone ``slice / transfers``, and a round that could start
-    nothing that way (a file larger than that share of the slice) is retried
-    one file at a time with the whole slice. Either way a round never writes
-    more than its slice. A round that stopped at its bound is followed by
-    another with ``--ignore-existing`` (it picks up where the last one stopped)
-    while the budget grants something and the round copied anything.
-
-    Returns:
-        ``(last rclone result, budget_reached)``: ``budget_reached`` is True when
-        files of the share were left unread because the budget ran out.
-    """
-    if budget is None:
-        command = build_command(None, False, False)
-        print_info_debug(f"{debug_label} command={command}")
-        return run(command), False
-    result: Any = None
-    resume = False
-    single = max(1, int(transfers)) == 1
-    while True:
-        granted = budget.reserve()
-        if granted <= 0:
-            return result, True
-        limit = granted if single else max(1, granted // max(1, int(transfers)))
-        before = bytes_under(target_loot_dir)
-        command = build_command(limit, resume, single)
-        print_info_debug(f"{debug_label} command={command}")
-        used = 0
-        try:
-            result = run(command)
-        finally:
-            used = max(0, bytes_under(target_loot_dir) - before)
-            budget.settle(granted, used=used)
-        return_code = getattr(result, "returncode", None) if result is not None else None
-        if not download_reached_budget(return_code, used=used, granted=limit):
-            return result, False
-        if used == 0:
-            if not single:
-                single = True
-                resume = True
-                continue
-            # Nothing more fits in what the budget can grant: the share stays
-            # part-read, and the phase declares it.
-            return result, True
-        resume = True
-
-
-def _classify_share_copy(
-    result: Any,
-    *,
-    host: str,
-    share: str,
-    target_loot_dir: str,
-    budget_reached: bool,
-) -> dict[str, Any]:
-    """Classify one share's copy; ``budget_reached`` marks files left unread."""
-    outcome: dict[str, Any] = {"host": host, "share": share}
-    if budget_reached:
-        outcome["budget_reached"] = True
-    if result is None:
-        status = "budget_reached" if budget_reached else "failed"
-        return {**outcome, "status": status, "rc": None}
-    return_code = int(getattr(result, "returncode", 1))
-    outcome["rc"] = return_code
-    if return_code == 0 and not budget_reached:
-        return {**outcome, "status": "copied"}
-    if budget_reached or _count_files_under_path(target_loot_dir) > 0:
-        return {**outcome, "status": "partial"}
-    return {**outcome, "status": "failed"}
 
 
 def _count_files_under_path(root_path: str) -> int:
@@ -6735,19 +6114,18 @@ def _list_files_under_path(root_path: str) -> list[str]:
     return files
 
 
-def _resolve_rclone_transport_auth(
+def _resolve_share_transport_auth(
     shell: Any,
     *,
     domain: str,
     username: str,
     password: str,
 ) -> tuple[str, str, str]:
-    """Resolve the effective SMB auth context for rclone backends.
+    """Resolve the effective SMB auth context of a sign-in made by another process.
 
-    ``rclone`` null sessions must omit all auth fields from the SMB remote, so
-    this returns empty transport credentials/domain for logical ``null``.
-    Guest sessions keep an empty password but switch to the configured guest
-    transport username shared with the rest of the SMB stack.
+    A logical ``null`` session carries no credentials or domain. Guest sessions
+    keep an empty password but switch to the configured guest transport username
+    shared with the rest of the SMB stack.
     """
     normalized_username = str(username or "").strip()
     normalized_password = str(password or "")
@@ -6761,20 +6139,19 @@ def _resolve_rclone_transport_auth(
     return normalized_username, normalized_password, domain
 
 
-def _rclone_transport_auth_or_refusal(
+def _share_sign_in_or_refusal(
     shell: Any,
     *,
     domain: str,
     username: str,
     password: str,
 ) -> tuple[tuple[str, str, str] | None, str]:
-    """rclone's final ``(user, secret, domain)``, judged by the lockout guard, or why not.
+    """The final ``(user, secret, domain)`` of a share analysis sign-in, or why not.
 
-    rclone signs in from its own process, outside ``smb_transport``, so this is
-    the ONE place its sign-in is checked, on the exact values the command is
-    built from. The same decision is what every other sign-in made by another
-    process in the share analysis asks (the CIFS mount helper, and the question
-    "may this share analysis sign in at all" before any backend starts):
+    The share reader signs in through ``smb_transport``, where the lockout guard
+    applies on every connection. This is the question "may this share analysis
+    sign in at all", asked once before the analysis starts, so a refused
+    sign-in starts nothing:
 
     * a null session carries no account and passes;
     * no domain: refused (the server would check its own local accounts);
@@ -6784,12 +6161,6 @@ def _rclone_transport_auth_or_refusal(
       the one the guest SSOT authorised;
     * a password sign-in: the real-principal rules (known-bad secret, budget,
       live headroom).
-
-    rclone's own verdict is not read back into the ledger, so its command lines
-    carry ``--retries 1 --low-level-retries 1``: one invocation makes at most one
-    sign-in that can fail (a failed authentication ends the listing before any
-    checker or transfer opens another session). After a success rclone may open
-    up to ``checkers + transfers`` pooled sessions, each a successful sign-in.
     """
     from adscan_core.auth_attempt_guard import (  # noqa: PLC0415
         AuthAttemptRefused,
@@ -6797,7 +6168,7 @@ def _rclone_transport_auth_or_refusal(
         check_guest_attempt,
     )
 
-    transport = _resolve_rclone_transport_auth(
+    transport = _resolve_share_transport_auth(
         shell, domain=domain, username=username, password=password
     )
     transport_user, transport_password, transport_domain = transport
@@ -6806,8 +6177,8 @@ def _rclone_transport_auth_or_refusal(
     realm = str(transport_domain or "").strip()
     if not realm:
         return None, (
-            "no domain was given for the rclone SMB sign-in, so the server would check "
-            "its own local accounts; rclone is not started"
+            "no domain was given for the SMB sign-in, so the server would check "
+            "its own local accounts; nothing is started"
         )
     is_guest = is_guest_sign_in_request(username, password, shell=shell, domain=realm)
     try:
@@ -6832,84 +6203,21 @@ def _share_analysis_sign_in_refusal(
 ) -> str:
     """Why the lockout guard withholds this share analysis's sign-in, or ``""``.
 
-    Every backend of one share analysis (rclone, the legacy spider, the CIFS
-    mounts) signs in as the same identity with the same secret, so the guard's
-    answer for that sign-in is the answer for all of them. Asked once before any
-    backend starts: a refusal is a decision about the sign-in, never a backend
-    failure, so no other backend is tried in its place.
+    Every read of one share analysis signs in as the same identity with the
+    same secret, so the guard's answer for that sign-in is the answer for all of
+    them. Asked once before the analysis starts: a refusal is a decision about
+    the sign-in, never a read failure.
 
     A null session carries no account and is not judged.
     """
     if _is_null_session_smb_auth(shell, domain=domain, username=username):
         return ""
-    transport_auth, refusal = _rclone_transport_auth_or_refusal(
+    transport_auth, refusal = _share_sign_in_or_refusal(
         shell, domain=domain, username=username, password=password
     )
     if transport_auth is not None:
         return ""
     return refusal or "the sign-in was withheld to protect the account from lockout"
-
-
-#: Why the legacy spider is never started for a guest session. Its only
-#: credential-less sign-in is as the built-in ``Guest`` account, with an empty
-#: password and no domain: a real account's name, which the guest SSOT never
-#: declares and the lockout guard never lets through with an empty secret.
-_MANSPIDER_GUEST_REFUSAL = (
-    "the legacy share spider can only sign in to a guest session as the built-in "
-    "Guest account, which is a real account; the guest read is done under the "
-    "session's declared guest name instead, so the spider is not started"
-)
-
-
-def manspider_sign_in_refusal(
-    shell: Any,
-    *,
-    domain: str,
-    username: str,
-    password: str,
-) -> str:
-    """Why the legacy share spider must not be started for this session, or ``""``.
-
-    The spider signs in from its own process, so this is the ONE place its
-    sign-in is judged by the lockout guard, before the process starts:
-
-    * a null session carries no account and is not judged;
-    * a guest session is never handed to the spider (``_MANSPIDER_GUEST_REFUSAL``);
-    * any other sign-in is a real principal with a secret: the real-principal
-      rules (empty secret, known-bad secret, budget, live headroom).
-    """
-    if _is_null_session_smb_auth(shell, domain=domain, username=username):
-        return ""
-    if is_guest_sign_in_request(username, password, shell=shell, domain=domain):
-        return _MANSPIDER_GUEST_REFUSAL
-    return _share_analysis_sign_in_refusal(
-        shell, domain=domain, username=username, password=password
-    )
-
-
-def manspider_sign_in_withheld(
-    shell: Any,
-    *,
-    domain: Any,
-    username: Any,
-    password: Any,
-) -> bool:
-    """True (after one operator line) when the legacy spider must not be started.
-
-    What the three spider launchers ask before they build a command. A module
-    function that takes the session, so the real shell and any stand-in driving
-    a launcher get the same decision (:func:`manspider_sign_in_refusal`).
-    """
-    refusal = manspider_sign_in_refusal(
-        shell,
-        domain=str(domain or ""),
-        username=str(username or ""),
-        password=str(password or ""),
-    )
-    if not refusal:
-        return False
-    print_warning(f"Legacy share spider not started: {refusal}")
-    return True
 
 
 def _is_null_session_smb_auth(
@@ -6937,202 +6245,7 @@ def _is_null_session_smb_auth(
     return False
 
 
-def _normalize_sensitive_data_method_for_smb_auth(
-    shell: Any,
-    *,
-    domain: str | None,
-    username: str | None,
-    password: str | None = None,
-    selected_method: str | None,
-) -> str | None:
-    """Normalize unsupported SMB analysis methods for the current auth context."""
-
-    def _classify_unsupported_auth() -> str:
-        if _is_null_session_smb_auth(shell, domain=domain, username=username):
-            return "null_session"
-        if (
-            password
-            and callable(getattr(shell, "is_hash", None))
-            and shell.is_hash(password)
-        ):
-            return "hash"
-        return "supported"
-
-    def _describe_method(method: str) -> str:
-        labels = {
-            "ai_rclone": "AI-assisted rclone mapping",
-            "ai": "AI-assisted native SMB walk mapping",
-            "deterministic_rclone_direct": "deterministic rclone direct analysis",
-            "deterministic_rclone_mapped": "deterministic rclone mapped analysis",
-            "deterministic_manspider": "deterministic manspider analysis",
-        }
-        return labels.get(method, method)
-
-    def _announce_once(
-        original_method: str, normalized_method: str, reason: str
-    ) -> None:
-        cache = getattr(shell, "_smb_sensitive_auth_normalization_notices", None)
-        if not isinstance(cache, set):
-            cache = set()
-            setattr(shell, "_smb_sensitive_auth_normalization_notices", cache)
-        notice_key = (
-            str(domain or "").strip().lower(),
-            str(original_method).strip(),
-            str(normalized_method).strip(),
-        )
-        if notice_key in cache:
-            return
-        cache.add(notice_key)
-        marked_domain = mark_sensitive(str(domain or "unknown"), "domain")
-        marked_original = mark_sensitive(_describe_method(original_method), "text")
-        marked_normalized = mark_sensitive(_describe_method(normalized_method), "text")
-        auth_kind = _classify_unsupported_auth()
-        print_info_debug(
-            "SMB auth compatibility fallback selected: "
-            f"domain={marked_domain} auth_kind={mark_sensitive(auth_kind, 'text')} "
-            f"requested_method={marked_original} normalized_method={marked_normalized} "
-            f"reason={mark_sensitive(reason, 'text')}"
-        )
-        telemetry.capture(
-            "smb_sensitive_auth_normalized",
-            {
-                "domain": str(domain or "").strip().lower() or "unknown",
-                "auth_kind": auth_kind,
-                "requested_method": str(original_method).strip(),
-                "normalized_method": str(normalized_method).strip(),
-                "reason": reason,
-                "workspace_type": str(getattr(shell, "type", "") or "").strip().lower()
-                or "unknown",
-                "auto_mode": bool(getattr(shell, "auto", False)),
-            },
-        )
-        print_info(
-            f"{reason} Using {marked_normalized} instead of {marked_original} "
-            f"for domain {marked_domain}."
-        )
-
-    normalized_method = str(selected_method or "").strip()
-    if not normalized_method:
-        return selected_method
-    unsupported_reason = _get_rclone_unsupported_smb_auth_reason(
-        shell,
-        domain=domain,
-        username=username,
-        password=password,
-    )
-    if not unsupported_reason:
-        return selected_method
-    if normalized_method == "ai_rclone":
-        _announce_once(
-            "ai_rclone",
-            "ai",
-            unsupported_reason,
-        )
-        return "ai"
-    if normalized_method in {
-        "deterministic_rclone_direct",
-        "deterministic_rclone_mapped",
-    }:
-        _announce_once(
-            normalized_method,
-            "deterministic_manspider",
-            unsupported_reason,
-        )
-        return "deterministic_manspider"
-    return selected_method
-
-
-def _is_rclone_supported_for_smb_auth(
-    shell: Any,
-    *,
-    domain: str | None,
-    username: str | None,
-    password: str | None = None,
-) -> bool:
-    """Return True when rclone SMB backend supports the requested auth mode."""
-    if _is_null_session_smb_auth(shell, domain=domain, username=username):
-        return False
-    if (
-        password
-        and callable(getattr(shell, "is_hash", None))
-        and shell.is_hash(password)
-    ):
-        return False
-    return True
-
-
-def _get_rclone_unsupported_smb_auth_reason(
-    shell: Any,
-    *,
-    domain: str | None,
-    username: str | None,
-    password: str | None = None,
-) -> str:
-    """Return one user-facing reason when rclone SMB cannot use the current auth material."""
-    if _is_null_session_smb_auth(shell, domain=domain, username=username):
-        return "SMB null-session auth is not supported by the rclone SMB backend."
-    if (
-        password
-        and callable(getattr(shell, "is_hash", None))
-        and shell.is_hash(password)
-    ):
-        return (
-            "rclone SMB does not support pass-the-hash / NTLM-hash authentication; "
-            "it requires a plaintext password for the inline SMB remote."
-        )
-    return ""
-
-
-def _slugify_token(token: str) -> str:
-    """Return a filesystem-safe token for output folder naming."""
-    slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", token or "").strip("_")
-    return slug or "unknown"
-
-
-def _resolve_cifs_mount_root(
-    *,
-    shell: Any,
-    domain: str,
-) -> str:
-    """Resolve CIFS mount root path from shell/env/default workspace path."""
-    configured_root = str(getattr(shell, "smb_cifs_mount_root", "") or "").strip()
-    env_root = os.getenv("ADSCAN_SMB_CIFS_MOUNT_ROOT", "").strip()
-    workspace_cwd = shell._get_workspace_cwd()
-    default_root = domain_path(
-        workspace_cwd,
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "cifs",
-        "mounts",
-    )
-
-    for candidate in [configured_root, env_root, default_root]:
-        if not candidate:
-            continue
-        if os.path.isdir(candidate):
-            return os.path.abspath(candidate)
-    return os.path.abspath(configured_root or env_root or default_root)
-
-
-def _resolve_cifs_aggregate_map_path(
-    *,
-    shell: Any,
-    domain: str,
-) -> str:
-    """Resolve the consolidated CIFS mapping JSON path for one domain."""
-    workspace_cwd = shell._get_workspace_cwd()
-    return domain_path(
-        workspace_cwd,
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "cifs",
-        "share_tree_map.json",
-    )
-
-
-def _resolve_cifs_host_share_targets(
+def _resolve_share_host_share_targets(
     *,
     shell: Any,
     domain: str | None,
@@ -7140,11 +6253,12 @@ def _resolve_cifs_host_share_targets(
     shares: list[str],
     share_map: dict[str, dict[str, str]] | None,
 ) -> list[tuple[str, str]]:
-    """Resolve host/share targets for a share mapping, download or CIFS mount.
+    """Resolve the host/share targets of a share mapping, review or download.
 
-    The one place every (host, share) pair handed to rclone or to a CIFS mount
-    is built, so the engagement scope is applied here: both are child processes
-    no in-process check can see, and a pair on an excluded host is never built.
+    The one place every (host, share) pair handed to the share reader is built,
+    so the engagement scope is applied here (the share reader asks the scope
+    again per host before contacting it), and a pair on an excluded host is
+    never built.
     ``shell`` and ``domain`` are required so no caller can skip the scope.
     """
     mapped_before = isinstance(share_map, dict) and bool(share_map)
@@ -7200,453 +6314,29 @@ def _resolve_cifs_host_share_targets(
     return targets
 
 
-def _mount_cifs_targets_via_host_helper(
-    *,
-    domain: str,
-    username: str,
-    password: str,
-    mount_root: str,
-    targets: list[tuple[str, str]],
-    shell: Any = None,
-) -> list[str]:
-    """Best-effort CIFS share mounts via host-helper; returns mountpoints to cleanup.
 
-    Engagement scope: the mount is made by the host helper, another process,
-    which nothing in this one can watch. The pairs were built from in-scope
-    hosts (``_resolve_cifs_host_share_targets``); each host is asked about again
-    immediately before its mount is requested, so a host excluded since then is
-    never handed to the helper. ``shell`` is the session whose scope applies
-    (``None``: the registered session).
-    """
-    # The mount signs in from the host helper, another process, so the lockout
-    # guard judges it here, on the exact values the helper is handed. A guest
-    # mount is sent under the declared guest name; a refusal mounts nothing.
-    if not _is_null_session_smb_auth(shell, domain=domain, username=username):
-        transport_auth, refusal = _rclone_transport_auth_or_refusal(
-            shell, domain=domain, username=username, password=password
-        )
-        if transport_auth is None:
-            print_warning(f"Skipping CIFS share mounts: {refusal}")
-            return []
-        username, password, domain = transport_auth
-
-    mount_gate = host_contact_gate(
-        shell,
-        list(dict.fromkeys(str(host).strip() for host, _share in targets)),
-        surface=_SHARE_SCOPE_SURFACE,
-        what="SMB share mount",
-        domain=str(domain or "").strip() or None,
-    )
-    helper_sock = os.getenv("ADSCAN_HOST_HELPER_SOCK", "").strip()
-    if not helper_sock or not os.path.exists(helper_sock):
-        marked_sock = mark_sensitive(helper_sock or "<unset>", "path")
-        print_info_debug(
-            f"CIFS host-helper mount skipped: missing helper socket ({marked_sock})."
-        )
-        return []
-
-    try:
-        from adscan_internal.host_privileged_helper import host_helper_client_request
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning_debug(
-            "CIFS host-helper mount skipped: could not import host helper client."
-        )
-        return []
-
-    mounted_points: list[str] = []
-    mounted_count = 0
-    already_mounted_count = 0
-    mounted_new_count = 0
-    reused_same_identity_count = 0
-    reused_existing_mount_count = 0
-    remounted_due_to_identity_change_count = 0
-    failed_count = 0
-
-    outside_scope_count = 0
-    for host, share in targets:
-        marked_host = mark_sensitive(host, "hostname")
-        marked_share = mark_sensitive(share, "service")
-        # Engagement scope, immediately before the helper is handed this host.
-        if not mount_gate.admits(str(host).strip()):
-            outside_scope_count += 1
-            continue
-        try:
-            resp = host_helper_client_request(
-                helper_sock,
-                op="cifs_mount_share",
-                payload={
-                    "host": host,
-                    "share": share,
-                    "mount_root": mount_root,
-                    "username": username,
-                    "password": password,
-                    "domain": domain,
-                    "read_only": True,
-                },
-                timeout_seconds=180,
-            )
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            failed_count += 1
-            print_warning_debug(
-                "CIFS host-helper mount request failed: "
-                f"host={marked_host} share={marked_share} "
-                f"error={type(exc).__name__}: {exc}"
-            )
-            continue
-        if not resp.ok:
-            failed_count += 1
-            print_warning_debug(
-                "CIFS host-helper mount failed: "
-                f"host={marked_host} share={marked_share} "
-                f"message={resp.message or '-'} rc={resp.returncode}"
-            )
-            continue
-
-        mount_point = ""
-        mounted_by_helper = False
-        reuse_status = ""
-        remounted_due_to_identity_change = False
-        try:
-            payload = json.loads(resp.stdout or "{}")
-            mount_point = str(payload.get("mount_point", "")).strip()
-            mounted_by_helper = bool(payload.get("mounted_by_helper", False))
-            reuse_status = str(payload.get("reuse_status", "") or "").strip()
-            remounted_due_to_identity_change = bool(
-                payload.get("remounted_due_to_identity_change", False)
-            )
-        except Exception:
-            mount_point = ""
-            mounted_by_helper = False
-            reuse_status = ""
-            remounted_due_to_identity_change = False
-
-        if mounted_by_helper and mount_point:
-            mounted_count += 1
-            mounted_points.append(mount_point)
-            marked_mount_point = mark_sensitive(mount_point, "path")
-            if remounted_due_to_identity_change:
-                remounted_due_to_identity_change_count += 1
-                print_info_debug(
-                    "CIFS host-helper remounted share due to auth context change: "
-                    f"host={marked_host} share={marked_share} "
-                    f"mount_point={marked_mount_point}"
-                )
-            else:
-                mounted_new_count += 1
-                print_info_debug(
-                    "CIFS host-helper mounted new share: "
-                    f"host={marked_host} share={marked_share} "
-                    f"mount_point={marked_mount_point}"
-                )
-        else:
-            already_mounted_count += 1
-            if reuse_status == "reused_same_identity":
-                reused_same_identity_count += 1
-                marked_mount_point = mark_sensitive(mount_point or "<unknown>", "path")
-                print_info_debug(
-                    "CIFS host-helper reused existing mount with matching auth context: "
-                    f"host={marked_host} share={marked_share} "
-                    f"mount_point={marked_mount_point}"
-                )
-            elif reuse_status == "reused_existing_mount":
-                reused_existing_mount_count += 1
-                marked_mount_point = mark_sensitive(mount_point or "<unknown>", "path")
-                print_info_debug(
-                    "CIFS host-helper reused existing mount without identity metadata: "
-                    f"host={marked_host} share={marked_share} "
-                    f"mount_point={marked_mount_point}"
-                )
-
-    marked_root = mark_sensitive(mount_root, "path")
-    print_info_debug(
-        "CIFS host-helper mount summary: "
-        f"mount_root={marked_root} targets={len(targets)} "
-        f"mounted={mounted_count} mounted_new={mounted_new_count} "
-        f"already_mounted={already_mounted_count} "
-        f"reused_same_identity={reused_same_identity_count} "
-        f"reused_existing_mount={reused_existing_mount_count} "
-        f"remounted_due_to_identity_change={remounted_due_to_identity_change_count} "
-        f"failed={failed_count} outside_scope={outside_scope_count}"
-    )
-    return mounted_points
-
-
-def _unmount_cifs_targets_via_host_helper(
-    *,
-    mount_points: list[str],
-) -> None:
-    """Best-effort unmount of CIFS targets previously mounted by host-helper."""
-    if not mount_points:
-        return
-
-    helper_sock = os.getenv("ADSCAN_HOST_HELPER_SOCK", "").strip()
-    if not helper_sock or not os.path.exists(helper_sock):
-        marked_sock = mark_sensitive(helper_sock or "<unset>", "path")
-        print_warning_debug(
-            f"CIFS unmount skipped: host helper socket unavailable ({marked_sock})."
-        )
-        return
-
-    try:
-        from adscan_internal.host_privileged_helper import host_helper_client_request
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning_debug("CIFS unmount skipped: cannot import host helper client.")
-        return
-
-    unmounted = 0
-    failed = 0
-    for mount_point in mount_points:
-        try:
-            resp = host_helper_client_request(
-                helper_sock,
-                op="cifs_unmount_share",
-                payload={"mount_point": mount_point, "lazy": True},
-                timeout_seconds=90,
-            )
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            failed += 1
-            marked_mount = mark_sensitive(mount_point, "path")
-            print_warning_debug(
-                "CIFS unmount request raised exception: "
-                f"mount_point={marked_mount} error={type(exc).__name__}: {exc}"
-            )
-            continue
-        if resp.ok:
-            unmounted += 1
-        else:
-            failed += 1
-            marked_mount = mark_sensitive(mount_point, "path")
-            print_warning_debug(
-                "CIFS unmount failed: "
-                f"mount_point={marked_mount} message={resp.message or '-'} "
-                f"rc={resp.returncode}"
-            )
-
-    print_info_debug(
-        "CIFS unmount summary: "
-        f"requested={len(mount_points)} unmounted={unmounted} failed={failed}"
-    )
-
-
-def run_smb_share_tree_mapping_with_cifs(
+def _normalize_sensitive_data_method_for_smb_auth(
     shell: Any,
     *,
-    domain: str,
-    shares: list[str],
-    username: str,
-    password: str,
-    hosts: list[str],
-    share_map: dict[str, dict[str, str]] | None = None,
-    cifs_mount_root: str | None = None,
-    selected_method: str | None = None,
-    run_post_mapping_workflow: bool = True,
-) -> bool:
-    """Map SMB share trees from CIFS mount paths and run post-mapping workflow."""
-    from adscan_internal.services.cifs_share_mapping_service import (
-        CIFSShareMappingService,
-    )
-    from adscan_internal.services.share_mapping_service import ShareMappingService
+    domain: str | None,
+    username: str | None,
+    password: str | None = None,
+    selected_method: str | None,
+) -> str | None:
+    """Return the share analysis method to run for the current SMB auth material.
 
-    shares = _filter_shares_by_global_mapping_exclusions(shares)
-    share_map = _filter_share_map_by_global_mapping_exclusions(share_map)
-    hosts, share_map = _share_targets_in_scope(
-        shell, domain=domain, hosts=hosts, share_map=share_map, what="SMB share mapping"
-    )
+    The aiosmb share reader serves every SMB auth mode (password, NT hash,
+    Kerberos ticket, guest and null session), so the selected method runs as
+    chosen.
+    """
+    del shell, domain, username, password
+    return selected_method
 
-    if not hosts:
-        marked_domain = mark_sensitive(domain, "domain")
-        print_warning(
-            f"No SMB hosts available for CIFS mapping in domain {marked_domain}."
-        )
-        return False
-    if not shares:
-        marked_domain = mark_sensitive(domain, "domain")
-        print_warning(
-            "No SMB shares eligible for CIFS mapping after applying global "
-            f"exclusions in {marked_domain}."
-        )
-        return False
 
-    effective_mount_root = str(
-        cifs_mount_root or ""
-    ).strip() or _resolve_cifs_mount_root(
-        shell=shell,
-        domain=domain,
-    )
-    marked_mount_root = mark_sensitive(effective_mount_root, "path")
-    mount_targets = _resolve_cifs_host_share_targets(
-        shell=shell,
-        domain=domain,
-        hosts=hosts,
-        shares=shares,
-        share_map=share_map,
-    )
-    mounted_points: list[str] = []
-    try:
-        mounted_points = _mount_cifs_targets_via_host_helper(
-            domain=domain,
-            username=username,
-            password=password,
-            mount_root=effective_mount_root,
-            targets=mount_targets,
-            shell=shell,
-        )
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning_debug(
-            "CIFS host-helper mount orchestration failed unexpectedly; continuing "
-            "with pre-existing mount state."
-        )
-
-    if not os.path.isdir(effective_mount_root):
-        print_warning(
-            "CIFS mapping root is not accessible. "
-            f"Expected mounted content at {marked_mount_root}."
-        )
-        print_warning(
-            "Fallback recommendation: use spider_plus + AI or deterministic mode."
-        )
-        _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        return False
-
-    workspace_cwd = shell._get_workspace_cwd()
-    cifs_root_abs = domain_path(
-        workspace_cwd,
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "cifs",
-    )
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id = f"cifs_{timestamp}_{_slugify_token(username)}"
-    run_folder = f"{timestamp}_{_slugify_token(username)}"
-    run_output_abs = os.path.join(cifs_root_abs, "runs", run_folder)
-    os.makedirs(run_output_abs, exist_ok=True)
-    aggregate_map_abs = os.path.join(cifs_root_abs, "share_tree_map.json")
-    aggregate_map_rel = domain_relpath(
-        shell.domains_dir,
-        domain,
-        shell.smb_dir,
-        "cifs",
-        "share_tree_map.json",
-    )
-    marked_aggregate_rel = mark_sensitive(aggregate_map_rel, "path")
-
-    review_all_names = _share_review_reads_every_file_name(selected_method)
-    try:
-        print_operation_header(
-            "SMB Share Tree Mapping (CIFS)",
-            details={
-                "Domain": mark_sensitive(domain, "domain"),
-                "Principal": mark_sensitive(username, "user"),
-                "Hosts": str(len(hosts)),
-                "Readable Shares": str(len(shares)),
-                "CIFS Root": marked_mount_root,
-                "Run Output": mark_sensitive(run_output_abs, "path"),
-                "Aggregate JSON": marked_aggregate_rel,
-            },
-            icon="🗺️",
-        )
-        cifs_service = CIFSShareMappingService()
-        service = ShareMappingService()
-        principal_label = f"{domain}\\{username}"
-        held_outcomes: dict[str, Any] = {}
-
-        def _generate(stage: Any) -> dict[str, Any]:
-            result = cifs_service.generate_host_metadata_json(
-                mount_root=effective_mount_root,
-                run_output_dir=run_output_abs,
-                hosts=hosts,
-                shares=shares,
-                stage=stage,
-                keep_all_file_names=review_all_names,
-            )
-            held_outcomes.update(result.get("share_outcomes") or {})
-            return result
-
-        def _merge() -> dict[str, Any]:
-            return service.merge_spider_plus_run(
-                domain=domain,
-                principal=principal_label,
-                run_id=run_id,
-                run_output_dir=run_output_abs,
-                aggregate_map_path=aggregate_map_abs,
-                requested_hosts=hosts,
-                requested_shares=shares,
-                host_share_permissions=share_map,
-                share_outcomes=held_outcomes,
-                candidates_only=not review_all_names,
-                all_file_names=review_all_names,
-            )
-
-        mapping_result, summary, _stopped = _run_share_mapping_stage(
-            shell,
-            domain=domain,
-            total=len(hosts) * len(shares),
-            generate=_generate,
-            merge=_merge,
-            aggregate_map_abs=aggregate_map_abs,
-        )
-        if mapping_result is None or summary is None:
-            print_warning(
-                "The CIFS share mapping stopped before its result could be "
-                "consolidated. The report states the shares it did not reach."
-            )
-            return False
-
-        host_json_count = int(summary.get("host_json_files", 0))
-        merged_files = int(summary.get("merged_file_entries", 0))
-        mapped_shares = int(mapping_result.get("mapped_shares", 0))
-        if host_json_count == 0:
-            print_warning(
-                "CIFS mapping found no host metadata files to consolidate. "
-                "Verify mount structure host/share/path."
-            )
-        else:
-            print_success(
-                f"CIFS share mapping updated with {host_json_count} host file(s), "
-                f"{mapped_shares} mapped share(s), and {merged_files} candidate file entries."
-            )
-        print_info(f"Consolidated SMB share tree map saved to {marked_aggregate_rel}.")
-        if run_post_mapping_workflow:
-            _run_post_mapping_sensitive_data_workflow(
-                shell,
-                domain=domain,
-                aggregate_map_abs=aggregate_map_abs,
-                aggregate_map_rel=aggregate_map_rel,
-                shares=shares,
-                hosts=hosts,
-                share_map=share_map,
-                triage_username=username,
-                triage_password=password,
-                selected_method=selected_method,
-                cifs_mount_root=effective_mount_root,
-            )
-        return True
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_error("Error while executing CIFS SMB share mapping.")
-        print_exception(show_locals=False, exception=exc)
-        print_error_debug(traceback.format_exc())
-        return False
-    finally:
-        try:
-            _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            print_warning_debug(
-                "CIFS unmount cleanup failed unexpectedly after mapping workflow."
-            )
+def _slugify_token(token: str) -> str:
+    """Return a filesystem-safe token for output folder naming."""
+    slug = re.sub(r"[^a-zA-Z0-9_.-]+", "_", token or "").strip("_")
+    return slug or "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -8115,13 +6805,7 @@ def run_smb_share_tree_mapping_with_spider_plus(
         return False
 
 
-def _resolve_rclone_path(shell: Any) -> str:
-    """Resolve rclone executable path from shell attributes or PATH fallback."""
-    configured_path = str(getattr(shell, "rclone_path", "") or "").strip()
-    return configured_path or "rclone"
-
-
-def run_smb_share_tree_mapping_with_rclone(
+def run_smb_share_tree_mapping_with_share_reader(
     shell: Any,
     *,
     domain: str,
@@ -8133,9 +6817,18 @@ def run_smb_share_tree_mapping_with_rclone(
     selected_method: str | None = None,
     run_post_mapping_workflow: bool = True,
 ) -> bool:
-    """Run rclone SMB metadata mapping and consolidate into one domain map JSON."""
-    from adscan_internal.services.rclone_share_mapping_service import (
-        RcloneShareMappingService,
+    """Map share trees with the aiosmb share reader into one domain map JSON.
+
+    The map lives in the domain's ``smb/rclone/`` folder: the folder name is a
+    storage identifier kept from the retired rclone backend, so earlier
+    workspaces, the web's tree parser and the provenance resolver keep reading
+    it (the same rule as the ``spider_plus`` names).
+    """
+    from adscan_internal.cli.share_read_session import (  # noqa: PLC0415
+        prepare_share_read_session,
+    )
+    from adscan_internal.services.share_tree_mapping_service import (  # noqa: PLC0415
+        ShareTreeMappingService,
     )
     from adscan_internal.services.share_mapping_service import ShareMappingService
     from adscan_internal.workspaces import read_json_file
@@ -8150,38 +6843,14 @@ def run_smb_share_tree_mapping_with_rclone(
     if not hosts:
         marked_domain = mark_sensitive(domain, "domain")
         print_warning(
-            f"No SMB hosts available for rclone mapping in domain {marked_domain}."
+            f"No SMB hosts available for share mapping in domain {marked_domain}."
         )
         return False
     if not shares:
         marked_domain = mark_sensitive(domain, "domain")
         print_warning(
-            "No SMB shares eligible for rclone mapping after applying global "
+            "No SMB shares eligible for share mapping after applying global "
             f"exclusions in {marked_domain}."
-        )
-        return False
-
-    rclone_path = _resolve_rclone_path(shell)
-    rclone_version_cmd = f"{shlex.quote(rclone_path)} version"
-    version_result = shell.run_command(
-        rclone_version_cmd,
-        timeout=30,
-        ignore_errors=True,
-    )
-    if version_result is None or int(getattr(version_result, "returncode", 1)) != 0:
-        print_error(
-            "rclone is not available. Install it and ensure it is in PATH "
-            "to use rclone SMB mapping."
-        )
-        return False
-    if not _is_rclone_supported_for_smb_auth(
-        shell,
-        domain=domain,
-        username=username,
-    ):
-        print_warning(
-            "rclone SMB mapping does not support null-session authentication. "
-            "Use spider_plus for AI/null-session mapping instead."
         )
         return False
 
@@ -8202,7 +6871,7 @@ def run_smb_share_tree_mapping_with_rclone(
         "share_tree_map.json",
     )
 
-    target_pairs = _resolve_cifs_host_share_targets(
+    target_pairs = _resolve_share_host_share_targets(
         shell=shell,
         domain=domain,
         hosts=hosts,
@@ -8220,7 +6889,6 @@ def run_smb_share_tree_mapping_with_rclone(
     marked_domain = mark_sensitive(domain, "domain")
     marked_username = mark_sensitive(username, "user")
     marked_aggregate_rel = mark_sensitive(aggregate_map_rel, "path")
-    marked_rclone = mark_sensitive(rclone_path, "path")
 
     if mapping_mode in {_SMB_MAPPING_MODE_REUSE, _SMB_MAPPING_MODE_AUTO} and os.path.exists(aggregate_map_abs):
         from adscan_internal.services.windows_loot_cache_service import try_use_mapping_cache
@@ -8238,7 +6906,7 @@ def run_smb_share_tree_mapping_with_rclone(
                 ok, reason = False, "map holds candidate files only"
             if not ok:
                 print_info_debug(
-                    f"Cached SMB rclone mapping not compatible: reason={reason} "
+                    f"Cached SMB share mapping not compatible: reason={reason} "
                     f"path={marked_aggregate_rel} "
                     f"mapping_mode={mark_sensitive(mapping_mode, 'text')}"
                 )
@@ -8259,7 +6927,7 @@ def run_smb_share_tree_mapping_with_rclone(
                     _smb_data = _r[1]
             if _smb_data is not None:
                 print_info(
-                    "Using cached SMB rclone mapping from "
+                    "Using cached SMB share mapping from "
                     f"{marked_aggregate_rel} because reuse was forced."
                 )
                 if run_post_mapping_workflow:
@@ -8285,7 +6953,7 @@ def run_smb_share_tree_mapping_with_rclone(
             )
             if cached is not None:
                 print_info(
-                    "Using cached SMB rclone mapping from "
+                    "Using cached SMB share mapping from "
                     f"{marked_aggregate_rel}."
                 )
                 if run_post_mapping_workflow:
@@ -8306,7 +6974,7 @@ def run_smb_share_tree_mapping_with_rclone(
         aggregate_map_abs
     ):
         print_info(
-            "Cached SMB rclone mapping exists at "
+            "Cached SMB share mapping exists at "
             f"{marked_aggregate_rel}, but refresh mode forces a new mapping."
         )
 
@@ -8325,7 +6993,7 @@ def run_smb_share_tree_mapping_with_rclone(
     marked_output_rel = mark_sensitive(run_output_rel, "path")
 
     print_operation_header(
-        "SMB Share Tree Mapping (rclone)",
+        "SMB Share Tree Mapping",
         details={
             "Domain": marked_domain,
             "Principal": marked_username,
@@ -8334,39 +7002,29 @@ def run_smb_share_tree_mapping_with_rclone(
             "Targets": str(len(target_pairs)),
             "Run Output": marked_output_rel,
             "Aggregate JSON": marked_aggregate_rel,
-            "rclone": marked_rclone,
             "Cache Policy": mark_sensitive(mapping_mode, "text"),
         },
         icon="🧭",
     )
 
     try:
-        rclone_service = RcloneShareMappingService()
-        transport_auth, refusal = _rclone_transport_auth_or_refusal(
-            shell,
-            domain=domain,
-            username=username,
-            password=password,
+        session = prepare_share_read_session(
+            shell, domain=domain, username=username, password=password
         )
-        if transport_auth is None:
-            print_warning(f"Skipping rclone SMB mapping: {refusal}")
+        if session.aborted:
+            print_warning(f"Skipping the SMB share mapping: {session.abort_reason}.")
             return False
-        transport_username, transport_password, transport_domain = transport_auth
+        mapping_service = ShareTreeMappingService()
         service = ShareMappingService()
         principal_label = f"{domain}\\{username}"
         held_outcomes: dict[str, Any] = {}
 
         def _generate(stage: Any) -> dict[str, Any]:
-            result = rclone_service.generate_host_metadata_json(
+            result = mapping_service.generate_host_metadata_json(
+                shell=shell,
+                session=session,
                 run_output_dir=run_output_abs,
                 host_share_targets=target_pairs,
-                username=transport_username,
-                password=transport_password,
-                domain=transport_domain,
-                command_executor=shell.run_command,
-                rclone_path=rclone_path,
-                timeout_seconds=1200,
-                shell=shell,
                 stage=stage,
                 keep_all_file_names=review_all_names,
             )
@@ -8398,7 +7056,7 @@ def run_smb_share_tree_mapping_with_rclone(
         )
         if mapping_result is None or summary is None:
             print_warning(
-                "The rclone share mapping stopped before its result could be "
+                "The share mapping stopped before its result could be "
                 "consolidated. The report states the shares it did not reach."
             )
             return False
@@ -8410,22 +7068,22 @@ def run_smb_share_tree_mapping_with_rclone(
 
         if host_json_count == 0:
             print_warning(
-                "rclone mapping found no host metadata files to consolidate. "
+                "The share mapping found no host metadata files to consolidate. "
                 "Verify SMB permissions and target paths."
             )
         else:
             print_success(
-                f"rclone share mapping updated with {host_json_count} host file(s), "
+                f"Share mapping updated with {host_json_count} host file(s), "
                 f"{mapped_shares} mapped share(s), and {merged_files} candidate file entries."
             )
         if partial_targets > 0:
             print_warning_debug(
-                "rclone mapping accepted partial targets with non-zero exit code: "
+                "share mapping kept partial listings: "
                 f"partial_targets={partial_targets} total_targets={len(target_pairs)}"
             )
         if failed_targets > 0:
             print_warning_debug(
-                "rclone mapping targets failed: "
+                "share mapping targets failed: "
                 f"failed_targets={failed_targets} total_targets={len(target_pairs)}"
             )
         print_info(f"Consolidated SMB share tree map saved to {marked_aggregate_rel}.")
@@ -8445,7 +7103,7 @@ def run_smb_share_tree_mapping_with_rclone(
         return True
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
-        print_error("Error while executing rclone SMB share mapping.")
+        print_error("Error while mapping SMB shares.")
         print_exception(show_locals=False, exception=exc)
         print_error_debug(traceback.format_exc())
         return False
@@ -8463,13 +7121,13 @@ def _run_post_mapping_sensitive_data_workflow(
     triage_username: str | None = None,
     triage_password: str | None = None,
     selected_method: str | None = None,
-    cifs_mount_root: str | None = None,
 ) -> None:
-    """Run post-mapping sensitive-data search using deterministic and/or AI flow."""
+    """Run the post-mapping sensitive-data search through the share reader."""
     from adscan_internal.services.ai_backend_availability_service import (
         AIBackendAvailabilityService,
     )
 
+    del aggregate_map_abs, aggregate_map_rel
     availability = AIBackendAvailabilityService().get_availability()
     hosts_count = len(hosts)
     shares_count = len(shares)
@@ -8487,13 +7145,7 @@ def _run_post_mapping_sensitive_data_workflow(
             username=triage_username,
             password=triage_password,
         )
-    selected_method = _normalize_sensitive_data_method_for_smb_auth(
-        shell,
-        domain=domain,
-        username=triage_username,
-        password=triage_password,
-        selected_method=selected_method,
-    )
+    selected_method = canonical_share_analysis_method(selected_method)
     _capture_post_mapping_sensitive_data_telemetry(
         shell=shell,
         stage="selected",
@@ -8509,12 +7161,7 @@ def _run_post_mapping_sensitive_data_workflow(
         print_info("Post-mapping sensitive-data analysis skipped by user.")
         return
 
-    if selected_method not in {
-        "deterministic_rclone_direct",
-        "deterministic_rclone_mapped",
-        "deterministic_cifs",
-        "deterministic_manspider",
-    }:
+    if selected_method not in DETERMINISTIC_SHARE_ANALYSIS_METHODS:
         marked_method = mark_sensitive(selected_method, "text")
         print_warning(
             f"Unsupported sensitive-data analysis method selected: {marked_method}."
@@ -8523,12 +7170,6 @@ def _run_post_mapping_sensitive_data_workflow(
 
     marked_method = mark_sensitive(selected_method, "text")
     print_info_debug(f"Post-mapping sensitive-data method selected: {marked_method}")
-    deterministic_executed = False
-    ai_attempted = False
-    ai_success: bool | None = None
-    fallback_used = False
-
-    deterministic_executed = True
     deterministic_result = _run_selected_deterministic_share_scan(
         shell=shell,
         domain=domain,
@@ -8538,38 +7179,16 @@ def _run_post_mapping_sensitive_data_workflow(
         username=triage_username or "",
         password=triage_password or "",
         selected_method=selected_method,
-        cifs_mount_root=cifs_mount_root,
         ai_configured=availability.configured,
     )
-    fallback_used = bool(deterministic_result.get("fallback_used"))
-    ai_attempted = bool(deterministic_result.get("ai_attempted"))
-    ai_success = deterministic_result.get("ai_success")
 
     if deterministic_result.get("sign_in_refused"):
         # Nothing ran: the lockout guard withheld the sign-in. Not a completion.
         outcome = "sign_in_withheld_by_lockout_guard"
-    elif selected_method == "deterministic_rclone_direct":
-        outcome = (
-            "deterministic_rclone_direct_completed"
-            if not fallback_used
-            else "deterministic_rclone_direct_failed_fallback_attempted"
-        )
-    elif selected_method == "deterministic_rclone_mapped":
-        outcome = (
-            "deterministic_rclone_mapped_completed"
-            if not fallback_used
-            else "deterministic_rclone_mapped_failed_fallback_attempted"
-        )
-    elif selected_method == "deterministic_cifs":
-        outcome = (
-            "deterministic_cifs_completed"
-            if not fallback_used
-            else "deterministic_cifs_failed_fallback_manspider_attempted"
-        )
-    elif selected_method == "deterministic_manspider":
-        outcome = "deterministic_manspider_completed"
+    elif deterministic_result.get("completed"):
+        outcome = f"{selected_method}_completed"
     else:
-        outcome = "unknown"
+        outcome = f"{selected_method}_incomplete"
 
     _capture_post_mapping_sensitive_data_telemetry(
         shell=shell,
@@ -8581,10 +7200,10 @@ def _run_post_mapping_sensitive_data_workflow(
         ai_reason=availability.reason,
         hosts_count=hosts_count,
         shares_count=shares_count,
-        deterministic_executed=deterministic_executed,
-        ai_attempted=ai_attempted,
-        ai_success=ai_success,
-        fallback_used=fallback_used,
+        deterministic_executed=True,
+        ai_attempted=bool(deterministic_result.get("ai_attempted")),
+        ai_success=deterministic_result.get("ai_success"),
+        fallback_used=False,
     )
 
 
@@ -8595,24 +7214,18 @@ def _resolve_default_deterministic_share_analysis_method(
     username: str | None = None,
     password: str | None = None,
 ) -> str:
-    """Resolve the production deterministic SMB backend from workspace type."""
-    del password
-    if _is_null_session_smb_auth(shell, domain=domain, username=username):
-        return "deterministic_manspider"
+    """The deterministic share analysis method for the active scan policy."""
+    del password, domain, username
     if policy_settings.runs_full_assessment(shell):
-        return "deterministic_rclone_mapped"
-    return "deterministic_rclone_direct"
+        return SHARE_ANALYSIS_METHOD_MAPPED
+    return SHARE_ANALYSIS_METHOD_DIRECT
 
 
 def _resolve_deterministic_backend_from_method(selected_method: str) -> str:
-    """Map one user-visible deterministic method to an internal backend id."""
-    mapping = {
-        "deterministic_rclone_direct": "rclone_direct",
-        "deterministic_rclone_mapped": "rclone_mapped",
-        "deterministic_cifs": "cifs",
-        "deterministic_manspider": "manspider",
-    }
-    return mapping.get(str(selected_method or "").strip(), "manspider")
+    """The internal backend id of one deterministic share analysis method."""
+    if canonical_share_analysis_method(selected_method) == SHARE_ANALYSIS_METHOD_MAPPED:
+        return _SHARE_BACKEND_MAPPED
+    return _SHARE_BACKEND_DIRECT
 
 
 def _run_selected_deterministic_share_scan(
@@ -8625,24 +7238,19 @@ def _run_selected_deterministic_share_scan(
     username: str,
     password: str,
     selected_method: str,
-    cifs_mount_root: str | None = None,
     ai_configured: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic scan with the configured fallback chain."""
-    requested_method = str(selected_method or "").strip()
-    selected_method = _normalize_sensitive_data_method_for_smb_auth(
-        shell,
-        domain=domain,
-        username=username,
-        password=password,
-        selected_method=selected_method,
-    )
-    primary_backend = _resolve_deterministic_backend_from_method(selected_method)
+    """Run the deterministic share scan through the share reader.
+
+    The share reader is the only transport, so an incomplete run is reported
+    as such: there is no second transport to fall back to.
+    """
+    backend = _resolve_deterministic_backend_from_method(selected_method)
     executed_backends: list[str] = []
 
-    # The lockout guard's answer for this sign-in is asked ONCE, before any
-    # backend starts. A refusal is a decision about the sign-in, so it ends the
-    # analysis: no backend is tried in place of the one that was refused.
+    # The lockout guard's answer for this sign-in is asked ONCE, before the
+    # scan starts. A refusal is a decision about the sign-in, so it ends the
+    # analysis.
     sign_in_refusal = _share_analysis_sign_in_refusal(
         shell, domain=domain, username=username, password=password
     )
@@ -8658,105 +7266,29 @@ def _run_selected_deterministic_share_scan(
             "sign_in_refusal": sign_in_refusal,
         }
 
-    if (
-        requested_method == "deterministic_rclone_mapped"
-        and selected_method == "deterministic_manspider"
-    ):
-        print_info_debug(
-            "Preparing spider_plus share-tree mapping before manspider fallback "
-            "because the requested deterministic rclone mapped workflow cannot use "
-            "the current SMB authentication material."
-        )
-        mapping_success = run_smb_share_tree_mapping_with_spider_plus(
-            shell,
-            domain=domain,
-            shares=shares,
-            username=username,
-            password=password,
-            hosts=hosts,
-            share_map=share_map,
-            selected_method="deterministic_manspider",
-            run_post_mapping_workflow=False,
-        )
-        if not mapping_success:
-            print_warning(
-                "spider_plus mapping did not complete successfully before the "
-                "manspider fallback. Continuing with manspider download analysis."
-            )
-
-    def _run_backend(backend: str) -> dict[str, Any]:
-        executed_backends.append(backend)
-        result = _run_post_mapping_deterministic_share_scan_with_backend(
-            shell=shell,
-            domain=domain,
-            shares=shares,
-            hosts=hosts,
-            share_map=share_map,
-            username=username,
-            password=password,
-            backend=backend,
-            cifs_mount_root=cifs_mount_root,
-            ai_configured=ai_configured,
-        )
-        if isinstance(result, dict):
-            return result
-        return {
-            "completed": bool(result),
-            "ai_attempted": False,
-            "ai_success": None,
-        }
-
-    primary_result = _run_backend(primary_backend)
-    completed = bool(primary_result.get("completed"))
-    fallback_used = False
-    if completed:
-        return {
-            "completed": True,
-            "fallback_used": False,
-            "executed_backends": executed_backends,
-            "ai_attempted": bool(primary_result.get("ai_attempted")),
-            "ai_success": primary_result.get("ai_success"),
-        }
-
-    if primary_backend.startswith("rclone"):
-        fallback_used = True
-        print_warning(
-            "rclone deterministic analysis did not complete successfully. "
-            "Falling back to legacy manspider analysis."
-        )
-        fallback_result = _run_backend("manspider")
-        completed = bool(fallback_result.get("completed"))
-        if completed:
-            return {
-                "completed": True,
-                "fallback_used": True,
-                "executed_backends": executed_backends,
-                "ai_attempted": bool(fallback_result.get("ai_attempted")),
-                "ai_success": fallback_result.get("ai_success"),
-            }
-        print_warning(
-            "Legacy manspider fallback did not complete successfully. "
-            "Falling back to CIFS deterministic analysis."
-        )
-        fallback_result = _run_backend("cifs")
-        completed = bool(fallback_result.get("completed"))
-    elif primary_backend == "cifs":
-        fallback_used = True
-        print_warning(
-            "CIFS deterministic analysis did not complete successfully. "
-            "Falling back to legacy manspider analysis."
-        )
-        fallback_result = _run_backend("manspider")
-        completed = bool(fallback_result.get("completed"))
-    else:
-        fallback_result = primary_result
-
+    executed_backends.append(backend)
+    result = _run_post_mapping_deterministic_share_scan_with_backend(
+        shell=shell,
+        domain=domain,
+        shares=shares,
+        hosts=hosts,
+        share_map=share_map,
+        username=username,
+        password=password,
+        backend=backend,
+        ai_configured=ai_configured,
+    )
+    if not isinstance(result, dict):
+        result = {"completed": bool(result), "ai_attempted": False, "ai_success": None}
+    completed = bool(result.get("completed"))
+    if not completed:
+        print_warning("The share analysis did not complete.")
     return {
-        "completed": bool(completed),
-        "fallback_used": fallback_used,
+        "completed": completed,
+        "fallback_used": False,
         "executed_backends": executed_backends,
-        "ai_attempted": bool(fallback_result.get("ai_attempted")),
-        "ai_success": fallback_result.get("ai_success"),
+        "ai_attempted": bool(result.get("ai_attempted")),
+        "ai_success": result.get("ai_success"),
     }
 
 
@@ -8838,7 +7370,6 @@ def _run_post_mapping_deterministic_share_scan_with_backend(
     username: str,
     password: str,
     backend: str,
-    cifs_mount_root: str | None = None,
     ai_configured: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic share secret search via chosen backend."""
@@ -8851,7 +7382,6 @@ def _run_post_mapping_deterministic_share_scan_with_backend(
         username=username,
         password=password,
         backend=backend,
-        cifs_mount_root=cifs_mount_root,
         ai_configured=ai_configured,
     )
 
@@ -8951,8 +7481,8 @@ def _run_deterministic_vm_disk_scan(
             "share_tree_map.json",
         )
         if not os.path.isfile(map_abs):
-            # CTF (rclone_direct) skips mapping; build the map once (cache-aware).
-            run_smb_share_tree_mapping_with_rclone(
+            # The direct scan (CTF) skips mapping; build the map once (cache-aware).
+            run_smb_share_tree_mapping_with_share_reader(
                 shell,
                 domain=domain,
                 shares=shares,
@@ -9027,7 +7557,6 @@ def _run_post_mapping_deterministic_share_scan_sequence(
     username: str,
     password: str,
     backend: str,
-    cifs_mount_root: str | None = None,
     ai_configured: bool = False,
 ) -> dict[str, Any]:
     """Run staged deterministic SMB analysis using a backend-specific runner."""
@@ -9043,7 +7572,6 @@ def _run_post_mapping_deterministic_share_scan_sequence(
         username=username,
         password=password,
         backend=backend,
-        cifs_mount_root=cifs_mount_root,
         ai_configured=ai_configured,
         prepare_backend_context=_prepare_post_mapping_deterministic_rclone_context,
         run_phase=_run_sensitive_scan_phase_with_backend,
@@ -9165,12 +7693,12 @@ def run_smb_share_credential_hunt(
 
     # Preserve the caller's exact host<->share pairing as a share_map instead of
     # flattening into separate hosts/shares sets. Without it,
-    # _resolve_cifs_host_share_targets() has no per-host membership to work
+    # _resolve_share_host_share_targets() has no per-host membership to work
     # from and falls back to a full hosts x shares cross-product — hitting
     # hosts for shares they never actually exposed (STATUS_BAD_NETWORK_NAME
     # storms, wasted engagement time). Every pair here already passed the
     # caller's effective-READ-access filter (share_exposure_phase.py), so a
-    # constant "READ" marker is sufficient — _resolve_cifs_host_share_targets
+    # constant "READ" marker is sufficient — _resolve_share_host_share_targets
     # only checks for "read"/"write" substrings, it never needs the exact level.
     share_map: dict[str, dict[str, str]] = {}
     for t in targets:
@@ -9186,7 +7714,7 @@ def run_smb_share_credential_hunt(
         share_map.setdefault(normalized_host, {})[share_name] = "READ"
 
     # Engagement scope on the connectable hosts, before anything is mapped or
-    # downloaded: rclone runs as a child process, so this list is its only gate.
+    # downloaded. The share reader asks the scope again per host before contact.
     _, share_map = _share_targets_in_scope(
         shell, domain=domain, hosts=None, share_map=share_map, what="SMB share hunt"
     )
@@ -9206,7 +7734,7 @@ def run_smb_share_credential_hunt(
         share_map=share_map,
         username=username,
         password=password,
-        backend="rclone_direct",
+        backend=_SHARE_BACKEND_DIRECT,
         ai_configured=availability.configured,
     )
 
@@ -9222,7 +7750,7 @@ def _print_deterministic_rclone_completion_summary(
     if not loot_root_rel:
         return
     print_info(
-        "Deterministic rclone analysis completed. "
+        "Deterministic share analysis completed. "
         f"Loot root: {mark_sensitive(loot_root_rel, 'path')}."
     )
 
@@ -9239,7 +7767,7 @@ def _prepare_post_mapping_deterministic_rclone_context(
     backend: str,
 ) -> dict[str, Any]:
     """Prepare shared rclone state once for one production deterministic run."""
-    mode = "mapped" if backend == "rclone_mapped" else "direct"
+    mode = "mapped" if backend == _SHARE_BACKEND_MAPPED else "direct"
     workspace_cwd = shell._get_workspace_cwd()
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_folder = f"{run_id}_{_slugify_token(username)}_{mode}"
@@ -9266,11 +7794,11 @@ def _prepare_post_mapping_deterministic_rclone_context(
     rationale = "Audit traceability" if mode == "mapped" else "CTF speed"
     print_info(
         "Deterministic backend: "
-        f"{mark_sensitive('rclone', 'text')} | Mode: {mark_sensitive(mode, 'text')} "
+        f"{mark_sensitive('share reader', 'text')} | Mode: {mark_sensitive(mode, 'text')} "
         f"({mark_sensitive(rationale, 'text')})."
     )
     print_info(
-        f"Deterministic rclone loot root: {mark_sensitive(loot_root_rel, 'path')}."
+        f"Deterministic share loot root: {mark_sensitive(loot_root_rel, 'path')}."
     )
 
     context = {
@@ -9287,7 +7815,7 @@ def _prepare_post_mapping_deterministic_rclone_context(
     mapping_root_abs = os.path.join(run_root_abs, "mapping")
     run_output_abs = os.path.join(mapping_root_abs, "runs", run_folder)
     aggregate_map_abs = os.path.join(mapping_root_abs, "share_tree_map.json")
-    mapping_result = _generate_rclone_mapping(
+    mapping_result = _generate_share_reader_mapping(
         shell=shell,
         domain=domain,
         username=username,
@@ -9300,7 +7828,7 @@ def _prepare_post_mapping_deterministic_rclone_context(
     )
     if not bool(mapping_result.get("success")):
         print_warning(
-            "Fresh rclone mapping for deterministic analysis did not complete successfully."
+            "Fresh share mapping for deterministic analysis did not complete successfully."
         )
         return {**context, "completed": False, "mapping_result": mapping_result}
     aggregate_map_rel = domain_relpath(
@@ -9314,7 +7842,7 @@ def _prepare_post_mapping_deterministic_rclone_context(
         "share_tree_map.json",
     )
     print_info(
-        "Deterministic rclone mapping prepared at "
+        "Deterministic share mapping prepared at "
         f"{mark_sensitive(aggregate_map_rel, 'path')}."
     )
     context["aggregate_map_path"] = aggregate_map_abs
@@ -9412,29 +7940,16 @@ def _run_sensitive_scan_phase_with_backend_unbounded(
     password: str,
     backend: str,
     phase: str,
-    cifs_mount_root: str | None = None,
     backend_context: dict[str, Any] | None = None,
     analysis_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one deterministic sensitive-data phase through a selected backend."""
-    if backend in {"rclone_direct", "rclone_mapped"}:
-        if phase in {
-            SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
-            SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
-        }:
-            return _run_post_mapping_deterministic_rclone_credsweeper_scan(
-                shell=shell,
-                domain=domain,
-                shares=shares,
-                hosts=hosts,
-                share_map=share_map,
-                username=username,
-                password=password,
-                phase=phase,
-                backend_context=backend_context or {},
-                analysis_context=analysis_context or {},
-            )
-        return _run_post_mapping_deterministic_rclone_artifact_scan(
+    """Run one deterministic sensitive-data phase through the share reader."""
+    del backend
+    if phase in {
+        SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
+        SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
+    }:
+        return _run_post_mapping_deterministic_share_secret_scan(
             shell=shell,
             domain=domain,
             shares=shares,
@@ -9444,76 +7959,19 @@ def _run_sensitive_scan_phase_with_backend_unbounded(
             password=password,
             phase=phase,
             backend_context=backend_context or {},
-        )
-
-    if backend == "cifs":
-        if phase in {
-            SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
-            SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
-        }:
-            return _run_post_mapping_deterministic_cifs_credsweeper_scan(
-                shell=shell,
-                domain=domain,
-                shares=shares,
-                hosts=hosts,
-                share_map=share_map,
-                username=username,
-                password=password,
-                cifs_mount_root=cifs_mount_root,
-                profile=str(get_sensitive_phase_definition(phase).get("profile", "")),
-                phase=phase,
-                analysis_context=analysis_context or {},
-            )
-        return _run_post_mapping_deterministic_cifs_artifact_scan(
-            shell=shell,
-            domain=domain,
-            shares=shares,
-            hosts=hosts,
-            share_map=share_map,
-            username=username,
-            password=password,
-            cifs_mount_root=cifs_mount_root,
-            phase=phase,
-        )
-
-    if phase in {
-        SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
-        SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS,
-    }:
-        manspider_passw = getattr(shell, "manspider_passw", None)
-        if not callable(manspider_passw):
-            print_warning(
-                "Deterministic SMB share search is unavailable: "
-                "shell.manspider_passw is not callable."
-            )
-            return {"completed": False, "credential_findings": 0, "phase": phase}
-        return manspider_passw(
-            domain,
-            username,
-            password,
-            shares,
-            hosts,
-            profile=str(get_sensitive_phase_definition(phase).get("profile", "")),
-            phase=phase,
             analysis_context=analysis_context or {},
-        ) or {"completed": True, "credential_findings": 0, "phase": phase}
-
-    manspider_extensions = getattr(shell, "manspider_extensions", None)
-    if not callable(manspider_extensions):
-        print_warning(
-            "Deterministic SMB artifact analysis is unavailable: "
-            "shell.manspider_extensions is not callable."
         )
-        return {"completed": False, "artifact_hits": 0, "phase": phase}
-    return manspider_extensions(
-        domain,
-        username,
-        password,
-        shares,
-        hosts,
-        extensions=get_manspider_phase_extensions(phase),
+    return _run_post_mapping_deterministic_rclone_artifact_scan(
+        shell=shell,
+        domain=domain,
+        shares=shares,
+        hosts=hosts,
+        share_map=share_map,
+        username=username,
+        password=password,
         phase=phase,
-    ) or {"completed": True, "artifact_hits": 0, "phase": phase}
+        backend_context=backend_context or {},
+    )
 
 
 def _try_reuse_cached_rclone_credential_phase(
@@ -9541,10 +7999,7 @@ def _try_reuse_cached_rclone_credential_phase(
     cache_ok, cache_reason = cache_service.cache_payload_is_reusable(
         manifest_payload=cache_payload,
         expected_signature=cache_signature,
-        required_paths=[
-            loot_dir,
-            cache_paths["credsweeper_dir"],
-        ],
+        required_paths=[loot_dir],
     )
     marked_phase_label = mark_sensitive(
         str(get_sensitive_phase_definition(phase).get("label", phase)),
@@ -9552,7 +8007,7 @@ def _try_reuse_cached_rclone_credential_phase(
     )
     if not cache_ok:
         print_info_debug(
-            "Deterministic rclone phase cache not reused: "
+            "Deterministic share phase cache not reused: "
             f"phase={marked_phase_label} reason={mark_sensitive(cache_reason, 'text')}"
         )
         return None
@@ -9563,7 +8018,7 @@ def _try_reuse_cached_rclone_credential_phase(
     )
     dev_cache_action = _select_dev_cache_action(
         shell=shell,
-        title="SMB rclone phase cache:",
+        title="SMB share phase cache:",
         summary_lines=[
             f"Phase: {str(get_sensitive_phase_definition(phase).get('label', phase))}",
             f"Principal: {username}",
@@ -9573,7 +8028,7 @@ def _try_reuse_cached_rclone_credential_phase(
     )
     if dev_cache_action == "refresh":
         print_info(
-            f"Refreshing deterministic rclone phase {marked_phase_label} because dev mode requested a new run."
+            f"Refreshing deterministic share phase {marked_phase_label} because dev mode requested a new run."
         )
         return None
     analysis_engine = _select_loot_credential_analysis_engine(
@@ -9583,7 +8038,7 @@ def _try_reuse_cached_rclone_credential_phase(
         phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
         candidate_files=candidate_files,
     )
-    credsweeper_findings = cache_service.deserialize_grouped_findings(
+    review_findings = cache_service.deserialize_grouped_findings(
         dict(cache_payload.get("findings") or {})
         if isinstance(cache_payload, dict)
         else {}
@@ -9621,16 +8076,16 @@ def _try_reuse_cached_rclone_credential_phase(
         else "age unknown"
     )
     print_info(
-        "Reusing cached deterministic rclone phase outputs for "
+        "Reusing cached deterministic share phase outputs for "
         f"{marked_phase_label} ({candidate_files} files, {cache_age_label}, "
         f"loot={mark_sensitive(cache_paths['cache_root_rel'], 'path')})."
     )
     if (
-        analysis_engine == _SMB_LOOT_ANALYSIS_ENGINE_CREDSWEEPER
-        and credsweeper_findings
+        analysis_engine == _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW
+        and review_findings
     ):
         shell.handle_found_credentials(
-            credsweeper_findings,
+            review_findings,
             domain,
             source_hosts=hosts,
             source_shares=shares,
@@ -9663,14 +8118,14 @@ def _try_reuse_cached_rclone_credential_phase(
         int(files_with_findings) + structured_files_with_findings
     )
     print_info(
-        "Deterministic rclone phase summary: "
+        "Deterministic share phase summary: "
         f"phase={marked_phase_label} candidate_files={candidate_files} "
         f"files_with_findings={files_with_findings} "
         f"credential_like_findings={total_findings} "
         f"loot={mark_sensitive(loot_rel, 'path')} "
         f"cache={mark_sensitive('reused', 'text')}"
     )
-    if not credsweeper_findings and structured_files_with_findings == 0:
+    if not review_findings and structured_files_with_findings == 0:
         _print_analyzed_no_findings_preview(
             loot_dir=loot_dir,
             loot_rel=loot_rel,
@@ -9708,8 +8163,14 @@ def _run_rclone_credential_phase_download(
     backend_context: dict[str, Any],
     max_document_file_size_bytes: int | None,
     disk_budget_bytes: int | None = None,
+    review: Any = None,
+    ranged_paths: dict[tuple[str, str], list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Download deterministic rclone credential loot for one phase."""
+    """Download deterministic rclone credential loot for one phase.
+
+    With ``review`` the files are reviewed in memory and only the kept ones land
+    in ``loot_dir`` (``services/share_stream_review``).
+    """
     if str(backend_context.get("mode", "")) == "mapped":
         from adscan_internal.services.share_mapping_service import ShareMappingService
 
@@ -9726,12 +8187,12 @@ def _run_rclone_credential_phase_download(
                 max_file_size_bytes=max_document_file_size_bytes,
             )
         )
+        for pair, paths in (ranged_paths or {}).items():
+            grouped_remote_paths.setdefault(pair, []).extend(paths)
         if cache_enabled:
             shutil.rmtree(loot_dir, ignore_errors=True)
-            shutil.rmtree(cache_paths["credsweeper_dir"], ignore_errors=True)
             os.makedirs(loot_dir, exist_ok=True)
-            os.makedirs(cache_paths["credsweeper_dir"], exist_ok=True)
-        return _run_rclone_copy_mapped_loot_download(
+        return _run_share_copy_mapped_loot_download(
             shell=shell,
             domain=domain,
             username=username,
@@ -9743,15 +8204,16 @@ def _run_rclone_credential_phase_download(
             operation_label="deterministic mapped scan",
             max_size_bytes=max_document_file_size_bytes,
             disk_budget_bytes=disk_budget_bytes,
+            review=review,
         )
-    target_pairs = _resolve_cifs_host_share_targets(
+    target_pairs = _resolve_share_host_share_targets(
         shell=shell,
         domain=domain,
         hosts=hosts,
         shares=shares,
         share_map=share_map,
     )
-    return _run_rclone_copy_loot_download(
+    return _run_share_copy_loot_download(
         shell=shell,
         domain=domain,
         username=username,
@@ -9761,8 +8223,61 @@ def _run_rclone_credential_phase_download(
         extensions=get_sensitive_file_extensions(phase_profile),
         mostly_small_files=True,
         operation_label="deterministic scan",
+        review=review,
         max_size_bytes=max_document_file_size_bytes,
         disk_budget_bytes=disk_budget_bytes,
+    )
+
+
+def _share_stream_review_for_phase(
+    *,
+    shell: Any,
+    phase: str,
+    loot_dir: str,
+    analysis_context: dict[str, Any],
+) -> Any:
+    """The in-memory review of a credential phase, or ``None`` to copy every file first.
+
+    Files are reviewed in memory (``services/share_stream_review``) when the
+    phase's analysis is the deterministic one. The AI analysis reads the whole
+    loot tree, so a phase that may run it copies first. The choice is made here,
+    before the reads, and the later call reuses it.
+    """
+    from adscan_internal.services.share_stream_review import (  # noqa: PLC0415
+        copy_first_requested,
+        credential_phase_review,
+    )
+
+    if copy_first_requested():
+        return None
+    if bool(analysis_context.get("ai_configured")):
+        return None
+    phase_label = str(get_sensitive_phase_definition(phase).get("label", phase))
+    engine = _select_loot_credential_analysis_engine(
+        shell=shell,
+        analysis_context=analysis_context,
+        phase=phase,
+        phase_label=phase_label,
+        candidate_files=0,
+    )
+    if engine != _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW:
+        return None
+    return credential_phase_review(phase, loot_dir)
+
+
+def _report_share_stream_review(review: Any, *, phase: str) -> None:
+    """One debug line: what the in-memory review read, kept and held at most."""
+    stats = review.stats
+    print_info_debug(
+        f"share stream review ({phase}): reviewed_in_memory={stats.files_reviewed} "
+        f"copied_classic={stats.files_copied_classic} kept={stats.files_kept} "
+        f"kept_for_findings={stats.files_kept_for_findings} "
+        f"kept_for_local_passes={stats.files_kept_for_local_passes} "
+        f"bytes_reviewed={stats.bytes_reviewed} analysis_s={stats.analysis_seconds:.1f} "
+        f"memory_peak_bytes={stats.memory_peak_bytes} "
+        f"documents_read_in_ranges={stats.documents_read_in_ranges} "
+        f"bytes_read_in_ranges={stats.bytes_read_in_ranges} "
+        f"documents_read_whole_large={stats.documents_read_whole_large}"
     )
 
 
@@ -9778,9 +8293,7 @@ def _finalize_rclone_credential_phase(
     candidate_files: int,
     analysis_context: dict[str, Any],
     ai_history_path: str,
-    credsweeper_path: str,
-    credsweeper_output_dir: str,
-    credsweeper_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
+    review_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]],
     structured_stats: dict[str, Any],
     download_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -9798,10 +8311,7 @@ def _finalize_rclone_credential_phase(
         candidate_files=candidate_files,
         analysis_context=analysis_context,
         ai_history_path=ai_history_path,
-        credsweeper_path=credsweeper_path,
-        credsweeper_output_dir=credsweeper_output_dir,
-        jobs=get_default_credsweeper_jobs(),
-        credsweeper_findings=credsweeper_findings,
+        precomputed_findings=review_findings,
     )
     combined_findings = dict(analysis_result.findings)
     ai_findings = list(analysis_result.ai_findings)
@@ -9812,7 +8322,7 @@ def _finalize_rclone_credential_phase(
         analysis_context["ai_attempted"] = True
         analysis_context["ai_success"] = ai_success
     if combined_findings and analysis_engine in {
-        _SMB_LOOT_ANALYSIS_ENGINE_CREDSWEEPER,
+        _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW,
         _SMB_LOOT_ANALYSIS_ENGINE_BOTH,
     }:
         shell.handle_found_credentials(
@@ -9825,7 +8335,7 @@ def _finalize_rclone_credential_phase(
             analysis_origin=(
                 "mixed"
                 if analysis_engine == _SMB_LOOT_ANALYSIS_ENGINE_BOTH
-                else "credsweeper"
+                else "secret_review"
             ),
             ai_findings=ai_findings,
         )
@@ -9863,7 +8373,7 @@ def _finalize_rclone_credential_phase(
         combined_findings
     )
     print_info(
-        "Deterministic rclone phase summary: "
+        "Deterministic share phase summary: "
         f"phase={mark_sensitive(str(get_sensitive_phase_definition(phase).get('label', phase)), 'text')} "
         f"candidate_files={candidate_files} "
         f"files_with_findings={ai_files_with_findings} "
@@ -9879,12 +8389,14 @@ def _finalize_rclone_credential_phase(
     )
     preview_review_paths: list[str] = []
     if not combined_findings and structured_files_with_findings == 0:
+        streamed_not_kept = (download_result or {}).get("files_reviewed_in_memory_not_kept")
         preview_review_paths = _print_analyzed_no_findings_preview(
             loot_dir=loot_dir,
             loot_rel=loot_rel,
             candidate_files=candidate_files,
             phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
             preview_limit=5,
+            reviewed_in_memory=None if streamed_not_kept is None else int(streamed_not_kept),
         )
     render_ranked_findings_panel(
         findings=list(analysis_result.secret_findings),
@@ -9901,8 +8413,9 @@ def _finalize_rclone_credential_phase(
         domain=domain,
         phase=phase,
         loot_dir=loot_dir,
+        auth_username=str(username or ""),
         evidence_sources=(
-            credsweeper_findings,
+            review_findings,
             combined_findings,
             ai_findings,
             list(analysis_result.secret_findings),
@@ -9930,7 +8443,7 @@ def _finalize_rclone_credential_phase(
     }
 
 
-def _run_post_mapping_deterministic_rclone_credsweeper_scan(
+def _run_post_mapping_deterministic_share_secret_scan(
     shell: Any,
     *,
     domain: str,
@@ -9948,14 +8461,6 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         SMBRclonePhaseCacheService,
     )
 
-    credsweeper_path = str(getattr(shell, "credsweeper_path", "") or "").strip()
-    if not credsweeper_path:
-        print_warning(
-            "Deterministic rclone share analysis is unavailable because "
-            "CredSweeper is not configured."
-        )
-        return {"completed": False, "credential_findings": 0, "phase": phase}
-
     phase_profile = str(
         get_sensitive_phase_definition(phase).get("profile", "")
     ).strip()
@@ -9971,7 +8476,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         "text",
     )
     print_info(
-        f"Running deterministic share analysis ({marked_phase_label}) via rclone."
+        f"Running deterministic share analysis ({marked_phase_label}) via the share reader."
     )
     max_document_file_size_bytes = get_sensitive_phase_max_file_size_bytes(phase)
     cache_enabled = (
@@ -10000,14 +8505,16 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
     manifest_dir = os.path.join(phase_root_abs, "manifests")
     os.makedirs(loot_dir, exist_ok=True)
     os.makedirs(manifest_dir, exist_ok=True)
-    os.makedirs(cache_paths["credsweeper_dir"], exist_ok=True)
     disk_budget_bytes = resolve_download_budget_bytes(loot_dir)
 
     cache_entries: list[Any] = []
     cache_signature = ""
     candidate_files = 0
-    credsweeper_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]] = {}
+    review_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]] = {}
     structured_stats: dict[str, Any] = {}
+    # Documents above the phase's size cap are never copied; the listing names
+    # them so the review declares them instead of dropping them in silence.
+    oversize_documents: list[dict[str, Any]] = []
 
     if str(backend_context.get("mode", "")) == "mapped":
         aggregate_map_path = str(
@@ -10019,6 +8526,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
             shares=shares,
             extensions=get_sensitive_file_extensions(phase_profile),
             max_file_size_bytes=max_document_file_size_bytes,
+            oversize_out=oversize_documents,
         )
         cache_signature = cache_service.build_phase_signature(
             phase=phase,
@@ -10042,31 +8550,73 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         )
         if reused_result is not None:
             return reused_result
-    download_result = _run_rclone_credential_phase_download(
+    stream_review = _share_stream_review_for_phase(
         shell=shell,
-        domain=domain,
-        shares=shares,
-        hosts=hosts,
-        share_map=share_map,
-        username=username,
-        password=password,
-        phase_profile=phase_profile,
+        phase=phase,
         loot_dir=loot_dir,
-        manifest_dir=manifest_dir,
-        cache_enabled=cache_enabled,
-        cache_paths=cache_paths,
-        backend_context=backend_context,
-        max_document_file_size_bytes=max_document_file_size_bytes,
-        disk_budget_bytes=disk_budget_bytes,
+        analysis_context=analysis_context,
     )
+    # A document above the phase's size cap is still reviewed when the review
+    # reads it in ranges (an Office Open XML or OpenDocument container: its text
+    # members only) or whole in memory (a PDF or another format its decoders read
+    # only whole, up to their in-memory limit): it leaves the oversize list and
+    # joins the paths the reader takes. The rest stay declared as unread.
+    ranged_paths: dict[tuple[str, str], list[str]] = {}
+    if stream_review is not None and oversize_documents:
+        still_oversize: list[dict[str, Any]] = []
+        expected_ranged: list[str] = []
+        expected_whole: list[str] = []
+        for entry in oversize_documents:
+            remote_path = str(entry.get("remote_path") or "")
+            size = int(entry.get("size") or 0)
+            if stream_review.remote(remote_path, size):
+                expected_ranged.append(remote_path)
+            elif stream_review.takes_whole(remote_path, size):
+                expected_whole.append(remote_path)
+            else:
+                still_oversize.append(entry)
+                continue
+            ranged_paths.setdefault((str(entry["host"]), str(entry["share"])), []).append(remote_path)
+        oversize_documents = still_oversize
+        stream_review.expect_ranged(expected_ranged)
+        stream_review.expect_whole(expected_whole)
+    try:
+        download_result = _run_rclone_credential_phase_download(
+            shell=shell,
+            domain=domain,
+            shares=shares,
+            hosts=hosts,
+            share_map=share_map,
+            username=username,
+            password=password,
+            phase_profile=phase_profile,
+            loot_dir=loot_dir,
+            manifest_dir=manifest_dir,
+            cache_enabled=cache_enabled,
+            cache_paths=cache_paths,
+            backend_context=backend_context,
+            max_document_file_size_bytes=max_document_file_size_bytes,
+            disk_budget_bytes=disk_budget_bytes,
+            review=stream_review,
+            ranged_paths=ranged_paths,
+        )
+    finally:
+        # Every in-memory analysis completed with the reads; the workers stop here
+        # on success, failure and an operator stop alike.
+        if stream_review is not None:
+            stream_review.close()
     if not bool(download_result.get("success")):
         return {"completed": False, "credential_findings": 0, "phase": phase}
+    # A listing read (no map) names the documents it left above the cap itself.
+    if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS:
+        oversize_documents = [*oversize_documents, *(download_result.get("oversize_entries") or [])]
+    if oversize_documents:
+        download_result = {**download_result, "oversize_documents": oversize_documents}
 
-    candidate_files = _count_files_under_path(loot_dir)
-    credsweeper_output_dir = (
-        cache_paths["credsweeper_dir"]
-        if cache_enabled
-        else os.path.join(phase_root_abs, "credsweeper")
+    candidate_files = (
+        stream_review.files_reviewed_total()
+        if stream_review is not None
+        else _count_files_under_path(loot_dir)
     )
     analysis_engine = _select_loot_credential_analysis_engine(
         shell=shell,
@@ -10075,23 +8625,31 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
         candidate_files=candidate_files,
     )
-    if analysis_engine in {
-        _SMB_LOOT_ANALYSIS_ENGINE_CREDSWEEPER,
+    if stream_review is not None and analysis_engine in {
+        _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW,
         _SMB_LOOT_ANALYSIS_ENGINE_BOTH,
     }:
-        credsweeper_findings = _run_credsweeper_path_scan_with_scope(
-            credsweeper_service=shell._get_credsweeper_service(),
-            credsweeper_path=credsweeper_path,
+        review_findings = stream_review.finish()
+        _report_share_stream_review(stream_review, phase=phase)
+    if stream_review is not None:
+        download_result = {
+            **download_result,
+            "documents_reviewed_in_memory": stream_review.stats.documents_not_kept,
+            "files_reviewed_in_memory_not_kept": max(
+                0, stream_review.stats.files_reviewed - stream_review.stats.files_kept
+            ),
+        }
+    elif analysis_engine in {
+        _SMB_LOOT_ANALYSIS_ENGINE_SECRET_REVIEW,
+        _SMB_LOOT_ANALYSIS_ENGINE_BOTH,
+    }:
+        review_findings = _review_share_path_with_scope(
             path_to_scan=loot_dir,
-            json_output_dir=credsweeper_output_dir,
             benchmark_scope=(
                 SMB_SENSITIVE_BENCHMARK_SCOPE_BINARY_ONLY
                 if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS
                 else SMB_SENSITIVE_BENCHMARK_SCOPE_TEXT_ONLY
             ),
-            candidate_files=candidate_files,
-            jobs=get_default_credsweeper_jobs(),
-            find_by_ext=False,
         )
     structured_stats = (
         structured_stats
@@ -10106,7 +8664,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         )
     )
     total_findings, files_with_findings = _count_grouped_credential_findings(
-        credsweeper_findings
+        review_findings
     )
     finalized_result = _finalize_rclone_credential_phase(
         shell=shell,
@@ -10119,15 +8677,18 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
         candidate_files=candidate_files,
         analysis_context=analysis_context,
         ai_history_path=ai_history_path,
-        credsweeper_path=credsweeper_path,
-        credsweeper_output_dir=credsweeper_output_dir,
-        credsweeper_findings=credsweeper_findings,
+        review_findings=review_findings,
         structured_stats=structured_stats,
         download_result=download_result,
     )
     # A phase cut at the disk bound is not cached: the next review reads it
     # again instead of reusing a partial result.
-    if cache_enabled and cache_entries and not _download_cut_shares(download_result):
+    if (
+        cache_enabled
+        and cache_entries
+        and not _download_cut_shares(download_result)
+        and not _download_size_cut_shares(download_result, phase=phase)
+    ):
         cache_service.write_cache_manifest(
             manifest_path=cache_paths["manifest_path"],
             phase=phase,
@@ -10135,7 +8696,7 @@ def _run_post_mapping_deterministic_rclone_credsweeper_scan(
             candidate_files=candidate_files,
             extra={
                 "findings": cache_service.serialize_grouped_findings(
-                    credsweeper_findings
+                    review_findings
                 ),
                 "structured_stats": structured_stats,
                 "total_findings": int(total_findings),
@@ -10152,6 +8713,7 @@ def _print_analyzed_no_findings_preview(
     candidate_files: int,
     phase_label: str | None = None,
     preview_limit: int = 5,
+    reviewed_in_memory: int | None = None,
 ) -> list[str]:
     """Print a compact preview of analyzed files when no credentials were extracted.
 
@@ -10164,6 +8726,7 @@ def _print_analyzed_no_findings_preview(
         category="credential",
         phase_label=phase_label,
         preview_limit=preview_limit,
+        reviewed_in_memory=reviewed_in_memory,
     )
 
 
@@ -10172,6 +8735,17 @@ def _download_cut_shares(download_result: dict[str, Any] | None) -> list[Any]:
     if not isinstance(download_result, dict):
         return []
     return list(download_result.get("budget_cut_shares") or [])
+
+
+def _download_size_cut_shares(download_result: dict[str, Any] | None, *, phase: str) -> list[Any]:
+    """The shares a heavy-artifact copy left part-read at the memory-dump size limit.
+
+    Only the heavy phase: the document phase declares its files above the size
+    cap one by one, through the unread-documents stage.
+    """
+    if phase != SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS or not isinstance(download_result, dict):
+        return []
+    return list(download_result.get("size_cut_shares") or [])
 
 
 def _structured_evidence_sources(structured_stats: dict[str, Any] | None) -> dict[str, Any]:
@@ -10207,6 +8781,7 @@ def _retain_reviewed_share_content(
     review_sources: tuple[Any, ...] = (),
     download_result: dict[str, Any] | None = None,
     preserve_dirs: tuple[str, ...] = (),
+    auth_username: str = "",
 ) -> RetentionResult:
     """Prune a reviewed phase's copies to what the policy keeps, and declare gaps.
 
@@ -10220,22 +8795,70 @@ def _retain_reviewed_share_content(
     """
     phase_label = str(get_sensitive_phase_definition(phase).get("label", phase))
     try:
+        download = download_result if isinstance(download_result, dict) else {}
+        # Before pruning: the credential scanner returns nothing for a document
+        # protected with a password, damaged, or above the size cap, so each one
+        # is found here, kept (a protected one is evidence) and declared.
+        readability = assess_copied_documents(
+            loot_dir,
+            oversize=download.get("oversize_documents") or (),
+            oversize_unnamed=(
+                int(download.get("oversize_unnamed") or 0)
+                if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS
+                else 0
+            ),
+            read_in_memory=int(download.get("documents_reviewed_in_memory") or 0),
+        )
+        if phase == SMB_SENSITIVE_SCAN_PHASE_DOCUMENT_CREDENTIALS:
+            # The document phase hands its files to the credential scanner,
+            # which skips a protected one: each protected Office file's hash is
+            # extracted here and handed to the background cracking job. The
+            # phase does not wait for it (CLAUDE.md, background-job subsystem).
+            extract, enqueue = office_recovery_hooks(shell, domain=domain, phase=phase)
+            recover_protected_documents(
+                readability,
+                extract=extract,
+                enqueue=enqueue,
+                should_stop=lambda: scan_control().should_stop(),
+            )
+        announce_unread_documents(readability, phase_label=phase_label)
         result = retain_reviewed_content(
             shell,
             domain=domain,
             loot_dir=loot_dir,
             phase_label=phase_label,
-            evidence_sources=evidence_sources,
-            review_sources=review_sources,
+            evidence_sources=(
+                *evidence_sources,
+                readability.paths(UNREAD_PROTECTED),
+            ),
+            review_sources=(*review_sources, readability.paths(UNREAD_DAMAGED)),
             preserve_dirs=preserve_dirs,
         )
-        download = download_result if isinstance(download_result, dict) else {}
+        record_unread_documents(
+            shell,
+            domain=domain,
+            state_dir=_share_content_state_dir(shell, domain),
+            phase=phase,
+            result=readability,
+            reviewed_by=auth_username,
+        )
+        settle_inline_document_cracks(shell, readability)
         cut = _download_cut_shares(download)
         announce_budget_reached(
             phase_label=phase_label,
             partial=len(cut),
             budget_bytes=int(download.get("disk_budget_bytes") or 0),
         )
+        size_cut = _download_size_cut_shares(download, phase=phase)
+        if size_cut:
+            skipped = int(download.get("files_skipped_size") or 0)
+            print_warning(
+                f"Share review ({mark_sensitive(phase_label, 'text')}): {skipped:,} memory "
+                f"{'dump was' if skipped == 1 else 'dumps were'} above the "
+                f"{resolve_memory_dump_max_bytes() // (1024 * 1024):,} MiB limit and not read "
+                f"({MEMORY_DUMP_MAX_MB_ENV} raises it). The report states this as a coverage gap."
+            )
+            cut = list(dict.fromkeys([*map(tuple, cut), *map(tuple, size_cut)]))
         record_share_content_outcome(
             shell,
             domain=domain,
@@ -10264,6 +8887,70 @@ def _collect_loot_file_preview(*, loot_dir: str, preview_limit: int = 5) -> list
     )
 
 
+def _artifact_ranged_review(
+    *,
+    spidering_service: Any,
+    domain: str,
+    hosts: list[str],
+    shares: list[str],
+    username: str,
+    keep_copies: bool,
+) -> Any:
+    """The heavy phase's review: each ZIP archive is read in ranges and processed here.
+
+    ``None`` with ``ADSCAN_SHARE_REVIEW_COPY_FIRST=1`` (every archive copied first).
+
+    The processing runs on this thread (it prints, may prompt and applies what it
+    finds) while the read runs in a worker thread
+    (``services/share_artifact_review``). Each processed archive counts in the
+    share content analysis stage; past its memory line an archive is not
+    analysed and is declared with the rest.
+    """
+    from adscan_internal.services.share_artifact_review import (  # noqa: PLC0415
+        NOT_ANALYSED,
+        ShareArtifactRangedReview,
+    )
+    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
+        analysis_should_stop,
+        mark_analysis_skipped,
+        register_analysis_files,
+    )
+    from adscan_internal.services.share_foreground import ForegroundPump  # noqa: PLC0415
+
+    if os.environ.get("ADSCAN_SHARE_REVIEW_COPY_FIRST", "").strip() == "1":
+        return None
+
+    def _process(destination: str, remote: Any) -> Any:
+        if analysis_should_stop():
+            mark_analysis_skipped([destination])
+            return NOT_ANALYSED
+        register_analysis_files([destination])
+        record = spidering_service.process_found_file(
+            destination,
+            domain,
+            "ext",
+            source_hosts=hosts,
+            source_shares=shares,
+            auth_username=username,
+            enable_legacy_zip_callbacks=False,
+            apply_actions=True,
+            archive_source=remote,
+        )
+        return record
+
+    return ShareArtifactRangedReview(process=_process, pump=ForegroundPump(), keep_copies=keep_copies)
+
+
+def _report_artifact_ranged_review(review: Any, *, phase: str) -> None:
+    """One debug line: what the heavy phase read in ranges and kept."""
+    stats = review.stats
+    print_info_debug(
+        f"share artifact review ({phase}): archives_read_in_ranges={stats.archives_read_in_ranges} "
+        f"archives_kept={stats.archives_kept} archives_not_analysed={stats.archives_not_analysed} "
+        f"bytes_read_in_ranges={stats.bytes_read_in_ranges} archive_bytes={stats.archive_bytes}"
+    )
+
+
 def _run_post_mapping_deterministic_rclone_artifact_scan(
     shell: Any,
     *,
@@ -10287,7 +8974,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
     )
     phase_label = str(get_sensitive_phase_definition(phase).get("label", phase))
     print_info(
-        f"Running deterministic share analysis ({mark_sensitive(phase_label, 'text')}) via rclone."
+        f"Running deterministic share analysis ({mark_sensitive(phase_label, 'text')}) via the share reader."
     )
     cache_enabled = (
         policy_settings.policy_environment(shell) is not None
@@ -10309,6 +8996,18 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
     os.makedirs(loot_dir, exist_ok=True)
     os.makedirs(manifest_dir, exist_ok=True)
     disk_budget_bytes = resolve_download_budget_bytes(loot_dir)
+    spidering_service = shell._get_spidering_service()
+    # An artifact is analysed one file at a time, so a policy that keeps no copy
+    # drops each one as its own analysis ends rather than at the end of the phase.
+    retention_plan = retention_plan_for_shell(shell)
+    ranged_review = _artifact_ranged_review(
+        spidering_service=spidering_service,
+        domain=domain,
+        hosts=hosts,
+        shares=shares,
+        username=username,
+        keep_copies=not retention_plan.discards_immediately,
+    )
     cache_entries: list[Any] = []
     cache_signature = ""
     if str(backend_context.get("mode", "")) == "mapped":
@@ -10338,7 +9037,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             if cache_ok:
                 dev_cache_action = _select_dev_cache_action(
                     shell=shell,
-                    title="SMB rclone phase cache:",
+                    title="SMB share phase cache:",
                     summary_lines=[
                         f"Phase: {phase_label}",
                         f"Principal: {username}",
@@ -10348,7 +9047,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
                 )
                 if dev_cache_action == "refresh":
                     print_info(
-                        "Refreshing deterministic rclone artifact phase because dev mode requested a new run."
+                        "Refreshing deterministic share artifact phase because dev mode requested a new run."
                     )
                 else:
                     artifact_records = _deserialize_cached_artifact_records(
@@ -10379,7 +9078,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
                         else "age unknown"
                     )
                     print_info(
-                        "Reusing cached deterministic rclone phase outputs for "
+                        "Reusing cached deterministic share phase outputs for "
                         f"{mark_sensitive(phase_label, 'text')} ({artifact_hits} files, {cache_age_label}, "
                         f"loot={mark_sensitive(cache_paths['cache_root_rel'], 'path')})."
                     )
@@ -10408,7 +9107,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
                                 preview_limit=5,
                             )
                     print_info(
-                        "Deterministic rclone artifact summary: "
+                        "Deterministic share artifact summary: "
                         f"phase={mark_sensitive(phase_label, 'text')} "
                         f"artifact_hits={artifact_hits} "
                         f"loot={mark_sensitive(loot_rel, 'path')} "
@@ -10422,7 +9121,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
                         "cache_reused": True,
                     }
             print_info_debug(
-                "Deterministic rclone artifact cache not reused: "
+                "Deterministic share artifact cache not reused: "
                 f"phase={mark_sensitive(phase_label, 'text')} reason={mark_sensitive(cache_reason, 'text')}"
             )
         grouped_remote_paths = (
@@ -10436,7 +9135,7 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
         if cache_enabled:
             shutil.rmtree(loot_dir, ignore_errors=True)
             os.makedirs(loot_dir, exist_ok=True)
-        download_result = _run_rclone_copy_mapped_loot_download(
+        download_result = _run_share_copy_mapped_loot_download(
             shell=shell,
             domain=domain,
             username=username,
@@ -10446,17 +9145,19 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             manifest_dir=manifest_dir,
             mostly_small_files=False,
             operation_label="deterministic mapped artifact scan",
+            max_size_bytes=get_sensitive_phase_max_file_size_bytes(phase),
             disk_budget_bytes=disk_budget_bytes,
+            review=ranged_review,
         )
     else:
-        target_pairs = _resolve_cifs_host_share_targets(
+        target_pairs = _resolve_share_host_share_targets(
             shell=shell,
             domain=domain,
             hosts=hosts,
             shares=shares,
             share_map=share_map,
         )
-        download_result = _run_rclone_copy_loot_download(
+        download_result = _run_share_copy_loot_download(
             shell=shell,
             domain=domain,
             username=username,
@@ -10466,17 +9167,23 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             extensions=get_sensitive_phase_extensions(phase),
             mostly_small_files=False,
             operation_label="deterministic artifact scan",
+            max_size_bytes=get_sensitive_phase_max_file_size_bytes(phase),
             disk_budget_bytes=disk_budget_bytes,
+            review=ranged_review,
         )
     if not bool(download_result.get("success")):
         return {"completed": False, "artifact_hits": 0, "phase": phase}
 
-    artifact_files = _list_files_under_path(loot_dir)
-    spidering_service = shell._get_spidering_service()
+    # Archives read in ranges were processed during the read; a kept one is in
+    # the loot tree now and is not processed twice.
     artifact_records: list[ArtifactProcessingRecord] = []
-    # An artifact is analysed one file at a time, so a policy that keeps no copy
-    # drops each one as its own analysis ends rather than at the end of the phase.
-    retention_plan = retention_plan_for_shell(shell)
+    artifact_files = _list_files_under_path(loot_dir)
+    ranged_count = 0
+    if ranged_review is not None:
+        artifact_records.extend(ranged_review.records)
+        artifact_files = [path for path in artifact_files if not ranged_review.processed(path)]
+        ranged_count = ranged_review.stats.archives_read_in_ranges
+        _report_artifact_ranged_review(ranged_review, phase=phase)
     from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
         analysis_should_stop,
         mark_analysis_skipped,
@@ -10504,7 +9211,8 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
         discard_analysed_copy(file_path, loot_dir=loot_dir, plan=retention_plan)
     loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
     preview_review_paths: list[str] = []
-    if not artifact_files:
+    analysed_count = len(artifact_files) + ranged_count
+    if not analysed_count:
         print_info(f"No artifact candidates were detected for phase {phase_label}.")
     else:
         report_path = _persist_artifact_processing_report(
@@ -10525,15 +9233,15 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
             preview_review_paths = render_no_extracted_findings_preview(
                 loot_dir=loot_dir,
                 loot_rel=loot_rel,
-                analyzed_count=len(artifact_files),
+                analyzed_count=analysed_count,
                 category="artifact",
                 phase_label=phase_label,
                 preview_limit=5,
             )
     print_info(
-        "Deterministic rclone artifact summary: "
+        "Deterministic share artifact summary: "
         f"phase={mark_sensitive(phase_label, 'text')} "
-        f"artifact_hits={len(artifact_files)} "
+        f"artifact_hits={analysed_count} "
         f"loot={mark_sensitive(loot_rel, 'path')}"
     )
     evidence_paths, review_paths = split_artifact_records(artifact_records)
@@ -10548,14 +9256,19 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
     )
     # A phase cut at the disk bound is not cached: the next review reads it
     # again instead of reusing a partial result.
-    if cache_enabled and cache_entries and not _download_cut_shares(download_result):
+    if (
+        cache_enabled
+        and cache_entries
+        and not _download_cut_shares(download_result)
+        and not _download_size_cut_shares(download_result, phase=phase)
+    ):
         cache_service.write_cache_manifest(
             manifest_path=cache_paths["manifest_path"],
             phase=phase,
             signature=cache_signature,
-            candidate_files=len(artifact_files),
+            candidate_files=analysed_count,
             extra={
-                "artifact_hits": len(artifact_files),
+                "artifact_hits": analysed_count,
                 "artifact_records": cache_service.serialize_artifact_records(
                     artifact_records
                 ),
@@ -10563,515 +9276,13 @@ def _run_post_mapping_deterministic_rclone_artifact_scan(
         )
     return {
         "completed": True,
-        "artifact_hits": len(artifact_files),
+        "artifact_hits": analysed_count,
         "phase": phase,
         "loot_dir": loot_dir,
         "cache_reused": False,
         "budget_cut_shares": len(_download_cut_shares(download_result)),
         "review_files_not_kept": retention.review_not_kept,
     }
-
-
-def _run_post_mapping_deterministic_cifs_credsweeper_scan(
-    shell: Any,
-    *,
-    domain: str,
-    shares: list[str],
-    hosts: list[str],
-    share_map: dict[str, dict[str, str]] | None = None,
-    username: str,
-    password: str,
-    cifs_mount_root: str | None = None,
-    profile: str = DEFAULT_SMB_SENSITIVE_FILE_PROFILE,
-    phase: str = SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS,
-    analysis_context: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Run deterministic CIFS-mounted share analysis with CredSweeper."""
-    from adscan_internal.services.cifs_credsweeper_scan_service import (
-        CIFSCredSweeperScanService,
-    )
-    from adscan_internal.services.credsweeper_service import CredSweeperService
-
-    credsweeper_path = str(getattr(shell, "credsweeper_path", "") or "").strip()
-    if not credsweeper_path:
-        print_warning(
-            "Deterministic CIFS share analysis is unavailable because "
-            "CredSweeper is not configured."
-        )
-        return {"completed": False, "credential_findings": 0, "phase": phase}
-
-    effective_mount_root = str(
-        cifs_mount_root or ""
-    ).strip() or _resolve_cifs_mount_root(
-        shell=shell,
-        domain=domain,
-    )
-    marked_mount_root = mark_sensitive(effective_mount_root, "path")
-    mount_targets = _resolve_cifs_host_share_targets(
-        shell=shell,
-        domain=domain,
-        hosts=hosts,
-        shares=shares,
-        share_map=share_map,
-    )
-    mounted_points: list[str] = []
-    try:
-        mounted_points = _mount_cifs_targets_via_host_helper(
-            domain=domain,
-            username=username,
-            password=password,
-            mount_root=effective_mount_root,
-            targets=mount_targets,
-            shell=shell,
-        )
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning_debug(
-            "CIFS mount orchestration for deterministic scan failed unexpectedly."
-        )
-        print_warning_debug(
-            f"CIFS deterministic mount exception: {type(exc).__name__}: {exc}"
-        )
-        print_warning_debug(traceback.format_exc())
-
-    if not os.path.isdir(effective_mount_root):
-        print_warning(
-            "CIFS deterministic analysis root is not accessible. "
-            f"Expected mounted content at {marked_mount_root}."
-        )
-        _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        return {"completed": False, "credential_findings": 0, "phase": phase}
-
-    marked_domain = mark_sensitive(domain, "domain")
-    marked_user = mark_sensitive(username or "unknown", "user")
-    analysis_context = analysis_context or {}
-    ai_history_path = _resolve_smb_loot_ai_history_path(
-        shell,
-        domain=domain,
-        username=username,
-        phase=phase,
-        backend="cifs",
-    )
-    print_info(
-        "Running deterministic share analysis "
-        f"({get_sensitive_phase_definition(phase).get('label', 'CIFS + CredSweeper')}) "
-        f"for domain {marked_domain} as {marked_user}."
-    )
-
-    credsweeper_service = (
-        shell._get_credsweeper_service()
-        if callable(getattr(shell, "_get_credsweeper_service", None))
-        else CredSweeperService(shell.run_command)
-    )
-    scan_service = CIFSCredSweeperScanService()
-    artifacts_dir = _resolve_credsweeper_artifacts_dir(
-        shell=shell,
-        domain=domain,
-        purpose="cifs_deterministic",
-    )
-    try:
-        scan_result = scan_service.scan_mounted_shares(
-            mount_root=effective_mount_root,
-            hosts=hosts,
-            shares=shares,
-            credsweeper_service=credsweeper_service,
-            credsweeper_path=credsweeper_path,
-            json_output_dir=artifacts_dir,
-            profile=profile,
-        )
-
-        print_info(
-            "Deterministic CIFS scan summary: "
-            f"mapped_shares={scan_result.mapped_shares} "
-            f"candidate_files={scan_result.candidate_files} "
-            f"scanned_files={scan_result.scanned_files} "
-            f"files_with_findings={scan_result.files_with_findings} "
-            f"credential_like_findings={scan_result.total_findings}"
-        )
-
-        structured_stats = (
-            shell._get_spidering_service().process_local_structured_files(
-                root_path=effective_mount_root,
-                phase=phase,
-                domain=domain,
-                source_hosts=hosts,
-                source_shares=shares,
-                auth_username=username,
-                apply_actions=True,
-            )
-        )
-        structured_files_with_findings = int(
-            structured_stats.get("files_with_findings", 0) or 0
-        )
-        ntlm_hash_findings = structured_stats.get("ntlm_hash_findings")
-        if isinstance(ntlm_hash_findings, list) and ntlm_hash_findings:
-            loot_rel = os.path.relpath(effective_mount_root, shell._get_workspace_cwd())
-            render_ntlm_hash_findings_flow(
-                shell,
-                domain=domain,
-                loot_dir=effective_mount_root,
-                loot_rel=loot_rel,
-                phase_label=str(
-                    get_sensitive_phase_definition(phase).get("label", phase)
-                ),
-                ntlm_hash_findings=[
-                    item for item in ntlm_hash_findings if isinstance(item, dict)
-                ],
-                source_scope=(
-                    "SMB file NTLM hash findings from "
-                    f"{str(get_sensitive_phase_definition(phase).get('label', phase))}"
-                ),
-                fallback_source_hosts=hosts,
-                fallback_source_shares=shares,
-            )
-        analysis_result = run_loot_credential_analysis(
-            shell,
-            domain=domain,
-            loot_dir=effective_mount_root,
-            phase=phase,
-            phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
-            candidate_files=int(scan_result.candidate_files),
-            analysis_context=analysis_context,
-            ai_history_path=ai_history_path,
-            credsweeper_path=credsweeper_path,
-            credsweeper_output_dir=artifacts_dir,
-            jobs=get_default_credsweeper_jobs(),
-            credsweeper_findings=dict(scan_result.findings),
-        )
-        combined_findings = dict(analysis_result.findings)
-        ai_findings = list(analysis_result.ai_findings)
-        ai_attempted = analysis_result.ai_attempted
-        ai_success = analysis_result.ai_success
-        if ai_attempted:
-            analysis_context["ai_attempted"] = True
-            analysis_context["ai_success"] = ai_success
-        total_ai_findings, ai_files_with_findings = _count_grouped_credential_findings(
-            combined_findings
-        )
-        if combined_findings:
-            shell.handle_found_credentials(
-                combined_findings,
-                domain,
-                source_hosts=hosts,
-                source_shares=shares,
-                auth_username=username,
-                source_artifact="CIFS mounted share scan",
-                analysis_origin=(
-                    "mixed"
-                    if analysis_result.analysis_engine == _SMB_LOOT_ANALYSIS_ENGINE_BOTH
-                    else (
-                        "ai"
-                        if analysis_result.analysis_engine
-                        == _SMB_LOOT_ANALYSIS_ENGINE_AI
-                        else "credsweeper"
-                    )
-                ),
-                ai_findings=ai_findings,
-            )
-        elif structured_files_with_findings == 0:
-            loot_rel = os.path.relpath(effective_mount_root, shell._get_workspace_cwd())
-            _print_analyzed_no_findings_preview(
-                loot_dir=effective_mount_root,
-                loot_rel=loot_rel,
-                candidate_files=int(scan_result.candidate_files),
-                phase_label=str(
-                    get_sensitive_phase_definition(phase).get("label", phase)
-                ),
-                preview_limit=5,
-            )
-        render_ranked_findings_panel(
-            findings=list(analysis_result.secret_findings),
-            loot_dir=effective_mount_root,
-            phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
-        )
-        render_files_of_concern_panel(
-            indicators=list(analysis_result.indicators),
-            loot_dir=effective_mount_root,
-            phase_label=str(get_sensitive_phase_definition(phase).get("label", phase)),
-        )
-        return {
-            "completed": True,
-            "credential_findings": int(total_ai_findings),
-            "files_with_findings": int(
-                int(ai_files_with_findings) + structured_files_with_findings
-            ),
-            "candidate_files": int(scan_result.candidate_files),
-            "phase": phase,
-            "ai_attempted": ai_attempted,
-            "ai_success": ai_success,
-        }
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning("CIFS deterministic share analysis failed unexpectedly.")
-        print_warning_debug(
-            f"CIFS deterministic scan exception: {type(exc).__name__}: {exc}"
-        )
-        print_warning_debug(traceback.format_exc())
-        return {"completed": False, "credential_findings": 0, "phase": phase}
-    finally:
-        try:
-            _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            print_warning_debug(
-                "CIFS unmount cleanup failed unexpectedly after deterministic scan."
-            )
-            print_warning_debug(
-                f"CIFS deterministic unmount exception: {type(exc).__name__}: {exc}"
-            )
-
-
-def _run_post_mapping_deterministic_cifs_artifact_scan(
-    shell: Any,
-    *,
-    domain: str,
-    shares: list[str],
-    hosts: list[str],
-    share_map: dict[str, dict[str, str]] | None = None,
-    username: str,
-    password: str,
-    cifs_mount_root: str | None = None,
-    phase: str,
-) -> dict[str, Any]:
-    """Run one local CIFS-backed artifact phase using the shared spidering service."""
-    phase_root_abs = domain_path(
-        getattr(shell, "domains_dir", None),
-        domain,
-        "smb",
-        "cifs",
-        "deterministic",
-        phase,
-    )
-    os.makedirs(phase_root_abs, exist_ok=True)
-    effective_mount_root = str(
-        cifs_mount_root or ""
-    ).strip() or _resolve_cifs_mount_root(
-        shell=shell,
-        domain=domain,
-    )
-    marked_mount_root = mark_sensitive(effective_mount_root, "path")
-    mount_targets = _resolve_cifs_host_share_targets(
-        shell=shell,
-        domain=domain,
-        hosts=hosts,
-        shares=shares,
-        share_map=share_map,
-    )
-    mounted_points: list[str] = []
-    try:
-        mounted_points = _mount_cifs_targets_via_host_helper(
-            domain=domain,
-            username=username,
-            password=password,
-            mount_root=effective_mount_root,
-            targets=mount_targets,
-            shell=shell,
-        )
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning_debug(
-            f"CIFS artifact phase mount exception: {type(exc).__name__}: {exc}"
-        )
-
-    if not os.path.isdir(effective_mount_root):
-        print_warning(
-            "CIFS artifact analysis root is not accessible. "
-            f"Expected mounted content at {marked_mount_root}."
-        )
-        _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        return {"completed": False, "artifact_hits": 0, "phase": phase}
-
-    phase_label = str(get_sensitive_phase_definition(phase).get("label", phase))
-    print_info(
-        f"Running deterministic share analysis ({phase_label}) "
-        f"from mounted CIFS content at {marked_mount_root}."
-    )
-
-    artifact_hits = 0
-    artifact_records: list[ArtifactProcessingRecord] = []
-    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
-        analysis_should_stop,
-        mark_analysis_skipped,
-        register_analysis_files,
-    )
-
-    try:
-        spidering_service = shell._get_spidering_service()
-        for file_path in _iter_cifs_phase_candidate_files(
-            mount_root=effective_mount_root,
-            hosts=hosts,
-            shares=shares,
-            phase=phase,
-            aggregate_map_path=_resolve_cifs_aggregate_map_path(
-                shell=shell,
-                domain=domain,
-            ),
-        ):
-            if analysis_should_stop():
-                # Past the memory line: open no further file. The files the
-                # listing still holds are not counted: they were never read.
-                mark_analysis_skipped([file_path])
-                break
-            register_analysis_files([file_path])
-            artifact_hits += 1
-            artifact_records.append(
-                spidering_service.process_found_file(
-                    file_path,
-                    domain,
-                    "ext",
-                    source_hosts=hosts,
-                    source_shares=shares,
-                    auth_username=username,
-                    enable_legacy_zip_callbacks=False,
-                )
-            )
-    except Exception as exc:  # noqa: BLE001
-        telemetry.capture_exception(exc)
-        print_exception(exception=exc)
-        print_warning("CIFS artifact phase failed unexpectedly.")
-        print_warning_debug(
-            f"CIFS artifact phase exception: {type(exc).__name__}: {exc}"
-        )
-        print_warning_debug(traceback.format_exc())
-        return {"completed": False, "artifact_hits": artifact_hits, "phase": phase}
-    finally:
-        try:
-            _unmount_cifs_targets_via_host_helper(mount_points=mounted_points)
-        except Exception as exc:  # noqa: BLE001
-            telemetry.capture_exception(exc)
-            print_exception(exception=exc)
-            print_warning_debug(
-                f"CIFS artifact phase unmount exception: {type(exc).__name__}: {exc}"
-            )
-
-    if artifact_hits == 0:
-        print_info(f"No artifact candidates were detected for phase {phase_label}.")
-    else:
-        report_path = _persist_artifact_processing_report(
-            phase_root_abs=phase_root_abs,
-            records=artifact_records,
-        )
-        _render_artifact_processing_summary(
-            shell,
-            phase_label=phase_label,
-            records=artifact_records,
-            report_path=report_path,
-        )
-        if artifact_records_extracted_nothing(artifact_records):
-            render_no_extracted_findings_preview(
-                loot_dir=effective_mount_root,
-                loot_rel=os.path.relpath(
-                    effective_mount_root, shell._get_workspace_cwd()
-                ),
-                analyzed_count=artifact_hits,
-                category="artifact",
-                phase_label=phase_label,
-                preview_limit=5,
-            )
-    return {"completed": True, "artifact_hits": artifact_hits, "phase": phase}
-
-
-def _iter_cifs_phase_candidate_files(
-    *,
-    mount_root: str,
-    hosts: list[str],
-    shares: list[str],
-    phase: str,
-    aggregate_map_path: str | None = None,
-) -> list[str]:
-    """Return local CIFS-backed files matching one artifact phase."""
-    return _iter_cifs_extension_candidate_files(
-        mount_root=mount_root,
-        hosts=hosts,
-        shares=shares,
-        extensions=get_sensitive_phase_extensions(phase),
-        aggregate_map_path=aggregate_map_path,
-        max_file_size_bytes=get_sensitive_phase_max_file_size_bytes(phase),
-    )
-
-
-def _iter_cifs_extension_candidate_files(
-    *,
-    mount_root: str,
-    hosts: list[str],
-    shares: list[str],
-    extensions: tuple[str, ...],
-    aggregate_map_path: str | None = None,
-    max_file_size_bytes: int | None = None,
-) -> list[str]:
-    """Return local CIFS-backed files matching one extension set."""
-    from adscan_internal.services.cifs_share_mapping_service import (
-        CIFSShareMappingService,
-    )
-
-    mapping_service = CIFSShareMappingService()
-    mount_root_path = Path(mount_root).expanduser().resolve(strict=False)
-    suffixes = {ext.casefold() for ext in extensions}
-    if not suffixes:
-        return []
-
-    unique_hosts = list(
-        dict.fromkeys(str(host).strip() for host in hosts if str(host).strip())
-    )
-    unique_shares = list(
-        dict.fromkeys(str(share).strip() for share in shares if str(share).strip())
-    )
-    allow_share_fallback = len(unique_hosts) <= 1
-    if aggregate_map_path:
-        mapped_candidates = (
-            mapping_service.resolve_candidate_local_paths_from_aggregate(
-                aggregate_map_path=aggregate_map_path,
-                mount_root=str(mount_root_path),
-                hosts=unique_hosts,
-                shares=unique_shares,
-                extensions=tuple(suffixes),
-                max_file_size_bytes=max_file_size_bytes,
-            )
-        )
-        if mapped_candidates:
-            return mapped_candidates
-
-    candidates: list[str] = []
-    for host in unique_hosts:
-        for share in unique_shares:
-            share_root = mapping_service.resolve_share_mount_path(
-                mount_root=mount_root_path,
-                host=host,
-                share=share,
-                allow_share_root_fallback=allow_share_fallback,
-            )
-            if share_root is None:
-                continue
-            for dirpath, dirnames, filenames in os.walk(share_root):
-                prune_excluded_walk_dirs(dirnames)
-                for filename in sorted(filenames):
-                    file_path = Path(dirpath) / filename
-                    try:
-                        relative_path = file_path.relative_to(share_root).as_posix()
-                    except ValueError:
-                        continue
-                    if is_globally_excluded_smb_relative_path(relative_path):
-                        continue
-                    if (
-                        resolve_effective_sensitive_extension(
-                            str(file_path),
-                            allowed_extensions=tuple(suffixes),
-                        )
-                        not in suffixes
-                    ):
-                        continue
-                    if isinstance(max_file_size_bytes, int) and max_file_size_bytes > 0:
-                        try:
-                            if int(file_path.stat().st_size) > max_file_size_bytes:
-                                continue
-                        except OSError:
-                            continue
-                    candidates.append(str(file_path))
-    return candidates
 
 
 def _select_post_mapping_sensitive_data_method(
@@ -11117,7 +9328,7 @@ def _select_post_mapping_sensitive_data_method(
         "Search for credentials in share loot",
         "Skip sensitive-data analysis",
     ]
-    primary_idx = selector(
+    primary_idx = _prompt_events.ask_as("smb.select_post_mapping_sensitive_data_method", selector)(
         "Search for credentials in SMB shares?",
         primary_options,
         default_idx=0,
@@ -11168,8 +9379,7 @@ def _run_post_mapping_ai_triage(
     aggregate_map_rel: str,
     triage_username: str | None = None,
     triage_password: str | None = None,
-    read_backend: str = "smb_impacket",
-    cifs_mount_root: str | None = None,
+    read_backend: str = "smb_aiosmb",
 ) -> bool:
     """Run AI triage on consolidated share mapping JSON after spider_plus."""
     from adscan_internal.services.share_map_ai_triage_service import (
@@ -11284,16 +9494,6 @@ def _run_post_mapping_ai_triage(
         print_info_debug(
             "AI triage byte-read auth source: "
             f"user={marked_user} domain={marked_domain} source=active_domain_context"
-        )
-    if read_backend == "cifs_local":
-        resolved_root = str(cifs_mount_root or "").strip() or _resolve_cifs_mount_root(
-            shell=shell,
-            domain=domain,
-        )
-        marked_root = mark_sensitive(resolved_root, "path")
-        print_info_debug(
-            "AI triage read backend selected: backend=cifs_local "
-            f"mount_root={marked_root}"
         )
 
     print_info_debug(
@@ -11421,12 +9621,8 @@ def _run_post_mapping_ai_triage(
             print_info_debug(f"AI triage note: {marked_note}")
         return False
 
-    read_mode_label = (
-        "local CIFS reads"
-        if read_backend == "cifs_local"
-        else "Impacket byte-stream reads"
-    )
-    if not Confirm.ask(
+    read_mode_label = "SMB byte-stream reads"
+    if not _prompt_events.ask_as("smb.run_post_mapping_ai_triage", Confirm.ask)(
         f"Do you want AI to inspect these prioritized files using {read_mode_label}?",
         default=True,
     ):
@@ -11445,7 +9641,6 @@ def _run_post_mapping_ai_triage(
         read_password=explicit_password if effective_username else None,
         read_domain=domain if effective_username else None,
         read_backend=read_backend,
-        cifs_mount_root=cifs_mount_root,
         report_root_abs=os.path.join(
             os.path.dirname(aggregate_map_abs), "ai_prioritized"
         ),
@@ -11503,16 +9698,11 @@ def _run_ai_prioritized_file_analysis(
     read_username: str | None = None,
     read_password: str | None = None,
     read_domain: str | None = None,
-    read_backend: str = "smb_impacket",
-    cifs_mount_root: str | None = None,
+    read_backend: str = "smb_aiosmb",
     report_root_abs: str | None = None,
 ) -> None:
-    """Analyze prioritized SMB files with AI using configured file-read backend."""
-    from adscan_internal.services.cifs_share_mapping_service import (
-        CIFSShareMappingService,
-    )
+    """Analyze prioritized SMB files with AI, reading them through aiosmb."""
     from adscan_internal.services.file_byte_reader_service import (
-        LocalFileByteReaderService,
         SMBFileByteReaderService,
     )
     from adscan_internal.services.share_file_analysis_pipeline_service import (
@@ -11530,8 +9720,6 @@ def _run_ai_prioritized_file_analysis(
     from adscan_internal.services.vm_artifact_service import classify_vm_artifact
 
     reader_service = SMBFileByteReaderService()
-    local_reader_service = LocalFileByteReaderService()
-    cifs_mapping_service = CIFSShareMappingService()
     provenance_service = ShareCredentialProvenanceService()
     pipeline_service = ShareFileAnalysisPipelineService(
         analyzer_service=ShareFileAnalyzerService(
@@ -11552,8 +9740,6 @@ def _run_ai_prioritized_file_analysis(
     oversized_rows: list[tuple[str, str, str, str, str]] = []
     review_candidate_paths: list[str] = []
     continue_after_findings: bool | None = None
-    local_reads = 0
-    local_to_smb_fallbacks = 0
 
     for idx, candidate in enumerate(prioritized_files, start=1):
         host = str(getattr(candidate, "host", "")).strip()
@@ -11575,8 +9761,7 @@ def _run_ai_prioritized_file_analysis(
 
         # VM disk artifacts: extract credentials OFFLINE without reading the multi-GB
         # image through the byte/oversized path. Inserted before the oversized gate so
-        # a large disk is not skipped. With a CIFS mount the file is local (dissect
-        # handles chains; CIFS reads sparsely); otherwise read sparsely over SMB.
+        # a large disk is not skipped. The image is read sparsely over SMB.
         # Gated on classify_vm_artifact -> zero effect on non-VM files.
         vm_artifact_kind = classify_vm_artifact(path)
         if vm_artifact_kind in ("disk", "memory"):
@@ -11588,40 +9773,20 @@ def _run_ai_prioritized_file_analysis(
                 f"[{idx}/{len(prioritized_files)}] {kind_label} {marked_path} on "
                 f"{marked_host}/{marked_share} — offline credential extraction"
             )
-            vm_local_path = ""
-            if read_backend == "cifs_local":
-                resolved_mount_root = str(
-                    cifs_mount_root or ""
-                ).strip() or _resolve_cifs_mount_root(shell=shell, domain=domain)
-                vm_local_path = (
-                    cifs_mapping_service.resolve_candidate_local_path(
-                        mount_root=resolved_mount_root,
-                        host=host,
-                        share=share,
-                        remote_path=path,
-                        allow_share_root_fallback=len(prioritized_files) <= 1,
-                    )
-                    or ""
-                )
             from adscan_internal.services.vm_artifact_service import VMArtifactService
 
             vm_service = VMArtifactService()
             if vm_artifact_kind == "memory":
-                # Memory images are carved with Volatility 3 on a local copy: a CIFS
-                # mount exposes the file locally; otherwise it is fetched in full over
-                # one persistent SMB session (broad random access — sparse is pointless).
-                if vm_local_path:
-                    extraction = vm_service.extract_from_memory_source(source_path=vm_local_path)
-                else:
-                    extraction = vm_service.extract_from_smb_memory(
-                        shell=shell,
-                        domain=domain,
-                        host=host,
-                        share=share,
-                        source_path=path,
-                    )
-            elif vm_local_path:
-                extraction = vm_service.extract_from_disk_source(source_path=vm_local_path)
+                # Memory images are carved with Volatility 3 on a local copy,
+                # fetched in full over one persistent SMB session (broad random
+                # access, so a sparse read gains nothing).
+                extraction = vm_service.extract_from_smb_memory(
+                    shell=shell,
+                    domain=domain,
+                    host=host,
+                    share=share,
+                    source_path=path,
+                )
             else:
                 # size=None → extract_from_smb_disk auto-resolves the exact size via a
                 # native aiosmb stat, then sparse-reads (or reconstructs a chain).
@@ -11660,8 +9825,18 @@ def _run_ai_prioritized_file_analysis(
             continue
 
         per_file_max_bytes = max_bytes
-        full_zip_limit = _resolve_ai_zip_full_read_max_bytes()
-        if isinstance(known_size_bytes, int) and known_size_bytes > max_bytes:
+        # A ZIP larger than the read limit is not truncated: its deterministic
+        # analysis reads the central directory and the members it needs over SMB
+        # (a seekable remote file), and only the AI extraction gets the prefix.
+        remote_zip = bool(
+            is_zip_candidate and isinstance(known_size_bytes, int) and known_size_bytes > max_bytes
+        )
+        if remote_zip:
+            print_info_verbose(
+                f"Reading the ZIP {mark_sensitive(path, 'path')} in ranges: its directory "
+                "and the members the analysis needs."
+            )
+        elif isinstance(known_size_bytes, int) and known_size_bytes > max_bytes:
             marked_path = mark_sensitive(path, "path")
             marked_host = mark_sensitive(host, "hostname")
             marked_share = mark_sensitive(share, "service")
@@ -11672,7 +9847,7 @@ def _run_ai_prioritized_file_analysis(
                 f"{marked_host}/{marked_share}:{marked_path} "
                 f"(size={file_size_text}, limit={limit_text})."
             )
-            analyze_anyway = Confirm.ask(
+            analyze_anyway = _prompt_events.ask_as("smb.run_ai_prioritized_file_analysis", Confirm.ask)(
                 (
                     "Analyze this oversized file anyway? "
                     f"(size={file_size_text}, capped_read_limit={limit_text})"
@@ -11698,54 +9873,10 @@ def _run_ai_prioritized_file_analysis(
                 )
                 continue
             forced_oversized += 1
-            if is_zip_candidate:
-                file_size_text = known_size_text or f"{known_size_bytes} B"
-                full_limit_text = _format_size_human(full_zip_limit)
-                if known_size_bytes <= full_zip_limit:
-                    read_full_zip = Confirm.ask(
-                        (
-                            "ZIP archives often fail deterministic parsing when truncated. "
-                            "Read full ZIP for deterministic analysis? "
-                            f"(size={file_size_text}, safety_limit={full_limit_text})"
-                        ),
-                        default=True,
-                    )
-                    print_info_debug(
-                        "AI ZIP full-read decision: "
-                        f"host={marked_host} share={marked_share} path={marked_path} "
-                        f"size={file_size_text} default_limit={limit_text} "
-                        f"full_read_limit={full_limit_text} read_full_zip={read_full_zip}"
-                    )
-                    if read_full_zip:
-                        per_file_max_bytes = full_zip_limit
-                        print_info_debug(
-                            "AI ZIP full-read effective bytes: "
-                            f"known_size_bytes={known_size_bytes} "
-                            f"requested_max_bytes={per_file_max_bytes}"
-                        )
-                        print_info(
-                            "Continuing with full ZIP read for deterministic analysis on "
-                            f"{marked_path} (max read {_format_size_human(per_file_max_bytes)})."
-                        )
-                    else:
-                        print_info(
-                            f"Continuing with capped analysis for oversized file {marked_path} "
-                            f"(max read {limit_text})."
-                        )
-                else:
-                    print_warning(
-                        "ZIP exceeds configured full-read safety limit and will stay capped: "
-                        f"{marked_path} (size={file_size_text}, safety_limit={full_limit_text})."
-                    )
-                    print_info(
-                        f"Continuing with capped analysis for oversized file {marked_path} "
-                        f"(max read {limit_text})."
-                    )
-            else:
-                print_info(
-                    f"Continuing with capped analysis for oversized file {marked_path} "
-                    f"(max read {limit_text})."
-                )
+            print_info(
+                f"Continuing with capped analysis for oversized file {marked_path} "
+                f"(max read {limit_text})."
+            )
 
         marked_host = mark_sensitive(host, "hostname")
         marked_share = mark_sensitive(share, "service")
@@ -11756,53 +9887,18 @@ def _run_ai_prioritized_file_analysis(
         )
 
         per_file_backend = read_backend
-        local_source_path = ""
-        read_result: Any | None = None
-        if read_backend == "cifs_local":
-            resolved_mount_root = str(
-                cifs_mount_root or ""
-            ).strip() or _resolve_cifs_mount_root(
-                shell=shell,
-                domain=domain,
-            )
-            local_source_path = (
-                cifs_mapping_service.resolve_candidate_local_path(
-                    mount_root=resolved_mount_root,
-                    host=host,
-                    share=share,
-                    remote_path=path,
-                    allow_share_root_fallback=len(prioritized_files) <= 1,
-                )
-                or ""
-            )
-            if local_source_path:
-                local_reads += 1
-                read_result = local_reader_service.read_file_bytes(
-                    source_path=local_source_path,
-                    max_bytes=per_file_max_bytes,
-                )
-            else:
-                local_to_smb_fallbacks += 1
-                per_file_backend = "smb_impacket"
-                marked_root = mark_sensitive(resolved_mount_root, "path")
-                print_warning_debug(
-                    "CIFS local path resolution failed; falling back to SMB byte-stream: "
-                    f"host={marked_host} share={marked_share} path={marked_path} "
-                    f"mount_root={marked_root}"
-                )
-        if per_file_backend != "cifs_local":
-            read_result = reader_service.read_file_bytes(
-                shell=shell,
-                domain=domain,
-                host=host,
-                share=share,
-                source_path=path,
-                max_bytes=per_file_max_bytes,
-                timeout_seconds=120 if per_file_max_bytes > max_bytes else 30,
-                auth_username=read_username,
-                auth_password=read_password,
-                auth_domain=read_domain,
-            )
+        read_result = reader_service.read_file_bytes(
+            shell=shell,
+            domain=domain,
+            host=host,
+            share=share,
+            source_path=path,
+            max_bytes=per_file_max_bytes,
+            timeout_seconds=120 if per_file_max_bytes > max_bytes else 30,
+            auth_username=read_username,
+            auth_password=read_password,
+            auth_domain=read_domain,
+        )
         if read_result is None:
             continue
         print_info_debug(
@@ -11815,12 +9911,7 @@ def _run_ai_prioritized_file_analysis(
         )
         if not read_result.success:
             read_failures += 1
-            read_label = (
-                "local CIFS read"
-                if per_file_backend == "cifs_local"
-                else "Impacket byte-stream"
-            )
-            print_warning(f"Could not read {marked_path} via {read_label}.")
+            print_warning(f"Could not read {marked_path} over SMB.")
             auth_user_marked = mark_sensitive(
                 read_result.auth_username or "unknown",
                 "user",
@@ -11833,23 +9924,15 @@ def _run_ai_prioritized_file_analysis(
                 read_result.normalized_path or path,
                 "path",
             )
-            if per_file_backend == "cifs_local":
-                print_warning_debug(
-                    "CIFS local read failure: "
-                    f"host={marked_host} share={marked_share} path={marked_path} "
-                    f"local_path={normalized_path_marked} "
-                    f"error={read_result.error_message or 'unknown'}"
-                )
-            else:
-                print_warning_debug(
-                    "SMB byte read failure: "
-                    f"host={marked_host} share={marked_share} path={marked_path} "
-                    f"normalized_path={normalized_path_marked} "
-                    f"auth_user={auth_user_marked} auth_domain={auth_domain_marked} "
-                    f"auth_mode={read_result.auth_mode or 'unknown'} "
-                    f"status={read_result.status_code or '-'} "
-                    f"error={read_result.error_message or 'unknown'}"
-                )
+            print_warning_debug(
+                "SMB byte read failure: "
+                f"host={marked_host} share={marked_share} path={marked_path} "
+                f"normalized_path={normalized_path_marked} "
+                f"auth_user={auth_user_marked} auth_domain={auth_domain_marked} "
+                f"auth_mode={read_result.auth_mode or 'unknown'} "
+                f"status={read_result.status_code or '-'} "
+                f"error={read_result.error_message or 'unknown'}"
+            )
             continue
 
         if read_result.truncated:
@@ -11857,22 +9940,30 @@ def _run_ai_prioritized_file_analysis(
                 f"File {marked_path} was truncated to "
                 f"{_format_size_human(per_file_max_bytes)} for AI analysis."
             )
-            if is_zip_candidate:
+            if is_zip_candidate and not remote_zip:
                 print_warning_debug(
                     "Truncated ZIP stream detected: deterministic ZIP->DMP analyzers "
                     "may not execute (pypykatz path likely skipped)."
                 )
 
-        pipeline_result = pipeline_service.analyze_from_bytes(
+        pipeline_result = _analyze_prioritized_file(
+            shell=shell,
+            pipeline_service=pipeline_service,
+            reader_service=reader_service,
+            remote_zip=remote_zip,
             domain=domain,
             scope=scope,
             candidate=candidate,
-            source_path=path,
-            file_bytes=read_result.data,
-            truncated=read_result.truncated,
+            host=host,
+            share=share,
+            path=path,
+            read_result=read_result,
             max_bytes=per_file_max_bytes,
             triage_service=triage_service,
             ai_service=ai_service,
+            auth_username=read_username,
+            auth_password=read_password,
+            auth_domain=read_domain,
         )
         if pipeline_result.deterministic_handled:
             deterministic_handled += 1
@@ -12042,8 +10133,6 @@ def _run_ai_prioritized_file_analysis(
             f"- deterministic_handled={deterministic_handled}\n"
             f"- deterministic_findings={deterministic_findings}\n"
             f"- read_failures={read_failures}\n"
-            f"- local_reads={local_reads}\n"
-            f"- local_to_smb_fallbacks={local_to_smb_fallbacks}\n"
             f"- files_with_findings={flagged_files}\n"
             f"- credential_like_findings={flagged_credentials}\n"
             f"- skipped_oversized={skipped_oversized}\n"
@@ -12141,7 +10230,7 @@ def _resolve_ai_triage_max_prompt_chars() -> int:
 def _confirm_continue_after_findings(*, shell: Any) -> bool:
     """Ask once whether prioritized analysis should continue after findings."""
     default_continue = policy_settings.runs_full_assessment(shell)
-    return Confirm.ask(
+    return _prompt_events.ask_as("smb.confirm_continue_after_findings", Confirm.ask)(
         "Credential-like findings detected. Continue analyzing remaining prioritized files?",
         default=default_continue,
     )
@@ -12256,7 +10345,7 @@ def _handle_prioritized_findings_actions(
                 )
 
                 # AI-triage shares the same producer surface as the deterministic
-                # CredSweeper hunt (both reachable from run_null_shares /
+                # share-secret hunt (both reachable from run_null_shares /
                 # run_guest_shares) — fold the ambient credential-less scope in the
                 # same way, or a guest/null-bind AI finding is silently attributed
                 # to "share_spidering" (authenticated).
@@ -12375,7 +10464,7 @@ def _handle_prioritized_findings_actions(
             )
             if idx is not None:
                 spray_secret = spray_candidates[idx]
-        if confirm_ask(
+        if _prompt_events.ask_as("smb.handle_prioritized_findings_actions", confirm_ask)(
             "Run password spraying using selected secret without associated username?",
             default=False,
         ):
@@ -12440,7 +10529,7 @@ def _select_action_index(
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
         try:
-            return selector(title, options, default_idx)
+            return _prompt_events.ask_as("smb.select_action_index", selector)(title, options, default_idx)
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -12459,14 +10548,70 @@ def _safe_secret_preview(value: str) -> str:
     return str(mark_sensitive(preview, "password"))
 
 
-def _resolve_ai_zip_full_read_max_bytes() -> int:
-    """Resolve safety cap for full ZIP reads in deterministic analysis."""
-    raw = os.getenv("ADSCAN_AI_ZIP_FULL_READ_MAX_BYTES", "104857600").strip()
+def _analyze_prioritized_file(
+    *,
+    shell: Any,
+    pipeline_service: Any,
+    reader_service: Any,
+    remote_zip: bool,
+    domain: str,
+    scope: str,
+    candidate: Any,
+    host: str,
+    share: str,
+    path: str,
+    read_result: Any,
+    max_bytes: int,
+    triage_service: Any,
+    ai_service: Any,
+    auth_username: str | None,
+    auth_password: str | None,
+    auth_domain: str | None,
+) -> Any:
+    """Analyse one prioritized file; a ZIP above the read limit is read in ranges.
+
+    The deterministic ZIP analysis then sees the whole archive through one SMB
+    connection (``SMBPersistentRangedReader.seekable_file``), paced and stoppable,
+    instead of a truncated prefix it cannot open. When the remote open fails, the
+    prefix is analysed as before.
+    """
+    common = {
+        "domain": domain,
+        "scope": scope,
+        "candidate": candidate,
+        "source_path": path,
+        "file_bytes": read_result.data,
+        "truncated": read_result.truncated,
+        "max_bytes": max_bytes,
+        "triage_service": triage_service,
+        "ai_service": ai_service,
+    }
+    if not remote_zip:
+        return pipeline_service.analyze_from_bytes(**common)
     try:
-        value = int(raw)
-    except ValueError:
-        return 104857600
-    return max(10 * 1024 * 1024, min(value, 512 * 1024 * 1024))
+        with reader_service.open_persistent_ranged_reader(
+            shell=shell,
+            domain=domain,
+            host=host,
+            share=share,
+            source_path=path,
+            timeout_seconds=120,
+            auth_username=auth_username,
+            auth_password=auth_password,
+            auth_domain=auth_domain,
+        ) as persistent_reader:
+            remote = persistent_reader.seekable_file(name=path)
+            try:
+                return pipeline_service.analyze_from_bytes(**common, zip_file_object=remote)
+            finally:
+                remote.close()
+    except Exception as exc:  # noqa: BLE001 - the prefix analysis below still runs
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_warning_debug(
+            f"Ranged ZIP read failed for {mark_sensitive(path, 'path')}; analysing the prefix instead."
+        )
+        return pipeline_service.analyze_from_bytes(**common)
 
 
 def _is_zip_path(path: str) -> bool:
@@ -12528,7 +10673,7 @@ def _select_post_mapping_ai_scope(shell: Any) -> str | None:
     selected_idx: int | None = None
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
-        selected_idx = selector("AI triage scope:", options, default_idx=0)
+        selected_idx = _prompt_events.ask_as("smb.select_post_mapping_ai_scope", selector)("AI triage scope:", options, default_idx=0)
     if selected_idx is None:
         # Cancelled selection or unavailable selector defaults to credentials-only.
         return "credentials"
@@ -12567,7 +10712,7 @@ def ask_for_smb_descriptions(shell: Any, *, domain: str) -> None:
         pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
         username = resolve_effective_username_for_domain(shell, domain)
 
-        if confirm_operation(
+        if _prompt_events.ask_as("smb.smb_descriptions", confirm_operation)(
             operation_name="SMB Description Password Search",
             description="Scans user description fields via SMB for exposed passwords",
             context={
@@ -12604,7 +10749,7 @@ def ask_for_smb_enum_users(shell: Any, *, domain: str) -> None:
             "with_users": "With Users",
         }.get(auth_type, auth_type.capitalize())
 
-        if confirm_operation(
+        if _prompt_events.ask_as("smb.smb_enum_users", confirm_operation)(
             operation_name="SMB User Enumeration",
             description="Enumerates domain user accounts through SMB protocol (native SAMR)",
             context={
@@ -12636,7 +10781,7 @@ def run_ask_for_smb_scan(shell: Any, *, domain: str) -> None:
     else:
         pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
 
-        if confirm_operation(
+        if _prompt_events.ask_as("smb.run_ask_for_smb_scan", confirm_operation)(
             operation_name="Unauthenticated SMB Scan",
             description="Performs null session, RID cycling, guest session, and shares enumeration",
             context={
@@ -12720,17 +10865,17 @@ def ask_for_smb_access(
     marked_username = mark_sensitive(username, "user")
     if len(hosts) == 1:
         marked_target = mark_sensitive(hosts[0], "hostname")
-        respuesta = Confirm.ask(
+        respuesta = _prompt_events.ask_as("smb.smb_access.dump_credentials_host_smb", Confirm.ask)(
             f"Do you want to dump credentials from host {marked_target} via SMB as user {marked_username}?"
         )
     else:
-        respuesta = Confirm.ask(
+        respuesta = _prompt_events.ask_as("smb.smb_access.dump_credentials_hosts_smb", Confirm.ask)(
             f"Do you want to dump credentials from {len(hosts)} hosts via SMB as user {marked_username}?"
         )
     if not respuesta:
         return
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("smb.smb_access.1_else_f_dump", Confirm.ask)(
         f"Do you want to dump the SAM credentials from {len(hosts)} host(s)?"
         if len(hosts) > 1
         else f"Do you want to dump the SAM credentials from host {mark_sensitive(hosts[0], 'hostname')}?",
@@ -12739,7 +10884,7 @@ def ask_for_smb_access(
         for target_host in hosts:
             shell.dump_sam(domain, username, password, target_host, "false")
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("smb.smb_access.1_else_f_dump_2", Confirm.ask)(
         f"Do you want to dump the LSA credentials from {len(hosts)} host(s)?"
         if len(hosts) > 1
         else f"Do you want to dump the LSA credentials from host {mark_sensitive(hosts[0], 'hostname')}?",
@@ -12748,7 +10893,7 @@ def ask_for_smb_access(
         for target_host in hosts:
             shell.dump_lsa(domain, username, password, target_host, "false")
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("smb.smb_access.1_else_f_dump_3", Confirm.ask)(
         f"Do you want to dump the DPAPI credentials from {len(hosts)} host(s)?"
         if len(hosts) > 1
         else f"Do you want to dump the DPAPI credentials from host {mark_sensitive(hosts[0], 'hostname')}?",
@@ -12761,421 +10906,3 @@ def ask_for_smb_access(
         shell.ask_for_dump_lsass(domain, username, password, target_host, "false")
 
 
-def execute_manspider(shell: Any, *, domain: str, **kwargs: Any) -> dict[str, Any]:
-    """Run a share search and its analysis as a memory-bounded stage.
-
-    Same contract as :func:`_execute_manspider_unbounded`; the analysis of the
-    files it copies runs inside the ``share_content_analysis`` stage.
-    """
-    from adscan_internal.services.share_content_analysis_bounds import (  # noqa: PLC0415
-        run_share_content_analysis_bounded,
-    )
-
-    result = run_share_content_analysis_bounded(
-        shell,
-        domain,
-        lambda: _execute_manspider_unbounded(shell, domain=domain, **kwargs),
-    )
-    return result if isinstance(result, dict) else {"completed": False}
-
-
-def _execute_manspider_unbounded(
-    shell: Any,
-    *,
-    command: str,
-    domain: str,
-    scan_type: str,
-    hosts: list[str] | None = None,
-    shares: list[str] | None = None,
-    auth_username: str | None = None,
-    loot_dir: str | None = None,
-    credsweeper_jobs: int | None = None,
-    phase: str | None = None,
-    analysis_context: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Execute manspider command and process its output based on type.
-
-    For type 'passw' it displays the output directly and saves a log,
-    for other types it processes the found files.
-
-    Args:
-        shell: Shell instance with domain data and helper methods.
-        command: Full manspider command to execute.
-        domain: Target domain name.
-        scan_type: Type of scan - 'passw', 'ext', or 'gpp'.
-        loot_dir: Optional loot directory used by manspider downloads.
-        credsweeper_jobs: Optional CredSweeper process count for directory scans.
-
-    Returns:
-        Structured summary with completion state and phase counters.
-    """
-    # The spider is a child process and ``command`` already names its targets,
-    # so the engagement scope is asked here, on the hosts the command was built
-    # from. One excluded host (or, with an asset scope, a command whose hosts
-    # are not declared) and the command is not run at all: it cannot be trimmed.
-    _spider_hosts = [str(h).strip() for h in (hosts or []) if str(h or "").strip()]
-    _spider_refused = False
-    if _spider_hosts:
-        # Asked here, by the function that starts the child, right before it does.
-        _spider_refused = bool(
-            subprocess_targets_in_scope(
-                shell,
-                _spider_hosts,
-                surface=_SHARE_SCOPE_SURFACE,
-                what="SMB share spidering",
-                domain=str(domain or "").strip() or None,
-            ).refused
-        )
-    elif asset_scope_recorded(shell):
-        _spider_refused = True
-    if _spider_refused:
-        print_warning(
-            "SMB share spidering not run: its target list could not be confirmed "
-            "inside the engagement scope."
-        )
-        return {"completed": False, "credential_findings": 0, "artifact_hits": 0}
-    try:
-        if hosts or shares:
-            marked_hosts = [mark_sensitive(h, "hostname") for h in (hosts or [])]
-            marked_shares = [mark_sensitive(s, "path") for s in (shares or [])]
-            hosts_repr = ", ".join(marked_hosts) if marked_hosts else "N/A"
-            shares_repr = ", ".join(marked_shares) if marked_shares else "N/A"
-            print_info_debug(
-                "Manspider context: "
-                f"hosts={hosts_repr} shares={shares_repr}"
-            )
-        if scan_type == "passw":
-            log_dir = "smb"
-            if not os.path.exists(log_dir):
-                os.makedirs(log_dir)
-
-            log_file = os.path.join(log_dir, "spidering_passw.log")
-
-            completed_process = shell.run_command(command)
-            if completed_process is None:
-                print_error(
-                    "manspider scan failed before returning any output while searching for possible passwords in shares."
-                )
-                return {
-                    "completed": False,
-                    "credential_findings": 0,
-                    "artifact_hits": 0,
-                }
-
-            output_str = completed_process.stdout
-            if output_str:
-                with open(log_file, "w", encoding="utf-8") as log:
-                    for line in output_str.splitlines():
-                        line_stripped = line.strip()
-                        if line_stripped:
-                            clean_line = strip_ansi_codes(line_stripped)
-                            log.write(clean_line + "\n")
-                    log.flush()
-                print_info_verbose(f"Log saved in {log_file}")
-            else:
-                print_warning_debug(
-                    "Manspider command for type 'passw' produced no output."
-                )
-
-            if completed_process.returncode != 0:
-                print_error_debug(
-                    f"Error executing manspider (type passw). Return code: {completed_process.returncode}"
-                )
-                error_message = completed_process.stderr
-                if error_message:
-                    print_error(f"Details: {error_message}")
-                elif not error_message and output_str:
-                    print_error(f"Details (from stdout): {output_str}")
-                else:
-                    print_error_debug("No error output from manspider command.")
-
-            # Analyze log to extract credentials if manspider completed successfully
-            if (
-                completed_process.returncode == 0
-                and loot_dir
-                and os.path.isdir(loot_dir)
-            ):
-                analysis_context = analysis_context or {}
-                candidate_files = _count_files_under_path(loot_dir)
-                phase_name = str(phase or SMB_SENSITIVE_SCAN_PHASE_TEXT_CREDENTIALS)
-                phase_label = str(
-                    get_sensitive_phase_definition(phase_name).get("label", phase_name)
-                )
-                ai_history_path = _resolve_smb_loot_ai_history_path(
-                    shell,
-                    domain=domain,
-                    username=str(auth_username or ""),
-                    phase=phase_name,
-                    backend="manspider",
-                )
-                credentials: dict[str, list[tuple[Any, Any, Any, Any, Any]]] = {}
-                structured_stats = (
-                    shell._get_spidering_service().process_local_structured_files(
-                        root_path=loot_dir,
-                        phase=phase_name,
-                        domain=domain,
-                        source_hosts=hosts or [],
-                        source_shares=shares or [],
-                        auth_username=auth_username or "",
-                        apply_actions=True,
-                    )
-                )
-                analysis_result = run_loot_credential_analysis(
-                    shell,
-                    domain=domain,
-                    loot_dir=loot_dir,
-                    phase=phase_name,
-                    phase_label=phase_label,
-                    candidate_files=candidate_files,
-                    analysis_context=analysis_context,
-                    ai_history_path=ai_history_path,
-                    credsweeper_path=shell.credsweeper_path,
-                    credsweeper_output_dir=os.path.join(loot_dir, ".credsweeper"),
-                    jobs=credsweeper_jobs or get_default_credsweeper_jobs(),
-                    credsweeper_findings=None,
-                )
-                credentials = dict(analysis_result.findings)
-                if analysis_result.ai_attempted:
-                    analysis_context["ai_attempted"] = True
-                    analysis_context["ai_success"] = analysis_result.ai_success
-                structured_files_with_findings = int(
-                    structured_stats.get("files_with_findings", 0) or 0
-                )
-                ntlm_hash_findings = structured_stats.get("ntlm_hash_findings")
-                if isinstance(ntlm_hash_findings, list) and ntlm_hash_findings:
-                    loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
-                    render_ntlm_hash_findings_flow(
-                        shell,
-                        domain=domain,
-                        loot_dir=loot_dir,
-                        loot_rel=loot_rel,
-                        phase_label="Text credential scan",
-                        ntlm_hash_findings=[
-                            item
-                            for item in ntlm_hash_findings
-                            if isinstance(item, dict)
-                        ],
-                        source_scope="SMB file NTLM hash findings from Text credential scan",
-                        fallback_source_hosts=hosts or [],
-                        fallback_source_shares=shares or [],
-                    )
-                if credentials:
-                    shell.handle_found_credentials(
-                        credentials,
-                        domain,
-                        source_hosts=hosts,
-                        source_shares=shares,
-                        auth_username=auth_username,
-                        source_artifact=loot_dir,
-                    )
-                    shell.update_report_field(domain, "smb_share_secrets", True)
-                else:
-                    current_report = (
-                        shell.report.get(domain, {})
-                        .get("vulnerabilities", {})
-                        .get("smb_share_secrets")
-                        if getattr(shell, "report", None)
-                        else None
-                    )
-                    if current_report in (None, "NS", False):
-                        shell.update_report_field(domain, "smb_share_secrets", False)
-                total_findings, files_with_findings = (
-                    _count_grouped_credential_findings(credentials)
-                )
-                total_files_with_findings = (
-                    int(files_with_findings) + structured_files_with_findings
-                )
-                preview_review_paths: list[str] = []
-                if not credentials and structured_files_with_findings == 0:
-                    loot_rel = os.path.relpath(loot_dir, shell._get_workspace_cwd())
-                    preview_review_paths = _print_analyzed_no_findings_preview(
-                        loot_dir=loot_dir,
-                        loot_rel=loot_rel,
-                        candidate_files=_count_files_under_path(loot_dir),
-                        phase_label=phase_label,
-                        preview_limit=5,
-                    )
-                render_ranked_findings_panel(
-                    findings=list(analysis_result.secret_findings),
-                    loot_dir=loot_dir,
-                    phase_label=phase_label,
-                )
-                render_files_of_concern_panel(
-                    indicators=list(analysis_result.indicators),
-                    loot_dir=loot_dir,
-                    phase_label=phase_label,
-                )
-                # The spider copies whole matching files with no transfer bound
-                # of its own; what it copied is still pruned to the evidence.
-                _retain_reviewed_share_content(
-                    shell,
-                    domain=domain,
-                    phase=phase_name,
-                    loot_dir=loot_dir,
-                    evidence_sources=(
-                        credentials,
-                        list(analysis_result.ai_findings),
-                        list(analysis_result.secret_findings),
-                        _structured_evidence_sources(structured_stats),
-                    ),
-                    review_sources=(
-                        list(analysis_result.indicators),
-                        list(structured_stats.get("review_paths") or []),
-                        preview_review_paths,
-                    ),
-                    preserve_dirs=(".credsweeper",),
-                )
-                return {
-                    "completed": True,
-                    "credential_findings": int(total_findings),
-                    "files_with_findings": int(total_files_with_findings),
-                    "artifact_hits": 0,
-                    "ai_attempted": bool(analysis_context.get("ai_attempted")),
-                    "ai_success": analysis_context.get("ai_success"),
-                }
-            return {
-                "completed": True,
-                "credential_findings": 0,
-                "files_with_findings": 0,
-                "artifact_hits": 0,
-            }
-
-        else:
-            # For other types, maintain original behavior
-            proc = shell.run_command(command)
-            if proc is None:
-                print_error(
-                    "manspider scan failed before returning any output while searching for files in shares."
-                )
-                return {"completed": False, "artifact_hits": 0}
-
-            if proc.returncode == 0:
-                output_directory = loot_dir or "smb/spidering"
-                files_found = []
-
-                # Collect all found files
-                if not os.path.isdir(output_directory):
-                    print_warning_debug(
-                        "Manspider output directory missing after successful run: "
-                        f"{output_directory}"
-                    )
-                    return {"completed": True, "artifact_hits": 0}
-                for filename in os.listdir(output_directory):
-                    if filename.endswith(".json"):
-                        continue
-                    file_path = os.path.join(output_directory, filename)
-                    if os.path.isfile(file_path):
-                        files_found.append((filename, file_path))
-
-                if not files_found:
-                    print_error("No files found")
-                    return {"completed": True, "artifact_hits": 0}
-
-                print_warning("Files found:")
-                for filename, file_path in files_found:
-                    marked_file = mark_sensitive(filename, "path")
-                    marked_path = mark_sensitive(
-                        os.path.relpath(file_path, shell._get_workspace_cwd()),
-                        "path",
-                    )
-                    shell.console.print(f"- {marked_file} ({marked_path})")
-
-                artifact_records: list[ArtifactProcessingRecord] = []
-
-                if scan_type == "gpp":
-                    # For GPP files, process all automatically
-                    for filename, file_path in files_found:
-                        artifact_records.append(
-                            shell.process_found_file(
-                                file_path,
-                                domain,
-                                scan_type,
-                                source_hosts=hosts,
-                                source_shares=shares,
-                                auth_username=auth_username,
-                            )
-                        )
-                else:
-                    # For other types, ask for each file
-                    print_info_verbose("Starting analysis process...")
-                    for filename, file_path in files_found:
-                        respuesta = Confirm.ask(
-                            f"Do you want to process the file {filename}?"
-                        )
-                        if respuesta:
-                            print_info_verbose(f"Processing {filename}...")
-                            artifact_records.append(
-                                shell.process_found_file(
-                                    file_path,
-                                    domain,
-                                    scan_type,
-                                    source_hosts=hosts,
-                                    source_shares=shares,
-                                    auth_username=auth_username,
-                                )
-                            )
-                        else:
-                            print_info(f"Skipping {filename}")
-                            artifact_records.append(
-                                ArtifactProcessingRecord(
-                                    path=file_path,
-                                    filename=filename,
-                                    artifact_type=Path(filename).suffix.lstrip(".")
-                                    or "file",
-                                    status="skipped",
-                                    note="Skipped by user.",
-                                )
-                            )
-                report_path = _persist_artifact_processing_report(
-                    phase_root_abs=os.path.dirname(output_directory),
-                    records=artifact_records,
-                )
-                _render_artifact_processing_summary(
-                    shell,
-                    phase_label=str(scan_type).upper(),
-                    records=artifact_records,
-                    report_path=report_path,
-                )
-                preview_review_paths: list[str] = []
-                if artifact_records_extracted_nothing(artifact_records):
-                    preview_review_paths = render_no_extracted_findings_preview(
-                        loot_dir=output_directory,
-                        loot_rel=os.path.relpath(
-                            output_directory, shell._get_workspace_cwd()
-                        ),
-                        analyzed_count=len(files_found),
-                        category="artifact",
-                        phase_label=str(scan_type).upper(),
-                        preview_limit=5,
-                    )
-                if loot_dir:
-                    # Only a folder the spider owns is pruned: without one the
-                    # files sit in the shared spidering folder, beside the
-                    # other phases' copies and the saved credential files.
-                    evidence_paths, review_paths = split_artifact_records(
-                        artifact_records
-                    )
-                    _retain_reviewed_share_content(
-                        shell,
-                        domain=domain,
-                        phase=str(phase or SMB_SENSITIVE_SCAN_PHASE_HEAVY_ARTIFACTS),
-                        loot_dir=loot_dir,
-                        evidence_sources=(evidence_paths,),
-                        review_sources=(review_paths, preview_review_paths),
-                    )
-                return {"completed": True, "artifact_hits": len(files_found)}
-            else:
-                print_error("Error executing manspider to search for files")
-                print_error(f"Error: {proc.stderr.strip()}")
-                return {"completed": False, "artifact_hits": 0}
-
-    except Exception as e:
-        telemetry.capture_exception(e)
-
-        error_msg = str(e) if e else "Unknown error"
-        error_type = type(e).__name__ if e else "Unknown"
-        print_error(f"Error executing manspider: {error_msg}")
-        print_error_debug(f"Manspider exception type: {error_type}")
-        return {"completed": False, "artifact_hits": 0}
-        print_error(f"Error type: {error_type}")
-        print_exception(exception=e)

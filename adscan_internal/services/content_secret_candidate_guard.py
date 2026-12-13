@@ -1,6 +1,6 @@
 """Reject content-extracted tokens that must never become a spray candidate.
 
-A secret pulled out of file content (a CredSweeper rule, an AI-triage hit, a
+A secret pulled out of file content (a secret review rule, an AI-triage hit, a
 local-language label pre-pass) is only sometimes a real password. A command
 line like ``net use \\\\h\\s <pass> /user:north\\svc_bk`` makes an extractor
 return ``/user:north\\svc_bk`` — a command SWITCH, not the password — and a zip

@@ -30,6 +30,8 @@ principal and a precise reason: a step never guesses a name.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -253,7 +255,7 @@ def select_st_impersonation_principal(
         return selection
 
     labels = [label for _p, _k, label in options] + ["Enter manually", "Cancel"]
-    choice = questionary_select_index(
+    choice = _prompt_events.ask_as("st_impersonation.select_st_impersonation_principal", questionary_select_index)(
         title=prompt_title, options=labels, default_idx=0, shell=shell
     )
     pick = 0 if choice is None else int(choice)
@@ -300,7 +302,7 @@ def _ask_manual_principal(shell: Any, domain: str) -> str | None:
     )
 
     manual = str(
-        prompt_ask(
+        _prompt_events.ask_as("st_impersonation.ask_manual_principal", prompt_ask)(
             f"Specify the account to impersonate in {mark_sensitive(domain, 'domain')} "
             "(leave blank to cancel)",
             default="",

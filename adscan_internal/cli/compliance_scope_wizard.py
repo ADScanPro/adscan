@@ -35,6 +35,8 @@ Nothing here computes a category, a count or a label. The derived category is
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -430,7 +432,7 @@ def _select(
     level: declining is free and recoverable, a fabricated category is not.
     """
     options = list(labels) + [_LEAVE_UNDECLARED_LABEL]
-    chosen = questionary_select_index(
+    chosen = _prompt_events.ask_as("compliance_scope_wizard.select", questionary_select_index)(
         title=title,
         options=options,
         default_idx=default_idx,
@@ -535,7 +537,7 @@ def _ask_system_label(shell: object | None) -> str:
     ITS de Auditoría expects the audited object to be named. A blank answer is a
     real answer: naming it after the workspace would be a fabrication.
     """
-    answer = prompt_ask(
+    answer = _prompt_events.ask_as("compliance_scope_wizard.ask_system_label", prompt_ask)(
         "Which system or subsystem does this declaration cover? (optional, Enter to skip)",
         default="",
         shell=shell,
@@ -663,7 +665,7 @@ def run_ens_scope_wizard(
     options = [_SAVE_TO_WORKSPACE, _USE_FOR_THIS_RUN, _DISCARD_DECLARATION]
     if workspace_dir is None:
         options = [_USE_FOR_THIS_RUN, _DISCARD_DECLARATION]
-    choice = questionary_select_index(
+    choice = _prompt_events.ask_as("compliance_scope_wizard.run_ens_scope_wizard", questionary_select_index)(
         title="Keep this declaration?",
         options=options,
         default_idx=0,
@@ -711,7 +713,7 @@ def declare_or_review_ens_scope(
         return run_ens_scope_wizard(workspace_dir=workspace_dir, shell=shell)
 
     render_declared_scope(existing, declared_on=declaration_date(workspace_dir))
-    if confirm_ask("Use this declared scope?", default=True):
+    if _prompt_events.ask_as("compliance_scope_wizard.declare_or_review_ens_scope", confirm_ask)("Use this declared scope?", default=True):
         return ScopeDeclarationOutcome(
             scope=existing, persisted=True, path=compliance_scope_path(workspace_dir)
         )

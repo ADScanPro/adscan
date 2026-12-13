@@ -3,7 +3,7 @@
 Thin lifecycle wrappers over :class:`adscan_core.tui.ProgressDashboard` used by
 the SMB Share Exposure (share credential-hunt) sub-steps to show a live
 ``X / N`` progress bar + ETA (share fetch, per-file analysis) or an honest
-indeterminate spinner (the opaque CredSweeper secret scan). The phase can run
+indeterminate spinner (an opaque secret scan). The phase can run
 long in many-shares environments; without these, the operator sees no aggregate
 progress.
 
@@ -104,7 +104,7 @@ def indeterminate_scan_spinner(
 ) -> Iterator[None]:
     """Show an honest indeterminate spinner around ONE opaque blocking scan.
 
-    For a single opaque call (e.g. CredSweeper's ``analyzer.run(...)``) there is
+    For a single opaque call (e.g. one opaque analyzer call) there is
     no per-file signal to tick, so this renders a spinner + a fixed ``label``
     (``Scanning N files for secrets…``) + a live ``elapsed`` clock — and NO
     fabricated per-file ETA. A daemon ticker advances the spinner/elapsed while

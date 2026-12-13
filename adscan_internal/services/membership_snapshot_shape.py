@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from adscan_core.directory_object_state import is_tombstoned
+from adscan_core.reporting.well_known_principals import group_members_were_read
 from adscan_internal.services.group_member_index import _canonical_membership_label
 
 _SID_PATTERN = re.compile(r"(S-1-\d+(?:-\d+)+)", re.IGNORECASE)
@@ -71,6 +72,23 @@ def prepare_membership_snapshot(
                     existing_names.setdefault(key, value)
             elif derived_names:
                 normalized["label_to_name"] = derived_names
+            if not isinstance(normalized.get("groups_members_read"), list):
+                normalized["groups_members_read"] = sorted(
+                    {
+                        label
+                        for node in normalized["nodes"].values()
+                        if isinstance(node, dict)
+                        and _node_kind(node) == "Group"
+                        and group_members_were_read(node)
+                        for label in [
+                            _canonical_membership_label(
+                                domain, _canonical_principal_label_for_membership(node)
+                            )
+                        ]
+                        if label
+                    },
+                    key=str.lower,
+                )
         # When the file also has raw BH edges (membership-1.0 schema written by
         # persist_bloodhound_membership_snapshot), merge those MemberOf edges into
         # the existing dicts. This prevents runtime additions (ESC13, AddMember)
@@ -165,6 +183,7 @@ def prepare_membership_snapshot(
     computer_to_groups: dict[str, set[str]] = {}
     group_to_parents: dict[str, set[str]] = {}
     group_labels: set[str] = set()
+    members_read_labels: set[str] = set()
     label_to_sid: dict[str, str] = {}
     sid_to_label: dict[str, str] = {}
     # Canonical UPPER label -> REAL sAMAccountName (lower-cased for census/display
@@ -188,6 +207,8 @@ def prepare_membership_snapshot(
             continue
         if _node_kind(node) == "Group":
             group_labels.add(label)
+            if group_members_were_read(node):
+                members_read_labels.add(label)
         props = (
             node.get("properties") if isinstance(node.get("properties"), dict) else {}
         )
@@ -274,6 +295,7 @@ def prepare_membership_snapshot(
             for group, parents in sorted(group_to_parents.items())
         },
         "group_labels": sorted(group_labels, key=str.lower),
+        "groups_members_read": sorted(members_read_labels, key=str.lower),
         "tier0_users": sorted(tier0_users, key=str.lower),
         "label_to_sid": label_to_sid,
         "sid_to_label": sid_to_label,
@@ -346,6 +368,7 @@ def prepare_membership_snapshot_from_events(
     edge_to = array("I")
 
     group_labels: set[str] = set()
+    members_read_labels: set[str] = set()
     label_to_sid: dict[str, str] = {}
     sid_to_label: dict[str, str] = {}
     label_to_name: dict[str, str] = {}
@@ -419,6 +442,8 @@ def prepare_membership_snapshot_from_events(
         sid = _extract_node_sid(node)
         if kind_code == _KIND_GROUP:
             group_labels.add(label)
+            if group_members_were_read(node):
+                members_read_labels.add(label)
             if sid:
                 group_by_sid[sid] = label
         if sid:
@@ -486,6 +511,7 @@ def prepare_membership_snapshot_from_events(
         "computer_to_groups": _finish(computer_to_groups),
         "group_to_parents": _finish(group_to_parents),
         "group_labels": sorted(group_labels, key=str.lower),
+        "groups_members_read": sorted(members_read_labels, key=str.lower),
         "tier0_users": [],
         "label_to_sid": label_to_sid,
         "sid_to_label": sid_to_label,

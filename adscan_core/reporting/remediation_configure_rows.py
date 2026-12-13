@@ -45,6 +45,8 @@ _NOUN_BY_TYPE: dict[str, tuple[str, str]] = {
     "template": ("template", "templates"),
     "ca": ("certification authority", "certification authorities"),
     "gpo": ("Group Policy object", "Group Policy objects"),
+    "ou": ("organizational unit", "organizational units"),
+    "container": ("container", "containers"),
     "domain": ("domain", "domains"),
     "share": ("share", "shares"),
     "artifact": ("file", "files"),
@@ -274,6 +276,10 @@ def fold_finding_rows(
             objects: list[dict[str, Any]] = []
             trustees: list[dict[str, Any]] = []
             side_effect = ""
+            acts_on = ""
+            #: Which instance each action of this method removes (the "keep some"
+            #: mapping: an instance the client keeps blocks its own action).
+            instance_actions: dict[str, str] = {}
             for instance in members:
                 entry = next(
                     (
@@ -293,6 +299,9 @@ def fold_finding_rows(
                 action_id = str(entry.get("action_id") or "")
                 if action_id and action_id not in action_ids:
                     action_ids.append(action_id)
+                if action_id and _instance_key(instance):
+                    instance_actions[_instance_key(instance)] = action_id
+                acts_on = acts_on or str(entry.get("acts_on") or "")
                 _add_entities(objects, entry.get("objects") or ())
                 _add_entities(trustees, entry.get("trustees") or ())
                 side_effect = side_effect or str(entry.get("side_effect") or "")
@@ -321,6 +330,12 @@ def fold_finding_rows(
                     "side_effect": side_effect,
                     "primary": bool(primary.get(lid)),
                     "covers": [],
+                    "acts_on": acts_on,
+                    # The instances this method removes, the edits it takes (one
+                    # per action), and which action removes each instance.
+                    "removes_instance_keys": list(instance_actions),
+                    "edit_count": len(action_ids),
+                    "instance_action_ids": instance_actions,
                 }
             )
 
@@ -345,12 +360,16 @@ def fold_finding_rows(
                             entry.get("already_in_effect_note") or ""
                         ),
                         "mooted_by_close": bool(closes),
+                        "hardens_instance_keys": [],
                         "_objects": [],
                     }
                     mitigation_rows[lid] = item
                 action_id = str(entry.get("action_id") or "")
                 if action_id and action_id not in item["action_ids"]:
                     item["action_ids"].append(action_id)
+                key_ = _instance_key(instance)
+                if key_ and key_ not in item["hardens_instance_keys"]:
+                    item["hardens_instance_keys"].append(key_)
                 # In place only when it is on every step the row folds.
                 item["already_in_effect"] = item["already_in_effect"] and bool(
                     entry.get("already_in_effect")
@@ -386,6 +405,16 @@ def fold_finding_rows(
                     and _entity_key(i["source"]) != anchor_key
                 ),
             )
+        # The objects the steps the row folds reach, other than its own.
+        targets: list[dict[str, Any]] = []
+        _add_entities(
+            targets,
+            (
+                i.get("target")
+                for i in members
+                if isinstance(i.get("target"), Mapping) and _entity_key(i["target"]) != anchor_key
+            ),
+        )
         gaps: list[dict[str, Any]] = []
         for instance in members:
             for gap in instance.get("gaps") or ():
@@ -395,6 +424,7 @@ def fold_finding_rows(
             {
                 "row_id": f"{finding_key}|{key}",
                 "nested": nested,
+                "targets": targets,
                 "instance_keys": [_instance_key(i) for i in members],
                 # True when a step this object is decided on enters Tier 0; None
                 # on a view stamped before the engine said.
@@ -406,6 +436,7 @@ def fold_finding_rows(
                 "closes": closes,
                 "mitigations": mitigations,
                 "recommended_lever_id": closes[0]["lever_id"] if closes else "",
+                **_change_and_variants(row["entity"], closes, members),
                 "covered_by": [],
                 "gaps": gaps,
             }
@@ -413,6 +444,117 @@ def fold_finding_rows(
         out.append(row)
     out.sort(key=lambda r: (str(r["entity"].get("label") or "").lower(), r["row_key"]))
     return out
+
+
+def _per_instance(method: Mapping[str, Any]) -> bool:
+    """Whether a method makes one edit per instance (so an instance can be kept)."""
+    mapping = method.get("instance_action_ids") or {}
+    actions = list(mapping.values())
+    return len(actions) >= 2 and len(set(actions)) == len(actions)
+
+
+def _change_and_variants(
+    entity: Mapping[str, Any],
+    closes: Sequence[Mapping[str, Any]],
+    members: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """The row's change (its recommended method on its object) and the "keep some" data.
+
+    ``change`` is the object the recommended method touches, the role it plays in
+    the finding (``acts_on``, from the lever's declaration), its edits and the
+    instances it removes; ``None`` when no method closes the row. A method that
+    makes one edit per instance lets the client keep some instances: those are
+    ``keepable_instances``, and the other such methods are ``variants``.
+    """
+    if not closes:
+        return {"change": None, "keepable_instances": [], "variants": []}
+    recommended = closes[0]
+    change = {
+        "object": dict(entity),
+        "acts_on": str(recommended.get("acts_on") or ""),
+        "edit_count": int(recommended.get("edit_count") or 0),
+        "covers_instance_keys": list(recommended.get("removes_instance_keys") or ()),
+    }
+    per_instance = [m for m in closes if _per_instance(m)]
+    keepable: list[dict[str, str]] = []
+    if per_instance:
+        for instance in members:
+            key = _instance_key(instance)
+            if key and all(key != k["instance_key"] for k in keepable):
+                keepable.append({"instance_key": key, "label": str(instance.get("label") or "")})
+    variants = [
+        {
+            "lever_id": str(m.get("lever_id") or ""),
+            "title": str(m.get("title") or ""),
+            "edit_count": int(m.get("edit_count") or 0),
+            "covers_instance_keys": list(m.get("removes_instance_keys") or ()),
+            "when": "keep_some",
+        }
+        for m in per_instance
+        if m is not recommended
+    ]
+    return {"change": change, "keepable_instances": keepable, "variants": variants}
+
+
+def link_primary_locations(findings: Sequence[Mapping[str, Any]]) -> None:
+    """Mark the rows that repeat an object another finding already configures.
+
+    One object can be a row of several findings (an account that is both
+    kerberoastable and a delegation holder). Its change is configured in the
+    first finding that lists it (the view's order); every later occurrence
+    carries ``primary_location`` (that finding and row), and the first carries
+    ``None``. In place.
+    """
+    first: dict[str, dict[str, str]] = {}
+    for finding in findings:
+        for row in finding.get("objects") or ():
+            key = str(row.get("object_id") or row.get("row_key") or "")
+            if not key:
+                row["primary_location"] = None
+                continue
+            seen = first.get(key)
+            if seen is None:
+                first[key] = {
+                    "finding_key": str(finding.get("finding_key") or ""),
+                    "row_id": str(row.get("row_id") or ""),
+                }
+                row["primary_location"] = None
+            else:
+                row["primary_location"] = dict(seen)
+
+
+def no_target_fix(block: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Targets several rows reach with no change on the target itself (case "many to one").
+
+    Each entry is a target object two or more rows of the finding act on as
+    their source, when no closing method of the finding changes the target: the
+    client fixes each row separately. Data only; the surface words the line.
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    target_methods = False
+    for row in block.get("objects") or ():
+        closes = row.get("closes") or ()
+        if any(str(m.get("acts_on") or "") == "target" for m in closes):
+            target_methods = True
+        change = row.get("change") or {}
+        if str(change.get("acts_on") or "") != "source":
+            continue
+        for target in row.get("targets") or ():
+            key = str(target.get("object_id") or target.get("label") or "")
+            if not key:
+                continue
+            group = groups.setdefault(key, {"target": dict(target), "row_ids": []})
+            if row.get("row_id") not in group["row_ids"]:
+                group["row_ids"].append(row.get("row_id"))
+    if target_methods:
+        return []
+    return [g for g in groups.values() if len(g["row_ids"]) >= 2]
+
+
+def noun_for_type(kind: str) -> dict[str, str]:
+    """The noun an object type is counted in (``{"one", "other"}``)."""
+    one, other = _NOUN_BY_TYPE.get(str(kind or ""), _NOUN_DEFAULT)
+    return {"one": one, "other": other}
 
 
 def object_noun(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
@@ -541,6 +683,9 @@ def with_object_rows(view: Mapping[str, Any], *, domain: str = "") -> dict[str, 
         findings.append(item)
     if folded:
         link_shared_changes(findings)
+        link_primary_locations(findings)
+        for finding in findings:
+            finding["no_target_fix"] = no_target_fix(finding)
         _distinct_labels(findings)
     out["findings"] = findings
     return out
@@ -599,6 +744,7 @@ def constraints_for_choices(
     domain_wide_off: Iterable[str] = (),
     reasons: Mapping[str, str] | None = None,
     domain: str = "",
+    kept_instance_keys: Iterable[str] = (),
 ) -> dict[str, Any]:
     """The plan constraints of a selection (the reference of ``buildPlanRequest``).
 
@@ -613,8 +759,16 @@ def constraints_for_choices(
     plan picks the smallest set inside them. A mitigation is neither: it travels
     in ``mitigation_action_ids`` and closes nothing. A value a row does not offer
     is an error, so no object is left with a method that does not apply to it.
+
+    ``kept_instance_keys`` names the instances the client marked "must stay"
+    inside a change (a delegation target that has to remain): the action that
+    removes each of them is excluded, whichever method it belongs to, and every
+    other instance of the row keeps an edit of its own (the chosen method's
+    when it makes one per instance, else the first method that does).
     """
     choices = choices or {}
+    kept = {str(k) for k in kept_instance_keys if k}
+    kept_seen: set[str] = set()
     hardened = hardened or {}
     reasons = reasons or {}
     off = {str(c) for c in domain_wide_off}
@@ -658,6 +812,12 @@ def constraints_for_choices(
                         *method.get("fallback_action_ids", ()),
                     )
                 )
+                kept_here = [
+                    str(k) for k in row.get("instance_keys") or () if str(k) in kept
+                ]
+                if kept_here:
+                    kept_seen.update(kept_here)
+                    _keep_instances(allowed, closes, method, set(kept_here), row)
                 # A domain-wide change the client applies also acts here.
                 for cover in covers:
                     allowed.update(str(a) for a in cover.get("action_ids") or ())
@@ -693,12 +853,47 @@ def constraints_for_choices(
                     accepted.append(record)
             applicable |= allowed
             excluded |= every - allowed
-    return {
+    out: dict[str, Any] = {
         "cannot_change": sorted(excluded - applicable),
         "applicable_action_ids": sorted(applicable),
         "mitigation_action_ids": sorted(mitigations),
         "accepted_risk": sorted(accepted, key=lambda a: (a["finding_key"], a["id"])),
     }
+    if kept_seen:
+        out["kept_instance_keys"] = sorted(kept_seen)
+    return out
+
+
+def _keep_instances(
+    allowed: set[str],
+    closes: Sequence[Mapping[str, Any]],
+    chosen: Mapping[str, Any],
+    kept: set[str],
+    row: Mapping[str, Any],
+) -> None:
+    """Drop every action that removes a kept instance; give the others an edit each. In place."""
+    blocked = {
+        str(action)
+        for method in closes
+        for key, action in (method.get("instance_action_ids") or {}).items()
+        if str(key) in kept
+    }
+    allowed.difference_update(blocked)
+    ordered = [chosen, *(m for m in closes if m is not chosen)]
+    for key in row.get("instance_keys") or ():
+        key = str(key)
+        if key in kept:
+            continue
+        if any(
+            str((m.get("instance_action_ids") or {}).get(key) or "") in allowed
+            for m in closes
+        ):
+            continue
+        for method in ordered:
+            action = str((method.get("instance_action_ids") or {}).get(key) or "")
+            if action and action not in blocked:
+                allowed.add(action)
+                break
 
 
 __all__ = (
@@ -711,7 +906,10 @@ __all__ = (
     "constraints_for_choices",
     "fold_finding_rows",
     "joined",
+    "link_primary_locations",
     "link_shared_changes",
+    "no_target_fix",
+    "noun_for_type",
     "object_noun",
     "row_status",
     "with_object_rows",

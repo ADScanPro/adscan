@@ -144,12 +144,21 @@ def issuance_permitted(
 ) -> bool:
     """Whether a certificate may be requested from this CA now. Never raises.
 
-    Returns True without probing when no policy is active or the policy accepts
-    manual cleanup. Otherwise True only once an account in the revert cascade is
-    established to hold the revoke right on THIS CA; an error declines.
+    False first, whatever the policy, when the domain that owns the CA host is
+    outside the engagement scope: the request writes into that CA's database,
+    so the step is refused with the scope reason (one operator line and a
+    ``withheld`` row through the scope SSOT), never recorded as "not
+    reversible". Then True without probing when no policy is active or the
+    policy accepts manual cleanup. Otherwise True only once an account in the
+    revert cascade is established to hold the revoke right on THIS CA; an
+    error declines.
     """
     if shell is None:
         return True
+    if not _authority_in_scope(
+        shell, domain=domain, ca_name=ca_name, ca_host=ca_host, surface=surface, technique=technique
+    ):
+        return False
     try:
         if not _policy_requires_proof(shell):
             return True
@@ -195,6 +204,29 @@ def issuance_permitted(
     for graph_domain in dict.fromkeys(d for d in (str(domain or "").strip(), ca_domain) if d):
         stamp_declined_ca_steps(shell, domain=graph_domain)
     return False
+
+
+def _authority_in_scope(
+    shell: Any, *, domain: str, ca_name: str, ca_host: str, surface: str, technique: str
+) -> bool:
+    """The CA axis of the engagement scope, asked through the scope SSOT. Never raises."""
+    try:
+        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+            require_authority_in_scope,
+        )
+
+        return require_authority_in_scope(
+            shell,
+            ca_host=ca_host or ca_name,
+            ca_name=ca_name,
+            origin_domain=str(domain or ""),
+            surface=surface,
+            technique=technique,
+        )
+    except Exception as exc:  # noqa: BLE001 - an unread verdict never issues
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return False
 
 
 #: Attack steps whose execution needs a certificate authority to ISSUE a
@@ -363,8 +395,18 @@ async def require_reversal_capability(
 
     The probe itself drives its own short-lived connection through the async
     bridge (``run_async_sync`` offloads it to a worker thread under a running
-    loop), so nothing bound to this loop is created or kept.
+    loop), so nothing bound to this loop is created or kept. A CA whose domain
+    is outside the engagement scope returns the scope token, never the
+    reversibility one.
     """
+    if not _authority_in_scope(
+        shell, domain=domain, ca_name=ca_name, ca_host=ca_host, surface=surface, technique=technique
+    ):
+        from adscan_core.reporting.engagement_scope import (  # noqa: PLC0415
+            NOT_EXECUTED_OUTSIDE_SCOPE,
+        )
+
+        return NOT_EXECUTED_OUTSIDE_SCOPE
     if issuance_permitted(
         shell, domain=domain, ca_name=ca_name, ca_host=ca_host, surface=surface, technique=technique
     ):

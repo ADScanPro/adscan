@@ -19,7 +19,7 @@ catalog and regenerate.
 
 <!-- BEGIN GENERATED: technique-inventory -->
 
-**109 techniques** across 15 categories · 70 executed end to end · AD CS ESC1–ESC17 (13 classes executed, 4 detected only) · 99 reported finding types.
+**109 techniques** across 15 categories · 70 executed end to end · AD CS ESC1–ESC17 (13 classes executed, 4 detected only) · 103 reported finding types.
 
 ### ACL / ACE Abuse (18)
 

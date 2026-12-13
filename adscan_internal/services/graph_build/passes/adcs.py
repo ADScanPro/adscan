@@ -5,9 +5,15 @@ Moved from ``collector/persistence.py`` (bodies unchanged).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from adscan_core import telemetry
+from adscan_core.dc_topology import (
+    DomainControllers,
+    resolve_domain_controllers,
+    self_relay_only,
+)
 from adscan_core.directory_object_state import is_live
 from adscan_core.reporting.well_known_principals import is_worthless_victim_principal
 from adscan_core.rich_output import print_exception, print_info_debug, print_warning
@@ -20,7 +26,20 @@ from adscan_internal.services.collector.adcs_detectors._common import (
 from adscan_internal.services.collector.models import CollectionResult, CollectorEdge
 from adscan_internal.services.graph_build.edge_view import edges_of
 from adscan_internal.services.graph_build.passes._common import _upsert_derived_edge
+from adscan_internal.services.adcs_relay_transport import (
+    CAVEAT_NOTE_KEY,
+    ESC8_SELF_RELAY_KERBEROS_CAVEAT,
+    SELF_RELAY_NOTE_KEY,
+    self_relay_close_is_certain,
+)
 from adscan_internal.services.privileged_group_classifier import sid_rid
+from adscan_internal.services.relay_status_constants import (
+    ADCS_SELF_RELAY_CLIENT_SENTENCE,
+    ADCS_SELF_RELAY_REASON_CODE,
+    CLIENT_SAFE_REASON_KEY,
+    CLOSE_REASON_CODE_KEY,
+    CONFIGURATION_CLOSE_STATUS,
+)
 
 
 # ESC relations whose target is Domain Admins after impersonation.
@@ -143,6 +162,110 @@ _ESC9_BFS_MAX_DEPTH = 8
 _ADCS_FINDING_STATE_NOTE = "adcs_finding_state"
 
 
+#: Primary group RIDs of a domain controller computer object: writable DCs
+#: (516) and read-only DCs (521). A read-only DC counts as a coercible DC here:
+#: counting one more DC can only keep a relay step open, never close it.
+_DC_PRIMARY_GROUP_RIDS: frozenset[int] = frozenset({516, 521})
+
+
+def _domain_dc_topology(
+    result: CollectionResult, domain_data: Mapping[str, Any] | None
+) -> DomainControllers | None:
+    """The domain's DCs: ``domains_data`` unioned with the directory's DC objects.
+
+    The directory listing is required: ``domains_data`` alone may record only
+    the PDC, and a DC set that misses a controller would close a step another DC
+    keeps open. Returns ``None`` when the directory listed no DC computer, so
+    the self-relay decision stays indeterminate (the step stays as it is).
+    """
+    records: list[tuple[tuple[str, ...], str | None]] = []
+    for node in result.nodes.values():
+        if str(node.kind) != "Computer":
+            continue
+        props = node.properties or {}
+        try:
+            primary_group = int(props.get("primarygroupid"))
+        except (TypeError, ValueError):
+            continue
+        if primary_group not in _DC_PRIMARY_GROUP_RIDS:
+            continue
+        fqdn = str(props.get("dnshostname") or "").strip()
+        aliases = tuple(
+            a
+            for a in (
+                fqdn,
+                str(props.get("samaccountname") or "").strip(),
+                str(props.get("ip_address") or "").strip(),
+            )
+            if a
+        )
+        if aliases:
+            records.append((aliases, fqdn or None))
+    if not records:
+        return None
+    recorded = resolve_domain_controllers(domain_data or {})
+    return recorded.including_dc_records(records)
+
+
+def _relay_endpoint_host(
+    edge: CollectorEdge, template_lookup: Mapping[str, Any]
+) -> str:
+    """The host an AD CS relay step relays to: the certification authority's host."""
+    host = str((edge.notes or {}).get("ca_host") or "").strip()
+    if host:
+        return host
+    ca_node = template_lookup.get(edge.target_object_id.upper())
+    props = getattr(ca_node, "properties", None) or {}
+    return str(props.get("dns_hostname") or props.get("dnshostname") or "").strip()
+
+
+def _relay_step_topology_outcome(
+    relation: str, entries: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str | None]:
+    """The notes and status a self-relay topology gives this relay step.
+
+    The topology is "self-relay only" when EVERY certification authority the step
+    relays to sits on the domain's only domain controller (``self_relay_only`` is
+    ``True`` for each). One CA on another host, or one answer that is not certain,
+    returns ``({}, None)``: a false outcome hides a real avenue.
+
+    Under that topology the outcome depends on whether the relation has a
+    Kerberos variant (``adcs_relay_transport``):
+
+    * No Kerberos variant (ESC11, over MS-ICPR/RPC): the only transport is NTLM,
+      which a host does not accept back from itself, so the step is certainly
+      closed (``closed_by_configuration``).
+    * Kerberos variant (ESC8, HTTP web enrollment): the Kerberos relay path for
+      this same-host case is patch-level dependent and cannot be observed
+      remotely, so the step stays open with a caveat naming the Kerberos path,
+      never a positive close (the same conditional-open treatment the NTLMv1
+      relay builder gives its partial close).
+    """
+    if not entries or any(entry.get("self_relay_only") is not True for entry in entries):
+        return {}, None
+    hosts = sorted(
+        {str(entry.get("relay_endpoint_host") or "") for entry in entries} - {""}
+    )
+    if self_relay_close_is_certain(relation, self_relay_only=True):
+        return (
+            {
+                CLOSE_REASON_CODE_KEY: ADCS_SELF_RELAY_REASON_CODE,
+                "blocked_reason": ADCS_SELF_RELAY_CLIENT_SENTENCE,
+                CLIENT_SAFE_REASON_KEY: ADCS_SELF_RELAY_CLIENT_SENTENCE,
+                "relay_endpoint_hosts": hosts,
+            },
+            CONFIGURATION_CLOSE_STATUS,
+        )
+    return (
+        {
+            CAVEAT_NOTE_KEY: ESC8_SELF_RELAY_KERBEROS_CAVEAT,
+            SELF_RELAY_NOTE_KEY: True,
+            "relay_endpoint_hosts": hosts,
+        },
+        None,
+    )
+
+
 def _result_has_enterprise_ca(result: CollectionResult) -> bool:
     """Return True when the collection found at least one EnterpriseCA node."""
     return any(str(n.kind) == "EnterpriseCA" for n in result.nodes.values())
@@ -155,6 +278,7 @@ def _persist_esc_compromise_steps(
     result: CollectionResult,
     sid_to_graph_id: dict[str, str],
     edge_index: "attack_graph_service.EdgeUpsertIndex | None" = None,
+    domain_data: Mapping[str, Any] | None = None,
 ) -> int:
     """Re-emit ADCSESC* edges with the impersonated principal as target.
 
@@ -173,8 +297,14 @@ def _persist_esc_compromise_steps(
           attacker must additionally hold user-write rights over a puppet
           account whose UPN they can swap. The source of the derived edge is
           the writer, not the enroll-principal (which is often Domain Users).
-        * ``ADCSESC8/11`` target Domain Controllers (NTLM relay → cert as a
-          DC computer account).
+        * ``ADCSESC8/11`` target Domain Controllers (relay → cert as a DC
+          computer account). When the domain's only domain controller is also
+          the host of every certification authority the step relays to, the
+          NTLM path cannot work (a host does not accept its own authentication
+          back): an NTLM-only relation (ESC11) is ``closed_by_configuration``
+          with a topology reason, while ESC8 (a Kerberos variant exists, whose
+          same-host feasibility is patch-level dependent) stays open with a
+          caveat (:func:`_relay_step_topology_outcome`).
         * ``ADCSESC12`` is sourced at the CA HOST (its administrators can use
           the CA signing key held in the YubiHSM) and targets Domain Admins
           (a certificate forged with the CA key can name any principal).
@@ -228,6 +358,10 @@ def _persist_esc_compromise_steps(
 
     template_lookup = {oid.upper(): node for oid, node in result.nodes.items()}
     dn_to_graph_id = _build_dn_to_graph_id_map(result, sid_to_graph_id)
+    # The domain's DC topology for the relay steps' self-relay decision, read
+    # once: what ``domains_data`` recorded, unioned with the DC computer objects
+    # the directory listed. ``None`` when the directory listed no DC.
+    dc_topology = _domain_dc_topology(result, domain_data)
     # The certification authorities by name, once: the steps a CA setting
     # produces read the setting stored on the CA object.
     cas_by_name: dict[str, Any] = {}
@@ -457,6 +591,12 @@ def _persist_esc_compromise_steps(
         vulnerable = _build_esc_vulnerable_resource_entry(
             edge=edge, template_lookup=template_lookup, cas_by_name=cas_by_name
         )
+        relay_endpoint = ""
+        reflection_only: bool | None = None
+        if relation in _ESC_TO_DOMAIN_CONTROLLERS:
+            relay_endpoint = _relay_endpoint_host(edge, template_lookup)
+            if dc_topology is not None and relay_endpoint:
+                reflection_only = self_relay_only(dc_topology, relay_endpoint)
         aggregated[(from_id, relation, target_id)].append(
             {
                 "vulnerable": vulnerable,
@@ -465,6 +605,8 @@ def _persist_esc_compromise_steps(
                 "impersonation_method": impersonation_method,
                 "impersonated_principal_hint": impersonated_principal_hint,
                 "raw_notes_extra": {},
+                "relay_endpoint_host": relay_endpoint,
+                "self_relay_only": reflection_only,
             }
         )
 
@@ -540,6 +682,16 @@ def _persist_esc_compromise_steps(
         if instances:
             notes[INSTANCES_KEY] = instances
 
+        status = "discovered"
+        if relation in _ESC_TO_DOMAIN_CONTROLLERS:
+            topology_notes, topology_status = _relay_step_topology_outcome(
+                relation, entries
+            )
+            if topology_notes:
+                notes.update(topology_notes)
+            if topology_status:
+                status = topology_status
+
         created += _upsert_derived_edge(
             graph,
             edge_index=edge_index,
@@ -547,6 +699,7 @@ def _persist_esc_compromise_steps(
             to_id=to_id,
             relation=relation,
             notes=notes,
+            status=status,
         )
 
     # ESC14 variant A — decoupled from the SAN-UPN / victim-enroll machinery

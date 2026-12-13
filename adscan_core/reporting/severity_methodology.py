@@ -26,9 +26,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from adscan_core.cvss.severity_mapper import severity_bands
-from adscan_core.reporting.i18n.formatting import format_decimal
-from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, pgettext, pgettext_noop, tr
+from adscan_core.reporting.i18n.formatting import format_decimal, format_list, format_percent
+from adscan_core.reporting.i18n.runtime import (
+    gettext,
+    gettext_noop,
+    pgettext,
+    pgettext_noop,
+    tr,
+)
 from adscan_core.reporting.i18n.formatting import join_sentences
 
 #: The lowest band as the published table names it (``severity_bands``); the
@@ -75,25 +80,21 @@ ATTACK_STEP_INPUTS: tuple[tuple[str, str], ...] = (
         gettext_noop("Password recovered"),
         gettext_noop(
             "For a step that roasts an account, whether that account's own ticket "
-            "was cracked. The step carries the account's grade. A Tier 0 account "
-            "is High until its password is recovered and Critical once it is, any "
-            "other account Medium and then High, the same grade the finding gives "
-            "that account."
+            "was cracked. A recovered password ranks the step ahead of one whose "
+            "password was not recovered."
         ),
     ),
 )
 
-#: The two consequences of those inputs that explain most of what a reader sees,
-#: stated so a surprising row can be checked rather than queried.
+#: The consequence of those inputs that explains most of what a reader sees on
+#: a route, stated so a surprising order can be checked rather than queried.
+#: The route order grades no finding (second auditor review B2): the band rules
+#: are the attack-step model's, set out in the instance block.
 ATTACK_STEP_RULES: tuple[str, ...] = (
     gettext_noop(
-        "A step that lands on a Tier 0 asset from an account that is not already "
-        "privileged is Critical: it crosses the containment boundary."
-    ),
-    gettext_noop(
-        "A step between two accounts that already control the domain is "
-        "Informational. It describes how Active Directory is built rather than a "
-        "weakness anyone introduced."
+        "A step between two accounts that already control the domain ranks last. "
+        "It describes how Active Directory is built rather than a weakness anyone "
+        "introduced, and it is never a finding."
     ),
 )
 
@@ -134,11 +135,116 @@ FINDING_INPUTS: tuple[tuple[str, str], ...] = (
 )
 
 #: The invariants of the per-finding overlay, so a reader can predict it.
+#: How a finding built from attack steps is graded (per-instance model,
+#: ``adscan_core.severity_model``, spec 2026-12-07). The rules are the model's
+#: own band-rule sentences (``severity_model.words.RULE_WORDS``).
+INSTANCE_HEADING = gettext_noop("How a finding built from attack steps is graded")
+INSTANCE_LEAD = gettext_noop(
+    "Each place the step occurs in this directory is graded on its own, and the finding "
+    "takes the grade of the worst one. The same inputs always produce the same grade."
+)
+#: How the model's grade and the per-finding rule combine (second review B1).
+INSTANCE_COMPOSITION = gettext_noop(
+    "A finding the model grades takes the model's band, and prints the ADscan vector of its "
+    "worst place, which recomputes to that band. A place the model does not grade (the account "
+    "taking the step already holds Tier 0, the step crosses no tier and exposes no password, or "
+    "the source is not an account) adds nothing to the grade. A finding the model does not grade "
+    "at all keeps the finding's own rule, set out under the next heading."
+)
+#: The one exception to "the vector recomputes to the band shown" (auditor review
+#: 3, N2): a finding that rests on an inference is held at the grade its evidence
+#: supports. Worded with the findings it covers, read from the SSOT.
+INSTANCE_PENDING_CAP = gettext_noop(
+    "One exception: a finding that rests on an inference only you can settle ({titles}) is "
+    "held at High while your confirmation is pending, and the report states the grade it takes "
+    "once confirmed. Its vector recomputes to that confirmed grade, not to the High shown."
+)
+INSTANCE_INPUTS: tuple[tuple[str, str], ...] = (
+    (
+        gettext_noop("Tier jump"),
+        gettext_noop(
+            "The tier of the account taking the step and the tier it reaches. Tier 0 control "
+            "weighs most, then an escalation-capable Tier 0 object, then Tier 1, then the "
+            "password of an account in the same tier."
+        ),
+    ),
+    (
+        gettext_noop("Access"),
+        gettext_noop(
+            "For a step that opens a host, how much it grants there. Full administration "
+            "weighs most, then database administration, which runs commands as the SQL "
+            "service account, then a remote session, then a database session."
+        ),
+    ),
+    (
+        gettext_noop("Who can use it"),
+        gettext_noop(
+            "The share of the domain's enabled accounts outside Tier 0 that can take the "
+            "step: the accounts that hold the right, directly or through nested group "
+            "membership, or, for an attack the protocol itself allows, such as "
+            "Kerberoasting, every account the protocol lets make the request. The routes "
+            "that pass through the step do not widen it. A step that needs no credential "
+            "at all ranks above every account."
+        ),
+    ),
+    (
+        gettext_noop("Evidence"),
+        gettext_noop(
+            "Whether the step was executed, attempted without success or not executed. An "
+            "executed step counts in full whatever the technique. A step that was not "
+            "executed is discounted by how reliable the technique is, slightly for a "
+            "direct right and more for one that depends on recovering a password."
+        ),
+    ),
+)
+INSTANCE_VECTOR_NOTE = gettext_noop(
+    "Each of these findings prints its ADscan vector, a short code that names the inputs of "
+    "its worst instance, so the grade can be recomputed with the tables below."
+)
+INSTANCE_FORMULA: tuple[str, ...] = (
+    gettext_noop(
+        "Score: 100 times the tier-jump weight, times the access weight, times the reach "
+        "weight, times the likelihood. The score is kept to one decimal, rounding a half up, "
+        "and every later step uses that rounded score."
+    ),
+    gettext_noop(
+        "Likelihood: 1 for a step executed in this assessment, and for a password that was "
+        "recovered or a credential that was confirmed to work. Otherwise 0.60 plus 0.40 times "
+        "the technique's exploitability, from the technique table, after the account "
+        "adjustments. After those adjustments the exploitability is never below {floor} and "
+        "never above {ceiling}."
+    ),
+    gettext_noop(
+        "Band: inside Tier 0 the band rules below fix the band, and the rounded score is placed "
+        "inside it as its lower bound, plus its width times the share of the way the score has "
+        "gone from 55 to 100, counted between 0 and 1. The one Tier 0 rule that fixes no band is "
+        "the generated-password rule: there the band is the one the score falls in. Outside Tier "
+        "0 the band is the one the score falls in, kept inside that band."
+    ),
+    gettext_noop(
+        "Information read without a credential crosses no tier and is graded only once it was "
+        "observed: its score is 100 times the weight of what it discloses, from the disclosure "
+        "table, and the band is the one the score falls in, never above Medium. The same cap "
+        "holds for every finding of the class, whichever rule stamps it."
+    ),
+)
+#: The per-technique table's columns (second review B2: the exploitability of
+#: every graded technique is published).
+INSTANCE_TABLE_TITLES: dict[str, str] = {
+    "jump": gettext_noop("Tier jump weights"),
+    "control": gettext_noop("Access weights"),
+    "reach": gettext_noop("Who can use it: brackets and weights"),
+    "account": gettext_noop("Account adjustments to the exploitability"),
+    "technique": gettext_noop("Techniques: type, access and exploitability"),
+    "disclosure": gettext_noop("Information read without a credential: what it discloses"),
+}
+
 FINDING_RULES: tuple[str, ...] = (
     gettext_noop(
         "The observation can only raise a grade, never lower one. Where the two "
-        "differ, the card carries the baseline band beside the grade the finding is "
-        "rated and counted at."
+        "differ, the card carries the catalog baseline band beside the grade the finding "
+        "is rated and counted at. A finding graded by the per-instance model shows its "
+        "band alone, with no baseline and no score beside it."
     ),
     gettext_noop(
         "An absent control is capped at High even on a Tier 0 account, because the "
@@ -149,16 +255,15 @@ FINDING_RULES: tuple[str, ...] = (
         "to have somewhere to go."
     ),
     gettext_noop(
-        "A roasting finding is graded account by account, on each account's own "
-        "tier and on whether its own password was recovered. A Tier 0 account is "
-        "High until then and Critical after, any other account Medium and then "
-        "High. The finding takes its highest account, so recovering an ordinary "
-        "account's password never makes an uncracked Tier 0 account Critical."
+        "A roasting or poisoning finding is graded account by account by the "
+        "attack-step model, on each account's own tier and on whether its own "
+        "password was recovered. The finding takes its worst account, so "
+        "recovering an ordinary account's password never changes the grade of an "
+        "uncracked Tier 0 account."
     ),
     gettext_noop(
-        "AS-REP roasting scores above Kerberoasting in every one of those cases, "
-        "inside the same band, because it needs no credential at all, only an "
-        "account name."
+        "AS-REP roasting scores above Kerberoasting for the same account, because "
+        "it needs no credential at all, only an account name."
     ),
 )
 
@@ -386,10 +491,396 @@ def _band_row(label: str, span: str) -> dict[str, str]:
     return {"label": pgettext("severity", label), "range": shown}
 
 
+#: Band rules in the order a reader checks them (all of ``RULE_WORDS``).
+_RULE_ORDER: tuple[str, ...] = (
+    "direct_tier0_direct",
+    "direct_tier0_escalation",
+    "probabilistic_tier0",
+    "probabilistic_tier0_managed",
+    "timeroast_random_password",
+    "access_tier0_direct",
+    "access_tier0_direct_low",
+    "access_tier0_escalation",
+    "tier1_broad_reach_floor",
+    "outside_tier0",
+    "outside_tier0_reach_limit",
+    "disclosure",
+)
+
+#: The worked examples: golden cases a reader recomputes from the tables alone.
+_WORKED_EXAMPLES: tuple[str, ...] = ("G34", "G3", "G16", "G37")
+
+
+def _instance_rules() -> tuple[str, ...]:
+    """Every band rule of the per-instance model, in the model's own wording."""
+    from adscan_core.severity_model.words import RULE_WORDS  # noqa: PLC0415
+
+    return tuple(RULE_WORDS[key] for key in _RULE_ORDER)
+
+
+def _weight(value: float) -> str:
+    return format_decimal(value, 2)
+
+
+def _instance_tables() -> list[dict[str, object]]:
+    """The published tables, rendered from ``tables_payload`` (never retyped)."""
+    from adscan_core.severity_model import tables as T  # noqa: PLC0415
+    from adscan_core.severity_model.catalog_profile import TECHNIQUE_PROFILE  # noqa: PLC0415
+    from adscan_core.severity_model.words import (  # noqa: PLC0415
+        ACCOUNT_WORDS,
+        CLASS_WORDS,
+        CONTROL_WORDS,
+        JUMP_WORDS,
+        REACH_WORDS,
+    )
+
+    token = gettext("Vector code")
+    weight = gettext("Weight")
+    jump_rows = [
+        [gettext(JUMP_WORDS[j]), j.value, _weight(w)] for j, w in T.JUMP_WEIGHT.items()
+    ]
+    # A disclosure crosses no tier: its weight is what it discloses.
+    jump_rows.append(
+        [
+            gettext(JUMP_WORDS[T.Jump.DISCLOSURE]),
+            T.Jump.DISCLOSURE.value,
+            gettext("The disclosure table's weight"),
+        ]
+    )
+    control_rows = [
+        [
+            gettext(CONTROL_WORDS[c])
+            if CONTROL_WORDS[c]
+            else gettext("Not an access step"),
+            c.value,
+            _weight(w),
+        ]
+        for c, w in T.CONTROL_WEIGHT.items()
+    ]
+    shares = {
+        T.Reach.ALL: tr(
+            "{share} or more, or a group that holds every account",
+            share=format_percent(100 * T.REACH_SHARE_ALL),
+        ),
+        T.Reach.MOST: tr(
+            "{share} or more", share=format_percent(100 * T.REACH_SHARE_MOST)
+        ),
+        T.Reach.LARGE: tr(
+            "{share} or more", share=format_percent(100 * T.REACH_SHARE_LARGE)
+        ),
+        T.Reach.DEPARTMENT: tr(
+            "{share} or more", share=format_percent(100 * T.REACH_SHARE_DEPARTMENT)
+        ),
+        T.Reach.FEW: gettext("Two accounts or more, below the previous line"),
+        T.Reach.ONE: gettext("Exactly one account"),
+        T.Reach.NONE: gettext("No enabled account outside Tier 0"),
+        T.Reach.UNAUTH: gettext("No credential needed"),
+    }
+    reach_rows = [
+        [gettext(REACH_WORDS[r]), r.value, shares[r], _weight(T.REACH_WEIGHT[r])]
+        for r in reversed(T.REACH_ORDER)
+    ]
+    account_rows = [
+        [
+            gettext(ACCOUNT_WORDS["verified"])
+            + " / "
+            + gettext("found and not yet confirmed"),
+            "v",
+            tr(
+                "Exploitability set to {x}; a confirmed credential counts as executed",
+                x=_weight(T.FOUND_CREDENTIAL_UNVERIFIED_X),
+            ),
+        ],
+        [
+            gettext(ACCOUNT_WORDS["managed_password"]),
+            "m",
+            tr("Exploitability set to {x}", x=_weight(T.MANAGED_PASSWORD_X)),
+        ],
+        [
+            gettext(ACCOUNT_WORDS["aes_only"]),
+            "a",
+            tr("Exploitability times {f}", f=_weight(T.AES_ONLY_FACTOR)),
+        ],
+        [
+            gettext(ACCOUNT_WORDS["old_password"]),
+            "o",
+            tr("Exploitability times {f}", f=_weight(T.OLD_PASSWORD_FACTOR)),
+        ],
+        [
+            gettext(ACCOUNT_WORDS["wordlist_failed"]),
+            "w",
+            tr(
+                "Exploitability times {f}, for an attempted crack only",
+                f=_weight(T.WORDLIST_FAILED_FACTOR),
+            ),
+        ],
+        [gettext(ACCOUNT_WORDS["cracked"]), "c", gettext("Counts as executed")],
+    ]
+    technique_rows = []
+    for key in sorted(TECHNIQUE_PROFILE):
+        row = TECHNIQUE_PROFILE[key]
+        # Only the techniques a finding of this report can be graded through: a
+        # step nothing emits, a CVE or coercion, or a step with no finding key is
+        # not listed (pentester review 3, NP3).
+        if not row.get("model_graded", True) or not row.get("grades_finding"):
+            continue
+        cls = T.TechniqueClass(str(row["class"]))
+        technique_rows.append(
+            [
+                str(row.get("label") or key),
+                key,
+                gettext(CLASS_WORDS[cls]),
+                str(row["control"]),
+                _weight(float(row["x"])),
+            ]  # type: ignore[arg-type]
+        )
+    disclosure_rows = [
+        [label, key, _weight(impact)]
+        for key, (impact, label, _vuln_key) in sorted(T.DISCLOSURE_TECHNIQUES.items())
+    ]
+    return [
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["jump"]),
+            "columns": [gettext("Tier jump"), token, weight],
+            "rows": jump_rows,
+        },
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["control"]),
+            "columns": [gettext("Access"), token, weight],
+            "rows": control_rows,
+        },
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["reach"]),
+            "columns": [
+                gettext("Who can use it"),
+                token,
+                gettext("Share of the enabled accounts outside Tier 0"),
+                weight,
+            ],
+            "rows": reach_rows,
+        },
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["account"]),
+            "columns": [gettext("Account fact"), gettext("Flag"), gettext("Effect")],
+            "rows": account_rows,
+        },
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["technique"]),
+            "columns": [
+                gettext("Technique"),
+                token,
+                gettext("Type"),
+                gettext("Access"),
+                gettext("Exploitability"),
+            ],
+            "rows": technique_rows,
+        },
+        {
+            "title": gettext(INSTANCE_TABLE_TITLES["disclosure"]),
+            "columns": [gettext("What is read"), token, weight],
+            "rows": disclosure_rows,
+        },
+    ]
+
+
+def _formula_lines() -> list[str]:
+    """The formula sentences, with the exploitability bounds read from the tables."""
+    from adscan_core.severity_model.tables import X_CEILING, X_FLOOR  # noqa: PLC0415
+
+    first, likelihood, *rest = INSTANCE_FORMULA
+    return [
+        gettext(first),
+        tr(likelihood, floor=_weight(X_FLOOR), ceiling=_weight(X_CEILING)),
+        *(gettext(line) for line in rest),
+    ]
+
+
+def _pending_cap_sentence() -> str:
+    """The confirmation-pending cap, naming the model-graded findings it covers."""
+    from adscan_core.reporting.finding_confidence import (  # noqa: PLC0415
+        model_graded_pending_keys,
+    )
+    from adscan_core.reporting.vuln_catalog_meta import vuln_title  # noqa: PLC0415
+
+    titles = [vuln_title(key) or key for key in model_graded_pending_keys()]
+    if not titles:
+        return ""
+    return tr(INSTANCE_PENDING_CAP, titles=format_list(titles))
+
+
+def _finding_rule_sentence() -> str:
+    """Which techniques the model leaves to their finding's own rule."""
+    from adscan_core.severity_model.catalog_profile import TECHNIQUE_PROFILE  # noqa: PLC0415
+    from adscan_core.severity_model.tables import finding_rule_techniques  # noqa: PLC0415
+
+    labels = [
+        str(TECHNIQUE_PROFILE[key].get("label") or key)
+        for key in finding_rule_techniques()
+    ]
+    return join_sentences(
+        [
+            tr(
+                "A CVE or a coercion that the scanner observes on a host is not graded by this "
+                "model, because no account in the directory exercises it: its finding follows its "
+                "own rule, which reads whether a relay target exists and whether the step was "
+                "executed. These are: {techniques}.",
+                techniques=", ".join(labels),
+            ),
+            gettext(
+                "A guest or anonymous session is not graded as a step: what it disclosed is "
+                "graded, from the disclosure table. A step that grades no finding of this "
+                "report is not listed in the technique table."
+            ),
+        ]
+    )
+
+
+def _worked_examples() -> list[dict[str, object]]:
+    """Golden cases with every number of their arithmetic, in the report language."""
+    from adscan_core.severity_model.explain import explain  # noqa: PLC0415
+    from adscan_core.severity_model.golden import GOLDEN_CASES  # noqa: PLC0415
+    from adscan_core.severity_model.tables import (
+        LIKELIHOOD_BASE,
+        LIKELIHOOD_SPAN,
+        PLACEMENT_OFFSET,
+    )  # noqa: PLC0415
+    from adscan_core.severity_model.words import RULE_WORDS  # noqa: PLC0415
+
+    by_case = {case.case: case for case in GOLDEN_CASES}
+    out: list[dict[str, object]] = []
+    for case_id in _WORKED_EXAMPLES:
+        case = by_case.get(case_id)
+        if case is None:
+            continue
+        ex = explain(case.vector)
+        lines: list[str] = []
+        if ex.proven:
+            lines.append(
+                gettext(
+                    "Likelihood: 1, the step was executed or the password recovered."
+                )
+            )
+        else:
+            if ex.exploitability != ex.exploitability_table:
+                lines.append(
+                    tr(
+                        "Exploitability: {table} in the technique table, {x} after the account adjustments.",
+                        table=_weight(ex.exploitability_table),
+                        x=_weight(ex.exploitability),
+                    )
+                )
+            lines.append(
+                tr(
+                    "Likelihood: {base} + {span} × {x} = {l}.",
+                    base=_weight(LIKELIHOOD_BASE),
+                    span=_weight(LIKELIHOOD_SPAN),
+                    x=_weight(ex.exploitability),
+                    l=format_decimal(ex.likelihood, 3),
+                )
+            )
+        lines.append(
+            tr(
+                "Score: 100 × {j} × {c} × {r} × {l} = {raw}, kept to one decimal as {rounded}.",
+                j=_weight(ex.jump_weight),
+                c=_weight(ex.control_weight),
+                r=_weight(ex.reach_weight),
+                l=format_decimal(ex.likelihood, 3),
+                raw=format_decimal(ex.raw_exact, 2),
+                rounded=format_decimal(ex.raw),
+            )
+        )
+        lines.append(gettext(RULE_WORDS[ex.rule]))
+        band = pgettext("severity", ex.band.value.capitalize())
+        if ex.placed:
+            lines.append(
+                tr(
+                    "Placed in the band: {low} + {width} × ({raw} - {offset}) ÷ 45, counted between 0 and 1, = {score}. Grade: {band}.",
+                    low=format_decimal(ex.band_low),
+                    width=format_decimal(ex.band_high - ex.band_low),
+                    raw=format_decimal(ex.raw),
+                    offset=format_decimal(100 * PLACEMENT_OFFSET),
+                    score=format_decimal(ex.score),
+                    band=band,
+                )
+            )
+        else:
+            lines.append(
+                tr(
+                    "The score falls in the {band} band ({range}). Grade: {band}, {score}.",
+                    band=band,
+                    range=_band_range(ex.band),
+                    score=format_decimal(ex.score),
+                )
+            )
+        # The vector is the whole statement of the case; the golden label is
+        # developer text and is not printed.
+        out.append({"vector": case.vector, "lines": lines})
+    return out
+
+
+def _band_range(band: object) -> str:
+    """The published range of one band (the ``bands`` table), in the report language."""
+    from adscan_core.severity_model.tables import Band  # noqa: PLC0415
+
+    order = (Band.CRITICAL, Band.HIGH, Band.MEDIUM, Band.LOW, Band.INFO)
+    rows = _band_spans()
+    return rows[order.index(band)]["range"]  # type: ignore[arg-type]
+
+
+def _placement_bounds() -> str:
+    """The bounds a score is placed or kept between, per band (``BAND_SPANS``)."""
+    from adscan_core.severity_model.tables import BAND_SPANS, Band  # noqa: PLC0415
+
+    parts = [
+        tr(
+            "{band} {low} to {high}",
+            band=pgettext("severity", band.value.capitalize()),
+            low=format_decimal(BAND_SPANS[band][0]),
+            high=format_decimal(BAND_SPANS[band][1]),
+        )
+        for band in (Band.CRITICAL, Band.HIGH, Band.MEDIUM, Band.LOW)
+    ]
+    return tr(
+        "The bounds a score is placed between, or kept between, in each band: {bounds}.",
+        bounds=", ".join(parts),
+    )
+
+
+def _band_spans() -> list[dict[str, str]]:
+    """The bands on the model's 0 to 100 scale, from ``BAND_SPANS``."""
+    from adscan_core.severity_model.tables import BAND_SPANS, Band  # noqa: PLC0415
+
+    rows: list[dict[str, str]] = []
+    upper = 100.0
+    for band in (Band.CRITICAL, Band.HIGH, Band.MEDIUM, Band.LOW):
+        low = BAND_SPANS[band][0]
+        rows.append(
+            {
+                "label": pgettext("severity", band.value.capitalize()),
+                "range": tr(
+                    "{low} to {high}",
+                    low=format_decimal(low),
+                    high=format_decimal(upper),
+                ),
+            }
+        )
+        upper = round(low - 0.1, 1)
+    rows.append(
+        {
+            "label": pgettext("severity", "Info"),
+            "range": tr(
+                "{low} to {high}", low=format_decimal(0.0), high=format_decimal(upper)
+            ),
+        }
+    )
+    return rows
+
+
 def severity_methodology_view(
     frameworks: Sequence[str] | None = None,
     *,
     no_framework_applies: bool = False,
+    method_changed: int = 0,
 ) -> dict[str, object]:
     """Return the annex as the render context both tiers consume.
 
@@ -398,42 +889,73 @@ def severity_methodology_view(
             these are cited as regimes; ``None`` cites none.
         no_framework_applies: The assessor decided no compliance framework
             applies to the organisation (worded as that decision).
+        method_changed: How many findings of this report show a different band
+            from an earlier report because the grading method changed
+            (``adscan_severity.method_changed_findings``). The method-change
+            notice is printed only when it is above zero.
 
     Returns:
         A mapping with the two graded models and the CVSS note, ready to loop
         over in a template. No engine state is read, so it is safe to call from
         a dependency-light surface.
     """
+    from adscan_core.severity_model.tables import MODEL_VERSION, VECTOR_PREFIX  # noqa: PLC0415
+
     return {
         "bands": {
-            "heading": gettext("The bands a score falls in"),
+            "heading": gettext("The bands a grade falls in"),
             "lead": gettext(
-                "The attack-step grade and the finding grade, set out "
-                "below, are both reported on this 0 to 10 scale and these "
-                "bands, so a number anywhere in this report can be placed "
-                "without looking it up."
+                "Every grade is computed on a scale of 0 to 100 and reported as one of these "
+                "bands. The report prints the band; the scores each band covers are listed so a "
+                "recomputed score can be placed."
             ),
-            "rows": [_band_row(label, span) for label, span in severity_bands()],
+            "rows": _band_spans(),
         },
         "attack_step": {
-            "heading": gettext("How an attack step is graded"),
+            "heading": gettext("How the steps of an attack path are ordered"),
             "lead": gettext(
-                "Five inputs decide the grade, and the same inputs always "
-                "produce the same rating. The inputs and the rules below "
-                "determine which band a step lands in; the per-technique "
-                "baseline figures behind them are available to your auditor "
-                "on request."
+                "Inside an attack path the steps are ordered by the inputs below, and the "
+                "same inputs always produce the same rating. This order ranks the steps of a "
+                "route; it grades no finding. A finding built from attack steps is graded by "
+                "the model under the next heading."
             ),
             "inputs": [
                 {"name": gettext(name), "body": gettext(body)} for name, body in ATTACK_STEP_INPUTS
             ],
             "rules": [gettext(rule) for rule in ATTACK_STEP_RULES],
         },
+        "instance": {
+            "heading": gettext(INSTANCE_HEADING),
+            "lead": join_sentences(
+                [gettext(INSTANCE_LEAD), gettext(INSTANCE_VECTOR_NOTE)]
+            ),
+            "composition": join_sentences(
+                [gettext(INSTANCE_COMPOSITION), _pending_cap_sentence()]
+            ),
+            "inputs": [
+                {"name": gettext(name), "body": gettext(body)}
+                for name, body in INSTANCE_INPUTS
+            ],
+            "formula": [*_formula_lines(), _placement_bounds()],
+            "rules": [gettext(rule) for rule in _instance_rules()],
+            "not_graded": _finding_rule_sentence(),
+            "tables": _instance_tables(),
+            "examples_heading": gettext(
+                "Worked examples, recomputed from the tables above"
+            ),
+            "examples": _worked_examples(),
+            "version": tr(
+                "Model {version}, vector prefix {prefix}.",
+                version=MODEL_VERSION,
+                prefix=VECTOR_PREFIX,
+            ),
+        },
         "finding": {
             "heading": gettext("How a finding is graded"),
             "lead": gettext(
-                "Three inputs. Two are the same in every assessment, and the "
-                "third is what this directory supplies."
+                "A finding the attack-step model does not grade (a configuration, a CVE or a "
+                "coercion the scanner observes) is graded on three inputs. Two are the same in "
+                "every assessment, and the third is what this directory supplies."
             ),
             "inputs": [{"name": gettext(name), "body": gettext(body)} for name, body in FINDING_INPUTS],
             "rules": [gettext(rule) for rule in FINDING_RULES],
@@ -442,6 +964,43 @@ def severity_methodology_view(
             "heading": gettext(NO_CVSS_COLUMN_HEADING),
             "body": no_cvss_column_body(
                 frameworks, no_framework_applies=no_framework_applies
+            ),
+        },
+        "compliance": {
+            "heading": gettext("How the findings under a framework are sorted"),
+            "body": gettext(
+                "Each control lists the open findings mapped to it, at any band. For triage, "
+                "ADscan sorts them into two groups, the same in every framework. The first holds "
+                "the Critical and High findings and the second the Medium and Low ones, and an "
+                "Informational finding is recorded as an observation. This is a triage of the "
+                "evidence, not an opinion on conformity, which belongs to your auditor and their "
+                "own scheme. A finding awaiting your confirmation is recorded as evidence "
+                "requested."
+            ),
+        },
+        "weights_note": {
+            "heading": gettext("What the weights do, and what the rules do"),
+            "body": gettext(
+                "Inside Tier 0 the band rules fix the band, and the weights only order the "
+                "findings inside it. Outside Tier 0 the band is the one the score falls in, so "
+                "there the weights decide it, and how many accounts can use the step lowers it by "
+                "one band at most. Each weight is a calibration choice, not a probability; the "
+                "worked examples show the arithmetic."
+            ),
+        },
+        "method_change": None
+        if method_changed <= 0
+        else {
+            "heading": gettext("Why some grades moved since your last report"),
+            "body": tr(
+                "Earlier reports graded a finding built from attack steps with a rule per "
+                "finding. This report grades it with the ADscan attack-step model {version}, "
+                "described above. A finding may show a different band from an earlier report "
+                "because the method changed, not because your directory did. Each such finding "
+                "prints the ADscan vector of its worst place; the sections above set out when "
+                "the band shown differs from what that vector computes, for a finding held at "
+                "the grade its evidence supports or graded by its own rule.",
+                version=MODEL_VERSION,
             ),
         },
     }

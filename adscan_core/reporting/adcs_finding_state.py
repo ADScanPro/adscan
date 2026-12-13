@@ -44,6 +44,7 @@ the LITE runtime, the PRO report renderer and the web backend alike.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import PROVEN_STATUSES
 from typing import Any, Mapping
 
 from adscan_core.adcs_relations import ADCS_RELATIONS, is_adcs_relation
@@ -137,7 +138,7 @@ def is_adcs_esc_relation(relation: Any) -> bool:
 
 #: Attack-path / step statuses that mean the technique actually executed against a
 #: reachable CA. Spans the three status vocabularies' proven tokens.
-_PROVEN_STATUSES = frozenset({"success", "exploited", "domain_compromised"})
+_PROVEN_STATUSES = PROVEN_STATUSES
 
 #: Attack-path / step statuses meaning ADscan could not reach the CA to validate
 #: (Part A's honest data-gap abort marks the edge ``unavailable``).
@@ -417,6 +418,31 @@ def publication_gap_reason(publishing_cas: Any) -> str:
     if entries and all(entry["reach"] == CA_REACH_NOT_CONTACTED for entry in entries):
         return GAP_REASON_NOT_CONTACTED
     return GAP_REASON_NO_RESPONSE
+
+
+def authorities_never_contacted(notes: Any) -> bool:
+    """Whether every authority a certificate step depends on was never contacted.
+
+    True when the step's publishing authorities (``publishing_cas``, or the
+    stamped state block's) are recorded and none answered, none was tried, and
+    at least one is not decommissioned: the authorities belong to another
+    domain and are read with that domain's collection. Then the data gap is the
+    step's reason for not running, and no reversal capability was ever asked.
+    """
+
+    if not isinstance(notes, Mapping):
+        return False
+    publishing = notes.get(PUBLISHING_CAS_KEY)
+    if not normalize_publishing_cas(publishing):
+        block = notes.get(ADCS_FINDING_STATE_KEY)
+        if isinstance(block, Mapping):
+            publishing = block.get(PUBLISHING_CAS_KEY)
+    if not normalize_publishing_cas(publishing):
+        return False
+    return (
+        template_publication_state(publishing) == STATE_DATA_GAP
+        and publication_gap_reason(publishing) == GAP_REASON_NOT_CONTACTED
+    )
 
 
 def first_live_ca_host(publishing_cas: Any) -> str:

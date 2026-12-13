@@ -52,40 +52,56 @@ from adscan_core.reporting.i18n.languages import (
 # ---------------------------------------------------------------------------
 
 #: Internal kit slugs, in canonical kit order. Mirrors
-#: ``adscan_internal.cli.deliver.DELIVERABLE_SLUGS``.
+#: ``adscan_internal.cli.deliver.DELIVERABLE_SLUGS``. The Security Assessment
+#: Report was split (2026-12-05) into an Executive Report and a Technical
+#: Report; both render from one scan context, two compositions.
 REPORT_DELIVERABLE_SLUGS: tuple[str, ...] = (
-    "executive",
+    "executive-report",
+    "technical-report",
     "playbook",
     "coverage-matrix",
     "password-hygiene",
 )
 
-#: Public ``--only`` names that resolve to an internal slug. ``report`` is the
-#: name users are told to type. ``deliver.py`` imports this mapping.
-REPORT_ONLY_ALIASES: Mapping[str, str] = {"report": "executive"}
+#: The two documents the old single ``executive``/``report`` SAR became. A
+#: legacy ``--only`` name renders BOTH (together they are exactly the old SAR),
+#: never one alone, so a pinned script never silently gets less than before.
+_SAR_SPLIT: tuple[str, ...] = ("executive-report", "technical-report")
+
+#: Legacy ``--only`` names that EXPAND to several slugs. ``report`` is the name
+#: users were told to type; ``executive`` was the earlier internal slug of the
+#: whole SAR. Both now render the Executive Report and the Technical Report.
+#: ``deliver.py`` mirrors this as ``_ONLY_ALIASES``.
+REPORT_ONLY_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "report": _SAR_SPLIT,
+    "executive": _SAR_SPLIT,
+}
+
+#: The one-line notice printed when a legacy ``--only`` name was used, so an
+#: operator learns the two new slugs. Non-fatal: the kit still renders.
+LEGACY_ONLY_NOTICE: str = (
+    "The Security Assessment Report is now two documents, the Executive Report "
+    "and the Technical Report; --only report (and --only executive) renders "
+    "both. Use executive-report or technical-report to choose one."
+)
 
 #: Retired ``--only`` names and what they render as now. The standalone MITRE
 #: Remediation Checklist was retired on 2026-11-11 (it was unreachable from the
-#: kit). A pinned ``--only checklist`` still resolves, to the report, with one
-#: notice line. It is never offered in help, choices or error text.
-RETIRED_REPORT_ONLY: Mapping[str, str] = {"checklist": "executive"}
+#: kit). A pinned ``--only checklist`` still resolves, to both report documents,
+#: with one notice line. It is never offered in help, choices or error text.
+RETIRED_REPORT_ONLY: Mapping[str, tuple[str, ...]] = {"checklist": _SAR_SPLIT}
 
 RETIRED_REPORT_ONLY_NOTICE: str = (
     "The standalone checklist deliverable is retired; --only checklist renders "
-    "the Security Assessment Report instead."
+    "the Executive Report and the Technical Report instead."
 )
 
-#: The deliverable names shown in help text (public alias first).
-REPORT_PUBLIC_DELIVERABLES: tuple[str, ...] = (
-    "report",
-    "playbook",
-    "coverage-matrix",
-    "password-hygiene",
-)
+#: The deliverable names shown in help text.
+REPORT_PUBLIC_DELIVERABLES: tuple[str, ...] = REPORT_DELIVERABLE_SLUGS
 
-#: What ``ci --generate-report`` renders when ``--only`` is omitted: the
-#: Security Assessment Report alone. ``deliver`` defaults to the full kit.
-CI_DEFAULT_ONLY: str = "report"
+#: What ``ci --generate-report`` renders when ``--only`` is omitted: both report
+#: documents. ``deliver`` defaults to the full kit.
+CI_DEFAULT_ONLY: str = "executive-report,technical-report"
 
 #: Compliance framework keys, read from the framework registry
 #: (``adscan_core.compliance_frameworks``), the one place they are declared.
@@ -251,10 +267,17 @@ def parse_only_slugs(raw: str | None) -> tuple[str, ...]:
     tokens = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
     if not tokens:
         return REPORT_DELIVERABLE_SLUGS
-    normalised = [
-        REPORT_ONLY_ALIASES.get(tok, RETIRED_REPORT_ONLY.get(tok, tok)) for tok in tokens
-    ]
-    invalid = [tok for tok in normalised if tok not in REPORT_DELIVERABLE_SLUGS]
+    normalised: list[str] = []
+    invalid: list[str] = []
+    for tok in tokens:
+        if tok in REPORT_DELIVERABLE_SLUGS:
+            normalised.append(tok)
+        elif tok in REPORT_ONLY_ALIASES:
+            normalised.extend(REPORT_ONLY_ALIASES[tok])
+        elif tok in RETIRED_REPORT_ONLY:
+            normalised.extend(RETIRED_REPORT_ONLY[tok])
+        else:
+            invalid.append(tok)
     if invalid:
         allowed = ", ".join(list(REPORT_DELIVERABLE_SLUGS) + list(REPORT_ONLY_ALIASES))
         raise ValueError(
@@ -263,6 +286,13 @@ def parse_only_slugs(raw: str | None) -> tuple[str, ...]:
         )
     selected = set(normalised)
     return tuple(slug for slug in REPORT_DELIVERABLE_SLUGS if slug in selected)
+
+
+def legacy_only_requested(raw: str | None) -> bool:
+    """Whether ``raw`` used a legacy ``--only`` name (``report``/``executive``)."""
+    if not raw:
+        return False
+    return any(tok.strip().lower() in REPORT_ONLY_ALIASES for tok in raw.split(","))
 
 
 def parse_emit_values(raw: str | None) -> tuple[str, ...]:
@@ -327,9 +357,9 @@ REPORT_OPTIONS: tuple[ReportOption, ...] = (
         ("--only",),
         "only",
         "Deliverables to render, comma-separated: "
-        f"{', '.join(REPORT_PUBLIC_DELIVERABLES)} (executive is the earlier name of "
-        "report). `ci --generate-report` renders the report alone unless you widen "
-        "it; `deliver` renders the full kit.",
+        f"{', '.join(REPORT_PUBLIC_DELIVERABLES)} (report and executive both render "
+        "the executive-report and technical-report together). `ci --generate-report` "
+        "renders both report documents unless you widen it; `deliver` renders the full kit.",
         metavar="LIST",
     ),
     ReportOption(
@@ -606,6 +636,8 @@ def report_deprecation_notices(ns: argparse.Namespace) -> list[str]:
         notices.append(RETIRED_REPORT_THEME_NOTICE)
     if retired_only_requested(getattr(ns, "only", None)):
         notices.append(RETIRED_REPORT_ONLY_NOTICE)
+    if legacy_only_requested(getattr(ns, "only", None)):
+        notices.append(LEGACY_ONLY_NOTICE)
     return notices
 
 
@@ -625,6 +657,8 @@ def retired_theme_requested(ns: argparse.Namespace) -> bool:
 
 
 __all__ = (
+    "legacy_only_requested",
+    "LEGACY_ONLY_NOTICE",
     "BRANDING_POSTURES",
     "CI_DEFAULT_ONLY",
     "CI_RETIRED_REPORT_FLAGS",

@@ -22,11 +22,6 @@ if _STATIC_ANALYSIS:
     from .base_service import BaseService
     from .local_graph_service import LocalGraphService
     from .adcs.pass_the_cert import PassTheCertificateResult
-    from .cifs_credsweeper_scan_service import (
-        CIFSCredSweeperScanResult,
-        CIFSCredSweeperScanService,
-    )
-    from .cifs_share_mapping_service import CIFSShareMappingService
     from .credential_service import (
         CredentialService,
         CredentialStatus,
@@ -39,15 +34,6 @@ if _STATIC_ANALYSIS:
         DomainCredentialUpdateResult,
         KerberosKeyMaterial,
         LocalCredentialUpdateResult,
-    )
-    from .credsweeper_library_service import (
-        CredSweeperLibraryService,
-        InMemoryCredSweeperTarget,
-    )
-    from .credsweeper_service import (
-        CredSweeperFinding,
-        CredSweeperService,
-        get_credsweeper_rules_paths,
     )
     from .dns_discovery_service import DNSDiscoveryRuntime, DNSDiscoveryService
     from .dns_resolver_service import DNSResolverRuntime, DNSResolverService
@@ -90,13 +76,7 @@ if _STATIC_ANALYSIS:
         probe_ligolo_routed_targets,
         summarize_confirmed_pivot_subnets,
     )
-    from .rclone_share_mapping_service import RcloneShareMappingService
-    from .rclone_tuning_service import (
-        RcloneCatTuning,
-        RcloneTuning,
-        choose_rclone_cat_tuning,
-        choose_rclone_tuning,
-    )
+    from .share_tree_mapping_service import ShareTreeMappingService
     from .scan_orchestration import ScanOrchestrationService
     from .share_credential_provenance_service import ShareCredentialProvenanceService
     from .share_file_analysis_pipeline_service import (
@@ -131,10 +111,10 @@ if _STATIC_ANALYSIS:
         SMB_SENSITIVE_FILE_PROFILE_TEXT_AND_DOCUMENTS,
         SMB_SENSITIVE_FILE_PROFILE_TEXT_ONLY,
         TEXT_LIKE_CREDENTIAL_EXTENSIONS,
-        get_manspider_sensitive_extensions,
         get_sensitive_file_extensions,
         get_sensitive_file_profile,
     )
+    from .secret_review_service import SecretReviewService
     from .spidering_service import SpideringService
     from .winrm_backend_service import WinRMExecutionBackend, build_winrm_backend
     from .winrm_exclusion_policy import (
@@ -183,25 +163,14 @@ _EXPORT_MODULES: dict[str, str] = {
     "KerberosTicketService": ".kerberos_ticket_service",
     "KerberosTGTResult": ".kerberos_ticket_service",
     "PassTheCertificateResult": ".adcs.pass_the_cert",
-    "CredSweeperService": ".credsweeper_service",
-    "CredSweeperFinding": ".credsweeper_service",
-    "get_credsweeper_rules_paths": ".credsweeper_service",
-    "CredSweeperLibraryService": ".credsweeper_library_service",
-    "InMemoryCredSweeperTarget": ".credsweeper_library_service",
+    "SecretReviewService": ".secret_review_service",
     "SpideringService": ".spidering_service",
     "CredentialStoreService": ".credential_store_service",
     "DomainCredentialUpdateResult": ".credential_store_service",
     "KerberosKeyMaterial": ".credential_store_service",
     "LocalCredentialUpdateResult": ".credential_store_service",
     "ShareMappingService": ".share_mapping_service",
-    "CIFSShareMappingService": ".cifs_share_mapping_service",
-    "CIFSCredSweeperScanResult": ".cifs_credsweeper_scan_service",
-    "CIFSCredSweeperScanService": ".cifs_credsweeper_scan_service",
-    "RcloneShareMappingService": ".rclone_share_mapping_service",
-    "RcloneCatTuning": ".rclone_tuning_service",
-    "RcloneTuning": ".rclone_tuning_service",
-    "choose_rclone_cat_tuning": ".rclone_tuning_service",
-    "choose_rclone_tuning": ".rclone_tuning_service",
+    "ShareTreeMappingService": ".share_tree_mapping_service",
     "ArtifactProcessingTuning": ".artifact_processing_tuning_service",
     "choose_artifact_processing_tuning": ".artifact_processing_tuning_service",
     "JohnArtifactCrackingResult": ".john_artifact_cracking_service",
@@ -259,7 +228,6 @@ _EXPORT_MODULES: dict[str, str] = {
     "SMB_SENSITIVE_FILE_PROFILE_TEXT_AND_DOCUMENTS": ".smb_sensitive_file_policy",
     "SMB_SENSITIVE_FILE_PROFILE_TEXT_ONLY": ".smb_sensitive_file_policy",
     "TEXT_LIKE_CREDENTIAL_EXTENSIONS": ".smb_sensitive_file_policy",
-    "get_manspider_sensitive_extensions": ".smb_sensitive_file_policy",
     "get_sensitive_file_extensions": ".smb_sensitive_file_policy",
     "get_sensitive_file_profile": ".smb_sensitive_file_policy",
 }

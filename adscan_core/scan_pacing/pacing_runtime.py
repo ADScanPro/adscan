@@ -93,9 +93,12 @@ class Outcome(str, Enum):
 
 
 _OVERLOAD_MARKERS = (
-    "status_insuff_server_resources",
-    "status_request_not_accepted",
-    "status_too_many_sessions",
+    # NT status names, with or without the ``STATUS_`` prefix: impacket writes
+    # it, aiosmb raises the bare name (``INSUFF_SERVER_RESOURCES``).
+    "insuff_server_resources",
+    "insufficient_resources",
+    "request_not_accepted",
+    "too_many_sessions",
     "kdc_err_svc_unavailable",
     "server is busy",
     "resultcode=51",

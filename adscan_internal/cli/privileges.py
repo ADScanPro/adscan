@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from typing import Any
@@ -1026,7 +1028,7 @@ def _select_effective_service_targets(
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     should_recheck = (
-        bool(confirmer(prompt, default=False)) if callable(confirmer) else False
+        bool(_prompt_events.ask_as("privileges.select_effective_service_targets", confirmer)(prompt, default=False)) if callable(confirmer) else False
     )
     if should_recheck:
         print_info(
@@ -1088,7 +1090,7 @@ def _prompt_broader_postauth_scope_retry(
         f"Retry {service.upper()} sweep with {next_scope_label} ({next_target_count} targets)",
         "Skip broader retry",
     ]
-    selected_idx = shell._questionary_select(  # type: ignore[attr-defined]
+    selected_idx = _prompt_events.ask_as("privileges.prompt_broader_postauth_scope_retry", shell._questionary_select)(  # type: ignore[attr-defined]
         (
             f"No {service.upper()} privileges were found using "
             f"{current_source}. Broaden the sweep?"
@@ -1131,7 +1133,7 @@ def run_enum_all_user_postauth_access(shell: Any, args: str | None) -> None:
         print_error(f"No credentials stored for domain {marked_domain}")
         return
 
-    auto = Confirm.ask("Do you want to perform automatic enumeration", default=False)
+    auto = _prompt_events.ask_as("privileges.run_enum_all_user_postauth_access.perform_automatic_enumeration", Confirm.ask)("Do you want to perform automatic enumeration", default=False)
 
     # Iterate over each user and their credentials
     for username, credential in shell.domains_data[domain]["credentials"].items():
@@ -1145,7 +1147,7 @@ def run_enum_all_user_postauth_access(shell: Any, args: str | None) -> None:
 
         # Call ask_for_user_privs for each user
         if not auto:
-            auto = Confirm.ask(
+            auto = _prompt_events.ask_as("privileges.run_enum_all_user_postauth_access.switch_automatic_enumeration", Confirm.ask)(
                 "Do you want to switch to automatic enumeration", default=False
             )
         shell.ask_for_user_privs(domain, username, credential, auto)
@@ -1744,7 +1746,7 @@ def run_user_postauth_access_with_orchestration(
     # Check if there is ADCS in the domain
     if shell.domains_data[domain].get("adcs"):
         marked_username = mark_sensitive(username, "user")
-        respuesta_adcs = Confirm.ask(
+        respuesta_adcs = _prompt_events.ask_as("privileges.run_user_postauth_access_with_orchestration", Confirm.ask)(
             f"Do you want to enumerate ADCS privileges for user {marked_username}?"
         )
         if respuesta_adcs:
@@ -2147,7 +2149,7 @@ def ask_for_enum_cross_domain_acl(shell: Any, *, domain: str) -> None:
         return
 
     marked_domain = mark_sensitive(domain, "domain")
-    respuesta = Confirm.ask(
+    respuesta = _prompt_events.ask_as("privileges.enum_cross_domain_acl", Confirm.ask)(
         f"Do you want to attempt to enumerate the ACLs from domain {marked_domain} to other domains?"
     )
     if respuesta:
@@ -2164,7 +2166,7 @@ def ask_for_raise_child(
         return
 
     marked_domain = mark_sensitive(domain, "domain")
-    respuesta = Confirm.ask(
+    respuesta = _prompt_events.ask_as("privileges.raise_child", Confirm.ask)(
         f"Do you want to attempt to escalate from the child domain {marked_domain} to the parent domain?"
     )
     if respuesta:

@@ -46,6 +46,9 @@ LANGUAGE_REPORT_LABELS: dict[str, str] = {
     "ru": gettext_noop("Russian"),
     "ar": gettext_noop("Arabic"),
     "hi": gettext_noop("Hindi"),
+    "el": gettext_noop("Greek"),
+    "he": gettext_noop("Hebrew"),
+    "th": gettext_noop("Thai"),
 }
 
 

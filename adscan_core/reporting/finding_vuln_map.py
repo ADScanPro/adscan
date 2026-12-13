@@ -26,6 +26,7 @@ import re
 from typing import Any, Mapping
 
 from adscan_core.reporting.adscan_severity import (
+    carry_instance_grade,
     VULN_MAP_BASELINE_KEY,
     VULN_MAP_RATING_KEY,
     recorded_baseline_severity,
@@ -244,6 +245,7 @@ def build_vuln_map_from_findings(
             rating = reported_finding_severity(finding)
             if rating:
                 entry[VULN_MAP_RATING_KEY] = rating
+            carry_instance_grade(finding, entry)
             vuln_map[key] = entry
         else:
             # PRO base-map parity: detail-less findings collapse to ``True``.

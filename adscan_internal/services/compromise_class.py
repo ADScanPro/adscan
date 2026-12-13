@@ -988,6 +988,18 @@ class TierBasis(str, Enum):
     #: be a member server rather than silently defaulting to Tier 2. Only set when
     #: the role SPN is what PROMOTED a base Tier-2 (the empty-OS recall case).
     SERVER_ROLE_INFERRED = "server_role_inferred"
+    #: Assigned by the CLIENT (a tier override, ``adscan_core.tier_override``):
+    #: the tier-finalisation step writes it; the engine's own verdict is kept in
+    #: the node property ``privilege_tier_override``. Never deterministic.
+    CLIENT_OVERRIDE = "client_override"
+    #: Administers, by grant (AdminTo / SQLAdmin), a host of this tier: the holder
+    #: inherits the host's tier ("the tier comes from what you control", spec
+    #: 2026-12-08-tier-policy-and-privilege-concentration-ssot section 4). An
+    #: observed right, so deterministic; a client cannot lower a Tier 0 it confers.
+    ADMIN_GRANT = "admin_grant"
+    #: Member of a ROLE-sized group that administers a host of this tier (the group
+    #: is sized by ``privilege_population_model.group_scope``, never by name).
+    ADMIN_GRANT_GROUP = "admin_grant_group"
 
 
 #: Tier bases that place a computer by a RIGHT someone holds rather than by its
@@ -1351,54 +1363,37 @@ def privilege_tier_for_principal_with_admin_assets(
     membership_tier: PrivilegeTier,
     administered_asset_tiers: Iterable[PrivilegeTier] | None = None,
 ) -> PrivilegeTier:
-    """Return a principal's effective Tier: membership floored by administered assets.
+    """Return a principal's effective Tier: the highest of its membership and what it administers.
 
-    Axis 1 (GRANT tier). A principal's effective Privilege Tier is the HIGHEST
-    tier of the assets it ADMINISTERS BY GRANT (AdminTo / SQLAdmin — full
-    control, see :func:`relation_is_admin_grant`), floored by its own
-    group-membership tier. This is Microsoft-documented, not novel: the current
-    AD DS tier model defines Tier 1 as "member servers AND the identities that
-    manage them", so a principal that administers a Tier-1 server IS Tier 1.
+    Axis 1 (GRANT tier). A principal that ADMINISTERS a host BY GRANT (AdminTo /
+    SQLAdmin, :func:`relation_is_admin_grant`) inherits that host's tier: the tier
+    comes from what you control (founder decision 2026-12-08, spec
+    ``2026-12-08-tier-policy-and-privilege-concentration-ssot`` section 4, the
+    Microsoft AD DS tier model: Tier 1 is "member servers and the identities that
+    manage them"; Tier 0 includes whoever administers a domain controller or a
+    certification authority). So administering a Tier 1 server makes the holder
+    Tier 1, administering a domain controller makes it Tier 0 direct, administering
+    a CA (an escalation-capable Tier 0 host) makes it Tier 0 escalation-capable.
 
-    **Group membership still wins (highest-impact-wins).** A Tier-0 principal
-    stays Tier 0 regardless of what it administers — its membership tier already
-    outranks any member server. Conversely a Tier-2 principal that is local admin
-    over a Tier-1 app server is promoted to Tier 1; over only Tier-2 assets it
-    stays Tier 2.
+    The earlier clamp (a Tier 0 host contributed at most Tier 1) is gone: it left
+    every DC or CA administrator graded below the asset it controls, and every such
+    ordinary admin right then read as a cross-tier escalation finding.
 
-    **Scope discipline (axis 1 vs axis 2).** This ONLY floors by the administered
-    asset's OWN granted tier. It deliberately does NOT auto-promote a principal to
-    Tier 0 from an ``AdminTo`` onto a DC: reaching a Tier 0 asset by an access
-    grant is an axis-2 REACH finding (``Tier0Foothold``), computed by the
-    attack-path engine, not a change to the principal's axis-1 granted tier. So an
-    administered Tier-0 asset floors the principal at most to Tier 0
-    escalation-capable ONLY when it is already governed by membership — here we
-    clamp the administered-asset contribution to Tier 1, because admin-over-a-DC
-    is the axis-2 concern and must not silently reclassify the principal's grant.
+    Session access (CanRDP, CanPSRemote, ExecuteDCOM, SQLAccess) never enters here;
+    it stays a reach finding.
 
     Args:
-        membership_tier: The principal's tier from group membership
-            (:func:`privilege_tier_for_principal`).
-        administered_asset_tiers: The granted tiers of every computer the
-            principal administers by grant (AdminTo / SQLAdmin). Empty / ``None``
-            → the membership tier is returned unchanged.
+        membership_tier: The principal's tier from group membership.
+        administered_asset_tiers: The tiers of every computer the principal
+            administers by grant. Empty / ``None`` returns the membership tier.
 
     Returns:
-        The effective :class:`PrivilegeTier` — the higher (by ``rank``) of the
-        membership tier and the strongest administered-asset contribution.
+        The higher (by ``rank``) of the membership tier and every administered tier.
     """
     effective = membership_tier
-    if membership_tier.is_tier0:
-        # A Tier 0 principal already outranks any member server it administers.
-        return membership_tier
     for asset_tier in administered_asset_tiers or ():
-        # Axis-1 clamp: admin over a Tier-0 asset does NOT promote the principal's
-        # GRANT tier to Tier 0 — that is the axis-2 reach finding. It contributes
-        # at most Tier 1 (managing infrastructure). A Tier-1 asset contributes
-        # Tier 1; a Tier-2 asset contributes Tier 2.
-        contribution = PrivilegeTier.TIER1 if asset_tier.is_tier0 else asset_tier
-        if contribution.rank > effective.rank:
-            effective = contribution
+        if asset_tier.rank > effective.rank:
+            effective = asset_tier
     return effective
 
 
@@ -1457,8 +1452,8 @@ def effective_principal_tier(
     1. **Administered-asset flooring** (existing) —
        :func:`privilege_tier_for_principal_with_admin_assets`: a principal is
        floored by the tier of the computers it ADMINISTERS BY GRANT (AdminTo /
-       SQLAdmin). Group membership still wins (a Tier-0 principal is returned
-       unchanged).
+       SQLAdmin): the holder inherits the tier of what it administers, with
+       basis :attr:`TierBasis.ADMIN_GRANT` when that raised it.
     2. **Service-identity flooring** (new) — a principal that IS the identity of a
        Tier-1 application (an application-class SPN running on a host already
        graded Tier 1) is floored to Tier 1, with basis
@@ -1484,6 +1479,8 @@ def effective_principal_tier(
     effective = privilege_tier_for_principal_with_admin_assets(
         membership_tier, administered_asset_tiers
     )
+    if effective.rank > membership_tier.rank:
+        return effective, TierBasis.ADMIN_GRANT.value
     if effective.is_tier0:
         return effective, None
     if effective.rank < PrivilegeTier.TIER1.rank and any(
@@ -1714,6 +1711,67 @@ def node_is_tier0_by_stamped_label(node: Mapping[str, Any] | None) -> bool:
     """
     tier = node_stamped_privilege_tier(node)
     return tier is not None and tier.is_tier0
+
+
+#: Tier bases that place a PRINCIPAL by an administrative right it holds on a
+#: host (spec 2026-12-08-tier-policy-and-privilege-concentration-ssot section 4):
+#: the holder inherits the host's tier. A principal Tier 0 on one of these bases
+#: is "Tier 0 by control": it sits in no Tier 0 group, and its Tier 0 lives in the
+#: grant edge itself.
+ADMIN_GRANT_TIER_BASES: frozenset[str] = frozenset(
+    {TierBasis.ADMIN_GRANT.value, TierBasis.ADMIN_GRANT_GROUP.value}
+)
+
+
+def node_engine_tier_basis(node: Mapping[str, Any] | None) -> str | None:
+    """The basis the ENGINE graded the node on, under a client override if any.
+
+    A client override restamps ``privilege_tier_basis`` as ``client_override``
+    and keeps the engine's own verdict in the override property; this returns
+    that engine basis, so a client raising a control-based Tier 0 does not hide
+    where its Tier 0 comes from.
+    """
+    basis = node_stamped_tier_basis(node)
+    if basis != TierBasis.CLIENT_OVERRIDE.value or not isinstance(node, Mapping):
+        return basis
+    from adscan_core.tier_override import OVERRIDE_PROPERTY  # noqa: PLC0415
+
+    props = node.get("properties") if isinstance(node.get("properties"), Mapping) else {}
+    override = (props or {}).get(OVERRIDE_PROPERTY)
+    if isinstance(override, Mapping):
+        engine_basis = str(override.get("engine_basis") or "").strip().lower()
+        return engine_basis or basis
+    return basis
+
+
+def node_is_tier0_by_control(node: Mapping[str, Any] | None) -> bool:
+    """Whether a node is Tier 0 by an administrative grant, not by membership.
+
+    ``True`` iff the stamped tier is Tier 0 and the engine's basis is an admin
+    grant (:data:`ADMIN_GRANT_TIER_BASES`): it sits in the Tier 0 inventory with
+    that basis (no standalone finding: on a Tier 0 host that is not a writable DC
+    its admins are usually the expected operators), and the route engine walks
+    through it to the host it controls (its grant edge is the route's next step,
+    never noise from a principal that already owns it). An admin grant onto a
+    writable DC never produces this basis: a DC's local Administrators IS the
+    domain's BUILTIN\\Administrators, graded by membership.
+    """
+    return node_is_tier0_by_stamped_label(node) and node_engine_tier_basis(node) in ADMIN_GRANT_TIER_BASES
+
+
+def node_is_tier0_through_control_only(node: Mapping[str, Any] | None) -> bool:
+    """Tier 0 by control itself, or a group Tier 0 by delegation whose members all are.
+
+    The route engine's test for a Tier 0 node it walks THROUGH rather than stops
+    at: the Tier 0 lives in admin-grant edges that are the route's next steps.
+    """
+    if node_is_tier0_by_control(node):
+        return True
+    if not isinstance(node, Mapping):
+        return False
+    props = node.get("properties") if isinstance(node.get("properties"), Mapping) else {}
+    delegation = (props or {}).get(TIER0_DELEGATION_KEY)
+    return isinstance(delegation, Mapping) and bool(delegation.get("members_by_control"))
 
 
 def _same_node(
@@ -2603,6 +2661,12 @@ def stamp_tier0_by_delegation(graph: Mapping[str, Any]) -> int:
                 "base_tier": base_tier.value,
                 "member_count": len(members),
                 "members_outside_tier0": 0,
+                # Every member is Tier 0 only by its own admin grant: the group's
+                # Tier 0 comes from those grants, so the route walk passes through
+                # it as it passes through them (attack_graph_core._node_is_tier0_frontier).
+                "members_by_control": all(
+                    node_is_tier0_by_control(node_by_label.get(member)) for member in members
+                ),
             }
             props["privilege_tier"] = PrivilegeTier.TIER0_ESCALATION_CAPABLE.value
             graded += 1
@@ -2670,7 +2734,80 @@ _COMPROMISE_REACH_LABELS: dict[CompromiseClass, str] = {
 }
 
 
-def compromise_reach_label(cls: CompromiseClass) -> str:
+#: Record field naming WHY a route stopped where it did, when that reason
+#: changes what its reach class may claim. Written once, at classification
+#: (:func:`apply_path_based_classification`), by the pipeline that knows the
+#: listing's target mode; read by :func:`reach_stop_for_record`.
+REACH_STOP_FIELD = "reach_stop"
+
+#: The route stopped at a Tier 0 account because the listing's view stops every
+#: route at the first Tier 0 node it reaches (target modes ``tier0``, ``impact``
+#: and the legacy ``domain``). Only ``object`` mode walks on to the domain, so
+#: only there does a ``tier0_control`` route mean "no route on to the domain
+#: was found". Under this stop the label makes no claim about the domain.
+REACH_STOP_TIER0_VIEW = "tier0_view"
+
+_REACH_STOPS = frozenset({REACH_STOP_TIER0_VIEW})
+
+#: ``tier0_control`` worded for a listing that stops at Tier 0 by its view.
+_TIER0_CONTROL_TIER0_VIEW_LABEL = gettext_noop(
+    "Control of a Tier 0 account, confirmed by configuration "
+    "(this view lists routes up to Tier 0, so the route stops there)"
+)
+_TIER0_CONTROL_TIER0_VIEW_MEANING = gettext_noop(
+    "The path's final step takes control of a Tier 0 account or machine "
+    "(such as Domain Admins, the built-in Administrator, krbtgt or a Domain "
+    "Controller). This view stops every route at the first Tier 0 account it "
+    "reaches, so it does not say whether the route goes on to the domain itself."
+)
+
+
+def reach_stop_for_target_mode(target_mode: str | None) -> str | None:
+    """Return the reach stop a listing's target mode imposes on a Tier 0 route.
+
+    ``object`` walks past Tier 0 to the domain, so it imposes none; every other
+    mode (``tier0``, ``impact``, the legacy ``domain`` and anything that
+    normalises to it, mirroring ``attack_graph_core.normalize_target_mode``)
+    stops a route at the first Tier 0 node. ``None`` means the mode is unknown.
+    """
+    if target_mode is None:
+        return None
+    if str(target_mode).strip().lower() == "object":
+        return None
+    return REACH_STOP_TIER0_VIEW
+
+
+def reach_stop_for_record(record: Mapping[str, Any] | None) -> str | None:
+    """Return the stamped reach stop of one path record, or ``None``."""
+    if not isinstance(record, Mapping):
+        return None
+    value = str(record.get(REACH_STOP_FIELD) or "").strip().lower()
+    return value if value in _REACH_STOPS else None
+
+
+def _stamp_reach_stop(
+    record: dict[str, Any], cls: CompromiseClass, target_mode: str | None
+) -> None:
+    """Write or clear :data:`REACH_STOP_FIELD` for a freshly classified record.
+
+    Only ``tier0_control`` carries a stop (it is the one class whose wording
+    depends on why the route ended). With an unknown mode (a record rebuilt
+    outside a listing, e.g. a truncated copy) a stop already on the record is
+    kept as long as the class still needs it.
+    """
+    if cls is not CompromiseClass.TIER0_CONTROL:
+        record.pop(REACH_STOP_FIELD, None)
+        return
+    if target_mode is None:
+        return
+    stop = reach_stop_for_target_mode(target_mode)
+    if stop is None:
+        record.pop(REACH_STOP_FIELD, None)
+    else:
+        record[REACH_STOP_FIELD] = stop
+
+
+def compromise_reach_label(cls: CompromiseClass, *, stop: str | None = None) -> str:
     """Return the canonical client label for axis 2 (Compromise Reach).
 
     This is the label SSOT for "what tier the principal can REACH" — the
@@ -2678,8 +2815,44 @@ def compromise_reach_label(cls: CompromiseClass) -> str:
     :class:`CompromiseClass` argument is the PATH's class
     (:func:`derive_compromise_class_from_path`); this function only translates
     it to client wording, it does not recompute reach.
+
+    ``stop`` is why the route ended (:func:`reach_stop_for_record`). It changes
+    only ``tier0_control``: under :data:`REACH_STOP_TIER0_VIEW` the route ends
+    at Tier 0 because the listing stops there, so the label says that and makes
+    no claim about the domain.
     """
+    if cls is CompromiseClass.TIER0_CONTROL and stop == REACH_STOP_TIER0_VIEW:
+        return gettext(_TIER0_CONTROL_TIER0_VIEW_LABEL)
     return gettext(_COMPROMISE_REACH_LABELS.get(cls, _COMPROMISE_REACH_LABELS[CompromiseClass.NONE]))
+
+
+def compromise_reach_meaning(cls: CompromiseClass, *, stop: str | None = None) -> str:
+    """Return the one-line meaning of a reach class (the glossary sentence).
+
+    ``stop`` follows :func:`compromise_reach_label`. A class outside the reach
+    ladder has no meaning and returns ``""``.
+    """
+    if cls is CompromiseClass.TIER0_CONTROL and stop == REACH_STOP_TIER0_VIEW:
+        return gettext(_TIER0_CONTROL_TIER0_VIEW_MEANING)
+    meaning = _COMPROMISE_REACH_MEANINGS.get(cls)
+    return gettext(meaning) if meaning else ""
+
+
+def compromise_reach_label_for_record(
+    record: Mapping[str, Any], *, short: bool = False
+) -> str:
+    """Return the reach label of one path record, honouring its reach stop.
+
+    The record-level entry point for a surface that renders ONE route: it reads
+    the class (:func:`resolve_record_compromise_class`) and the stop the
+    listing stamped, so a route cut at Tier 0 by the view never reads "no route
+    on to the domain itself was found".
+    """
+    cls = resolve_record_compromise_class(record)
+    stop = reach_stop_for_record(record)
+    if short:
+        return compromise_reach_label_short(cls, stop=stop)
+    return compromise_reach_label(cls, stop=stop)
 
 
 # Axis 2, SHORT form — the same Compromise Reach axis, worded for KPI ROWS and
@@ -2699,7 +2872,7 @@ _COMPROMISE_REACH_LABELS_SHORT: dict[CompromiseClass, str] = {
 }
 
 
-def compromise_reach_label_short(cls: CompromiseClass) -> str:
+def compromise_reach_label_short(cls: CompromiseClass, *, stop: str | None = None) -> str:
     """Return the SHORT client label for axis 2 (Compromise Reach).
 
     The concise counterpart to :func:`compromise_reach_label`, for KPI rows and
@@ -2708,7 +2881,12 @@ def compromise_reach_label_short(cls: CompromiseClass) -> str:
     (the premium PDF money-shot and the web dashboard impact table), so the two
     read identically. The :class:`CompromiseClass` argument is the PATH's class;
     this only translates it to wording — it never recomputes reach.
+
+    ``stop`` is accepted for symmetry with :func:`compromise_reach_label` and
+    does not change the wording: "Tier 0 control" makes no claim about the
+    domain, so it is true whatever stopped the route.
     """
+    del stop
     return gettext(_COMPROMISE_REACH_LABELS_SHORT.get(cls, _COMPROMISE_REACH_LABELS_SHORT[CompromiseClass.NONE]))
 
 
@@ -3159,158 +3337,11 @@ def domain_takeover_kpi_segments(
     }
 
 
-#: Share of the enabled user population that must ALREADY hold Tier 0 before
-#: privilege sprawl outranks path exposure as the headline. At one account in
-#: four, "does the tier separation hold" has stopped being a meaningful
-#: question — there is no separation left to hold — so the sprawl figure leads
-#: and path exposure becomes the second line.
-_TIER0_SPRAWL_SHARE: float = 0.25
-
-#: Absolute floor paired with the share, so a small directory cannot trip the
-#: precedence rule on arithmetic alone. Every domain carries a built-in
-#: Administrator, so a ten-account directory reads 10% Tier 0 before anybody has
-#: done anything wrong, and the local sample tops out at 15% (two Tier 0
-#: accounts against eleven to seventeen Tier 2) on perfectly ordinary shapes.
-#: Five is also already past Microsoft's guidance for the direct control-plane
-#: groups, which is that they hold a handful of accounts and that Enterprise and
-#: Schema Admins sit empty outside forest operations — so a directory clearing
-#: BOTH tests is outside published guidance on both axes at once, not merely
-#: small.
-_TIER0_SPRAWL_FLOOR: int = 5
-
-
-def derive_tier0_population_stat(
-    *,
-    tier0: int,
-    domain_user_count: int,
-    tier0_direct: int | None = None,
-    tier1: int | None = None,
-    tier1_accounts: Iterable[str] | None = None,
-) -> dict[str, Any]:
-    """Derive the Tier 0 PRIVILEGE SPRAWL figure — how many accounts already ARE Tier 0.
-
-    The companion to :func:`derive_ordinary_breaker_stat`, and the reason that
-    function is honest. The two answer different questions and a domain needs
-    both:
-
-    * Sprawl (here): *do you have tiering at all?* How many accounts hold the
-      control plane by membership, needing no attack path because they are
-      already the destination.
-    * Path exposure (there): *does your tiering hold?* How many ordinary
-      accounts reach the control plane through a route ADscan found.
-
-    **Why they cannot be one number.** Excluding the already-privileged accounts
-    from the path metric is only defensible while their count is reported
-    beside it — otherwise the exclusion does not clean the figure, it hides the
-    population. A domain of a hundred where forty are Domain Admins might show
-    little path exposure and still be catastrophically compromised: forty people
-    do not need a route to the destination when they are the destination. And in
-    a directory where every account sits in a Tier-0 escalation group — Account
-    Operators is the real-world case, a legacy group Microsoft documents as one
-    that should stay empty and almost nobody empties — the path metric has no
-    denominator at all and would otherwise print "0 of 0" against the most
-    severe finding available.
-
-    A single blended figure was considered and rejected: (already privileged +
-    reached by a path) over the population is one number and is honest about
-    magnitude, but it makes a directory whose fix is one certificate template
-    read identically to one whose fix is an eighteen-month identity-governance
-    programme. The two carry different remediation owners and different time
-    horizons, so collapsing them yields a figure a CISO cannot assign to
-    anybody.
-
-    **Precedence.** ``leads`` is the rule: when sprawl is pathological it is the
-    headline and path exposure is the indented second line, because asking
-    whether a separation holds is moot where there is no separation. It is
-    pathological when the share reaches :data:`_TIER0_SPRAWL_SHARE` AND the
-    count reaches :data:`_TIER0_SPRAWL_FLOOR`, or unconditionally when the
-    ordinary population is empty (there is nothing left for the path metric to
-    measure).
-
-    **One trigger, two headlines — and deliberately not two thresholds.** Forty
-    Domain Admins and forty Print Operators are both bad and not identically
-    bad: the first forty already hold domain control, the second forty are one
-    known technique away (Print Operators can load a driver on a domain
-    controller, which is SYSTEM). ADscan's prioritisation rule is that
-    directness, not tier, drives weight — so the two get DIFFERENT wording, via
-    ``dominant_kind``. They do not get different precedence thresholds, because
-    precedence answers one narrow question: is the path-exposure figure still
-    meaningful? It is moot for the same reason in both cases. Every one of those
-    accounts is already inside the containment boundary, so measuring whether
-    they can *reach* it measures nothing — a Print Operator does not need the
-    route ADscan enumerates, it has a shorter one the graph never draws.
-
-    Args:
-        tier0: Enabled accounts that ARE Tier 0, by group membership.
-        domain_user_count: The enabled user population.
-        tier0_direct: How many of ``tier0`` hold Tier 0 DIRECTLY (Domain Admins,
-            Enterprise Admins, BUILTIN\\Administrators, RID 500). The remainder
-            are escalation-capable (Account/Print/Server/Backup Operators,
-            DnsAdmins, …). ``None`` leaves the split unknown and the wording
-            falls back to the neutral form.
-        tier1: Enabled accounts graded Tier 1 (server or application
-            administration) by the stamped tier SSOT. They are administrative,
-            so they are not part of the ORDINARY population either: "ordinary"
-            is the Tier 2 population everywhere in the product (the exposure
-            KPI's ``tier2_exposure`` counts the same people). ``None`` keeps
-            the older two-way split, for an artifact without the Tier 1 count.
-        tier1_accounts: The Tier 1 accounts by name, so ``tier1_sentence``
-            names who the remainder is
-            (``privilege_tier_labels.tier1_remainder_sentence``).
-
-    Returns:
-        A flat dict every surface renders directly: ``tier0_count``,
-        ``tier0_direct`` / ``tier0_escalation_capable``, ``tier1_count``,
-        ``dominant_kind``, ``ordinary_count`` (the Tier 2 population that can
-        be exposed), ``pct``, ``leads``, ``degenerate`` (no ordinary population
-        at all) and ``available``.
-    """
-    count = max(0, int(tier0))
-    total = max(0, int(domain_user_count))
-    direct = min(count, max(0, int(tier0_direct))) if tier0_direct is not None else None
-    escalation = (count - direct) if direct is not None else None
-    tier1_count = (
-        min(max(0, total - count), max(0, int(tier1))) if tier1 is not None else 0
-    )
-    ordinary = max(0, total - count - tier1_count)
-    from adscan_core.reporting.privilege_tier_labels import (  # noqa: PLC0415
-        tier1_remainder_sentence,
-    )
-
-    _tier1_names = sorted(
-        {str(n).strip().lower() for n in (tier1_accounts or ()) if str(n or "").strip()}
-    )
-    pct = round(count / total * 100.0, 1) if total > 0 else 0.0
-    degenerate = total > 0 and ordinary == 0
-    leads = bool(
-        total > 0
-        and count > 0
-        and (
-            degenerate
-            or (count >= _TIER0_SPRAWL_FLOOR and pct >= _TIER0_SPRAWL_SHARE * 100.0)
-        )
-    )
-    if direct is None:
-        dominant = "unknown"
-    elif direct >= (escalation or 0):
-        dominant = "direct"
-    else:
-        dominant = "escalation_capable"
-    return {
-        "tier0_count": count,
-        "tier0_direct": direct,
-        "tier0_escalation_capable": escalation,
-        "tier1_count": tier1_count,
-        "tier1_accounts": _tier1_names,
-        "tier1_sentence": tier1_remainder_sentence(tier1_count, _tier1_names),
-        "dominant_kind": dominant,
-        "ordinary_count": ordinary,
-        "domain_user_count": total,
-        "pct": pct,
-        "leads": leads,
-        "degenerate": degenerate,
-        "available": total > 0 and count > 0,
-    }
+# Privilege sprawl (how many accounts ARE Tier 0, and whether that leads the
+# headline) is derived in ``adscan_core`` so the web calls the same function.
+from adscan_core.reporting.tier0_population_stat import (  # noqa: E402, F401  (re-export)
+    derive_tier0_population_stat,
+)
 
 
 def derive_ordinary_breaker_stat(
@@ -3471,6 +3502,25 @@ def is_direct_tier0_control_class(value: Any) -> bool:
     """
     token = str(getattr(value, "value", value) or "").strip().lower()
     return token in {cls.value for cls in DIRECT_TIER0_CONTROL_CLASSES}
+
+
+#: Path classes whose terminal is a Tier 0 principal or asset (or the domain
+#: itself): every rung of the reach ladder except the stepping stone
+#: (``compromise_enabler``), which advances toward Tier 0 without reaching it.
+#: The remediation planner's Tier 0 bar is the set of open routes in these classes.
+TIER0_REACH_CLASSES: frozenset[CompromiseClass] = frozenset(
+    {
+        CompromiseClass.DOMAIN_BREAKER,
+        CompromiseClass.TIER0_CONTROL,
+        CompromiseClass.TIER0_FOOTHOLD,
+        CompromiseClass.PRIVILEGED_ESCALATOR,
+    }
+)
+
+
+def record_reaches_tier0(record: Mapping[str, Any]) -> bool:
+    """Whether a listing route ends on a Tier 0 principal, asset or the domain."""
+    return resolve_record_compromise_class(record) in TIER0_REACH_CLASSES
 
 
 #: The Compromise Reach ladder in canonical client order (report and web). The
@@ -3780,6 +3830,8 @@ def _record_path_edges(record: dict[str, Any]) -> list[dict[str, Any]]:
 def apply_path_based_classification(
     record: dict[str, Any],
     target_node: Mapping[str, Any] | None,
+    *,
+    target_mode: str | None = None,
 ) -> CompromiseClass:
     """Stamp the canonical compromise class onto a materialized path record.
 
@@ -3798,6 +3850,9 @@ def apply_path_based_classification(
 
     * ``compromise_class``   — canonical :class:`CompromiseClass` value (str).
     * ``outcome_class``      — legacy outcome string consumed by renderers.
+    * ``reach_stop``         — why a ``tier0_control`` route ended, from the
+      listing's ``target_mode`` (:func:`reach_stop_for_target_mode`); cleared
+      for every other class. ``target_mode=None`` leaves a stamped stop alone.
     * ``target_terminal_class`` — overridden when the new class disagrees
       with the legacy value, so downstream sort keys and section grouping
       reflect the new classification.
@@ -3809,6 +3864,7 @@ def apply_path_based_classification(
     cls = derive_compromise_class_from_path(edges, target_node)
     outcome = compromise_class_to_outcome_class(cls)
     record["compromise_class"] = cls.value
+    _stamp_reach_stop(record, cls, target_mode)
     record["outcome_class"] = outcome
     # Override target_terminal_class so the existing sort keys and
     # section bucketing pick up the new classification. Only override when

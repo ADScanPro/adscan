@@ -58,7 +58,13 @@ Exit-code contract (``DoctorReport.exit_code``):
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
+from adscan_core.cleanup_account_cli import (
+    CleanupAccountArguments,
+    add_cleanup_account_arguments,
+)
 import os
 import socket
 from dataclasses import dataclass, field
@@ -523,6 +529,9 @@ class DoctorConfig:
     # Check only what the cleanup account needs (the web form's "Test cleanup
     # account"): connectivity, the scan credential, then the account itself.
     cleanup_account_only: bool = False
+    # The cleanup account passed with --cleanup-username / --cleanup-password /
+    # --cleanup-domain; ahead of ADSCAN_CLEANUP_* when given.
+    cleanup: CleanupAccountArguments = CleanupAccountArguments()
 
 
 @dataclass(frozen=True)
@@ -1724,7 +1733,7 @@ def _check_cleanup_capability(
         set_directory_reader,
     )
 
-    load_cleanup_credential_for_run(shell)
+    load_cleanup_credential_for_run(shell, arguments=config.cleanup)
     if not cleanup_account_supplied():
         if config.cleanup_account_only:
             report.add(
@@ -2085,7 +2094,7 @@ def _decide_trusted_domains(
         remote = is_remote_interaction_enabled()
         selected: list[str] | None = []
         if callable(selector):
-            selected = selector(
+            selected = _prompt_events.ask_as("doctor.decide_trusted_domains", selector)(
                 "Select trusted domains to validate:",
                 options,
                 default_values=[origin],
@@ -2464,12 +2473,13 @@ def add_doctor_subparser(subparsers: Any) -> Any:
         dest="cleanup_account_only",
         action="store_true",
         help=(
-            "Check only the cleanup account (ADSCAN_CLEANUP_USERNAME and "
-            "ADSCAN_CLEANUP_SECRET in the environment): connectivity, the scan "
-            "credential, then one sign-in as the account. Skips the inventory, "
-            "trust and posture checks."
+            "Check only the cleanup account (--cleanup-username and "
+            "--cleanup-password, or ADSCAN_CLEANUP_USERNAME and ADSCAN_CLEANUP_SECRET "
+            "in the environment): connectivity, the scan credential, then one sign-in "
+            "as the account. Skips the inventory, trust and posture checks."
         ),
     )
+    add_cleanup_account_arguments(parser)
     parser.add_argument(
         "-w", "--workspace",
         help=(
@@ -2505,6 +2515,7 @@ def config_from_args(args: Any) -> DoctorConfig:
         trust_scope=_normalize_trust_scope(getattr(args, "trust_scope", None)),
         trust_domains=_parse_trust_domains(getattr(args, "trust_domains", None)),
         cleanup_account_only=bool(getattr(args, "cleanup_account_only", False)),
+        cleanup=CleanupAccountArguments.from_namespace(args),
     )
 
 

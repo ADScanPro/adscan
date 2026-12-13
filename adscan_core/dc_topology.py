@@ -23,6 +23,7 @@ __all__ = [
     "host_match_keys",
     "hosts_match",
     "resolve_domain_controllers",
+    "self_relay_only",
 ]
 
 
@@ -275,6 +276,40 @@ class DomainControllers:
                 return rec.fqdn
         return None
 
+    def including_dc_records(
+        self, records: Iterable[Tuple[Iterable[str], Optional[str]]]
+    ) -> "DomainControllers":
+        """Return this topology with more DC records merged in, alias-aware.
+
+        A record that aliases a DC already known (IP, short name, FQDN, ``HOST$``)
+        adds its identifiers to that DC; any other record is a NEW domain
+        controller. Used to union the DCs ``domains_data`` recorded with the DC
+        computer objects the directory listed, so a DC that only one of the two
+        sources knows still counts. Merging can only add DCs, never remove one,
+        which is the conservative direction for every relay-reflection question.
+        """
+        merged: List[_DCRecord] = list(self.dcs)
+        for aliases, fqdn in records:
+            alias_tuple = tuple(
+                a for a in (str(x or "").strip() for x in aliases) if a
+            )
+            fq = str(fqdn or "").strip() or None
+            identifiers = alias_tuple + ((fq,) if fq and fq not in alias_tuple else ())
+            if not identifiers:
+                continue
+            for idx, rec in enumerate(merged):
+                if any(rec.matches(ident) for ident in identifiers):
+                    known = {a.lower() for a in rec.aliases}
+                    extra = tuple(i for i in identifiers if i.lower() not in known)
+                    if extra:
+                        merged[idx] = _DCRecord(
+                            aliases=rec.aliases + extra, fqdn=rec.fqdn or fq
+                        )
+                    break
+            else:
+                merged.append(_DCRecord(aliases=identifiers, fqdn=fq))
+        return DomainControllers(dcs=tuple(merged))
+
     @classmethod
     def from_dc_records(
         cls, records: Iterable[Tuple[Iterable[str], Optional[str]]]
@@ -350,3 +385,32 @@ def resolve_domain_controllers(domain_data: Mapping) -> DomainControllers:
             records.append(_DCRecord(aliases=(text,), fqdn=_best_fqdn([text])))
 
     return DomainControllers(dcs=tuple(records))
+
+
+def self_relay_only(
+    controllers: DomainControllers, relay_endpoint_host: str
+) -> Optional[bool]:
+    """Whether every DC that could be coerced toward ``relay_endpoint_host`` IS that host.
+
+    The ONE self-relay reflection decision. A host's NTLM authentication cannot be
+    relayed back to the same host (reflection mitigation), so a coerce-and-relay
+    avenue needs a domain controller that is a different machine from the host
+    the authentication is relayed to:
+
+    * NTLMv1 relay to LDAP: the endpoint is the coerced DC itself (the relay must
+      land on ANOTHER DC).
+    * AD CS relay (ESC8 web enrollment, ESC11 RPC enrollment): the endpoint is the
+      certification authority's host; any DC of the domain can be coerced.
+
+    Returns:
+        ``True`` when ``relay_endpoint_host`` is a recognised DC and the domain's
+        only one (the avenue can never work in this topology); ``False`` when a
+        DC provably distinct from it exists; ``None`` when that cannot be
+        established (no DC identifiers, empty host, IP-versus-name
+        indeterminacy, or a host that is not a recognised DC). A false ``True``
+        hides a real avenue, so an indeterminate answer is never ``True``.
+    """
+    alternate = controllers.has_alternate_dc(relay_endpoint_host)
+    if alternate is None:
+        return None
+    return not alternate

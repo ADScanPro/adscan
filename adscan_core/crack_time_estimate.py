@@ -274,6 +274,15 @@ class EstimateDevice:
             return f"{self.name} (CPU only)" if self.name else "CPU only"
         return "Unknown device"
 
+    @property
+    def tag(self) -> str:
+        """The short per-row tag: ``GPU · <card>`` / ``CPU · <processor>``."""
+        if self.kind == DEVICE_GPU:
+            return f"GPU · {self.name}" if self.name else "GPU"
+        if self.kind == DEVICE_CPU:
+            return f"CPU · {self.name}" if self.name else "CPU"
+        return "Unknown device"
+
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "name": self.name}
 
@@ -410,6 +419,14 @@ class CrackTimeEstimateSet:
     gpu_comparison: Optional[GpuComparison] = None
     reference_hash_count: int = REFERENCE_HASH_COUNT
     schema_version: int = SCHEMA_VERSION
+    #: The device each hash type was measured on, when the calibration stamped
+    #: it. A mode absent here was measured on :attr:`device` (a set written
+    #: before the field existed reads every row that way).
+    measured_on: Mapping[str, EstimateDevice] = field(default_factory=dict)
+
+    def device_for(self, mode: str) -> EstimateDevice:
+        """The device ``mode``'s numbers were measured on."""
+        return self.measured_on.get(str(mode)) or self.device
 
     def get(
         self, mode: str, level: str, *, wordlist_profile: str = WORDLIST_REAL_WORLD
@@ -455,6 +472,7 @@ class CrackTimeEstimateSet:
             "gpu_comparison": self.gpu_comparison.to_dict() if self.gpu_comparison else None,
             "reference_hash_count": self.reference_hash_count,
             "estimates": [est.to_dict() for est in self.estimates],
+            "measured_on": {mode: dev.to_dict() for mode, dev in self.measured_on.items()},
         }
 
     @classmethod
@@ -477,7 +495,25 @@ class CrackTimeEstimateSet:
             gpu_comparison=GpuComparison.from_dict(data.get("gpu_comparison")),
             reference_hash_count=reference,
             schema_version=int(data.get("schema_version") or SCHEMA_VERSION),
+            measured_on=_measured_on_from_dict(data.get("measured_on")),
         )
+
+
+def _measured_on_from_dict(data: Any) -> dict[str, EstimateDevice]:
+    """``{mode: EstimateDevice}`` from a persisted ``measured_on`` (absent: empty)."""
+    if not isinstance(data, Mapping):
+        return {}
+    devices: dict[str, EstimateDevice] = {}
+    for mode, value in data.items():
+        device = EstimateDevice.from_dict(value)
+        if device.kind != DEVICE_UNKNOWN:
+            devices[str(mode)] = device
+    return devices
+
+
+def measured_on_from_dict(data: Any) -> dict[str, EstimateDevice]:
+    """Public reader for a ``measured_on`` block (the engine's calibration uses it)."""
+    return _measured_on_from_dict(data)
 
 
 # --------------------------------------------------------------------------- #
@@ -553,13 +589,101 @@ def save_estimate_set(
     return path
 
 
+@dataclass(frozen=True)
+class HostGpuObservation:
+    """Whether the machine that runs ADscan has a GPU, as an engine run last saw it.
+
+    The engine's own device probe sees only what its container was given, so a
+    machine whose GPU the run did not get would read as CPU-only. The launcher
+    closes that gap: it forwards its degradation code when it withheld a GPU
+    (``ADSCAN_GPU_DEGRADED``) and ``ADSCAN_HOST_GPU`` when the host has a GPU
+    the run did not get for another reason. Recorded beside the observed
+    fingerprint (never part of its digest), read by every surface that draws
+    the crack-time table.
+
+    Attributes:
+        present: The machine has a GPU.
+        name: Its name, when known.
+        run_had_gpu: The run that observed it cracked on it (re-measuring will
+            use it).
+        degraded_code: The launcher's ``adscan_core.gpu_runtime`` code when it
+            withheld the GPU, else "".
+    """
+
+    present: bool = False
+    name: str = ""
+    run_had_gpu: bool = False
+    degraded_code: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "present": self.present,
+            "name": self.name,
+            "run_had_gpu": self.run_had_gpu,
+            "degraded_code": self.degraded_code,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> Optional["HostGpuObservation"]:
+        if not isinstance(data, Mapping):
+            return None
+        return cls(
+            present=bool(data.get("present")),
+            name=str(data.get("name") or ""),
+            run_had_gpu=bool(data.get("run_had_gpu")),
+            degraded_code=str(data.get("degraded_code") or ""),
+        )
+
+
+def observe_host_gpu(
+    *, run_has_gpu: bool, run_gpu_name: str = "", env: Optional[Mapping[str, str]] = None
+) -> HostGpuObservation:
+    """What this run can say about the machine's GPU (see :class:`HostGpuObservation`)."""
+    from adscan_core.gpu_runtime import (  # noqa: PLC0415
+        ENV_GPU_DEGRADED,
+        ENV_HOST_GPU,
+        is_degraded_code,
+        parse_host_gpu,
+    )
+
+    source = os.environ if env is None else env
+    if run_has_gpu:
+        return HostGpuObservation(present=True, name=str(run_gpu_name or ""), run_had_gpu=True)
+    code = str(source.get(ENV_GPU_DEGRADED, "") or "").strip().lower()
+    forwarded = parse_host_gpu(source.get(ENV_HOST_GPU))
+    if is_degraded_code(code):
+        return HostGpuObservation(present=True, name=forwarded or "", degraded_code=code)
+    if forwarded is not None:
+        return HostGpuObservation(present=True, name=forwarded)
+    return HostGpuObservation()
+
+
+_HOST_GPU_KEY = "host_gpu"
+
+
 def record_observed_fingerprint(
-    fingerprint: HardwareFingerprint, *, directory: Optional[Path] = None
+    fingerprint: HardwareFingerprint,
+    *,
+    directory: Optional[Path] = None,
+    host_gpu: Optional[HostGpuObservation] = None,
 ) -> None:
-    """Record what this machine looks like NOW (read back by :func:`load_estimate_set`)."""
+    """Record what this machine looks like NOW (read back by :func:`load_estimate_set`).
+
+    ``host_gpu`` rides in the same document under its own key; the fingerprint
+    reader ignores it, so it never moves the digest a calibration is checked
+    against.
+    """
     payload = fingerprint.to_dict()
     payload["observed_at"] = utc_now_iso()
+    if host_gpu is not None:
+        payload[_HOST_GPU_KEY] = host_gpu.to_dict()
     _write_json((directory or crack_time_dir()) / OBSERVED_FILENAME, payload)
+
+
+def load_host_gpu_observation(*, directory: Optional[Path] = None) -> Optional[HostGpuObservation]:
+    """The machine's GPU as last observed by an engine run, or ``None`` (never recorded)."""
+    data = _read_json((directory or crack_time_dir()) / OBSERVED_FILENAME) or {}
+    return HostGpuObservation.from_dict(data.get(_HOST_GPU_KEY))
 
 
 def load_observed_fingerprint(*, directory: Optional[Path] = None) -> Optional[HardwareFingerprint]:
@@ -672,6 +796,43 @@ def calibration_yield_requested(*, directory: Optional[Path] = None) -> bool:
         return ((directory or crack_time_dir()) / YIELD_REQUEST_FILENAME).is_file()
     except OSError:
         return False
+
+
+def calibration_yield_reason(*, directory: Optional[Path] = None) -> str:
+    """Why a pass was asked to step aside (``assessment``, ``operator``), or ``""``."""
+    data = _read_json((directory or crack_time_dir()) / YIELD_REQUEST_FILENAME) or {}
+    return str(data.get("reason") or "")
+
+
+#: Where the recovery service runs the measurement (spec 2026-12-09 section
+#: 8.2), the console's Re-measure reaches it as this file: the service has no
+#: network and no Redis, so the platform's worker writes it in the state
+#: directory both share. The service reads it when idle, runs the chained
+#: measurement in its own passes and removes it. The console's Stop reaches the
+#: running pass as the yield request with :data:`YIELD_REASON_OPERATOR`.
+SERVICE_REQUEST_FILENAME = "calibration_service_request.json"
+
+
+def request_service_calibration(
+    *, remeasure: bool, requested_by: str = "", directory: Optional[Path] = None
+) -> None:
+    """Hand a measurement request to the recovery service (written by the worker)."""
+    _write_json(
+        (directory or crack_time_dir()) / SERVICE_REQUEST_FILENAME,
+        {"remeasure": bool(remeasure), "requested_by": str(requested_by or ""), "requested_at": utc_now_iso()},
+    )
+
+
+def service_calibration_request(*, directory: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """The pending request for the recovery service, or ``None``."""
+    return _read_json((directory or crack_time_dir()) / SERVICE_REQUEST_FILENAME)
+
+
+def clear_service_calibration_request(*, directory: Optional[Path] = None) -> None:
+    try:
+        ((directory or crack_time_dir()) / SERVICE_REQUEST_FILENAME).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def utc_now_iso() -> str:
@@ -854,8 +1015,14 @@ def crack_time_view(
     hash_counts: Optional[Mapping[str, int]] = None,
     modes: Optional[Sequence[str]] = None,
     status: Optional[Mapping[str, Any]] = None,
+    host_gpu: Optional[HostGpuObservation] = None,
 ) -> dict[str, Any]:
     """The render model both surfaces draw, worded once.
+
+    ``host_gpu`` is the machine's GPU as last observed
+    (:func:`load_host_gpu_observation`): a row measured on the CPU of a machine
+    that has a GPU is flagged, the view carries the warning that says why and
+    how to fix it, and the "install a GPU" advice is withheld.
 
     ``hash_counts`` scales a row to a known number of hashes (the CLI lane
     knows how many it loaded); a row without one is per hash. ``modes`` limits
@@ -896,6 +1063,10 @@ def crack_time_view(
             scope_note = f"{count} hash" if count == 1 else f"{count} hashes (one pass)"
         else:
             scope_note = PER_HASH_NOTE if scaling == SCALING_LINEAR else "any number"
+        row_device = (
+            estimate_set.device_for(mode) if estimate_set is not None else EstimateDevice()
+        )
+        has_numbers = any(cell["low_seconds"] is not None for cell in cells)
         rows.append(
             {
                 "mode": mode,
@@ -904,6 +1075,13 @@ def crack_time_view(
                 "hash_count": count,
                 "scope_note": scope_note,
                 "cells": cells,
+                "device": {**row_device.to_dict(), "label": row_device.tag},
+                "measured_without_host_gpu": bool(
+                    has_numbers
+                    and row_device.kind == DEVICE_CPU
+                    and host_gpu is not None
+                    and host_gpu.present
+                ),
             }
         )
     state = estimate_set.calibration_state if estimate_set is not None else STATE_NOT_MEASURED
@@ -922,8 +1100,63 @@ def crack_time_view(
         "calibrated_at": estimate_set.calibrated_at if estimate_set is not None else None,
         "levels": [{"value": level, "label": LEVEL_LABELS[level]} for level in EFFORT_LEVELS],
         "rows": rows,
-        "gpu_recommendation": gpu_recommendation(estimate_set),
+        "gpu_recommendation": (
+            None if host_gpu is not None and host_gpu.present else gpu_recommendation(estimate_set)
+        ),
+        "gpu_on_cpu_warning": (
+            gpu_on_cpu_warning(host_gpu)
+            if any(row["measured_without_host_gpu"] for row in rows)
+            else None
+        ),
         "calibration_run": _status_view(status),
+    }
+
+
+def gpu_on_cpu_warning(host_gpu: Optional[HostGpuObservation]) -> Optional[dict[str, str]]:
+    """Why rows measured on the processor are slow on a machine with a GPU, and the fix.
+
+    Three cases, each with the fix that actually works: the runs now get the GPU
+    (re-measure), the launcher withheld it with a diagnosis (its fix, then
+    re-measure), or Docker on the host does not offer the GPU to containers
+    (set that up, then re-measure). Worded once for the CLI and the web.
+    """
+    if host_gpu is None or not host_gpu.present:
+        return None
+    card = f" ({host_gpu.name})" if host_gpu.name else ""
+    title = "Measured on the processor"
+    if host_gpu.run_had_gpu:
+        return {
+            "title": title,
+            "reason": (
+                f"This machine has a GPU{card}, but the measurement of the flagged hash types "
+                "ran without it, so their times are those of the processor."
+            ),
+            "action": "Re-measure to time them on the GPU.",
+        }
+    if host_gpu.degraded_code:
+        from adscan_core.gpu_runtime import gpu_degradation_copy  # noqa: PLC0415
+
+        copy = gpu_degradation_copy(host_gpu.degraded_code)
+        return {
+            "title": title,
+            "reason": (
+                f"This machine has a GPU{card} that ADscan cannot use yet, so the flagged hash "
+                f"types were timed on the processor. {copy.container_sentence}"
+            ),
+            "action": f"{copy.fix_lines[0]} Then Re-measure to time them on the GPU."
+            if copy.fix_lines
+            else "Fix the GPU, then Re-measure to time them on the GPU.",
+        }
+    return {
+        "title": title,
+        "reason": (
+            f"This machine has a GPU{card}, but Docker does not hand it to ADscan's "
+            "containers, so the flagged hash types were timed on the processor."
+        ),
+        "action": (
+            "Install the NVIDIA container toolkit on this machine and restart Docker, "
+            "then Re-measure to time them on the GPU."
+        ),
     }
 
 
@@ -986,6 +1219,7 @@ __all__ = [
     "GpuComparison",
     "HardwareFingerprint",
     "HashModeSpec",
+    "HostGpuObservation",
     "METHOD_CALIBRATED",
     "METHOD_INTERIM",
     "RATE_BASIS_DEVICE_BENCHMARK",
@@ -1006,6 +1240,10 @@ __all__ = [
     "format_duration",
     "format_duration_range",
     "gpu_recommendation",
+    "gpu_on_cpu_warning",
+    "load_host_gpu_observation",
+    "measured_on_from_dict",
+    "observe_host_gpu",
     "calibration_passes_remaining",
     "load_calibration_status",
     "calibration_yield_requested",

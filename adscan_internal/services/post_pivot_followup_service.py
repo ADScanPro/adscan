@@ -12,6 +12,8 @@ WinRM, SMB, RDP, SSH, or from any specific pivot tool such as Ligolo.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass
@@ -448,7 +450,7 @@ def _run_ntlm_sweep_for_newly_reachable_after_pivot(
         "attack paths."
     )
 
-    selected_idx = questionary_select_index(
+    selected_idx = _prompt_events.ask_as("post_pivot_followup.run_ntlm_sweep_for_newly_reachable_after_pivot", questionary_select_index)(
         title=f"NTLM auth-type sweep scope for newly-reachable hosts in {domain}",
         options=options,
         default_idx=default_idx,
@@ -589,7 +591,7 @@ def _run_owned_user_followup_after_pivot(
             label = f"{index}. {mark_sensitive(username, 'user')}"
             options.append(label)
             option_to_user[label] = (username, secret)
-        selected_labels = checkbox(
+        selected_labels = _prompt_events.ask_as("post_pivot_followup.run_owned_user_followup_after_pivot", checkbox)(
             "Select owned users for post-pivot service/share follow-up:",
             options,
             default_values=list(options),
@@ -647,9 +649,9 @@ def maybe_offer_post_pivot_owned_followup(
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        should_run = bool(confirmer(prompt, default=True))
+        should_run = bool(_prompt_events.ask_as("post_pivot_followup.maybe_offer_post_pivot_owned_followup.confirmer", confirmer)(prompt, default=True))
     else:
-        should_run = bool(confirm_ask(prompt, default=True))
+        should_run = bool(_prompt_events.ask_as("post_pivot_followup.maybe_offer_post_pivot_owned_followup.confirm_ask", confirm_ask)(prompt, default=True))
 
     if not should_run:
         print_info("Skipping post-pivot owned-user follow-up by user choice.")
@@ -724,9 +726,9 @@ def maybe_offer_trust_followup_for_newly_reachable_domains(
 
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        proceed = bool(confirmer(prompt, default=prompt_default))
+        proceed = bool(_prompt_events.ask_as("post_pivot_followup.maybe_offer_trust_followup_for_newly_reachable_domains.confirmer", confirmer)(prompt, default=prompt_default))
     else:
-        proceed = bool(confirm_ask(prompt, default=prompt_default))
+        proceed = bool(_prompt_events.ask_as("post_pivot_followup.maybe_offer_trust_followup_for_newly_reachable_domains.confirm_ask", confirm_ask)(prompt, default=prompt_default))
     if proceed:
         trust_runner(source_domain)
 

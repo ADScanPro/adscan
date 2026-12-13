@@ -6,64 +6,177 @@
 # Dependabot bump merged there must be mirrored back here or the next sync
 # reverts it.
 #
-# One workflow_dispatch builds the Windows distribution from the committed
-# recipe (scripts/build_adscan_windows.ps1), in two forms from one analysis:
+# Runs on its own when a release is published (and by hand, with the tag, to
+# rebuild one). It builds the Windows distribution of that tag from the
+# committed recipe (scripts/build_adscan_windows.ps1), in two forms from one
+# analysis:
 #   * adscan-<version>-windows-x64.zip  the folder build (recommended)
 #   * adscan.exe                        the single-file build
-# then attests both (SLSA build provenance, verifiable with
-# `gh attestation verify <file> --repo ADScanPro/adscan`), writes SHA256SUMS.txt
-# and creates the GitHub Release. The release body is the version's curated
-# CHANGELOG.md section followed by a Windows section rendered by
-# scripts/windows_release_notes.py from the build itself (sizes per component,
-# SHA-256 of every file, how to verify, where the audit wordlist lives).
+# attests both (SLSA build provenance, verifiable with
+# `gh attestation verify <file> --repo ADScanPro/adscan`), writes
+# SHA256SUMS.txt, and attaches the three files to the EXISTING release. It never
+# creates or moves a tag or a release and never touches another asset. The body
+# becomes the version's curated CHANGELOG section followed by a Windows section
+# rendered by scripts/windows_release_notes.py from the build itself.
+#
+# The release bundle carries the compiled share secret engine, whose source
+# exists only in the private repository. Job `engine` asks the private
+# windows-release-engine.yml to build it at the private commit this tag was
+# synced from (read from the tag's SYNC_MANIFEST.json there), waits for it, and
+# job `build` downloads it (scripts/windows_release_engine.py documents the
+# handoff). Credentials: a GitHub App installed on the private repository with
+# Actions read and write only; its id, key and the repository name are secrets
+# of the `windows-release` environment, so only the jobs that run on a release
+# tag or the default branch can read them. Each token is minted for one step
+# and revoked right after it.
 #
 # The audit wordlist is NOT built here. It is a separate, SHA-256-pinned
 # release asset (adscan_core/audit_wordlist_asset.py) published once under its
 # own tag; the build pins its hash, which this attestation then covers.
 #
-# DELIBERATELY SEPARATE from release-notes.yml (on: release: published). A
-# release this workflow creates with GITHUB_TOKEN triggers no other workflow
-# (GitHub does not start runs from GITHUB_TOKEN events), so release-notes.yml
-# never overwrites the Windows section. When a release is first created by hand
-# in the UI, release-notes.yml sets the CHANGELOG body, and running this
-# workflow afterwards replaces it with CHANGELOG + the Windows section. Do not
-# re-publish a release by hand AFTER this workflow ran: release-notes.yml would
-# reset the body to the CHANGELOG section alone.
+# release-notes.yml also runs on release: published and sets the body to the
+# CHANGELOG section within seconds; this workflow finishes much later and writes
+# CHANGELOG + the Windows section. Do not re-publish a release by hand AFTER
+# this workflow ran: release-notes.yml would reset the body to the CHANGELOG
+# section alone (run this workflow again with the tag to restore it).
 #
-# Two jobs. `build` runs the recipe (third-party downloads, pip, PyInstaller)
-# with a read-only token and no OIDC token. `release` holds the write
-# permissions and the OIDC token the attestation needs, runs no build code, and
-# only attests and publishes the files `build` handed over. The version is
-# always pyproject.toml's, so the tag, the file names and the binary agree; the
-# release is tagged at the exact commit that was built, and only from the
-# default branch. Third-party actions are pinned to a full commit SHA (the tag
-# is in the trailing comment) so a moved tag cannot change what runs.
+# A failure is never silent: the run fails, which notifies whoever published
+# the release, and job `report` replaces the Windows section of the release body
+# with a note that the Windows files are not attached yet.
+#
+# Jobs. `target` resolves and checks the release. `engine` dispatches and waits
+# for the private engine build. `build` runs the recipe (third-party downloads,
+# pip, PyInstaller) with a read-only token and no OIDC token. `release` holds
+# the write permissions and the OIDC token the attestation needs, runs no build
+# code, and only attests and attaches the files `build` handed over.
+# Third-party actions are pinned to a full commit SHA (the tag is in the
+# trailing comment) so a moved tag cannot change what runs.
 name: Windows build + release
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Create the GitHub Release (false = build, attest and keep workflow artifacts only)"
-        type: boolean
-        required: false
-        default: true
+      tag:
+        description: "Published release to build the Windows files for, e.g. v15.1.0"
+        type: string
+        required: true
 
 # Nothing by default; each job asks for exactly what it needs.
 permissions: {}
 
 concurrency:
-  group: windows-build-release-${{ github.ref }}
+  group: windows-build-release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 120
+  target:
+    # A prerelease gets Windows files only when the repository opts in with the
+    # variable WINDOWS_BUILD_PRERELEASES=true. A draft never fires `published`.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || !github.event.release.prerelease
+      || vars.WINDOWS_BUILD_PRERELEASES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Resolve the release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          ALLOW_PRERELEASE: ${{ vars.WINDOWS_BUILD_PRERELEASES }}
+        run: |
+          set -euo pipefail
+          tag="${EVENT_TAG:-$INPUT_TAG}"
+          # The tag becomes part of file names and API paths: accept only a version tag.
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::not a release tag: '$tag'"; exit 1
+          fi
+          if ! state="$(gh release view "$tag" --json isDraft,isPrerelease --jq '[.isDraft, .isPrerelease] | @tsv')"; then
+            echo "::error::no published release $tag; publish it first, then run this again"; exit 1
+          fi
+          draft="$(cut -f1 <<<"$state")"; prerelease="$(cut -f2 <<<"$state")"
+          if [ "$draft" = "true" ]; then
+            echo "::error::$tag is a draft; Windows files are attached to published releases only"; exit 1
+          fi
+          if [ "$prerelease" = "true" ] && [ "$ALLOW_PRERELEASE" != "true" ]; then
+            echo "::error::$tag is a prerelease; set WINDOWS_BUILD_PRERELEASES=true to build one"; exit 1
+          fi
+          echo "Building the Windows files for $tag"
+          { echo "tag=$tag"; echo "version=${tag#v}"; } >> "$GITHUB_OUTPUT"
+
+  engine:
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: windows-release
+    permissions: {}
+    outputs:
+      run_id: ${{ steps.dispatch.outputs.run_id }}
+    steps:
+      # Installation tokens live one hour: the private build is bounded at 40
+      # minutes and the wait below at 50.
+      - name: Token to start the private engine build
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.ADSCAN_ENGINE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ADSCAN_ENGINE_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.ADSCAN_ENGINE_REPO_OWNER }}
+          repositories: ${{ secrets.ADSCAN_ENGINE_REPO_NAME }}
+          permission-actions: write
+
+      - name: Build the share secret engine for this release (private)
+        id: dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          ENGINE_REPO: ${{ secrets.ADSCAN_ENGINE_REPO_OWNER }}/${{ secrets.ADSCAN_ENGINE_REPO_NAME }}
+          TAG: ${{ needs.target.outputs.tag }}
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          workflow=windows-release-engine.yml
+          gh workflow run "$workflow" -R "$ENGINE_REPO" -f tag="$TAG" -f request_id="$REQUEST_ID"
+          # The private run carries the request id in its title.
+          run_id=""
+          for _ in $(seq 1 30); do
+            sleep 10
+            run_id="$(gh run list -R "$ENGINE_REPO" --workflow "$workflow" --event workflow_dispatch \
+              --limit 50 --json databaseId,displayTitle \
+              --jq "[.[] | select(.displayTitle | contains(\"[$REQUEST_ID]\")) | .databaseId] | first // empty" \
+              || true)"
+            [ -n "$run_id" ] && break
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::the private engine build for $TAG did not start within 5 minutes"; exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Waiting for the private engine build (run $run_id)"
+          if ! timeout 50m gh run watch "$run_id" -R "$ENGINE_REPO" --exit-status --interval 30 >/dev/null; then
+            echo "::error::the private engine build for $TAG failed or did not finish (run $run_id)"; exit 1
+          fi
+          echo "The engine for $TAG is built (run $run_id)"
+
+  build:
+    needs: [target, engine]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    environment: windows-release
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ needs.target.outputs.version }}
       zip_name: ${{ steps.outputs.outputs.zip_name }}
     steps:
       # Windows caps paths at 260 chars by default; enable git long paths BEFORE
@@ -71,22 +184,13 @@ jobs:
       - name: Enable git long paths
         run: git config --global core.longpaths true
 
-      - name: Checkout
+      # The tag of the release, so the build, the tag and the attestation name
+      # the same commit.
+      - name: Checkout the release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ needs.target.outputs.tag }}
           persist-credentials: false
-
-      - name: Read the version from pyproject.toml
-        id: version
-        shell: pwsh
-        run: |
-          $line = Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $line) { throw "Could not read version from pyproject.toml" }
-          $v = $line.Matches[0].Groups[1].Value
-          # The version becomes a tag and part of file names: accept only a version.
-          if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$') { throw "Not a version: '$v'" }
-          Write-Host "Building version: $v"
-          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       # The build interpreter for pip + PyInstaller. The recipe fetches the
       # separate embeddable CPython that goes into the bundle.
@@ -94,6 +198,12 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Check the version is the tag's
+        shell: bash
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+        run: python scripts/windows_release_engine.py check-version --pyproject pyproject.toml --tag "$TAG"
 
       # The build pins an audit wordlist release it downloads on first use.
       # A Windows release that goes out before it makes every first-use
@@ -106,6 +216,41 @@ jobs:
         run: |
           python scripts/audit_wordlist_release.py --repo "$env:GITHUB_REPOSITORY" check
           if ($LASTEXITCODE -ne 0) { throw "the pinned audit wordlist release is missing or does not match; publish it first" }
+
+      # Read-only access to the private run's artifacts, revoked right after the
+      # download and before any build code runs.
+      - name: Token to fetch the engine
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.ADSCAN_ENGINE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ADSCAN_ENGINE_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.ADSCAN_ENGINE_REPO_OWNER }}
+          repositories: ${{ secrets.ADSCAN_ENGINE_REPO_NAME }}
+          permission-actions: read
+          skip-token-revoke: true
+
+      - name: Fetch the share secret engine
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secret-engine-${{ needs.target.outputs.tag }}
+          path: dist/secret-engine-wheelhouse
+          github-token: ${{ steps.token.outputs.token }}
+          repository: ${{ secrets.ADSCAN_ENGINE_REPO_OWNER }}/${{ secrets.ADSCAN_ENGINE_REPO_NAME }}
+          run-id: ${{ needs.engine.outputs.run_id }}
+
+      - name: Revoke the engine token
+        if: ${{ always() && steps.token.outputs.token != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: gh api --method DELETE /installation/token --silent
+
+      - name: Check the handed-over engine
+        shell: bash
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+        run: python scripts/windows_release_engine.py verify-handoff --wheelhouse dist/secret-engine-wheelhouse --tag "$TAG"
 
       - name: Install PyInstaller (pinned)
         shell: pwsh
@@ -121,17 +266,20 @@ jobs:
           git --version
           python --version
 
+      # -Release refuses to build without the engine wheelhouse; the recipe
+      # verifies the wheel against its SHA256SUMS before installing it.
       - name: Build the Windows distribution (folder zip + single file)
         shell: pwsh
         run: |
-          pwsh -File scripts/build_adscan_windows.ps1 -OutDir "dist/adscan-windows" -OneFile -OneDir
+          pwsh -File scripts/build_adscan_windows.ps1 -OutDir "dist/adscan-windows" -OneFile -OneDir `
+            -SecretEngineWheelhouse "dist/secret-engine-wheelhouse" -Release
           if ($LASTEXITCODE -ne 0) { throw "build recipe failed (exit $LASTEXITCODE)" }
 
       - name: Check the build outputs
         id: outputs
         shell: pwsh
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.target.outputs.version }}
         run: |
           $zipName = "adscan-$env:VERSION-windows-x64.zip"
           foreach ($f in @("dist/adscan.exe", "dist/$zipName", "dist/adscan/adscan.exe")) {
@@ -145,56 +293,47 @@ jobs:
           Get-ChildItem dist -File | Select-Object Name, @{n="MB";e={[math]::Round($_.Length/1MB,1)}}
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+      # The bundle's own embedded Python imports the engine and reports the
+      # versions the private build handed over; the folder build (one analysis
+      # with the single file) must carry its compiled module.
+      - name: Check the bundle carries the share secret engine
+        shell: pwsh
+        run: |
+          & "dist/adscan-windows/py/python.exe" scripts/windows_release_engine.py report-installed --out dist/bundle-engine.json
+          if ($LASTEXITCODE -ne 0) { throw "the bundle's Python cannot import the share secret engine (exit $LASTEXITCODE)" }
+          python scripts/windows_release_engine.py verify-bundle --wheelhouse dist/secret-engine-wheelhouse `
+            --report dist/bundle-engine.json --onedir dist/adscan
+          if ($LASTEXITCODE -ne 0) { throw "the bundle does not carry the handed-over engine (exit $LASTEXITCODE)" }
+
       - name: Extract this version's CHANGELOG section
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          PYTHONUTF8: "1"
-        run: |
-          set -euo pipefail
-          python3 - "$VERSION" > changelog_section.md <<'PY'
-          import re, sys, pathlib
-          version = sys.argv[1]
-          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          ver = re.escape(version)
-          m = re.search(
-              r"^## \[" + ver + r"\][^\n]*\n(.*?)(?=^## \[|^\[Unreleased\]:|\Z)",
-              text, re.S | re.M,
-          )
-          body = m.group(1).strip("\n") if m else ""
-          out, blocks = [], re.split(r"(?m)^(### .+)$", body)
-          it = iter(blocks[1:])
-          for header, content in zip(it, it):
-              if content.strip():
-                  out.append(header.strip() + "\n" + content.strip("\n"))
-          result = "\n\n".join(out).strip()
-          if not result:
-              sys.stderr.write(f"No CHANGELOG section for {version}; refusing an empty-notes release.\n")
-              sys.exit(1)
-          sys.stdout.write(result)
-          PY
+          VERSION: ${{ needs.target.outputs.version }}
+        run: python scripts/windows_release_notes.py changelog --version "$VERSION" --out changelog_section.md
 
       - name: Render the release notes and SHA256SUMS.txt
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.target.outputs.version }}
           ZIP_NAME: ${{ steps.outputs.outputs.zip_name }}
         run: |
           set -euo pipefail
-          python3 scripts/windows_release_notes.py windows \
+          python scripts/windows_release_notes.py windows \
             --version "$VERSION" \
             --changelog-notes changelog_section.md \
             --zip "dist/$ZIP_NAME" \
             --exe dist/adscan.exe \
             --onedir dist/adscan \
+            --engine-handoff dist/secret-engine-wheelhouse/engine-build.json \
             --out dist/release_notes.md \
             --sha256sums dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
 
+      # Never the engine wheel itself: it reaches users only inside the bundle.
       - name: Hand the files to the release job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: adscan-windows-${{ steps.version.outputs.version }}
+          name: adscan-windows-${{ needs.target.outputs.version }}
           path: |
             dist/adscan.exe
             dist/${{ steps.outputs.outputs.zip_name }}
@@ -204,11 +343,11 @@ jobs:
           retention-days: 14
 
   release:
-    needs: build
+    needs: [target, build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write      # create the release and upload its assets
+      contents: write      # attach assets and set the notes of the existing release
       id-token: write      # OIDC token for the Sigstore signing of the attestation
       attestations: write  # store the attestation on this repository
     steps:
@@ -216,6 +355,7 @@ jobs:
       - name: Checkout the wordlist pin check
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ needs.target.outputs.tag }}
           persist-credentials: false
           sparse-checkout: |
             scripts/audit_wordlist_release.py
@@ -231,7 +371,7 @@ jobs:
       - name: Receive the built files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: adscan-windows-${{ needs.build.outputs.version }}
+          name: adscan-windows-${{ needs.target.outputs.version }}
           path: dist
 
       - name: Check the handed-over files against SHA256SUMS.txt
@@ -245,29 +385,97 @@ jobs:
             dist/adscan.exe
             dist/${{ needs.build.outputs.zip_name }}
 
-      - name: Create the release
-        if: ${{ inputs.publish }}
+      # Re-running replaces these three assets and the notes; nothing else on
+      # the release is touched, and a release is never created here.
+      - name: Attach the files to the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.build.outputs.version }}
+          TAG: ${{ needs.target.outputs.tag }}
           ZIP_NAME: ${{ needs.build.outputs.zip_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
-            echo "Refusing to publish from $GITHUB_REF; releases come from $DEFAULT_BRANCH only." >&2
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "false" ]; then
+            echo "::error::release $TAG is missing or a draft; nothing attached"; exit 1
+          fi
+          gh release upload "$TAG" dist/adscan.exe "dist/$ZIP_NAME" dist/SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --notes-file dist/release_notes.md
+
+      # Download what the release now serves and check it against the hashes.
+      - name: Verify the attached files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.target.outputs.tag }}
+          ZIP_NAME: ${{ needs.build.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          rm -rf attached && mkdir attached
+          gh release download "$TAG" --dir attached \
+            --pattern adscan.exe --pattern "$ZIP_NAME" --pattern SHA256SUMS.txt
+          cmp attached/SHA256SUMS.txt dist/SHA256SUMS.txt
+          (cd attached && sha256sum --check --strict SHA256SUMS.txt)
+
+  # The run is already red when any job above failed; this also says so on the
+  # release page, so a missing Windows download is never silent.
+  report:
+    needs: [target, engine, build, release]
+    if: >-
+      always()
+      && needs.target.result == 'success'
+      && (needs.engine.result != 'success' || needs.build.result != 'success' || needs.release.result != 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the notes generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.target.outputs.tag }}
+          persist-credentials: false
+          sparse-checkout: |
+            CHANGELOG.md
+            scripts/windows_release_notes.py
+          sparse-checkout-cone-mode: false
+
+      # release-notes.yml may still be setting the body when an early failure
+      # lands here: write the note, then check twice it stayed. A release that
+      # already carries the three files of an earlier good build keeps them and
+      # its notes; only the run reports the failure.
+      - name: Say on the release that the Windows files are missing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.target.outputs.tag }}
+          VERSION: ${{ needs.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip_name="adscan-${VERSION}-windows-x64.zip"
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          if grep -qxF adscan.exe <<<"$assets" && grep -qxF "$zip_name" <<<"$assets" \
+             && grep -qxF SHA256SUMS.txt <<<"$assets"; then
+            echo "::error::this Windows build of $TAG failed; the release keeps the files of an earlier build. Run this workflow again with tag $TAG."
             exit 1
           fi
-          assets=(dist/adscan.exe "dist/$ZIP_NAME" dist/SHA256SUMS.txt)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists; updating its notes and assets."
-            gh release edit "$TAG" --notes-file dist/release_notes.md
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          else
-            # Tag the exact commit that was built, not whatever the branch
-            # points at by the time the build finishes.
-            gh release create "$TAG" "${assets[@]}" --title "$TAG" \
-              --target "$GITHUB_SHA" --notes-file dist/release_notes.md
-          fi
+          python3 scripts/windows_release_notes.py changelog --version "$VERSION" --out changelog_section.md \
+            || : > changelog_section.md
+          python3 scripts/windows_release_notes.py pending --changelog-notes changelog_section.md --out pending.md
+          marker='<!-- adscan:windows-build-pending -->'
+          stable=0
+          for _ in $(seq 1 10); do
+            body="$(gh release view "$TAG" --json body --jq .body)"
+            if grep -qF "$marker" <<<"$body"; then
+              stable=$((stable + 1))
+              [ "$stable" -ge 2 ] && break
+            else
+              stable=0
+              gh release edit "$TAG" --notes-file pending.md
+            fi
+            sleep 30
+          done
+          echo "::error::the Windows files of $TAG are not attached; the release page says so. Fix the failed job and run this workflow again with tag $TAG."
+          exit 1

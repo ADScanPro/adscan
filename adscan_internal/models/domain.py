@@ -462,6 +462,7 @@ from adscan_core.dc_topology import (  # noqa: E402,F401
     _dc_identifiers_provably_distinct,
     _looks_like_ipv4,
     resolve_domain_controllers,
+    self_relay_only,
 )
 
 

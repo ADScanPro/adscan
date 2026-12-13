@@ -15,6 +15,8 @@ Recorded as ``"<name> (command line)"`` so a reader can tell the two apart.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 from typing import Any, Callable
 
@@ -61,7 +63,7 @@ def command_line_operator_name(
     if not name:
         if prompt is None:
             from adscan_core.output import prompt_ask as prompt  # noqa: PLC0415
-        name = clean_operator_name(prompt(prompt_text, default="", shell=shell))
+        name = clean_operator_name(_prompt_events.ask_as("operator_identity.command_line_operator_name", prompt)(prompt_text, default="", shell=shell))
     resolved = f"{name}{COMMAND_LINE_SUFFIX}" if name else ""
     if resolved:
         try:

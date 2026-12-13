@@ -31,14 +31,13 @@ ARG SLU_SOURCE_STAGE=slu_none
 # on arm64 there is NO upstream release, so hashcat_builder compiles it from
 # source (SSE2->NEON via deps/sse2neon) and the runtime layer COPYs that tree.
 ARG HASHCAT_SOURCE_STAGE=hashcat_builder
-# extractous (MANSPIDER's document-text extractor): the SINGLE pin of its version.
-# PyPI publishes no linux/aarch64 wheel, so the arm64 leg would source-build it
-# (GraalVM native-image under QEMU, 1-3h) on every cold pip layer. The host build
-# mirror caches the built arm64 wheel per (version, arch); the manspider install
-# below prefers it via --find-links. Default stage is the EMPTY extractous_none:
-# nothing mirrored -> pip behaves exactly as before. amd64 never needs it.
-ARG EXTRACTOUS_VERSION=0.3.0
-ARG EXTRACTOUS_SOURCE_STAGE=extractous_none
+# The share secret engine's compiled wheel (adscan_secret_engine). Its source is
+# not in this tree: the private build scripts stage the PINNED wheel for each
+# architecture into the build context (secret-engine-prebuilt/<arch>/wheelhouse,
+# with SHA256SUMS) and select secret_engine_prebuilt. Default is the EMPTY
+# secret_engine_none: the image then carries no engine, and the engine's Python
+# facade runs its reference selector and says so.
+ARG SECRET_ENGINE_SOURCE_STAGE=secret_engine_none
 
 ###############################################################################
 # John the Ripper build stage (generic john binary + official converters)
@@ -323,64 +322,22 @@ ARG HASHCAT_SOURCE_STAGE
 FROM ${HASHCAT_SOURCE_STAGE} AS hashcat_source
 
 ###############################################################################
-# extractous wheel stages (host-side build mirror, per arch)
+# Share secret engine wheel stages (pinned artifact, never built here)
 #
-# extractous has no linux/aarch64 wheel on PyPI, so on arm64 `pip wheel` compiles
-# it from sdist (maturin auto-installs Rust, build.rs fetches GraalVM; 1-3h under
-# QEMU). On every other arch a published manylinux wheel exists, so the stage is a
-# NO-OP empty wheelhouse and amd64 is untouched.
+#   secret_engine_none      EMPTY /wheelhouse (default): no engine in the image
+#   secret_engine_prebuilt  COPY the wheel the build script staged for ${TARGETARCH}
 #
-#   extractous_compile  heavy toolchain stage; arm64 only does real work
-#   extractous_builder  thin image holding ONLY /wheelhouse (what the mirror
-#                       extracts with docker create/cp; also the --target the
-#                       build script compiles once per (version, arch))
-#   extractous_none     EMPTY /wheelhouse (default: pip falls back to its normal
-#                       resolution, i.e. today's behaviour)
-#   extractous_prebuilt COPY the host-seeded wheelhouse for ${TARGETARCH}
-#
-# /wheelhouse carries a SHA256SUMS file (stable name, covers the wheel bytes); the
-# manspider install verifies it before using the wheel. The pip cache mount below
-# deliberately shares its id with the runtime-common pip layer, so a wheel that
-# layer already built is found in pip's cache instead of being compiled again.
+# The LITE venv install verifies SHA256SUMS before installing.
 ###############################################################################
-FROM debian:trixie-slim AS extractous_compile
-ARG DEBIAN_FRONTEND=noninteractive
-ARG EXTRACTOUS_VERSION
-ARG TARGETARCH
-SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
-RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
-  set -eux; \
-  exarch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-  mkdir -p /wheelhouse; \
-  if [ "${exarch}" != "arm64" ]; then \
-    echo "[extractous_compile] arch=${exarch}: PyPI ships a wheel; producing an EMPTY wheelhouse" >&2; \
-    exit 0; \
-  fi; \
-  export PIP_CACHE_DIR=/var/cache/adscan-pip; \
-  apt-get update -y && apt-get install -y --no-install-recommends \
-      ca-certificates curl wget git unzip xz-utils bzip2 build-essential \
-      pkg-config cmake clang llvm libclang-dev libffi-dev libssl-dev zlib1g-dev \
-      python3 python3-pip python3-venv python3-dev \
-    && rm -rf /var/lib/apt/lists/*; \
-  python3 -m venv /venv; \
-  /venv/bin/python -m pip install --retries 8 --timeout 120 -U pip; \
-  /venv/bin/python -m pip wheel --retries 8 --timeout 120 --no-deps \
-    --wheel-dir /wheelhouse "extractous==${EXTRACTOUS_VERSION}"; \
-  test "$(ls /wheelhouse/extractous-${EXTRACTOUS_VERSION}-*.whl | wc -l)" = 1; \
-  ( cd /wheelhouse && sha256sum extractous-*.whl > SHA256SUMS )
-
-FROM debian:trixie-slim AS extractous_builder
-COPY --from=extractous_compile /wheelhouse /wheelhouse
-
-FROM debian:trixie-slim AS extractous_none
+FROM debian:trixie-slim AS secret_engine_none
 RUN mkdir -p /wheelhouse
 
-FROM debian:trixie-slim AS extractous_prebuilt
+FROM debian:trixie-slim AS secret_engine_prebuilt
 ARG TARGETARCH
-COPY extractous-prebuilt/${TARGETARCH}/wheelhouse /wheelhouse
+COPY secret-engine-prebuilt/${TARGETARCH}/wheelhouse /wheelhouse
 
-ARG EXTRACTOUS_SOURCE_STAGE
-FROM ${EXTRACTOUS_SOURCE_STAGE} AS extractous_source
+ARG SECRET_ENGINE_SOURCE_STAGE
+FROM ${SECRET_ENGINE_SOURCE_STAGE} AS secret_engine_source
 
 ###############################################################################
 # FreeRDP stages (host-side build mirror, per arch — skips the cmake compile)
@@ -477,7 +434,6 @@ FROM debian:trixie-slim AS runtime-common
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG JOHN_BLEEDING_JUMBO_COMMIT=d8f5b0138e6f9fe24ab453f886dcaa2abb2e5407
-ARG CREDSWEEPER_VERSION=1.18.3
 ARG HASHCAT_VERSION=8.0.0
 ARG LIGOLO_NG_VERSION=0.8.3
 ARG FREERDP_VERSION
@@ -530,7 +486,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
       unzip \
       p7zip-full \
       wget \
-      rclone \
       xz-utils \
       bzip2 \
       python3 \
@@ -682,6 +637,12 @@ COPY --chmod=0777 wordlists/ /opt/adscan/wordlists/
 COPY src/windows_tools/ /workspace_build/src/windows_tools/
 
 COPY --from=john_source /opt/adscan/tools/john/run /opt/adscan/tools/john/run
+# The in-process hash extractors (services/cracking/artifact_hash_extract.py)
+# replaced every ``*2john`` converter; John's own binary, john.conf, rules and
+# charsets stay for the Windows CPU cracking fallback. Drop the converter
+# scripts so no ``*2john`` ships (structural test:
+# tests/unit/test_no_2john_converters_in_runtime.py).
+RUN find /opt/adscan/tools/john/run -maxdepth 1 -name '*2john*' -delete
 
 # kerbrute — cross-compiled in the kerbrute_builder stage for ${TARGETARCH}
 # (ropnop publishes no arm64 release). Same path the runtime code resolves
@@ -710,12 +671,10 @@ COPY --from=slu_source /usr/share/wordlists/statistically-likely-usernames /usr/
 # reuses already-downloaded wheels instead of re-fetching from PyPI. pip resolves
 # versions itself, so a changed pin fetches only the new wheel — no manual cache
 # key needed. `--no-cache-dir` is dropped precisely so the mount is populated.
-ARG EXTRACTOUS_VERSION
 RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
-  --mount=type=bind,from=extractous_source,source=/wheelhouse,target=/mnt/extractous-wheelhouse \
   set -eux; \
   export PIP_CACHE_DIR=/var/cache/adscan-pip; \
-  # Several tool deps are git+https clones from GitHub (MANSPIDER). This layer runs BEFORE the External-tools layer that sets the
+  # No dep of this layer is a git+https clone today; if one returns, it runs BEFORE the External-tools layer that sets the
   # global git HTTP/1.1 config, so without this its clones default to HTTP/2 and
   # hit the same "curl 92 stream CANCEL" / pack-corruption failures under GitHub
   # throttle that plagued the John fetch — failing the layer so it never caches.
@@ -740,25 +699,6 @@ RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
   python3 -m venv /opt/adscan/tool_venvs/impacket/venv; \
   pip_retry /opt/adscan/tool_venvs/impacket/venv/bin/python -U pip; \
   pip_retry /opt/adscan/tool_venvs/impacket/venv/bin/python "impacket==0.13.1" "pycryptodome==3.23.0"; \
-  \
-  # extractous has no linux/aarch64 wheel: the arm64 wheel comes from the host
-  # build mirror (extractous_source stage, bind-mounted below, never COPYed so it
-  # adds no image layer). The version is pinned explicitly so pip can never
-  # prefer a newer sdist over the mirrored wheel. An empty mirror (or amd64) means
-  # pip resolves extractous from PyPI exactly as before.
-  if [ -f /mnt/extractous-wheelhouse/SHA256SUMS ]; then \
-    ( cd /mnt/extractous-wheelhouse && sha256sum -c SHA256SUMS ); \
-  fi; \
-  python3 -m venv /opt/adscan/tool_venvs/manspider/venv; \
-  pip_retry /opt/adscan/tool_venvs/manspider/venv/bin/python -U pip; \
-  pip_retry /opt/adscan/tool_venvs/manspider/venv/bin/python \
-    --find-links /mnt/extractous-wheelhouse \
-    "extractous==${EXTRACTOUS_VERSION}" \
-    "git+https://github.com/ADScanPro/MANSPIDER@cedb138"; \
-  \
-  python3 -m venv /opt/adscan/tool_venvs/credsweeper/venv; \
-  pip_retry /opt/adscan/tool_venvs/credsweeper/venv/bin/python -U pip; \
-  pip_retry /opt/adscan/tool_venvs/credsweeper/venv/bin/python "credsweeper==${CREDSWEEPER_VERSION}"; \
   \
   python3 -m venv /opt/adscan/tool_venvs/pypykatz/venv; \
   pip_retry /opt/adscan/tool_venvs/pypykatz/venv/bin/python -U pip; \
@@ -897,12 +837,8 @@ RUN set -eux; \
   /opt/adscan/bin/xfreerdp --version; \
   \
   chmod +x /opt/adscan/tools/john/run/john /opt/adscan/tools/john/run/john-generic; \
-  for tool in john keepass2john keepass2john.py zip2john zip2john.py pfx2john pfx2john.py ansible2john ansible2john.py; do \
-    if [ -e "/opt/adscan/tools/john/run/${tool}" ]; then \
-      chmod +x "/opt/adscan/tools/john/run/${tool}" || true; \
-      ln -sf "/opt/adscan/tools/john/run/${tool}" "/opt/adscan/bin/${tool}"; \
-    fi; \
-  done; \
+  ln -sf /opt/adscan/tools/john/run/john /opt/adscan/bin/john; \
+  find /opt/adscan/tools/john/run -maxdepth 1 -name '*2john*' -delete; \
   if [ -e "/opt/adscan/tools/john/run/john.conf" ]; then \
     ln -sf "/opt/adscan/tools/john/run/john.conf" "/opt/adscan/bin/john.conf"; \
   fi; \
@@ -1372,8 +1308,12 @@ RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
     rich==15.0.0 \
     python-docx==1.2.0 \
     openpyxl==3.1.5 \
+    pyyaml==6.0.3 \
+    zstandard==0.25.0 \
+    cryptography==46.0.5 \
     pdfplumber==0.11.10 \
     pypdf==6.19.0 \
+    msoffcrypto-tool==6.1.0 \
     netifaces==0.11.0 \
     certifi==2026.1.4 \
     ipaddress==1.0.23 \
@@ -1388,7 +1328,6 @@ RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
     krb5==0.9.0 \
     python-magic==0.4.27 \
     markitdown==0.1.5 \
-    credsweeper==${CREDSWEEPER_VERSION} \
     pykeepass==4.1.1.post1 \
     impacket==0.13.1 \
     pycryptodome==3.23.0 \
@@ -1419,7 +1358,17 @@ RUN --mount=type=cache,target=/var/cache/adscan-pip,sharing=locked \
 # exit code 126 ("Operation not permitted") — the kernel blocks execution of
 # capability-bearing binaries in the builder's restricted namespace.
 COPY vendor /opt/adscan-src/vendor
-RUN set -eux; \
+RUN --mount=type=bind,from=secret_engine_source,source=/wheelhouse,target=/mnt/secret-engine-wheelhouse \
+  set -eux; \
+  # The share secret engine wheel, when the build staged one: verified against the
+  # SHA256SUMS written from its pin, then installed. Without it the image runs the
+  # engine's reference selector (stated by the engine at run time).
+  if [ -f /mnt/secret-engine-wheelhouse/SHA256SUMS ]; then \
+    ( cd /mnt/secret-engine-wheelhouse && sha256sum -c SHA256SUMS ); \
+    secret_engine_wheel="$(ls /mnt/secret-engine-wheelhouse/adscan_secret_engine-*.whl)"; \
+    /opt/adscan/venv/bin/python -m pip install --no-cache-dir --no-index --no-deps "$secret_engine_wheel"; \
+    /opt/adscan/venv/bin/python -c "import adscan_secret_engine; print('secret engine', adscan_secret_engine.__version__)"; \
+  fi; \
   /opt/adscan/venv/bin/python -m pip install --no-cache-dir \
     /opt/adscan-src/vendor/asysocks \
     /opt/adscan-src/vendor/badauth \
@@ -1439,7 +1388,6 @@ COPY adscan.py /opt/adscan-src/adscan.py
 COPY adscan_core /opt/adscan-src/adscan_core
 COPY adscan_internal /opt/adscan-src/adscan_internal
 COPY adscan_launcher /opt/adscan-src/adscan_launcher
-COPY custom_config.yaml /opt/adscan-src/custom_config.yaml
 COPY pyproject.toml /opt/adscan-src/pyproject.toml
 
 # Pre-baked LITE cheatsheet PDF. The LITE runtime cannot render the

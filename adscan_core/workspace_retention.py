@@ -86,6 +86,10 @@ ENGAGEMENT_HISTORY_LOCK_FILENAME = ".engagement_history.lock"
 CLIENT_LOGO_DIRNAME = "branding"
 #: The credential testing ledger (``adscan_core.credential_ledger.LEDGER_DIRNAME``).
 CREDENTIAL_LEDGER_DIRNAME = "credential_ledger"
+#: The password recovery job store (``adscan_core.password_recovery_store``):
+#: metadata, and the secret-class vault beside it.
+PASSWORD_RECOVERY_DIRNAME = "password_recovery"
+RECOVERY_VAULT_DIRNAME = "recovery_vault"
 #: The environment change ledger (``environment_change_ledger._LEDGER_FILENAME``).
 ENVIRONMENT_CHANGES_FILENAME = "environment_changes.json"
 #: Its live-session lock (``adscan_core.reporting.interrupted_changes.SESSION_LOCK_NAME``).
@@ -106,6 +110,14 @@ ACCUMULATED_ACROSS_SCANS: dict[str, str] = {
     ENGAGEMENT_HISTORY_LOCK_FILENAME: "admits one writer of the engagement history at a time",
     CLIENT_LOGO_DIRNAME: "the assessed client's logo: set once per workspace, never shared with another",
     CREDENTIAL_LEDGER_DIRNAME: "what each password was tested with, so a re-scan skips what cannot have changed",
+    PASSWORD_RECOVERY_DIRNAME: (
+        "the password recovery jobs: what is left to recover and how far each got, "
+        "resumed by the next run"
+    ),
+    RECOVERY_VAULT_DIRNAME: (
+        "the hashes password recovery works on and the recoveries not applied yet "
+        "(secret-class, removed by Remove secrets)"
+    ),
     ENVIRONMENT_CHANGES_FILENAME: (
         "the changes ADscan made in the environment: an interrupted session's unsettled "
         "ones are undone at the next start"
@@ -122,6 +134,10 @@ ACCUMULATED_NESTED: dict[str, str] = {
     "logs/scans": (
         "one engine console transcript per platform scan (logs/scans/<scan id>/), "
         "shown by the platform's console"
+    ),
+    "sealed/recovery_vault": (
+        "the sealed copies of the password recovery vault on the appliance: the hashes "
+        "of jobs not finished and recoveries not applied yet"
     ),
 }
 
@@ -150,7 +166,9 @@ __all__ = [
     "DELIVERABLES_DIRNAME",
     "ENGAGEMENT_HISTORY_LOCK_FILENAME",
     "ENGAGEMENT_LEDGER_DIRNAME",
+    "PASSWORD_RECOVERY_DIRNAME",
     "PURGE_RECORD_FILENAME",
+    "RECOVERY_VAULT_DIRNAME",
     "RUN_FOLDERS_DIRNAME",
     "SCAN_CONSOLE_DIRNAME",
     "SCOPE_CARRIED_FILENAME",

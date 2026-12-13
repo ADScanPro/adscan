@@ -26,7 +26,7 @@ from adscan_internal.services.adcs.esc_enrollment import (
 from adscan_internal.services.adcs.esc_template_write import run_esc4
 from adscan_internal.services.adcs.esc_ca_manage import run_esc7
 from adscan_internal.services.adcs.esc_principal_write import run_esc9, run_esc10, run_esc14
-from adscan_internal.services.adcs.esc_relay import run_esc8, run_esc8_krb, run_esc11
+from adscan_internal.services.adcs.esc_relay import run_esc8_native, run_esc11
 
 
 async def _reversal_refusal(config: EscConfig, technique: str) -> EscResult | None:
@@ -81,9 +81,10 @@ async def _dispatch_esc(config: EscConfig) -> EscResult:
     if n == 7:
         return await run_esc7(config)
     if n == 8:
-        if config.use_kerberos:
-            return await run_esc8_krb(config)
-        return await run_esc8(config)
+        # Posture-driven transport with a reactive Kerberos fallback when the
+        # NTLM relay is refused as disabled. The orchestrator owns the single
+        # retry and records both attempts (SSOT: esc_relay.run_esc8_native).
+        return await run_esc8_native(config)
     if n == 9:
         return await run_esc9(config)
     if n == 10:

@@ -6,6 +6,8 @@ them to the CLI shell instance, including DNS reconfiguration and telemetry upda
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 import json
@@ -632,7 +634,7 @@ def _restore_saved_domain_dns_context(
 def _prompt_updated_dc_ip_for_workspace_domain(domain: str) -> str | None:
     """Prompt for an updated DC/DNS IP while restoring a workspace."""
     while True:
-        ip_input = Prompt.ask(
+        ip_input = _prompt_events.ask_as("loader.prompt_updated_dc_ip_for_workspace_domain", Prompt.ask)(
             f"Enter updated DC/DNS IP for {mark_sensitive(domain, 'domain')}",
             default="",
         ).strip()
@@ -771,7 +773,7 @@ def _attempt_workspace_dns_repair_interactive(
         padding=(1, 2),
     )
 
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("loader.attempt_workspace_dns_repair_interactive", Confirm.ask)(
         "Try to repair DNS mapping now? (recommended)",
         default=True,
     ):
@@ -1354,7 +1356,9 @@ def load_workspace_data(shell: WorkspaceLoaderShell, workspace_path: str) -> Non
             # An offline analysis (``adscan remediation``: graph computation on a
             # frozen workspace) contacts no host: no DNS restore, no pivot relaunch,
             # no vantage refresh. It reads the workspace as it is.
-            if not getattr(shell, "offline_analysis", False):
+            from adscan_core.offline_analysis import offline_analysis_active  # noqa: PLC0415
+
+            if not offline_analysis_active(shell):
                 # Clean DNS entries for loaded domains to ensure clean state
                 # This prevents stale entries from previous sessions with different IPs
                 domains_to_clean = []

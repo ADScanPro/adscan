@@ -97,6 +97,7 @@ from adscan_core.reporting.engagement_scope import (
     SCOPE_OUTCOME_EXCLUDED,
     SCOPE_OUTCOME_UNCONFIRMED,
     asset_scope_note,
+    authority_scope_note,
     domains_named,
     scope_note,
     scope_record_lock,
@@ -167,18 +168,36 @@ class StepScopeVerdict:
     target: ScopeVerdict
     source_asset: "AssetScopeVerdict | None" = None
     target_asset: "AssetScopeVerdict | None" = None
+    #: The certification authority of an out-of-scope domain the step would
+    #: have to obtain its certificate from (``None`` when no CA keeps it out).
+    authority: "AuthorityScopeVerdict | None" = None
 
     @property
     def out_of_scope_domain(self) -> str:
         """The first domain that keeps the step from running ("" when allowed).
 
         Empty as well when only the ASSET scope keeps it out
-        (:attr:`asset_refusal`): that object sits in an in-scope domain.
+        (:attr:`asset_refusal`): that object sits in an in-scope domain. The
+        domain of the certification authority when only the CA keeps it out.
         """
         for verdict in (self.target, self.source):
             if not verdict.in_scope:
                 return verdict.domain
-        return ""
+        refusal = self.authority_refusal
+        return refusal.domain if refusal is not None else ""
+
+    @property
+    def authority_refusal(self) -> "AuthorityScopeVerdict | None":
+        """The out-of-scope certification authority that keeps the step out, or ``None``.
+
+        ``None`` whenever an end of the step is itself outside the scope: that
+        domain is the reason reported.
+        """
+        if not (self.source.in_scope and self.target.in_scope):
+            return None
+        if self.authority is not None and not self.authority.in_scope:
+            return self.authority
+        return None
 
     @property
     def asset_refusal(self) -> "AssetScopeVerdict | None":
@@ -974,6 +993,101 @@ def _domain_for_netbios(shell: Any, netbios: str, known: list[str]) -> str | Non
     return None
 
 
+@dataclass(frozen=True)
+class AuthorityScopeVerdict:
+    """Whether a certification authority sits in a domain inside the scope.
+
+    Requesting or issuing a certificate writes a record into the CA's
+    database: a change on a host of the domain that owns the CA host (its DNS
+    name's longest known domain suffix, ``host_owner_domain``), whichever
+    domain the certificate is for.
+    """
+
+    ca_name: str
+    ca_host: str
+    domain: str
+    in_scope: bool
+
+
+def certificate_authority_scope_verdict(
+    shell: Any, *, ca_host: str | None, ca_name: str | None = "", origin_domain: str
+) -> AuthorityScopeVerdict:
+    """The scope verdict of one certification authority. Never raises.
+
+    ``origin_domain`` is the domain whose step or run reached the CA (a bare
+    name or an address is that domain's own record).
+    """
+    origin = _norm(origin_domain)
+    host = str(ca_host or "").strip()
+    name = str(ca_name or "").split("@", 1)[0].strip()
+    try:
+        domain = host_owner_domain(shell, host, collecting_domain=origin) or origin
+        in_scope = domain_in_engagement_scope(shell, domain, path_domain=origin)
+    except Exception as exc:  # noqa: BLE001 - an unread verdict never reads as in scope
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return AuthorityScopeVerdict(name, host, origin, False)
+    return AuthorityScopeVerdict(name, host, domain, bool(in_scope))
+
+
+def step_certificate_authorities(details: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    """``(name, host)`` of the certification authorities a step can obtain its certificate from.
+
+    The live authorities that publish its template (``publishing_cas``,
+    decommissioned ones excluded), else the authority the collector named on
+    the step (``ca_host``). Empty when the step names none: the execution seam
+    resolves the authority and asks again there.
+    """
+    from adscan_core.reporting.adcs_finding_state import (  # noqa: PLC0415
+        CA_REACH_ORPHANED,
+        PUBLISHING_CAS_KEY,
+        normalize_publishing_cas,
+    )
+
+    details = details if isinstance(details, Mapping) else {}
+    found: list[tuple[str, str]] = []
+    for entry in normalize_publishing_cas(details.get(PUBLISHING_CAS_KEY)):
+        if entry["reach"] == CA_REACH_ORPHANED or not entry["dns_hostname"]:
+            continue
+        pair = (entry["name"], entry["dns_hostname"])
+        if pair not in found:
+            found.append(pair)
+    if found:
+        return found
+    host = str(details.get("ca_host") or "").strip().rstrip(".")
+    if not host:
+        return []
+    return [(str(details.get("ca_name") or "").split("@", 1)[0].strip(), host)]
+
+
+def step_authority_scope_verdict(
+    shell: Any, *, relation: str | None, details: Mapping[str, Any] | None, path_domain: str
+) -> AuthorityScopeVerdict | None:
+    """The certification authority that keeps an AD CS step out of the scope, or ``None``.
+
+    Only a step that makes a CA issue a certificate has this axis
+    (``reversal_capability.ISSUING_RELATIONS``: template enrollment, the relays
+    to enrollment, ESC7's approval). The step is kept out when EVERY authority
+    it could obtain its certificate from belongs to a domain outside the scope;
+    one in scope is enough, and the execution seam then picks that one.
+    Shadow credentials and every other PKINIT-only path involve no CA and never
+    reach this check.
+    """
+    from adscan_internal.services.adcs.reversal_capability import (  # noqa: PLC0415
+        ISSUING_RELATIONS,
+    )
+
+    if str(relation or "").strip().lower() not in ISSUING_RELATIONS:
+        return None
+    verdicts = [
+        certificate_authority_scope_verdict(shell, ca_host=host, ca_name=name, origin_domain=path_domain)
+        for name, host in step_certificate_authorities(details)
+    ]
+    if not verdicts or any(v.in_scope for v in verdicts):
+        return None
+    return verdicts[0]
+
+
 def step_scope_verdict(
     shell: Any,
     *,
@@ -982,8 +1096,14 @@ def step_scope_verdict(
     to_label: str | None,
     details: Mapping[str, Any] | None = None,
     affected_hosts: Iterable[Any] | None = None,
+    relation: str | None = None,
 ) -> StepScopeVerdict:
     """Check one attack step on both axes: the acting object and the target.
+
+    ``relation``: the step's relation. An AD CS step that makes a certification
+    authority issue a certificate is checked on a third axis, the domain of that
+    authority (:func:`step_authority_scope_verdict`): a CA of a domain outside
+    the scope keeps the step out even when both of its ends are in scope.
 
     ``affected_hosts``: the computers the step's change reaches, when the
     caller knows them by construction (the GPOImmediateTask plant is item-level
@@ -1012,6 +1132,12 @@ def step_scope_verdict(
     source = domain_scope_verdict(shell, source_domain, path_domain=path_domain)
     target = domain_scope_verdict(shell, target_domain, path_domain=path_domain)
     allowed = source.in_scope and target.in_scope
+    if allowed:
+        authority = step_authority_scope_verdict(
+            shell, relation=relation, details=details, path_domain=path_domain
+        )
+        if authority is not None:
+            return StepScopeVerdict(allowed=False, source=source, target=target, authority=authority)
     if not allowed or _host_scope_inactive(shell):
         return StepScopeVerdict(allowed=allowed, source=source, target=target)
     # The step carries what the graph knows about both objects (their kind,
@@ -1065,6 +1191,9 @@ def step_scope_refusal_line(
     asset = verdict.asset_refusal
     if asset is not None:
         return asset_refusal_line(action or "This step", target, asset, marked=marked)
+    authority = getattr(verdict, "authority_refusal", None)
+    if authority is not None:
+        return authority_outside_scope_line(action, target, authority, marked=marked)
     return outside_scope_line(action, target, verdict.out_of_scope_domain, marked=marked)
 
 
@@ -1344,6 +1473,154 @@ def _replication_declared_for(state: Any, addr: str, here: Any) -> bool:
     if any(_norm(name) in declared for name in (getattr(here, "names", ()) or ())):
         return True
     return any(addr in state.addresses_of(name) for name in declared)
+
+
+#: The hosts a revert of ADscan's OWN change is undoing a change on in this
+#: context, as the addresses and names the revert connects to. Copied into
+#: worker threads and tasks by the async bridge, like the replication marker.
+_OWN_CHANGE_REVERT: ContextVar[frozenset[str]] = ContextVar(
+    "adscan_own_change_revert", default=frozenset()
+)
+
+#: Ledger ``detail`` key recording that a revert contacted a domain the current
+#: engagement scope keeps out, only to undo a change ADscan made there.
+REVERT_OUTSIDE_SCOPE_DETAIL_KEY = "revert_outside_engagement_scope"
+
+
+@contextmanager
+def reverting_own_change(*targets: Any) -> Iterator[None]:
+    """Mark the code inside as undoing ADscan's own change on ``targets``.
+
+    Undoing a change ADscan made restores the client's state, so it is never
+    refused because the scope keeps that host's domain out (the scope may have
+    narrowed after the change was made). Inside this block, and only for the
+    hosts named here (the CA host, the controllers of the change's domain), the
+    socket backstop lets the contact through; every other host keeps its
+    verdict, and the block ends the allowance. Opened only by the revert seams
+    (``final_revert_pass.revert_one_entry``, ``ca_connection.run_ca_revert``),
+    which announce it and note it on the change
+    (:func:`note_revert_outside_scope`).
+    """
+    names: set[str] = set(_OWN_CHANGE_REVERT.get())
+    for target in targets:
+        text = _norm(target)
+        if text:
+            names.add(text)
+    previous = _OWN_CHANGE_REVERT.get()
+    _OWN_CHANGE_REVERT.set(frozenset(names))
+    try:
+        yield
+    finally:
+        # ``set``, never ``reset``: the block may end in another context.
+        _OWN_CHANGE_REVERT.set(previous)
+
+
+def _own_change_revert_declared_for(shell: Any, addr: str) -> bool:
+    """True when a revert of ADscan's own change in this context targets ``addr``."""
+    declared = _OWN_CHANGE_REVERT.get()
+    if not declared or not addr:
+        return False
+    if _norm(addr) in declared:
+        return True
+    names: set[str] = set()
+    state = _asset_state(shell)
+    if state is not None:
+        names.update(state.names_of(addr))
+        if any(addr in state.addresses_of(name) for name in declared):
+            return True
+    try:
+        from adscan_internal.services.engagement_scope_wire import (  # noqa: PLC0415
+            domain_wire_state,
+        )
+
+        wire = domain_wire_state(shell)
+    except Exception:  # noqa: BLE001 - no wire state, no name attribution
+        wire = None
+    if wire is not None:
+        names.update(wire.address_names.get(addr, frozenset()))
+    return any(_norm(name) in declared for name in names)
+
+
+def own_change_revert_targets(shell: Any, domain: str | None) -> tuple[str, ...]:
+    """The recorded domain controllers of ``domain``, every identifier the revert may connect to."""
+    wanted = _norm(domain)
+    domains_data = getattr(shell, "domains_data", None)
+    if not wanted or not isinstance(domains_data, Mapping):
+        return ()
+    data = next(
+        (v for k, v in domains_data.items() if _norm(k) == wanted and isinstance(v, Mapping)), None
+    )
+    if data is None:
+        return ()
+    found: list[str] = []
+    for key in ("pdc", "dc_ip", "pdc_hostname_fqdn", "dc_fqdn", "pdc_hostname"):
+        value = _norm(data.get(key))
+        if value and value not in found:
+            found.append(value)
+    dcs = data.get("dcs")
+    for value in dcs if isinstance(dcs, (list, tuple)) else ():
+        text = _norm(value)
+        if text and text not in found:
+            found.append(text)
+    return tuple(found)
+
+
+def revert_outside_scope(shell: Any, domain: str | None, *hosts: Any) -> bool:
+    """True when undoing a change on ``hosts`` of ``domain`` contacts what the scope keeps out.
+
+    The domain axis (a recorded decision keeps the domain out) or the asset axis
+    (an excluded host). Never raises; an unread verdict reads as outside, so the
+    revert is announced rather than silently let through.
+    """
+    try:
+        if not domain_in_engagement_scope(shell, domain):
+            return True
+        if _host_scope_inactive(shell):
+            return False
+        return any(
+            not host_scope_verdict(shell, host=str(host), domain=_norm(domain) or None).allowed
+            for host in hosts
+            if str(host or "").strip()
+        )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return True
+
+
+def note_revert_outside_scope(
+    shell: Any, *, ledger: Any, change_id: str | None, domain: str | None, what: str = ""
+) -> None:
+    """Announce, and note on the change, a revert that contacts a domain outside the scope.
+
+    One operator line, and ``detail[REVERT_OUTSIDE_SCOPE_DETAIL_KEY]`` on the
+    ledger entry, so the record says the domain was contacted only to undo a
+    change ADscan made there. Never raises.
+    """
+    name = _norm(domain) or "a domain that could not be determined"
+    subject = f" ({mark_sensitive(what, 'hostname')})" if what else ""
+    print_info(
+        f"Undoing a change ADscan made in {mark_sensitive(name, 'domain')}{subject}: that domain is "
+        "outside the current engagement scope, and it is contacted only to undo this change."
+    )
+    if ledger is None or not change_id:
+        return
+    try:
+        update = getattr(ledger, "update_detail", None)
+        if callable(update):
+            update(
+                str(change_id),
+                **{
+                    REVERT_OUTSIDE_SCOPE_DETAIL_KEY: {
+                        "domain": _norm(domain),
+                        "at": datetime.now(timezone.utc).isoformat(),
+                        "reason": "contacted only to undo a change ADscan made",
+                    }
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 - the note never blocks the revert
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
 
 
 def register_scope_shell(shell: Any) -> None:
@@ -7219,6 +7496,12 @@ def _egress_decide(ip: Any, port: Any = None) -> tuple[str | None, bool]:
     scope (``engagement_scope_wire``: an address attributed to a domain a
     recorded decision keeps out). A pass is cacheable only when both halves say so.
     """
+    if _OWN_CHANGE_REVERT.get():
+        # Undoing ADscan's own change on a declared host is never refused, and
+        # the pass is never remembered: it ends with the revert.
+        shell = _scope_shell()
+        if shell is not None and _own_change_revert_declared_for(shell, _ip_text(ip)):
+            return None, False
     token, cacheable = _asset_egress_decide(ip, port)
     if token is not None:
         return token, cacheable
@@ -8389,6 +8672,62 @@ def outside_scope_line(action: str, target: str, domain: str, *, marked: bool = 
     )
 
 
+def authority_outside_scope_line(
+    action: str, target: str, authority: AuthorityScopeVerdict, *, marked: bool = True
+) -> str:
+    """The operator line for a step whose certification authority is outside the scope."""
+    from rich.markup import escape  # noqa: PLC0415
+
+    def _m(value: str, kind: str) -> str:
+        return mark_sensitive(escape(value), kind) if marked else value
+
+    subject = escape(action or "This step")
+    if target:
+        subject = f"{subject} on {_m(target, 'node')}"
+    ca = _m(authority.ca_name or authority.ca_host, "hostname")
+    domain = _m(authority.domain, "domain") if authority.domain else "a domain that could not be determined"
+    return (
+        f"{subject} not executed: it needs a certificate from {ca}, a certification "
+        f"authority in {domain}, which is outside the engagement scope. Requesting it "
+        "would write into that CA's database. Widen the scope before the scan "
+        "(trusted-domain setting) to assess it."
+    )
+
+
+def require_authority_in_scope(
+    shell: Any,
+    *,
+    ca_host: str | None,
+    ca_name: str | None = "",
+    origin_domain: str,
+    surface: str,
+    technique: str = "",
+) -> bool:
+    """Seam for anything that asks a certification authority to issue: True when it may.
+
+    False (one operator line, a ``withheld`` row) when the domain that owns the
+    CA host is outside the engagement scope. ``shell=None`` falls back to the
+    registered session; without one there is no engagement and the call passes.
+    """
+    shell = _session(shell)
+    if shell is None or not str(ca_host or "").strip():
+        return True
+    verdict = certificate_authority_scope_verdict(
+        shell, ca_host=ca_host, ca_name=ca_name, origin_domain=origin_domain
+    )
+    if verdict.in_scope:
+        return True
+    refuse_outside_scope(
+        shell,
+        relation=technique or "Certificate request",
+        out_domain=verdict.domain,
+        surface=surface,
+        source_domain=origin_domain,
+        authority_verdict=verdict,
+    )
+    return False
+
+
 def refuse_outside_scope(
     shell: Any,
     *,
@@ -8402,6 +8741,7 @@ def refuse_outside_scope(
     step_status: str | None = None,
     event_recorder: Callable[[str, dict[str, Any]], None] | None = None,
     asset_verdict: AssetScopeVerdict | None = None,
+    authority_verdict: AuthorityScopeVerdict | None = None,
 ) -> None:
     """Keep one step from running because it leaves the engagement scope.
 
@@ -8414,9 +8754,29 @@ def refuse_outside_scope(
     domain) the note names the OBJECT and never a domain
     (:func:`adscan_core.reporting.engagement_scope.asset_scope_note`), and the
     refusal is recorded in the asset block instead of ``withheld``.
+
+    With ``authority_verdict`` (a certification authority of an out-of-scope
+    domain the step needs) the note names the CA and its domain as a
+    dependency (:func:`adscan_core.reporting.engagement_scope.authority_scope_note`),
+    so the route is never read as having gone into that domain.
     """
     action = str(relation or "").strip() or "This step"
     target = str(to_label or "").strip()
+    if authority_verdict is not None and not authority_verdict.in_scope:
+        _refuse_authority_step(
+            shell,
+            action=action,
+            relation=relation,
+            target=target,
+            surface=surface,
+            path_domain=path_domain,
+            from_label=from_label,
+            source_domain=source_domain,
+            step_status=step_status,
+            event_recorder=event_recorder,
+            verdict=authority_verdict,
+        )
+        return
     if asset_verdict is not None and not asset_verdict.allowed:
         _refuse_asset_step(
             shell,
@@ -8487,6 +8847,78 @@ def refuse_outside_scope(
                 outside_scope_line(action, target, _norm(out_domain), marked=False),
                 {"reason": NOT_EXECUTED_OUTSIDE_SCOPE, **scope_note(_norm(out_domain))},
             )
+        except Exception as exc:  # noqa: BLE001
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+
+
+def _refuse_authority_step(
+    shell: Any,
+    *,
+    action: str,
+    relation: str,
+    target: str,
+    surface: str,
+    path_domain: str,
+    from_label: str,
+    source_domain: str,
+    step_status: str | None,
+    event_recorder: Callable[[str, dict[str, Any]], None] | None,
+    verdict: AuthorityScopeVerdict,
+) -> None:
+    ca = verdict.ca_name or verdict.ca_host
+    key = (action.lower(), target.lower(), "authority:" + _norm(ca) + "@" + _norm(verdict.domain))
+    announced = getattr(shell, _ANNOUNCED_ATTR, None)
+    if not isinstance(announced, set):
+        announced = set()
+        try:
+            setattr(shell, _ANNOUNCED_ATTR, announced)
+        except Exception:  # noqa: BLE001
+            pass
+    first = key not in announced
+    announced.add(key)
+    if first or surface == "attack_path":
+        print_info(authority_outside_scope_line(action, target, verdict))
+    if first:
+        _record(shell)["withheld"].append(
+            {
+                "source_domain": _norm(source_domain or path_domain),
+                "target_domain": _norm(verdict.domain),
+                "technique": action.lower(),
+                "from": str(from_label or "").strip(),
+                "to": ca,
+                "surface": "adcs_certificate_authority",
+            }
+        )
+        _mark_dirty(shell)
+    print_info_debug(
+        "engagement-scope refuse: "
+        f"relation={mark_sensitive(action, 'detail')} surface={surface} "
+        f"ca={mark_sensitive(ca or '?', 'hostname')} "
+        f"domain={mark_sensitive(_norm(verdict.domain) or '?', 'domain')} first={first}"
+    )
+    note = authority_scope_note(ca, _norm(verdict.domain))
+    if path_domain and from_label and target and relation:
+        try:
+            from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+                update_edge_status_by_labels,
+            )
+
+            update_edge_status_by_labels(
+                shell,
+                path_domain,
+                from_label=str(from_label),
+                relation=relation,
+                to_label=target,
+                status=str(step_status or "theoretical").strip().lower() or "theoretical",
+                notes=note,
+            )
+        except Exception as exc:  # noqa: BLE001 - the note never breaks the scan
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+    if event_recorder is not None:
+        try:
+            event_recorder(authority_outside_scope_line(action, target, verdict, marked=False), dict(note))
         except Exception as exc:  # noqa: BLE001
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -8634,6 +9066,17 @@ def _target_domain_dc(shell: Any, domain: str) -> str:
 
 
 __all__ = (
+    "AuthorityScopeVerdict",
+    "REVERT_OUTSIDE_SCOPE_DETAIL_KEY",
+    "authority_outside_scope_line",
+    "certificate_authority_scope_verdict",
+    "note_revert_outside_scope",
+    "own_change_revert_targets",
+    "require_authority_in_scope",
+    "revert_outside_scope",
+    "reverting_own_change",
+    "step_authority_scope_verdict",
+    "step_certificate_authorities",
     "ASSET_REASON_AFFECTED_HOSTS_UNDETERMINED",
     "ASSET_REASON_ALLOWED",
     "HOST_REACHING_KINDS",

@@ -7,6 +7,8 @@ instance (`self`) as first argument.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 import os
@@ -60,7 +62,7 @@ def ask_for_enum_shares(self, domain: str, username: str, password: str) -> None
         return
     pdc = self.domains_data.get(domain, {}).get("pdc", "N/A")
 
-    if confirm_operation(
+    if _prompt_events.ask_as("enum.enum_shares", confirm_operation)(
         operation_name="Authenticated Share Enumeration",
         description="Enumerates all accessible SMB shares and their permissions for the authenticated user",
         context={
@@ -77,8 +79,8 @@ def ask_for_enum_shares(self, domain: str, username: str, password: str) -> None
 
 def ask_for_found_credentials(self, domain: str) -> None:
     """Prompt to register found credentials for a given domain."""
-    user = Prompt.ask("Enter the user for which you have found credentials")
-    passwd = Prompt.ask("Enter the possible password for the user", password=True)
+    user = _prompt_events.ask_as("enum.found_credentials.enter_user_have_found", Prompt.ask)("Enter the user for which you have found credentials")
+    passwd = _prompt_events.ask_as("enum.found_credentials.enter_possible_password_user", Prompt.ask)("Enter the possible password for the user", password=True)
     if user != "n" and passwd != "n":
         self.update_domain_data(domain, username=user, password=passwd)
         # Operator manually supplied this credential — a self-introduced
@@ -105,7 +107,7 @@ def ask_for_enum_domain_auth(self, domain: str) -> None:
 
         username = resolve_effective_username_for_domain(self, domain)
 
-        if confirm_operation(
+        if _prompt_events.ask_as("enum.enum_domain_auth", confirm_operation)(
             operation_name="Authenticated Domain Enumeration",
             description="Performs domain intelligence collection and comprehensive domain analysis",
             context={
@@ -133,7 +135,7 @@ def ask_for_enum_configs(self, domain: str) -> None:
         )
 
         username = resolve_effective_username_for_domain(self, domain)
-        if confirm_operation(
+        if _prompt_events.ask_as("enum.enum_configs", confirm_operation)(
             operation_name="Configuration Enumeration",
             description=(
                 "Audits domain configuration: relay posture, password policies, "
@@ -238,6 +240,11 @@ def do_enum_configs(self, domain: str) -> None:
     )
     try:
         self.do_tier0_highvalue_sprawl(domain)
+        from adscan_internal.cli.attack_graph_reports import (  # noqa: PLC0415
+            run_privileged_group_standing_members,
+        )
+
+        run_privileged_group_standing_members(self, domain)
         tracker.complete_step(details="Privileged identity concentration assessed")
     except Exception as e:  # noqa: BLE001
         tracker.fail_step(details=f"Identity sprawl error: {str(e)[:50]}")
@@ -763,7 +770,7 @@ def ask_for_enum_cve(self, target_domain: str) -> None:
             has_credentials=username != "N/A", shell=self
         )
 
-        if confirm_operation(
+        if _prompt_events.ask_as("enum.enum_cve.cve_enumeration", confirm_operation)(
             operation_name="CVE Enumeration",
             description=(
                 "Scans domain controllers for known vulnerabilities "
@@ -784,7 +791,7 @@ def ask_for_enum_cve(self, target_domain: str) -> None:
                 self.do_enum_cve_dcs(target_domain)
             else:
                 # Show menu for scope selection
-                menu_idx = self._questionary_select(
+                menu_idx = _prompt_events.ask_as("enum.enum_cve.select_cve_enumeration_scope", self._questionary_select)(
                     f"Select CVE enumeration scope for {target_domain}",
                     options=[
                         "Domain Controllers only",
@@ -827,7 +834,7 @@ def ask_for_enum_cve_takeover(self, target_domain: str) -> None:
         self.do_enum_cve_dcs(target_domain)
         return
 
-    if confirm_operation(
+    if _prompt_events.ask_as("enum.enum_cve_takeover", confirm_operation)(
         operation_name="CVE Takeover Scan",
         description=(
             "Scans domain controllers for high-impact takeover CVEs "

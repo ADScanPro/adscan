@@ -134,6 +134,33 @@ CONFIRMATION_PENDING_GRADES: dict[str, tuple[str, str]] = {
     "adcs_esc15": ("high", "critical"),
 }
 
+#: The band a pending finding the attack-step model grades is held at while the
+#: client's fact is pending. One rule for every such finding (auditor review 3,
+#: N2): the model's own band, when worse, becomes the grade once confirmed.
+PENDING_MODEL_EVIDENCE_BAND = "high"
+
+
+def model_graded_pending_keys() -> list[str]:
+    """Confirmation-pending finding keys the per-instance model grades, sorted.
+
+    Read from the catalog projection (``severity_model.catalog_profile``) through
+    the finding's step relation, never retyped, so a pending finding that the
+    model starts or stops grading moves in and out of this list by itself.
+    """
+    from adscan_core.reporting.vuln_catalog_meta import (  # noqa: PLC0415
+        VULN_CATALOG_STEP_RELATIONS,
+    )
+    from adscan_core.severity_model.catalog_profile import TECHNIQUE_PROFILE  # noqa: PLC0415
+
+    out = []
+    for key in sorted(CONFIRMATION_PENDING_FINDING_KEYS):
+        relation = VULN_CATALOG_STEP_RELATIONS.get(key)
+        row = TECHNIQUE_PROFILE.get(str(relation or "")) if relation else None
+        if row and row.get("model_graded", True) and row.get("grades_finding"):
+            out.append(key)
+    return out
+
+
 #: The finding-record field carrying the grade a pending finding takes once
 #: confirmed. Absent on every finding that is not pending.
 SEVERITY_ONCE_CONFIRMED_FIELD = "severity_once_confirmed"
@@ -149,12 +176,60 @@ CONFIRMATION_CHECKS: dict[str, str] = {
         "on every domain controller. A value of 2 refuses the weak mapping, 0 or 1 accepts it, and no "
         "value leaves the default of the installed updates in force."
     ),
+    "cross_tier_local_admin": gettext_noop(
+        "Part of this access rests on a Group Policy setting ADscan could not settle (a WMI "
+        "filter, item-level targeting, security filtering or a policy file it could not read), "
+        "and each step names which one. To confirm it, run gpresult /h on the computer the step "
+        "names and check that the account is a member of its local Administrators group."
+    ),
+    "cross_tier_remote_session": gettext_noop(
+        "Part of this access rests on a setting ADscan could not settle (a sign-in right it could "
+        "not read, a WMI filter, item-level targeting or security filtering), and each step names "
+        "which one. To confirm it, run gpresult /h on the computer the step names, check that the "
+        "account is a member of the local group the step names, and for Remote Desktop that Allow "
+        "log on through Remote Desktop Services lists it and Deny log on through Remote Desktop "
+        "Services does not."
+    ),
     "adcs_esc15": gettext_noop(
         "ADscan could not observe the patch level of the issuing certification authority. "
         "To confirm it, check that the authority has the November 2024 security update for "
         "CVE-2024-49019 installed."
     ),
 }
+
+
+def once_confirmed_line(key: Any, current_band: Any, once_band: Any) -> str:
+    """The card line of a finding held at its evidence grade, or ``""``.
+
+    One wording for every surface (the PDF card, the free report and the
+    platform): the band the finding is rated at, the band it takes once the
+    client confirms it, and the fact to check when one is declared. Empty when
+    no escalation applies (no once-confirmed band, or the same band).
+
+    Args:
+        key: Finding key (selects the declared check, if any).
+        current_band: The band the finding is rated and counted at.
+        once_band: The recorded ``severity_once_confirmed`` band.
+    """
+    from adscan_core.reporting.adscan_severity import severity_band_label  # noqa: PLC0415
+    from adscan_core.reporting.i18n import gettext, tr  # noqa: PLC0415
+
+    once = str(once_band or "").strip().lower()
+    current = str(current_band or "").strip().lower()
+    if not once or not current or once == current:
+        return ""
+    line = tr(
+        "Rated {severity} on the evidence ADscan could observe, and {confirmed} once "
+        "confirmed.",
+        severity=severity_band_label(current),
+        confirmed=severity_band_label(once),
+    )
+    check = CONFIRMATION_CHECKS.get(str(key or "").strip())
+    if check:
+        from adscan_core.reporting.i18n.formatting import join_sentences  # noqa: PLC0415
+
+        return join_sentences([line, gettext(check)])
+    return line
 
 
 def confirmation_pending_grade(key: Any, details: Any = None) -> tuple[str, str] | None:
@@ -198,8 +273,9 @@ def finding_requires_client_confirmation(key: Any, details: Any = None) -> bool:
         key: Candidate finding key. Any non-string, or a key outside the
             declaration (and with no per-instance marker), is ``False``.
         details: Optional per-finding details dict. ``confirmation_resolved``
-            truthy forces ``False`` (actively confirmed this run);
-            ``confirmation_pending`` truthy forces ``True``.
+            truthy forces ``False`` (actively confirmed this run), as does
+            an executed graded instance; otherwise ``confirmation_pending``
+            truthy forces ``True``.
 
     Returns:
         ``True`` when the finding is graded on an inference and the compliance
@@ -208,11 +284,38 @@ def finding_requires_client_confirmation(key: Any, details: Any = None) -> bool:
     if isinstance(details, Mapping):
         if _is_truthy(details.get("confirmation_resolved")):
             return False
+        if _has_executed_instance(details):
+            # An executed step is proven, not inferred: only what rests on an
+            # inference is held (fourth review, item 7). Checked BEFORE the
+            # per-instance marker, because collection leaves
+            # ``confirmation_pending`` set when it could not read the binding
+            # registry, and executing the step never clears it (fifth review).
+            return False
         if _is_truthy(details.get("confirmation_pending")):
             return True
     if not isinstance(key, str):
         return False
     return key.strip() in CONFIRMATION_PENDING_FINDING_KEYS
+
+
+def _has_executed_instance(details: Mapping[str, Any]) -> bool:
+    """Whether any graded instance of the finding was executed (its evidence is proven)."""
+    rows = details.get("severity_instances")
+    if not isinstance(rows, list):
+        return False
+    from adscan_core.severity_model.instance import is_proven  # noqa: PLC0415
+    from adscan_core.severity_model.vector import decode  # noqa: PLC0415
+
+    for row in rows:
+        vector = row.get("vector") if isinstance(row, Mapping) else None
+        if not isinstance(vector, str) or not vector:
+            continue
+        try:
+            if is_proven(decode(vector)):
+                return True
+        except Exception:  # noqa: BLE001 - an unreadable vector proves nothing
+            continue
+    return False
 
 
 def _is_truthy(value: Any) -> bool:
@@ -225,7 +328,10 @@ def _is_truthy(value: Any) -> bool:
 __all__ = [
     "CONFIRMATION_PENDING_FINDING_KEYS",
     "CONFIRMATION_PENDING_GRADES",
+    "PENDING_MODEL_EVIDENCE_BAND",
+    "model_graded_pending_keys",
     "SEVERITY_ONCE_CONFIRMED_FIELD",
+    "once_confirmed_line",
     "confirmation_pending_grade",
     "PENDING_CLIENT_EVIDENCE_STATUS",
     "finding_requires_client_confirmation",

@@ -7,6 +7,8 @@ behaviour stable for the current CLI.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 import os
@@ -94,7 +96,7 @@ def ask_for_unauth_scan(self, domain: str) -> None:
 
     if not self.auto and current_auth not in ["auth", "pwned"]:
         marked_domain = mark_sensitive(domain, "domain")
-        if Confirm.ask(
+        if _prompt_events.ask_as("scan.unauth_scan.perform_unauthenticated_scan_domain", Confirm.ask)(
             f"Do you want to perform an unauthenticated scan for the domain {marked_domain}?",
             default=True,
         ):
@@ -110,7 +112,7 @@ def ask_for_unauth_scan(self, domain: str) -> None:
 
     if not _compromise_objective and current_auth in ["auth", "pwned"]:
         marked_domain = mark_sensitive(domain, "domain")
-        if Confirm.ask(
+        if _prompt_events.ask_as("scan.unauth_scan.perform_unauthenticated_scan_domain_2", Confirm.ask)(
             f"Do you want to perform an unauthenticated scan for the domain {marked_domain}?",
             default=True,
         ):
@@ -1033,7 +1035,7 @@ def _run_unauth_followups_or_kerbrute(
     labels = [label for label, _ in followups]
     default_labels = labels  # all actionable items pre-checked
 
-    selected = questionary_checkbox_values(
+    selected = _prompt_events.ask_as("scan.run_unauth_followups_or_kerbrute", questionary_checkbox_values)(
         title="Select followups to run",
         options=labels,
         default_values=default_labels,
@@ -1344,6 +1346,53 @@ def _set_probe_flag(
         print_exception(exception=exc)
 
 
+def _guest_session_on_domain_controller(domain_data: dict, targets: list[str]) -> bool:
+    """Whether any guest-open target is one of this domain's domain controllers.
+
+    Alias-aware through the DC topology SSOT, so the IP the probe used matches
+    the controller recorded by name.
+    """
+    from adscan_internal.models.domain import resolve_domain_controllers
+
+    controllers = resolve_domain_controllers(domain_data)
+    return any(controllers.recognizes_host(target) for target in targets if target)
+
+
+def _record_guest_session_disclosure(
+    shell: Any, domain: str, *, rid_cycling_accounts: int, on_domain_controller: bool = False
+) -> None:
+    """Stamp what the guest session disclosed on the ``smb_guest_shares`` finding.
+
+    The grade comes from the disclosure instances
+    (:mod:`adscan_core.severity_model.disclosure`): shares readable on a domain
+    controller are Medium, on a member server only Low, and an account list from
+    RID cycling is Medium. A secret found in a share is its own finding and
+    never raises this one.
+    """
+    try:
+        from adscan_core.reporting.technical_report import record_technical_finding
+        from adscan_core.severity_model.disclosure import guest_session_instance_rows
+        from adscan_core.severity_model.finding import SEVERITY_INSTANCES_DETAIL_KEY
+
+        record_technical_finding(
+            shell,
+            domain,
+            key="smb_guest_shares",
+            details={
+                "rid_cycling_accounts_listed": max(0, int(rid_cycling_accounts)),
+                "guest_session_on_domain_controller": bool(on_domain_controller),
+                SEVERITY_INSTANCES_DETAIL_KEY: guest_session_instance_rows(
+                    rid_cycling_accounts=rid_cycling_accounts,
+                    on_domain_controller=on_domain_controller,
+                ),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        print_info_debug(f"[unauth] guest session disclosure record skipped: {exc}")
+
+
 def _apply_unauth_probe_results(self: Any, *, domain: str, results: Any) -> None:
     """Translate native probe outcomes into ADscan state updates.
 
@@ -1391,6 +1440,16 @@ def _apply_unauth_probe_results(self: Any, *, domain: str, results: Any) -> None
                 for r in guest_open
             ]
             _set_probe_flag(self, domain_data, domain, "smb_guest_shares", host_labels)
+            # A guest session controls nothing: the finding is graded by what it
+            # disclosed (the share read here, by where it was read; the account
+            # list once RID cycling runs in the enrichment), never by a tier jump.
+            on_dc = _guest_session_on_domain_controller(
+                domain_data, [r.target for r in guest_open]
+            )
+            domain_data["smb_guest_on_dc"] = on_dc
+            _record_guest_session_disclosure(
+                self, domain, rid_cycling_accounts=0, on_domain_controller=on_dc
+            )
 
     # ── LDAP anonymous ────────────────────────────────────────────────────
     ldap = results.ldap_anonymous
@@ -1521,7 +1580,7 @@ def _review_description_credential_candidates(
     domain: str,
     desc_creds: list,
 ) -> list:
-    """Validate CredSweeper description findings interactively before saving.
+    """Validate secret review description findings interactively before saving.
 
     Renders one summary panel showing every candidate inside the text it was
     extracted from, then prompts once per item with that same evidence on screen.
@@ -1569,7 +1628,7 @@ def _review_description_credential_candidates(
         desc_creds,
         iter_candidate_review(evidences, interactive=interactive_review),
     ):
-        selection = self._questionary_select(prompt, options, default_idx=0)
+        selection = _prompt_events.ask_as("scan.review_description_credential_candidates", self._questionary_select)(prompt, options, default_idx=0)
         if selection is None:
             break
         selected = options[selection]
@@ -1789,7 +1848,7 @@ def _apply_unauth_enrichment_results(self: Any, *, domain: str, results: Any) ->
         print_exception(exception=exc)
         print_error(f"Failed to persist unified user inventory: {exc}")
 
-    # ── CredSweeper scan over description / fullName / comment ──────────
+    # ── Secret review over description / fullName / comment ─────────────
     # In-memory pass — descriptions are already from the merged unified_users
     # (LDAP anon + SAMR, best-of-both via _prefer_longer). No extra IO needed.
     # Findings are persisted as an audit trail then reviewed interactively
@@ -2250,6 +2309,8 @@ def _apply_unauth_enrichment_results(self: Any, *, domain: str, results: Any) ->
                 key="user_description_credential_leak",
                 value=True,
                 details={
+                    # Persisted in technical_report.json; the value is kept as
+                    # written for the readers of earlier workspaces.
                     "source": "unauth_enrichment_service.credsweeper",
                     "findings": described_leaks,
                 },
@@ -2305,6 +2366,12 @@ def _apply_unauth_enrichment_results(self: Any, *, domain: str, results: Any) ->
             from adscan_core.reporting.technical_report import (
                 record_technical_finding,
             )
+            from adscan_core.severity_model.disclosure import (
+                null_session_instance_rows,
+            )
+            from adscan_core.severity_model.finding import (
+                SEVERITY_INSTANCES_DETAIL_KEY,
+            )
 
             record_technical_finding(
                 self,
@@ -2314,6 +2381,12 @@ def _apply_unauth_enrichment_results(self: Any, *, domain: str, results: Any) ->
                 details={
                     "source": "unauth_enrichment_service.smb_null_session",
                     "samr_users_enumerated": samr_count,
+                    # Graded by what the anonymous session disclosed (accounts and
+                    # their descriptions over MS-SAMR, Medium), never by a tier
+                    # jump. A session that listed no account is Low.
+                    SEVERITY_INSTANCES_DETAIL_KEY: null_session_instance_rows(
+                        samr_accounts=samr_count
+                    ),
                 },
                 evidence=[
                     {
@@ -2357,6 +2430,17 @@ def _apply_unauth_enrichment_results(self: Any, *, domain: str, results: Any) ->
         and not str(getattr(e, "name", "") or "").strip().endswith("$")
     )
     domain_data["smb_null_rid_cycling_users_count"] = rid_user_total
+    if bool(domain_data.get("smb_guest_shares")):
+        # RID cycling is the one enrichment task that runs over the guest
+        # session, so the accounts it listed are what that session disclosed.
+        _record_guest_session_disclosure(
+            self,
+            domain,
+            rid_cycling_accounts=rid_user_total
+            if results.rid_cycling_status == "done"
+            else 0,
+            on_domain_controller=bool(domain_data.get("smb_guest_on_dc")),
+        )
     domain_data["smb_null_rid_cycling_new_count"] = rid_new_count
 
     # Source breakdown for the harvested panel: how many users came from
@@ -2401,7 +2485,7 @@ def ask_for_ldap_scan(self, domain: str) -> None:
 
         pdc = self.domains_data.get(domain, {}).get("pdc", "N/A")
 
-        if confirm_operation(
+        if _prompt_events.ask_as("scan.ldap_scan", confirm_operation)(
             operation_name="Unauthenticated LDAP Scan",
             description="Queries LDAP directory with anonymous bind to enumerate domain information",
             context={"Domain": domain, "PDC": pdc, "Protocol": "LDAP/389"},

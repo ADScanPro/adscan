@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
@@ -32,7 +34,7 @@ class UninstallDeps:
 
 def run_uninstall(*, config: UninstallConfig, deps: UninstallDeps) -> None:
     """Remove ADscan data under the base directory, preserving the id file."""
-    if not deps.confirm_ask(
+    if not _prompt_events.ask_as("uninstall.run_uninstall", deps.confirm_ask)(
         "This will remove all ADscan data (workspaces, installation dependencies, etc). Continue?",
         False,
     ):

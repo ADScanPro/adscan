@@ -18,6 +18,7 @@ from adscan_core.engagement import ALL_DOMAINS
 from adscan_core.engagement.model import (
     ACTIVE_STATUSES,
     RUN_COMPLETE,
+    REASON_SUCCEEDS_RETIRED,
     RUN_UNKNOWN,
     STATUS_OBJECT_REMOVED,
     STATUS_REMEDIATED,
@@ -35,6 +36,12 @@ from adscan_core.engagement.model import (
 )
 from adscan_core.engagement.detectors import gap_basis_for_check
 from adscan_core.engagement.specs import ObservationSpec, spec_for
+from adscan_core.engagement.finding_succession import (
+    is_retired_finding,
+    predecessor_of,
+    successors_of,
+)
+
 
 SpecLookup = Callable[[str, str], Optional[ObservationSpec]]
 
@@ -212,6 +219,51 @@ def _absent(
     return ItemResult(item.item_id, Transition.REMEDIATED)
 
 
+def _absent_retired(
+    item: PriorItem, coverage: RunCoverage, spec_lookup: SpecLookup
+) -> ItemResult:
+    """A retired key no run emits again: absent by construction.
+
+    Its absence proves nothing on its own. It closes as remediated only when the
+    checks that would have produced its successors ran and none of the successors
+    covering its scope is present (the caller has established that); otherwise it
+    is not re-checked (second auditor review, section 4: a scan without the host
+    sweep must not close it).
+    """
+    if coverage.run_status == RUN_UNKNOWN:
+        return ItemResult(
+            item.item_id, Transition.NOT_REEVALUATED, REASON_COVERAGE_UNKNOWN
+        )
+    if coverage.run_status != RUN_COMPLETE:
+        return ItemResult(
+            item.item_id, Transition.NOT_REEVALUATED, REASON_RUN_INCOMPLETE
+        )
+    successors = successors_of(item.key)
+    if not successors:
+        return ItemResult(item.item_id, Transition.NOT_REEVALUATED, REASON_NO_SPEC)
+    for successor in successors:
+        spec = spec_lookup(item.kind, successor)
+        if spec is None or not spec.observed_by:
+            return ItemResult(item.item_id, Transition.NOT_REEVALUATED, REASON_NO_SPEC)
+        if spec.reeval == "never_auto":
+            return ItemResult(
+                item.item_id, Transition.NOT_REEVALUATED, REASON_NEVER_AUTO
+            )
+        stand_in = PriorItem(
+            item_id=item.item_id,
+            kind=item.kind,
+            key=successor,
+            domain_id=item.domain_id,
+            object_id=item.object_id,
+            status=item.status,
+            last_vantage=item.last_vantage,
+        )
+        failure = _check_failure(stand_in, spec, coverage)
+        if failure is not None:
+            return ItemResult(item.item_id, Transition.NOT_REEVALUATED, failure)
+    return ItemResult(item.item_id, Transition.REMEDIATED)
+
+
 def reconcile(
     prior: Sequence[PriorItem],
     observed: Sequence[Observed],
@@ -250,11 +302,29 @@ def reconcile(
     prior_by_id = {p.item_id: p for p in prior}
     seen_ids = {o.item_id for o in observed}
     results: dict[str, ItemResult] = {}
+    active_prior_by_key = {
+        p.key: p.item_id
+        for p in sorted(prior, key=lambda p: p.item_id)
+        if p.status in ACTIVE_STATUSES and p.item_id not in seen_ids
+    }
 
     for obs in observed:
         before = prior_by_id.get(obs.item_id)
         if before is None:
-            results[obs.item_id] = ItemResult(obs.item_id, Transition.NEW)
+            # The successor of a retired key the previous run held open is the
+            # same weakness re-expressed, not a new one (finding_succession),
+            # but only when it covers what the retired key covered: a successor
+            # that reports only exposure the retired key never covered is new.
+            predecessor = active_prior_by_key.get(predecessor_of(obs.key) or "")
+            if predecessor and obs.continues_retired:
+                results[obs.item_id] = ItemResult(
+                    obs.item_id,
+                    Transition.NEW,
+                    REASON_SUCCEEDS_RETIRED,
+                    predecessor_item_id=predecessor,
+                )
+            else:
+                results[obs.item_id] = ItemResult(obs.item_id, Transition.NEW)
         elif obs.item_id in terminal_ids or before.status in TERMINAL_STATUSES:
             results[obs.item_id] = ItemResult(obs.item_id, Transition.TERMINAL_UNCHANGED)
         elif before.status in _CLOSED_STATUSES:
@@ -262,16 +332,31 @@ def reconcile(
         else:
             results[obs.item_id] = ItemResult(obs.item_id, Transition.STILL_PRESENT)
 
+    continuing_keys = frozenset(o.key for o in observed if o.continues_retired)
     for item in prior:
         if item.item_id in seen_ids:
             continue
         if item.item_id in terminal_ids or item.status in TERMINAL_STATUSES:
-            results[item.item_id] = ItemResult(item.item_id, Transition.TERMINAL_UNCHANGED)
+            results[item.item_id] = ItemResult(
+                item.item_id, Transition.TERMINAL_UNCHANGED
+            )
+        elif (
+            item.status in ACTIVE_STATUSES
+            and set(successors_of(item.key)) & continuing_keys
+        ):
+            # A retired key replaced by a successor this run produced that covers
+            # what it covered: a supersession, never a remediation
+            # (finding_succession SSOT).
+            results[item.item_id] = ItemResult(
+                item.item_id, Transition.SUPERSEDED, "superseded"
+            )
         elif item.status in ACTIVE_STATUSES:
             if absence_reason:
                 results[item.item_id] = ItemResult(
                     item.item_id, Transition.NOT_REEVALUATED, absence_reason
                 )
+            elif is_retired_finding(item.key):
+                results[item.item_id] = _absent_retired(item, coverage, spec_lookup)
             else:
                 results[item.item_id] = _absent(item, coverage, spec_lookup, presence)
         # Already closed (remediated, or its object removed) and still absent:

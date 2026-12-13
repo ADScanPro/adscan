@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import ipaddress
 from typing import Any
 
@@ -76,7 +78,7 @@ def confirm_large_target_scope(
 
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        response = confirmer(confirm_prompt, default=default_confirm)
+        response = _prompt_events.ask_as("target_scope_warning.confirm_large_target_scope.confirmer", confirmer)(confirm_prompt, default=default_confirm)
         return bool(response)
 
     if is_non_interactive(shell):
@@ -84,4 +86,4 @@ def confirm_large_target_scope(
             print_warning(non_interactive_message)
         return True
 
-    return bool(Confirm.ask(confirm_prompt, default=default_confirm))
+    return bool(_prompt_events.ask_as("target_scope_warning.confirm_large_target_scope.confirm_ask", Confirm.ask)(confirm_prompt, default=default_confirm))

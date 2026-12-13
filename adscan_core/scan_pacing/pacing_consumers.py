@@ -573,13 +573,17 @@ CONSUMERS: tuple[ConsumerSpec, ...] = (
         ),
     ),
     ConsumerSpec(
-        "smb.share_download",
-        "Share file downloads (rclone). Unset caps leave rclone's own sizing in place.",
-        "adscan_internal/services/rclone_tuning_service.py:50-139; cli/smb.py:5496, 5681",
+        "smb.share_read",
+        "Share file reads (aiosmb share reader): the mapping listings, the copies the "
+        "share reviews work on and the in-memory reads. One connection per file in flight.",
+        "adscan_internal/services/share_reader.py:resolve_share_pace",
         (
+            P("hosts", 4, R.HOST_FANOUT, "hosts"),
+            P("files_in_flight_per_host", 16, R.PER_HOST_IN_FLIGHT, "files"),
             P("bandwidth_mibps", None, R.BANDWIDTH, "MiB/s"),
-            P("max_target_workers", None, R.HOST_FANOUT, "processes"),
-            P("max_streams_per_target", None, R.PER_HOST_IN_FLIGHT, "streams"),
+            P("opens_per_second", None, R.RATE, "opens/s"),
+            P("pause_between_files_ms", 0, R.DELAY, "ms"),
+            P("read_timeout_s", 60.0, R.TIMEOUT, "s"),
         ),
     ),
 )

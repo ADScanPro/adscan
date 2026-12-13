@@ -35,6 +35,8 @@ a kit ships without compliance and nobody notices.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -424,7 +426,7 @@ def prompt_frameworks(
     options = list(label_to_token.keys())
 
     for _ in range(_MAX_FRAMEWORK_REASKS):
-        selected = questionary_checkbox_values(
+        selected = _prompt_events.ask_as("compliance_scope.prompt_frameworks.questionary_checkbox_values", questionary_checkbox_values)(
             title=title,
             options=options,
             default_values=defaults,
@@ -451,7 +453,7 @@ def prompt_frameworks(
             "framework for you. Tick the frameworks that apply, or None if the "
             "organisation follows none of them, then press Enter."
         )
-        if confirm_ask("Cancel instead of generating the report?", default=False):
+        if _prompt_events.ask_as("compliance_scope.prompt_frameworks.cancel_instead_generating_report", confirm_ask)("Cancel instead of generating the report?", default=False):
             raise FrameworkSelectionCancelled()
     raise FrameworkSelectionCancelled()
 

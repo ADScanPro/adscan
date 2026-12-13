@@ -36,6 +36,8 @@ environment entitlement.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import asyncio
 import json
 import os
@@ -484,9 +486,9 @@ def _ask_declaration(shell: Any, admission: EnvironmentAdmission, *, remaining: 
     }
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
-        index = selector(title, options, default_idx=DECLARE_DIFFERENT_ORGANIZATION, context=context)
+        index = _prompt_events.ask_as("enterprise_license_gate.ask_declaration.selector", selector)(title, options, default_idx=DECLARE_DIFFERENT_ORGANIZATION, context=context)
     else:
-        index = questionary_select_index(
+        index = _prompt_events.ask_as("enterprise_license_gate.ask_declaration.questionary_select_index", questionary_select_index)(
             title=title, options=options, default_idx=DECLARE_DIFFERENT_ORGANIZATION, shell=shell
         )
     if index != DECLARE_SAME_ORGANIZATION:

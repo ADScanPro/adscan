@@ -11,6 +11,8 @@ It is intentionally shared by multiple interactive flows:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -1072,6 +1074,31 @@ def _principal_privilege_rank(group_labels: set[str]) -> int:
     return 0
 
 
+def _candidate_tier_label(group_labels: set[str]) -> str:
+    """Return the buyer-facing tier label for the picker, from the SAME rank the
+    ranking uses, so the shown tier EXPLAINS the order (least first for a group).
+
+    Reuses the tier SSOT (``_principal_privilege_rank`` -> ``PrivilegeTier`` ->
+    ``privilege_tier_label``); there is no second tier taxonomy. Best-effort:
+    a lookup failure renders no label rather than a wrong one.
+    """
+    try:
+        from adscan_internal.services.compromise_class import (  # noqa: PLC0415
+            PrivilegeTier,
+            privilege_tier_label,
+        )
+
+        rank = _principal_privilege_rank(group_labels)
+        tier = {
+            2: PrivilegeTier.TIER0_DIRECT,
+            1: PrivilegeTier.TIER0_ESCALATION_CAPABLE,
+        }.get(rank, PrivilegeTier.TIER2)
+        return privilege_tier_label(tier)
+    except Exception as exc:  # noqa: BLE001 — label is best-effort
+        telemetry.capture_exception(exc)
+        return ""
+
+
 def rank_execution_candidates(
     shell: Any,
     *,
@@ -1079,6 +1106,7 @@ def rank_execution_candidates(
     candidates: list[str],
     from_label: str | None,
     context_username: str | None,
+    source_is_group: bool = False,
 ) -> list[str]:
     """Order owned candidates so the FIRST one is the defensible actor.
 
@@ -1092,16 +1120,31 @@ def rank_execution_candidates(
 
     1. the step's own source principal, when it is itself a candidate;
     2. the principal carried forward from the preceding step in this chain;
-    3. the most privileged candidate, by the tier SSOT
-       (``classify_principal_by_groups``);
+    3. by privilege, in a direction that depends on the SOURCE
+       (``privilege_rank`` below, the tier SSOT ``classify_principal_by_groups``);
     4. otherwise the incoming order, preserved (a stable sort), so an ordering
        a caller already applied is never scrambled.
+
+    The privilege direction in step 3 is the whole point of ``source_is_group``:
+
+    * **single user/computer source** (``source_is_group=False``): the right on
+      the edge is that principal's own, so when it is not itself a candidate the
+      MOST privileged owned candidate is the safest fallback — unchanged.
+    * **group source** (``source_is_group=True``, any group, the broad
+      well-known ones — Domain Users, Authenticated Users, Everyone, Domain
+      Computers, BUILTIN\\Users — above all): the right comes from the GROUP, so
+      any member holds it. The defensible proof, matching ADscan's assume-breach
+      threat model (``CLAUDE.md`` § "Who can START a domain-scope route"), is the
+      LEAST privileged owned member — it is the member an attacker is likeliest
+      to already hold, and it leaves the smallest, least confusing footprint in
+      the client's logs. So the direction inverts: least privileged first.
 
     Two sinks override all of the above: a principal with no usable stored
     credential (it cannot authenticate — its only effect at the head of the list
     is to abort the step) and a well-known low-value account. Both are kept at
     the tail rather than dropped, so a step whose only candidates are sunk still
-    has something to try.
+    has something to try. The source/context rungs (1, 2) still win over the
+    privilege direction, so a route's own carried material leads regardless.
 
     Network-logon ordering (``order_logon_capable_first``) is applied by the
     caller AFTER this, since it is host-specific ground truth and must win.
@@ -1117,6 +1160,9 @@ def rank_execution_candidates(
     closures = _principal_group_closures(shell, domain)
     source_key = _normalize_account(from_label or "")
     context_key = _normalize_account(context_username or "")
+    # A group source ranks its owned members LEAST privileged first (ascending
+    # rank); every other source ranks MOST privileged first (descending).
+    privilege_direction = 1 if source_is_group else -1
 
     def _sort_key(indexed: tuple[int, str]) -> tuple[int, int, int, int, int]:
         index, candidate = indexed
@@ -1131,7 +1177,7 @@ def rank_execution_candidates(
             1 if sunk else 0,
             0 if (source_key and key == source_key) else 1,
             0 if (context_key and key == context_key) else 1,
-            -_principal_privilege_rank(closures.get(key, set())),
+            privilege_direction * _principal_privilege_rank(closures.get(key, set())),
             index,
         )
 
@@ -1670,6 +1716,10 @@ def _resolve_execution_candidates_unfiltered(
             candidates=candidate_users,
             from_label=from_label,
             context_username=context_username,
+            # A group source (``_resolve_membership`` covers every group kind AND
+            # the broad well-known ones) ranks its owned members least privileged
+            # first; a single user/computer source keeps most privileged first.
+            source_is_group=_resolve_membership,
         )
         if host:
             # Network-auth step: prefer a logon-capable principal (denied ones
@@ -1823,13 +1873,21 @@ def select_execution_user(
     )
 
     if hasattr(shell, "_questionary_select"):
-        options = [mark_sensitive(user, "user") for user in candidates[:max_options]]
+        # Label each candidate's tier so the operator sees WHY the order is what
+        # it is (least privileged first for a group source). Same tier SSOT as
+        # the ranking, so the badge and the order cannot disagree.
+        closures = _principal_group_closures(shell, domain)
+        options: list[str] = []
+        for user in candidates[:max_options]:
+            tier = _candidate_tier_label(closures.get(_normalize_account(user), set()))
+            label = mark_sensitive(user, "user")
+            options.append(f"{label}  [{tier}]" if tier else label)
         if len(candidates) > max_options:
             options.append(
                 f"Enter username (showing {max_options} of {len(candidates)})"
             )
         options.append("Cancel")
-        idx = shell._questionary_select(
+        idx = _prompt_events.ask_as("ace_step_execution.select_execution_user.select_user_execute_step", shell._questionary_select)(
             "Select a user to execute this step:",
             options,
             default_idx=0,
@@ -1838,7 +1896,7 @@ def select_execution_user(
             print_info_debug("[exec-user] User selection cancelled.")
             return None, "cancelled"
         if len(candidates) > max_options and idx == len(options) - 2:
-            manual_user = Prompt.ask("Enter username")
+            manual_user = _prompt_events.ask_as("ace_step_execution.select_execution_user.enter_username", Prompt.ask)("Enter username")
             if not manual_user:
                 print_info_debug("[exec-user] Manual username entry empty.")
                 return None, "manual_empty"
@@ -2411,7 +2469,7 @@ def _execute_genericall_domain_dcsync(
             " to fully compromise this domain."
         ),
     )
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("ace_step_execution.execute_genericall_domain_dcsync", Confirm.ask)(
         "Proceed with WriteDACL + DCSync execution?",
         default=False,
     ):
@@ -2965,7 +3023,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 return None
             if context.target_tombstoned and target_kind == "user":
                 print_warning(f"Target {marked_to} is a deleted (tombstoned) object.")
-                if confirm_directory_change(
+                if _prompt_events.ask_as("ace_step_execution.execute_ace_step.restore_ad_recycle_bin", confirm_directory_change)(
                     shell, "Restore it from the AD Recycle Bin first?",
                     change_class=CHANGE_CLASS_OBJECT_RESTORED,
                 ):
@@ -3000,7 +3058,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     return False
             if context.target_enabled is False and target_kind == "user":
                 print_warning(f"Target {marked_to} is disabled.")
-                if confirm_directory_change(
+                if _prompt_events.ask_as("ace_step_execution.execute_ace_step.try_enable_first", confirm_directory_change)(
                     shell, "Do you want to try to enable it first?",
                     change_class=CHANGE_CLASS_ACCOUNT_ENABLED,
                 ):
@@ -3025,7 +3083,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     return False
             if context.target_enabled is False and target_kind == "computer":
                 print_warning(f"Target {marked_to} is disabled.")
-                if confirm_directory_change(
+                if _prompt_events.ask_as("ace_step_execution.execute_ace_step.try_enable_first_2", confirm_directory_change)(
                     shell, "Do you want to try to enable it first?",
                     change_class=CHANGE_CLASS_ACCOUNT_ENABLED,
                 ):
@@ -3190,7 +3248,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     f"[dim]Add member:[/dim] select a user to add to group {marked_to}."
                     " This modifies group membership in Active Directory."
                 )
-            changed_username = Prompt.ask(
+            changed_username = _prompt_events.ask_as("ace_step_execution.execute_ace_step.enter_user_add", Prompt.ask)(
                 "Enter the user to add",
                 default=add_default,
             )
@@ -3297,7 +3355,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                 f"[dim]Add member:[/dim] select a user to add to group {marked_to}."
                 " This modifies group membership in Active Directory."
             )
-        changed_username = Prompt.ask(
+        changed_username = _prompt_events.ask_as("ace_step_execution.execute_ace_step.enter_user_add_2", Prompt.ask)(
             "Enter the user to add",
             default=add_default,
         )
@@ -3376,7 +3434,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
         if target_kind in {"user", "computer"}:
             if context.target_enabled is False and target_kind == "user":
                 print_warning(f"Target {marked_to} is disabled.")
-                if confirm_directory_change(
+                if _prompt_events.ask_as("ace_step_execution.execute_ace_step.try_enable_first_3", confirm_directory_change)(
                     shell, "Do you want to try to enable it first?",
                     change_class=CHANGE_CLASS_ACCOUNT_ENABLED,
                 ):
@@ -3471,7 +3529,7 @@ def execute_ace_step(shell: Any, *, context: AceStepContext) -> bool | None:
                     f"[dim]Add member:[/dim] select a user to add to group {marked_to}."
                     " This modifies group membership in Active Directory."
                 )
-            changed_username = Prompt.ask(
+            changed_username = _prompt_events.ask_as("ace_step_execution.execute_ace_step.enter_user_add_3", Prompt.ask)(
                 "Enter the user to add",
                 default=add_default,
             )

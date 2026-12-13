@@ -13,6 +13,8 @@ by the cascade fallback inside
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 from typing import Any
 import json
@@ -105,7 +107,7 @@ def ask_for_flags(
         ) or {}
         pdc = domain_entry.get("pdc") or domain_entry.get("pdc_ip") or "N/A"
         cred_type = "Hash" if (hasattr(shell, "is_hash") and shell.is_hash(password)) else "Password"
-        if confirm_operation(
+        if _prompt_events.ask_as("flags.flags", confirm_operation)(
             operation_name="CTF Flag Collection",
             description=(
                 "Reads flag files (user.txt, root.txt, system.txt) from the target "
@@ -397,7 +399,6 @@ def execute_get_flags(
         and resolution.kerberos_viable
     ):
         try:
-            import tempfile as _tf
             from adscan_internal.services.kerberos_transport import (
                 KerberosConfig as _KrbCfg,
                 get_tgs as _get_tgs,
@@ -413,10 +414,9 @@ def execute_get_flags(
             from adscan_core.async_bridge import run_async_sync  # noqa: PLC0415
 
             _ccache_bytes = run_async_sync(_get_tgs(_krb, _spn), timeout=30)
-            _tmp = _tf.NamedTemporaryFile(suffix=".ccache", prefix="adscan_smb_tgt_", delete=False)
-            _tmp.write(_ccache_bytes)
-            _tmp.close()
-            _smb_ccache_tmp = _tmp.name
+            from adscan_core.workspace_runtime_files import temp_ticket_file  # noqa: PLC0415
+
+            _smb_ccache_tmp = temp_ticket_file(_ccache_bytes, prefix="adscan_smb_tgt_")
             effective_secret = _smb_ccache_tmp
             effective_kind = "ccache"
             from adscan_internal import print_info_debug as _dbg2

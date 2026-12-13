@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from adscan_core.graph_store import GraphStore, OverlayOp, StageRun, StoreGeneration
 from adscan_core.graph_suppression import EMPTY_SUPPRESSION_PLAN, SuppressionPlan
+from adscan_core.tier_override import EMPTY_TIER_OVERRIDES, TierOverrideSet
 
 #: The graph as every consumer already knows it: the ``attack_graph.json``
 #: document as a dict (``nodes`` keyed by node id, ``edges`` a list).
@@ -195,6 +196,11 @@ class GraphBuildContext:
     #: never be served for the real one by a memo keyed on
     #: ``(generation, fingerprint)``.
     suppressions: SuppressionPlan = EMPTY_SUPPRESSION_PLAN
+    #: The client's Privilege-Tier corrections (``<workspace>/tier_overrides.json``,
+    #: ``adscan_core.tier_override``), applied by the tier-finalisation step.
+    #: Empty by default, and only a non-empty set enters the fingerprint, so a
+    #: workspace without overrides keeps its digest.
+    tier_overrides: TierOverrideSet = EMPTY_TIER_OVERRIDES
 
     def __post_init__(self) -> None:
         domains: dict[str, Mapping[str, Any]] = {}
@@ -242,6 +248,9 @@ class GraphBuildContext:
             plan_digest = self.suppressions.digest()
             if plan_digest:
                 document["suppressions"] = plan_digest
+            overrides_digest = self.tier_overrides.digest()
+            if overrides_digest:
+                document["tier_overrides"] = overrides_digest
             static = hashlib.sha256(
                 json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()

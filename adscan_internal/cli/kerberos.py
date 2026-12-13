@@ -16,6 +16,8 @@ It uses:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.domain_auth_state import is_authenticated_state
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
@@ -122,13 +124,13 @@ def _resolve_dcsync_target_user(
             options.append(candidate)
         options.extend(["Enter manually", "Cancel"])
         try:
-            selected_idx = selector(
+            selected_idx = _prompt_events.ask_as("kerberos.resolve_dcsync_target_user.select_user_extract_ntlm", selector)(
                 f"Select the user to extract NTLM hashes from in {mark_sensitive(domain, 'domain')}:",
                 options,
                 default_idx=0,  # "All" — full NTDS replication
             )
         except TypeError:
-            selected_idx = selector(
+            selected_idx = _prompt_events.ask_as("kerberos.resolve_dcsync_target_user.select_user_extract_ntlm_2", selector)(
                 f"Select the user to extract NTLM hashes from in {mark_sensitive(domain, 'domain')}:",
                 options,
             )
@@ -140,14 +142,14 @@ def _resolve_dcsync_target_user(
         if choice == _DCSYNC_KRBTGT_ONLY_LABEL:
             return _DCSYNC_KRBTGT_ONLY_VALUE
         if choice == "Enter manually":
-            target_user_raw = Prompt.ask(
+            target_user_raw = _prompt_events.ask_as("kerberos.resolve_dcsync_target_user.specify_user_extract_ntlm", Prompt.ask)(
                 "Specify the user to extract NTLM hashes from (type 'All' for all users)",
                 default=default_user,
             )
             return target_user_raw
         return choice
 
-    return Prompt.ask(
+    return _prompt_events.ask_as("kerberos.resolve_dcsync_target_user.specify_user_extract_ntlm_2", Prompt.ask)(
         "Specify the user to extract NTLM hashes from (type 'All' for all users)",
         default=default_user,
     )
@@ -312,7 +314,7 @@ def ask_for_kerberos_user_enum(
 
     pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
 
-    if confirm_operation(
+    if _prompt_events.ask_as("kerberos.kerberos_user_enum", confirm_operation)(
         operation_name=f"Kerberos User Enumeration {'(Retry)' if relaunch else ''}",
         description="Enumerates valid domain users by testing Kerberos pre-authentication",
         context={
@@ -592,6 +594,17 @@ def _print_roast_choice_help(
     print_panel("\n".join(lines), title="Cracking options", expand=False)
 
 
+def _mark_crack_skipped(
+    shell: KerberosShell, roast_type: str, domain: str, users: list[str]
+) -> None:
+    """The operator skipped cracking: each captured hash's step states that cause."""
+    from adscan_internal.cli.cracking import (  # noqa: PLC0415
+        mark_roast_crack_skipped_by_operator,
+    )
+
+    mark_roast_crack_skipped_by_operator(shell, hash_type=roast_type, domain=domain, users=users)
+
+
 def _should_crack_single_roast_user(
     shell: KerberosShell,
     *,
@@ -610,7 +623,7 @@ def _should_crack_single_roast_user(
             f"crack: Crack {username} now",
             "none: Skip cracking for now",
         ]
-        selected_idx = shell._questionary_select(
+        selected_idx = _prompt_events.ask_as("kerberos.should_crack_single_roast_user.crack_discovered_user", shell._questionary_select)(
             "Crack discovered user?",
             options,
             default_idx=0,
@@ -626,7 +639,7 @@ def _should_crack_single_roast_user(
         title="Cracking Options",
         expand=False,
     )
-    choice = Prompt.ask(
+    choice = _prompt_events.ask_as("kerberos.should_crack_single_roast_user.crack_discovered_user_2", Prompt.ask)(
         "Crack discovered user?",
         choices=["crack", "none"],
         default="crack",
@@ -1385,6 +1398,8 @@ def finalize_roast_results(
                         cracking_hashes_file_rel,
                         confirm=False,
                     )
+                else:
+                    _mark_crack_skipped(shell, roast_type, domain, [selected_user])
                 return cracking_hashes_file_rel
 
             priority_users = {
@@ -1424,7 +1439,7 @@ def finalize_roast_results(
                         for option in selection_options
                     ]
                     default_idx = selection_options.index(default_choice)
-                    selected_idx = shell._questionary_select(
+                    selected_idx = _prompt_events.ask_as("kerberos.finalize_roast_results.crack_users", shell._questionary_select)(
                         "Crack which users?", options, default_idx=default_idx
                     )
                     if selected_idx is None:
@@ -1437,7 +1452,7 @@ def finalize_roast_results(
                         selection_options,
                         priority_available=bool(priority_list),
                     )
-                    choice = Prompt.ask(
+                    choice = _prompt_events.ask_as("kerberos.finalize_roast_results.crack_users_2", Prompt.ask)(
                         "Crack which users?",
                         choices=selection_options,
                         default=default_choice,
@@ -1473,6 +1488,7 @@ def finalize_roast_results(
                 return subset_rel
 
             if choice == "none":
+                _mark_crack_skipped(shell, roast_type, domain, list(all_users))
                 return cracking_hashes_file_rel
             if choice == "recommended":
                 subset_file = _write_subset_file("recommended", priority_list)
@@ -1490,7 +1506,7 @@ def finalize_roast_results(
                         roast_type, domain, cracking_hashes_file_rel, confirm=False
                     )
                 else:
-                    selection = Prompt.ask(
+                    selection = _prompt_events.ask_as("kerberos.finalize_roast_results.enter_usernames_comma_separated", Prompt.ask)(
                         "Enter usernames (comma-separated)",
                         default=",".join(priority_list) if priority_list else "",
                     )
@@ -1806,7 +1822,7 @@ def ask_for_asreproast(
         else:
             username = "Unauthenticated"
 
-        if confirm_operation(
+        if _prompt_events.ask_as("kerberos.asreproast", confirm_operation)(
             operation_name="AS-REP Roasting Attack",
             description="Retrieves Kerberos AS-REP hashes for accounts without pre-authentication",
             context={
@@ -1843,7 +1859,7 @@ def ask_for_kerberoast(
             shell.domain or "", {}
         ).get("username", "N/A")
 
-        if confirm_operation(
+        if _prompt_events.ask_as("kerberos.kerberoast", confirm_operation)(
             operation_name="Kerberoasting Attack",
             description="Extracts service account TGS tickets for offline password cracking",
             context={
@@ -2882,7 +2898,7 @@ def ask_for_dcsync(
 
     pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
 
-    if confirm_operation(
+    if _prompt_events.ask_as("kerberos.dcsync", confirm_operation)(
         operation_name="DCSync Attack",
         description="Replicates Active Directory credentials from the Domain Controller",
         context={
@@ -3025,7 +3041,7 @@ def ask_for_kerberoast_preauth(shell: KerberosShell, domain: str, user: str) -> 
     else:
         pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
 
-        if confirm_operation(
+        if _prompt_events.ask_as("kerberos.kerberoast_preauth", confirm_operation)(
             operation_name="Pre-Authenticated Kerberoasting",
             description="Uses valid credentials to request service tickets for offline cracking",
             context={

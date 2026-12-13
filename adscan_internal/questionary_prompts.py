@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from adscan_core import prompt_events as _prompt_events
 from adscan_core.rich_output import (
     questionary_checkbox_values,
     questionary_select_value,
 )
 
 
+@_prompt_events.names_prompt
 def prompt_questionary_select(
     *,
     title: str,
@@ -19,6 +21,7 @@ def prompt_questionary_select(
     return questionary_select_value(title=title, options=list(options))
 
 
+@_prompt_events.names_prompt
 def prompt_questionary_checkbox(
     *,
     title: str,

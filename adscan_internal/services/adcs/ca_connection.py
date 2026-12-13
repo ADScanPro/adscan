@@ -303,28 +303,95 @@ def run_ca_revert(
       connection (:func:`smb_config_for_candidate`); it returns ``(True, None)``
       only when its re-read shows the change gone.
 
+    Undoing ADscan's own change is never refused by the engagement scope: a CA
+    whose domain the scope keeps out (it may have narrowed after the change) is
+    still contacted, only to undo it. That revert is announced, noted on the
+    change (``engagement_scope.note_revert_outside_scope``) and runs inside the
+    narrow ``reverting_own_change`` allowance for the CA host and the CA
+    domain's controllers, still as an account the CA establishes.
+
     Returns a ``revert_credentials.RevertCascadeResult`` (``confirmed`` False and
-    no attempts when nothing was admitted, or the CA is out of scope).
+    no attempts when nothing was admitted).
     """
-    from adscan_internal.services.domain_posture import get_posture  # noqa: PLC0415
     from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
-        domain_in_engagement_scope,
+        note_revert_outside_scope,
+        own_change_revert_targets,
+        revert_outside_scope,
+        reverting_own_change,
     )
+
+    ca_domain = str(ca_domain or "").strip() or ca_host_domain(
+        shell, ca_host, origin_domain=origin_domain
+    )
+    if not revert_outside_scope(shell, ca_domain, ca_host):
+        return _run_ca_revert_in_reach(
+            shell,
+            ledger=ledger,
+            change_id=change_id,
+            token=token,
+            ca_name=ca_name,
+            ca_host=ca_host,
+            ca_domain=ca_domain,
+            origin_domain=origin_domain,
+            purpose=purpose,
+            revert_and_confirm=revert_and_confirm,
+            verification_method=verification_method,
+            remediation_command=remediation_command,
+            remediation_object_dn=remediation_object_dn,
+            extra_candidates=extra_candidates,
+            exclude=exclude,
+            description=description,
+        )
+    note_revert_outside_scope(
+        shell, ledger=ledger, change_id=change_id, domain=ca_domain, what=ca_name or ca_host
+    )
+    with reverting_own_change(ca_host, *own_change_revert_targets(shell, ca_domain)):
+        return _run_ca_revert_in_reach(
+            shell,
+            ledger=ledger,
+            change_id=change_id,
+            token=token,
+            ca_name=ca_name,
+            ca_host=ca_host,
+            ca_domain=ca_domain,
+            origin_domain=origin_domain,
+            purpose=purpose,
+            revert_and_confirm=revert_and_confirm,
+            verification_method=verification_method,
+            remediation_command=remediation_command,
+            remediation_object_dn=remediation_object_dn,
+            extra_candidates=extra_candidates,
+            exclude=exclude,
+            description=description,
+        )
+
+
+def _run_ca_revert_in_reach(
+    shell: Any,
+    *,
+    ledger: Any,
+    change_id: Optional[str],
+    token: str,
+    ca_name: str,
+    ca_host: str,
+    ca_domain: str,
+    origin_domain: str,
+    purpose: str,
+    revert_and_confirm: Callable[[Any, Any], tuple[bool, Optional[str]]],
+    verification_method: str,
+    remediation_command: str,
+    remediation_object_dn: str,
+    extra_candidates: Iterable[Any],
+    exclude: Any,
+    description: str,
+) -> Any:
+    """The body of :func:`run_ca_revert`, once the CA may be contacted."""
+    from adscan_internal.services.domain_posture import get_posture  # noqa: PLC0415
     from adscan_internal.services.revert_credentials import (  # noqa: PLC0415
-        RevertCascadeResult,
         run_revert_with_precedence,
     )
 
     domains_data = getattr(shell, "domains_data", {}) or {}
-    ca_domain = str(ca_domain or "").strip() or ca_host_domain(
-        shell, ca_host, origin_domain=origin_domain
-    )
-    if not domain_in_engagement_scope(shell, ca_domain):
-        print_info_debug(
-            "CA revert skipped: the CA's domain is outside the engagement scope "
-            f"ca={mark_sensitive(ca_name, 'hostname')} domain={mark_sensitive(ca_domain, 'domain')}"
-        )
-        return RevertCascadeResult(confirmed=False)
     try:
         posture = get_posture(domains_data, domain=ca_domain)
     except Exception as exc:  # noqa: BLE001

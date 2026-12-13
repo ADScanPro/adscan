@@ -14,6 +14,7 @@ import os
 import re
 from typing import Any, Callable
 
+from adscan_core import prompt_events
 from adscan_core.sensitive import mark_sensitive
 
 PromptAsk = Callable[..., Any]
@@ -245,6 +246,40 @@ def logged_prompt_ask(
     info: LogMessage,
     **kwargs: Any,
 ) -> str:
+    """Prompt.ask wrapper: records the question (``prompt_events``), then asks it.
+
+    ``prompt_id`` (popped, never reaches Rich) names the question.
+    """
+    prompt_id = kwargs.pop("prompt_id", None)
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="select" if kwargs.get("choices") else "text",
+        question=prompt_args[0] if prompt_args else "",
+        choices=kwargs.get("choices"),
+        default=kwargs.get("default"),
+        secret=bool(kwargs.get("password", False)),
+    ) as event:
+        answer = _logged_prompt_ask_body(
+            *prompt_args,
+            original_prompt_ask=original_prompt_ask,
+            telemetry=telemetry,
+            debug=debug,
+            info=info,
+            event=event,
+            **kwargs,
+        )
+        event.answer(answer, how=prompt_events.HOW_KEYBOARD)
+        return answer
+
+
+def _logged_prompt_ask_body(
+    *prompt_args: Any,
+    original_prompt_ask: PromptAsk | None,
+    telemetry: LogMessage,
+    debug: LogMessage,
+    info: LogMessage,
+    event: "prompt_events.PromptEvent",
+    **kwargs: Any,
+) -> str:
     """Prompt.ask wrapper with backend selection and centralized logging.
 
     ``prefill_default`` (popped from ``kwargs`` so it never reaches Rich's
@@ -268,6 +303,7 @@ def logged_prompt_ask(
         fallback = "" if default_value is None else str(default_value)
         shown = "[hidden]" if password_mode and fallback else fallback
         info(f"{prompt_message} [dim](auto: {shown})[/dim]")
+        event.answer(fallback, how=prompt_events.HOW_AUTO_DEFAULT)
         _log_prompt_answer(
             prompt_message=prompt_message,
             answer_text=fallback,
@@ -280,6 +316,7 @@ def logged_prompt_ask(
     if should_disable_prompt_interaction():
         fallback = "" if default_value is None else str(default_value)
         debug(f"[prompt] Non-interactive mode; using fallback for '{prompt_message}'.")
+        event.answer(fallback, how=prompt_events.HOW_AUTO_DEFAULT)
         _log_prompt_answer(
             prompt_message=prompt_message,
             answer_text=fallback,
@@ -329,6 +366,40 @@ def logged_numeric_prompt_ask(
     info: LogMessage,
     **kwargs: Any,
 ) -> Any:
+    """IntPrompt/FloatPrompt wrapper: records the question, then asks it (see the body)."""
+    prompt_id = kwargs.pop("prompt_id", None)
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="number",
+        question=prompt_args[0] if prompt_args else "",
+        choices=kwargs.get("choices"),
+        default=kwargs.get("default"),
+    ) as event:
+        answer = _logged_numeric_prompt_ask_body(
+            *prompt_args,
+            original_prompt_ask=original_prompt_ask,
+            coerce=coerce,
+            rich_prompt_name=rich_prompt_name,
+            telemetry=telemetry,
+            debug=debug,
+            info=info,
+            event=event,
+            **kwargs,
+        )
+        event.answer(answer, how=prompt_events.HOW_KEYBOARD)
+        return answer
+
+
+def _logged_numeric_prompt_ask_body(
+    *prompt_args: Any,
+    original_prompt_ask: PromptAsk | None,
+    coerce: Callable[[Any], Any],
+    rich_prompt_name: str,
+    telemetry: LogMessage,
+    debug: LogMessage,
+    info: LogMessage,
+    event: "prompt_events.PromptEvent",
+    **kwargs: Any,
+) -> Any:
     """IntPrompt/FloatPrompt wrapper mirroring :func:`logged_prompt_ask`.
 
     Numeric Rich prompts (``IntPrompt.ask`` / ``FloatPrompt.ask``) were never
@@ -372,6 +443,7 @@ def logged_numeric_prompt_ask(
 
     if _PROMPT_AUTO_MODE_ACTIVE or should_disable_prompt_interaction():
         resolved = _resolve_default()
+        event.answer(resolved, how=prompt_events.HOW_AUTO_DEFAULT)
         if _PROMPT_AUTO_MODE_ACTIVE:
             info(f"{prompt_message} [dim](auto: {resolved})[/dim]")
         else:
@@ -451,7 +523,39 @@ def logged_confirm_ask(
     info: LogMessage,
     **kwargs: Any,
 ) -> bool:
-    """Confirm.ask wrapper with backend selection and centralized logging."""
+    """Confirm.ask wrapper: records the question (``prompt_events``), then asks it.
+
+    ``prompt_id`` (popped, never reaches Rich) names the question.
+    """
+    prompt_id = kwargs.pop("prompt_id", None)
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="confirm",
+        question=confirm_args[0] if confirm_args else "",
+        default=kwargs.get("default"),
+    ) as event:
+        answer = _logged_confirm_ask_body(
+            *confirm_args,
+            original_confirm_ask=original_confirm_ask,
+            telemetry=telemetry,
+            debug=debug,
+            info=info,
+            event=event,
+            **kwargs,
+        )
+        event.answer(answer, how=prompt_events.HOW_KEYBOARD)
+        return answer
+
+
+def _logged_confirm_ask_body(
+    *confirm_args: Any,
+    original_confirm_ask: ConfirmAsk | None,
+    telemetry: LogMessage,
+    debug: LogMessage,
+    info: LogMessage,
+    event: "prompt_events.PromptEvent",
+    **kwargs: Any,
+) -> bool:
+    """Confirm.ask with backend selection and centralized logging."""
     prompt_message = str(confirm_args[0]) if confirm_args else "Confirm?"
     telemetry(f"[confirm] {prompt_message}")
     debug(f"[confirm] Prompt: {prompt_message}")
@@ -460,6 +564,7 @@ def logged_confirm_ask(
         resolved = bool(kwargs.get("default", True))
         response_text = "Yes" if resolved else "No"
         info(f"{prompt_message} [dim](auto: {response_text})[/dim]")
+        event.answer(resolved, how=prompt_events.HOW_AUTO_DEFAULT)
         _log_confirm_answer(prompt_message, resolved, telemetry=telemetry, debug=debug)
         return resolved
 
@@ -468,6 +573,7 @@ def logged_confirm_ask(
         debug(
             f"[confirm] Non-interactive mode; using fallback for '{prompt_message}': {resolved}"
         )
+        event.answer(resolved, how=prompt_events.HOW_AUTO_DEFAULT)
         _log_confirm_answer(prompt_message, resolved, telemetry=telemetry, debug=None)
         return resolved
 

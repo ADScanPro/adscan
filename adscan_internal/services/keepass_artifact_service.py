@@ -61,8 +61,6 @@ class KeePassArtifactService(BaseService):
         domain: str,
         source_path: str,
         wordlist_path: str,
-        keepass2john_path: str,
-        python_executable: str | None = None,
         report_dir: str | None = None,
     ) -> KeePassArtifactProcessResult:
         """Crack one local KeePass database and extract password-bearing entries."""
@@ -86,20 +84,20 @@ class KeePassArtifactService(BaseService):
         hash_file = str(Path(artifact_root) / f"{source_name}.keepass.hash")
         entries_report_path = str(Path(artifact_root) / f"{source_name}.entries.json")
 
-        converter_ok = self._john_service.extract_hash_with_script(
-            script_path=keepass2john_path,
-            input_paths=[normalized_source_path],
-            hash_file=hash_file,
-            python_executable=python_executable,
+        from adscan_internal.services.cracking.artifact_hash_extract import (
+            extract_keepass_hash,
+            write_hash_file,
         )
-        if not converter_ok:
+
+        extracted = extract_keepass_hash(normalized_source_path)
+        if extracted is None or not write_hash_file([extracted], hash_file):
             return KeePassArtifactProcessResult(
                 source_path=normalized_source_path,
                 hash_file=hash_file,
                 entries_report_path=None,
                 cracked_password=None,
                 entries=[],
-                error_message="keepass2john did not produce a usable hash.",
+                error_message="Could not read the KeePass database header (KDBX 1.x is not supported).",
             )
 
         cracking_result = self._john_service.crack_hash(

@@ -225,7 +225,7 @@ def score_finding(
 
 
 # ---------------------------------------------------------------------------
-# CredSweeper custom-rule scoring
+# Locale-rule scoring
 # ---------------------------------------------------------------------------
 
 # Maps each rule name from custom_config.yaml to its extraction_method weight.
@@ -271,11 +271,11 @@ def score_cs_finding(
     rule_name: str,
     policy: ScoringPolicy,
 ) -> ScoreBreakdown:
-    """Score a CredSweeper-extracted finding using the same dimensions as SI.
+    """Score a secret-review finding using the same dimensions as SI.
 
     CS findings differ from SI in two structural ways:
 
-    * **No filename signal** — CredSweeper rules fire on content, not on
+    * **No filename signal** — Secret review rules fire on content, not on
       filename; ``filename_anchor`` is always 0.0.
     * **Keyword always present** — a rule only fires when its keyword pattern
       matches; ``context_signal`` is always 0.10 (certain keyword context).
@@ -285,7 +285,7 @@ def score_cs_finding(
 
     Args:
         value: Extracted credential string.
-        rule_name: CredSweeper rule name from ``custom_config.yaml``.
+        rule_name: Secret review rule name (a locale rule of the engine).
         policy: AD password policy parameters.
 
     Returns:

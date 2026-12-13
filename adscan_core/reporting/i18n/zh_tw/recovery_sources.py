@@ -33,6 +33,15 @@ MESSAGES: dict[str, Message] = {
     "{n} of the {total} passwords recovered offline appears in {where}, as written or as a close variant.": {
         "other": "以離線方式還原的 {total} 組密碼中，有 {n} 組見於{where}，與所列字詞相同或為其近似變體。"
     },
+    "The password recovered offline in this scan appears in {where}, as written or as a close variant.": (
+        "此次掃描以離線方式還原的密碼見於{where}，與所列字詞相同或為其近似變體。"
+    ),
+    "All {total} passwords recovered offline in this scan appear in {where}, as written or as a close variant.": (
+        "此次掃描以離線方式還原的 {total} 組密碼全數見於{where}，與所列字詞相同或為其近似變體。"
+    ),
+    "{n} of the {total} passwords recovered offline in this scan appears in {where}, as written or as a close variant.": {
+        "other": "此次掃描以離線方式還原的 {total} 組密碼中，有 {n} 組見於{where}，與所列字詞相同或為其近似變體。"
+    },
     "{n} of them appears exactly as written and {variant} as a variant.": {
         "other": "其中 {n} 組與所列字詞完全相同，{variant} 組為變體。"
     },

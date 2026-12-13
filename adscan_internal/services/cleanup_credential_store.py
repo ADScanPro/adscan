@@ -71,6 +71,7 @@ __all__ = [
     "SOURCE_SCAN_CONFIG",
     "SOURCE_ENV",
     "SOURCE_PROMPT",
+    "SOURCE_COMMAND_LINE",
     "SOURCE_WORKSPACE",
     "WORKSPACE_VARIABLES_KEY",
     "ANY_DOMAIN",
@@ -98,6 +99,7 @@ __all__ = [
     "unusable_for",
     "load_from_reference",
     "load_from_environment",
+    "load_from_arguments",
     "parse_reference",
 ]
 
@@ -108,6 +110,8 @@ CLEANUP_DOMAIN_ENV = "ADSCAN_CLEANUP_DOMAIN"
 SOURCE_SCAN_CONFIG = "scan_config"
 SOURCE_ENV = "environment"
 SOURCE_PROMPT = "operator_prompt"
+#: Passed as ``--cleanup-username`` / ``--cleanup-password`` with this run.
+SOURCE_COMMAND_LINE = "command_line"
 #: Saved in the workspace (the ``start`` question or ``cleanup_credential set``).
 SOURCE_WORKSPACE = "workspace"
 
@@ -513,8 +517,12 @@ def load_from_reference(
     reference: Optional[CleanupCredentialReference],
     *,
     environ: Optional[Mapping[str, str]] = None,
+    source: str = SOURCE_SCAN_CONFIG,
 ) -> bool:
     """Load the cleanup account a scan configuration references.
+
+    ``source`` records where the reference came from (the scan configuration, or
+    the ``ADSCAN_CLEANUP_*`` variables through :func:`load_from_environment`).
 
     Returns True when a credential was loaded. A reference whose environment
     variable is empty is reported (the operator asked for a cleanup account and
@@ -535,7 +543,7 @@ def load_from_reference(
         username=reference.username,
         secret=secret,
         domain=reference.domain,
-        source=SOURCE_SCAN_CONFIG,
+        source=source,
     )
     if loaded:
         print_info(
@@ -559,4 +567,40 @@ def load_from_environment(*, environ: Optional[Mapping[str, str]] = None) -> boo
             secret_env=CLEANUP_SECRET_ENV_DEFAULT,
         ),
         environ=source_env,
+        source=SOURCE_ENV,
     )
+
+
+def load_from_arguments(
+    *, username: str, secret: str = "", domain: str = "",
+    environ: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """The account given with ``--cleanup-username`` (and ``--cleanup-password``).
+
+    Without ``--cleanup-password`` the secret is read from ``ADSCAN_CLEANUP_SECRET``,
+    which keeps it off the command line. An account named with no secret anywhere
+    is reported and ignored; it never aborts the scan.
+    """
+    username = str(username or "").strip()
+    if not username:
+        return False
+    if not secret:
+        source_env = os.environ if environ is None else environ
+        secret = str(source_env.get(CLEANUP_SECRET_ENV_DEFAULT, "") or "")
+    if not secret:
+        print_warning(
+            "--cleanup-username was given without its secret: pass --cleanup-password - "
+            f"to be asked for it, or set {CLEANUP_SECRET_ENV_DEFAULT}. Reverts use the "
+            "credentials the assessment holds."
+        )
+        return False
+    loaded = set_cleanup_credential(
+        username=username, secret=secret, domain=domain, source=SOURCE_COMMAND_LINE
+    )
+    if loaded:
+        print_info(
+            "Cleanup account loaded for reverting assessment changes: "
+            f"{mark_sensitive(username, 'user')}. It is used only to undo "
+            "changes, never for the assessment."
+        )
+    return loaded

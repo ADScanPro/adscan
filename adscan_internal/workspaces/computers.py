@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import json
 import os
 from pathlib import Path
@@ -422,7 +424,7 @@ def resolve_domain_service_scope_preference(
         )
         for scope, source, _path, entries in deduped
     ]
-    selected_idx = shell._questionary_select(  # type: ignore[attr-defined]
+    selected_idx = _prompt_events.ask_as("computers.resolve_domain_service_scope_preference", shell._questionary_select)(  # type: ignore[attr-defined]
         prompt_title,
         labels,
         default_idx=0,

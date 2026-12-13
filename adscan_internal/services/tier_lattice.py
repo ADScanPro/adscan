@@ -479,71 +479,59 @@ def domain_compromise_tier_from_record(record: Mapping[str, Any]) -> int:
     return record_domain_compromise_tier(record)
 
 
-# ── context-insensitive attack-core matching (F5 Fix #1) ───────────────────────
-# ``MemberOf`` (and the other structural relations) plus ``X→DumpLSA→X``
-# self-loops are display artifacts, not attack progress. Two records whose only
-# difference is which group they pass through, or whether the implicit DumpLSA
-# self-loop was rendered, represent the SAME attack and must be recognized as
-# prefix / sub-sequence of one another. The literal node/rel arrays do not see
-# this (the self-loop doubles a node, MemberOf inserts a context hop), so the
-# prefix/contained filters match on this canonical core instead.
-_SELF_LOOP_RELATIONS_LOWER: Final[frozenset[str]] = frozenset({"dumplsa"})
+# ── literal route containment ──────────────────────────────────────────────────
+# A shorter route is contained in a longer one only when it appears in it WHOLE,
+# CONTIGUOUS and LITERAL: the same nodes and the same relations in the same order,
+# ``MemberOf`` hops, ``X→DumpLSA→X`` self-loops and the principal that takes each
+# step included. A prefix is the exact start of the longer route. Nothing is
+# stripped: two routes that differ only by a group they pass through are two
+# routes. (Founder experiment, 2026-12-08: this replaced the context-insensitive
+# "attack core" that dropped context hops and self-loops.)
 
-# Public: the actionable attack-core of a path = (start_node, ((rel, to_node), …))
-# with every context relation and every self-loop edge removed. A is a prefix of
-# B iff same start and A's step tuple is a prefix of B's; A is contained in B iff
-# A's step tuple is a contiguous sub-sequence of B's (same start at the matching
-# offset). Pure on (nodes, rels) label arrays — no node dicts required.
-AttackCore = tuple[str, tuple[tuple[str, str], ...]]
+# Public: the literal step sequence of a path = (start_node, ((rel, from, to), …)),
+# one step per edge. A is a prefix of B iff same start and A's steps are a strict
+# leading prefix of B's; A is contained in B iff A's steps are a strict contiguous
+# sub-sequence of B's. Because every step carries its source, an interior match
+# passes through A's start by construction. Pure on (nodes, rels) label arrays.
+AttackCore = tuple[str, tuple[tuple[str, str, str], ...]]
 
 
 def attack_core_signature(
     nodes: list[Any] | tuple[Any, ...],
     rels: list[Any] | tuple[Any, ...],
 ) -> AttackCore | None:
-    """Return the context-insensitive actionable attack-core of a path.
+    """Return the literal step sequence of a path.
 
-    Walks the edges ``n[i] --rel[i]--> n[i+1]``. For each edge that is neither a
-    context relation (``_CONTEXT_RELATIONS_LOWER`` — MemberOf, Contains, …) nor a
-    ``X→DumpLSA→X`` self-loop, emit an actionable step ``(rel_lower, to_node)``.
-    Context edges and self-loops advance the current node but emit no step. The
-    core is ``(start_node, tuple_of_steps)``.
+    Walks the edges ``n[i] --rel[i]--> n[i+1]`` and emits one step
+    ``(rel_lower, from_node, to_node)`` per edge, context relations and self-loops
+    included. The result is ``(start_node, tuple_of_steps)``.
 
     Args:
         nodes: The path's ordered node labels (length ``len(rels) + 1``).
         rels: The path's ordered relation labels.
 
     Returns:
-        The ``(start_node, steps)`` core, or ``None`` when the arrays are malformed
-        (too short / mismatched) to derive a core.
+        The ``(start_node, steps)`` sequence, or ``None`` when the arrays are
+        malformed (too short / mismatched).
     """
     if not isinstance(nodes, (list, tuple)) or not isinstance(rels, (list, tuple)):
         return None
     if len(nodes) < 1 or len(nodes) != len(rels) + 1:
         return None
     start = str(nodes[0])
-    steps: list[tuple[str, str]] = []
-    for i, rel in enumerate(rels):
-        rel_lower = str(rel or "").strip().lower()
-        from_node = str(nodes[i])
-        to_node = str(nodes[i + 1])
-        if rel_lower in _CONTEXT_RELATIONS_LOWER:
-            continue  # structural hop — advances position, no attack progress
-        if rel_lower in _SELF_LOOP_RELATIONS_LOWER and from_node == to_node:
-            continue  # implicit self-credential self-loop — not a distinct step
-        steps.append((rel_lower, to_node))
-    return (start, tuple(steps))
+    steps = tuple(
+        (str(rel or "").strip().lower(), str(nodes[i]), str(nodes[i + 1]))
+        for i, rel in enumerate(rels)
+    )
+    return (start, steps)
 
 
 def attack_core_is_prefix(inner: AttackCore | None, outer: AttackCore | None) -> bool:
-    """Return True iff ``inner``'s core is a strict leading prefix of ``outer``'s.
+    """Return True iff ``inner`` is the exact strict leading prefix of ``outer``.
 
-    Same start node AND ``inner`` steps equal the first ``len(inner)`` steps of
-    ``outer`` AND ``inner`` is strictly shorter (a path is never its own strict
-    prefix). ``None`` cores never match. An EMPTY-steps core (a path whose every
-    edge is contextual, e.g. ``LocalAdminPassReuse``/``MemberOf``) never matches —
-    it carries no attack core and must not subsume real paths from the same node
-    (mirrors the ``n == 0`` guard in :func:`attack_core_is_subsequence`).
+    Same start node AND ``inner``'s steps equal the first ``len(inner)`` steps of
+    ``outer`` AND ``inner`` is strictly shorter. ``None`` and empty sequences never
+    match.
     """
     if inner is None or outer is None:
         return False
@@ -558,13 +546,12 @@ def attack_core_is_prefix(inner: AttackCore | None, outer: AttackCore | None) ->
 def attack_core_is_subsequence(
     inner: AttackCore | None, outer: AttackCore | None
 ) -> bool:
-    """Return True iff ``inner``'s core is a strict contiguous sub-sequence of ``outer``.
+    """Return True iff ``inner`` appears whole, contiguous and literal inside ``outer``.
 
-    Matches ``inner``'s step tuple at SOME contiguous offset inside ``outer``'s,
-    with ``inner`` strictly shorter. When the match begins at offset 0 the start
-    nodes must agree; for an interior match the sub-sequence start node is implied
-    by the preceding ``outer`` step's target, so only the step tuples are compared.
-    ``None`` cores never match.
+    ``inner``'s steps match ``outer``'s at some contiguous offset, ``inner``
+    strictly shorter. Each step carries its source node, so the match starts at
+    ``inner``'s start node wherever it lands. ``None`` and empty sequences never
+    match.
     """
     if inner is None or outer is None:
         return False
@@ -573,13 +560,10 @@ def attack_core_is_subsequence(
     n = len(inner_steps)
     if n == 0 or n >= len(outer_steps):
         return False
-    for offset in range(0, len(outer_steps) - n + 1):
-        if outer_steps[offset : offset + n] != inner_steps:
-            continue
-        if offset == 0 and inner[0] != outer[0]:
-            continue
-        return True
-    return False
+    return any(
+        outer_steps[offset : offset + n] == inner_steps
+        for offset in range(0, len(outer_steps) - n + 1)
+    )
 
 
 __all__ = [

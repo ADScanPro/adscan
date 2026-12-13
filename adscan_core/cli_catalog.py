@@ -38,11 +38,17 @@ PRO_ONLY_COMMANDS: frozenset[str] = frozenset({
     # Re-verification of findings, attack steps and paths from the ledger is
     # PRO (on demand) and Enterprise (on demand and scheduled), decision D12b.
     "recheck",
+    # Resuming the password recovery a scan left (spec 2026-12-09 section 9):
+    # the unattended continuation of `ci`. The REPL verb `recover` is Community.
+    "recover",
     # The remediation planner's simulation of a set of fixes (spec 2026-11-28
     # remediation planning, decision Q5): an unattended entry point.
     "remediation",
     # The PRO web console on this machine (`adscan web`, design § 6.1).
     "web",
+    # The client's Privilege-Tier corrections (REPL `tier`, `adscan execute
+    # tier`): PRO and Enterprise, founder decision 2026-12-08.
+    "tier",
 })
 
 # Commands the container dispatcher runs NON-INTERACTIVELY (it sets

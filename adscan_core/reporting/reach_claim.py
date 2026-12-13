@@ -17,7 +17,7 @@ again. ``adscan_core`` is importable by both the LITE renderer and the PRO rende
 
 from __future__ import annotations
 
-from adscan_core.reporting.i18n.formatting import format_int, format_percent_auto
+from adscan_core.reporting.i18n.formatting import format_int, format_percent_auto, join_items
 from adscan_core.reporting.i18n.runtime import gettext, gettext_noop, tr, trn
 
 __all__ = [
@@ -268,6 +268,35 @@ def no_tier0_asset_reach_statement() -> str:
         "No account reaches a Tier 0 host or the domain object on any mapped "
         "route. The exposure this directory carries is reported under Tier 0 "
         "group takeover in the compromise reach breakdown."
+    )
+
+
+def unlisted_reach_sentence(count: int, accounts: list[str] | tuple[str, ...] = ()) -> str:
+    """Declare the accounts counted by reach that no listed route starts from.
+
+    The account figures follow each account's reach over the whole graph
+    (``client_exposure_figures.aggregate_reach_completeness``); the report never
+    claims a route it cannot show, so it says how many of the accounts reach
+    full domain compromise through steps not yet listed as a full route, and
+    names them when they are few. ``""`` when there is none.
+    """
+    if count <= 0:
+        return ""
+    if accounts:
+        return trn(
+            "{n} account reaches full domain compromise through steps not yet listed as a "
+            "full route: {names}.",
+            "{n} accounts reach full domain compromise through steps not yet listed as a "
+            "full route: {names}.",
+            count,
+            n=format_int(count),
+            names=join_items(accounts),
+        )
+    return trn(
+        "{n} account reaches full domain compromise through steps not yet listed as a full route.",
+        "{n} accounts reach full domain compromise through steps not yet listed as a full route.",
+        count,
+        n=format_int(count),
     )
 
 

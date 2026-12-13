@@ -6,6 +6,8 @@ of the giant `adscan.py`, while delegating execution logic to the service layer.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.reporting.engagement_scope import NOT_EXECUTED_OUTSIDE_SCOPE
 from adscan_core.scan_policy import settings as policy_settings
 
@@ -596,8 +598,13 @@ def _fetch_mssql_phase_files(
     auth: RemoteWindowsAuth,
     selected_entries: list[WindowsFileMapEntry],
     loot_dir: str,
+    content_review: Any = None,
 ) -> WindowsArtifactAcquisitionResult:
-    """Fetch one MSSQL-backed phase using the shared acquisition service."""
+    """Fetch one MSSQL-backed phase using the shared acquisition service.
+
+    With ``content_review`` each file is reviewed in memory and written only when
+    kept (``services/remote_content_review``).
+    """
     file_targets = [
         (
             entry.full_name,
@@ -616,6 +623,7 @@ def _fetch_mssql_phase_files(
             remote_path=remote_path,
             local_path=save_path,
         ),
+        content_review=content_review,
     )
     if result.per_file_failures:
         failure_summary = summarize_fetch_skip_reasons(list(result.per_file_failures))
@@ -712,6 +720,143 @@ def _run_mssql_ai_sensitive_data_scan(
             handle_findings_actions=_handle_prioritized_findings_actions,
         )
         .to_dict()
+    )
+
+
+class MssqlContentReader:
+    """The in-memory review's reader over one MSSQL connection (``services/remote_content_review``).
+
+    Reads go through ``OPENROWSET(BULK ..., SINGLE_BLOB)``: a whole file only when
+    its length fits the caller's limit, a span through ``SUBSTRING``.
+    """
+
+    supports_ranges = True
+
+    def __init__(
+        self,
+        remote_executor: RemoteWindowsExecutionService,
+        auth: RemoteWindowsAuth,
+        *,
+        read_first: Callable[[str], bytes | None] | None = None,
+    ) -> None:
+        self._remote_executor = remote_executor
+        self._auth = auth
+        #: Another source tried first for a whole file (the web root of a host).
+        self._read_first = read_first
+
+    def read_bytes(self, remote_path: str, *, max_bytes: int) -> bytes:
+        from adscan_internal.services.remote_content_review import RemoteFileTooLarge  # noqa: PLC0415
+
+        if self._read_first is not None:
+            content = self._read_first(remote_path)
+            if content is not None:
+                if len(content) > max_bytes:
+                    raise RemoteFileTooLarge(
+                        f"remote file is {len(content)} bytes, above the {max_bytes} bytes read in memory"
+                    )
+                return content
+        data, file_length, error = self._remote_executor.read_file_span_mssql(
+            self._auth, remote_path=remote_path, max_bytes=max_bytes
+        )
+        if error:
+            raise RuntimeError(error)
+        if data is None:
+            if file_length is not None and file_length > max_bytes:
+                raise RemoteFileTooLarge(f"remote file is {file_length} bytes, above the {max_bytes} bytes read in memory")
+            raise RuntimeError("MSSQL read returned no content.")
+        return data
+
+    def read_range(self, remote_path: str, offset: int, length: int) -> bytes:
+        data, _file_length, error = self._remote_executor.read_file_span_mssql(
+            self._auth, remote_path=remote_path, offset=offset, length=length
+        )
+        if error or data is None:
+            raise RuntimeError(error or "MSSQL ranged read returned no content.")
+        return data
+
+
+class MssqlBackendContentReader:
+    """The in-memory review's reader over one ``ImpacketMSSQLBackend`` (OPENROWSET BULK)."""
+
+    supports_ranges = True
+
+    def __init__(
+        self,
+        backend: Any,
+        *,
+        domain: str,
+        username: str,
+        secret: str,
+        linked_server: str | None,
+    ) -> None:
+        self._backend = backend
+        self._domain = domain
+        self._username = username
+        self._secret = secret
+        self._linked_server = linked_server
+
+    def _span(self, remote_path: str, offset: int, length: int | None, max_bytes: int | None):
+        return self._backend.read_file_span(
+            domain=self._domain,
+            username=self._username,
+            secret=self._secret,
+            remote_path=remote_path,
+            offset=offset,
+            length=length,
+            max_bytes=max_bytes,
+            linked_server=self._linked_server,
+            timeout=300,
+        )
+
+    def read_bytes(self, remote_path: str, *, max_bytes: int) -> bytes:
+        from adscan_internal.services.remote_content_review import RemoteFileTooLarge  # noqa: PLC0415
+
+        data, file_length, error = self._span(remote_path, 0, None, max_bytes)
+        if error:
+            raise RuntimeError(error)
+        if data is None:
+            if file_length is not None and file_length > max_bytes:
+                raise RemoteFileTooLarge(
+                    f"remote file is {file_length} bytes, above the {max_bytes} bytes read in memory"
+                )
+            raise RuntimeError("OPENROWSET(BULK) read returned no content.")
+        return data
+
+    def read_range(self, remote_path: str, offset: int, length: int) -> bytes:
+        data, _file_length, error = self._span(remote_path, offset, length, None)
+        if error or data is None:
+            raise RuntimeError(error or "OPENROWSET(BULK) ranged read returned no content.")
+        return data
+
+
+def _mssql_content_review(
+    *,
+    phase: str,
+    loot_dir: str,
+    remote_executor: RemoteWindowsExecutionService,
+    auth: RemoteWindowsAuth,
+    entries: list[Any],
+    read_first: Callable[[str], bytes | None] | None = None,
+) -> Any:
+    """The in-memory review of an MSSQL credential phase, or ``None`` to download first.
+
+    ``None`` when the native connection is not available: the fallback transport
+    returns a file only whole, through a command's output.
+    """
+    from adscan_internal.services.remote_content_review import build_remote_content_review  # noqa: PLC0415
+
+    try:
+        if not remote_executor.mssql_native_reads_available(auth):
+            return None
+    except Exception as exc:  # noqa: BLE001 - the classic download stays available
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+    return build_remote_content_review(
+        phase=phase,
+        loot_dir=loot_dir,
+        reader=MssqlContentReader(remote_executor, auth, read_first=read_first),
+        entries=entries,
     )
 
 
@@ -988,6 +1133,7 @@ def _run_mssql_filesystem_mapping(
         content_state_dir = None
         deferred_file_count = 0
         disk_budget_bytes = 0
+        content_review = None
         if decide_loot_cache_reuse(
             shell,
             loot_dir=loot_dir,
@@ -1001,13 +1147,26 @@ def _run_mssql_filesystem_mapping(
                 shell._get_workspace_cwd(), shell.domains_dir, domain
             )
             _loot_meta_path = loot_meta_path
-            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
-                loot_dir, selected_entries
+            # A credential phase reviews each file in memory and writes only what
+            # it keeps: the disk budget is claimed per kept file, not up front.
+            content_review = _mssql_content_review(
+                phase=phase,
+                loot_dir=loot_dir,
+                remote_executor=remote_executor,
+                auth=auth_for_fetch,
+                entries=selected_entries,
             )
+            if content_review is None:
+                budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                    loot_dir, selected_entries
+                )
+            else:
+                budgeted_entries = selected_entries
 
             def phase_fetcher(  # type: ignore[misc]
                 _lmpath=_loot_meta_path,
                 _entries=budgeted_entries,
+                _review=content_review,
             ):
                 result = _fetch_mssql_phase_files(
                     shell,
@@ -1015,6 +1174,7 @@ def _run_mssql_filesystem_mapping(
                     auth=auth_for_fetch,
                     selected_entries=_entries,
                     loot_dir=loot_dir,
+                    content_review=_review,
                 )
                 write_loot_cache_metadata(
                     _lmpath,
@@ -1046,6 +1206,7 @@ def _run_mssql_filesystem_mapping(
                 content_state_dir=content_state_dir,
                 deferred_file_count=deferred_file_count,
                 disk_budget_bytes=disk_budget_bytes,
+                content_review=content_review,
             )
             .to_dict()
         )
@@ -1313,29 +1474,37 @@ def _run_mssql_low_privilege_file_review(
         # a discovered-but-not-retrievable file must never disappear silently.
         http_get_diagnosis: list[dict[str, object]] = []
 
-        def _low_priv_file_fetcher(remote_path: str, save_path: str) -> str:
+        def _read_from_web_root(remote_path: str) -> bytes | None:
+            """The file's content when a web root on the host serves it; ``None`` otherwise."""
             web_urls = build_candidate_http_urls(
                 hosts=web_hosts,
                 web_roots=web_roots,
                 full_path=remote_path,
                 ports=web_ports,
             )
-            if web_urls:
-                content, attempts = fetch_file_via_http_get_candidates(web_urls)
-                if content is not None:
-                    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-                    with open(save_path, "wb") as content_handle:
-                        content_handle.write(content)
-                    return save_path
-                web_outcome = classify_web_retrieval_outcome(attempts)
-                if web_outcome == "found_not_retrievable":
-                    http_get_diagnosis.append(
-                        {
-                            "remote_path": remote_path,
-                            "urls_tried": [attempt.url for attempt in attempts],
-                            "statuses": [attempt.status for attempt in attempts],
-                        }
-                    )
+            if not web_urls:
+                return None
+            content, attempts = fetch_file_via_http_get_candidates(web_urls)
+            if content is not None:
+                return content
+            web_outcome = classify_web_retrieval_outcome(attempts)
+            if web_outcome == "found_not_retrievable":
+                http_get_diagnosis.append(
+                    {
+                        "remote_path": remote_path,
+                        "urls_tried": [attempt.url for attempt in attempts],
+                        "statuses": [attempt.status for attempt in attempts],
+                    }
+                )
+            return None
+
+        def _low_priv_file_fetcher(remote_path: str, save_path: str) -> str:
+            content = _read_from_web_root(remote_path)
+            if content is not None:
+                os.makedirs(os.path.dirname(save_path), exist_ok=True)
+                with open(save_path, "wb") as content_handle:
+                    content_handle.write(content)
+                return save_path
             return _download_mssql_target(
                 remote_executor=remote_executor,
                 auth=auth,
@@ -1400,9 +1569,22 @@ def _run_mssql_low_privilege_file_review(
             content_state_dir = domain_subpath(
                 shell._get_workspace_cwd(), shell.domains_dir, domain
             )
-            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
-                loot_dir, selected_entries
+            content_review = _mssql_content_review(
+                phase=phase,
+                loot_dir=loot_dir,
+                remote_executor=remote_executor,
+                auth=auth,
+                entries=selected_entries,
+                read_first=_read_from_web_root,
             )
+            deferred_file_count = 0
+            disk_budget_bytes = 0
+            if content_review is None:
+                budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                    loot_dir, selected_entries
+                )
+            else:
+                budgeted_entries = selected_entries
 
             def phase_fetcher() -> WindowsArtifactAcquisitionResult:
                 file_targets = [
@@ -1420,6 +1602,7 @@ def _run_mssql_low_privilege_file_review(
                     download_dir=loot_dir,
                     environment=policy_settings.policy_environment(shell),
                     file_fetcher=_low_priv_file_fetcher,
+                    content_review=content_review,
                 )
 
             return (
@@ -1442,6 +1625,7 @@ def _run_mssql_low_privilege_file_review(
                     content_state_dir=content_state_dir,
                     deferred_file_count=deferred_file_count,
                     disk_budget_bytes=disk_budget_bytes,
+                    content_review=content_review,
                 )
                 .to_dict()
             )
@@ -1740,9 +1924,9 @@ def check_pivot_reachability_via_mssql(
         # shell context, not just the module-level Confirm.ask patch.
         confirmer = getattr(shell, "_questionary_confirm", None)
         if callable(confirmer):
-            proceed = bool(confirmer(pivot_probe_prompt, default=default_confirm))
+            proceed = bool(_prompt_events.ask_as("mssql.check_pivot_reachability_via_mssql.confirmer", confirmer)(pivot_probe_prompt, default=default_confirm))
         else:
-            proceed = confirm_ask(pivot_probe_prompt, default=default_confirm)
+            proceed = _prompt_events.ask_as("mssql.check_pivot_reachability_via_mssql.confirm_ask", confirm_ask)(pivot_probe_prompt, default=default_confirm)
         if not proceed:
             print_info("Skipping MSSQL pivot reachability probing by user choice.")
             return
@@ -2188,7 +2372,7 @@ def _select_domain_admin_for_s4u2self(shell: MssqlShell, *, domain: str) -> str 
     if len(ordered) == 1:
         return ordered[0]
 
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("mssql.select_domain_admin_for_s4u2self", questionary_select_index)(
         title=(
             f"Select a Domain Admin to impersonate via S4U2self "
             f"on {mark_sensitive(domain, 'domain')}:"
@@ -2317,7 +2501,7 @@ def _try_mssql_s4u2self_as_da(
             f"{'Yes' if proceed else 'No'} (domain_compromise_objective={default_yes})."
         )
     else:
-        proceed = confirm_ask(
+        proceed = _prompt_events.ask_as("mssql.try_mssql_s4u2self_as_da", confirm_ask)(
             "Mint a Kerberos ticket impersonating a Domain Admin and log into "
             f"MSSQL on {marked_host} as that admin?",
             default=default_yes,
@@ -2583,7 +2767,7 @@ def _consent_enable_xp_cmdshell(
             "reverted at scan end)."
         )
         return True
-    return confirm_ask(
+    return _prompt_events.ask_as("mssql.consent_enable_xp_cmdshell", confirm_ask)(
         f"Enable xp_cmdshell on {scope_label} {marked_target}? This modifies the "
         "SQL Server configuration; ADscan reverts it at scan end.",
         default=False,
@@ -3481,7 +3665,7 @@ def _consent_mssql_system_escalation(shell: MssqlShell, *, target: str) -> bool:
 
     from adscan_core.output import confirm_operation  # noqa: PLC0415
 
-    return confirm_operation(
+    return _prompt_events.ask_as("mssql.consent_mssql_system_escalation", confirm_operation)(
         "MSSQL SYSTEM Escalation",
         "Escalate the confirmed xp_cmdshell RCE to NT AUTHORITY\\SYSTEM and mint a "
         "temporary admin account (auto-removed afterward) to prove domain impact.",
@@ -3803,7 +3987,7 @@ def run_openrowset_bulk_read_on_instance(
     Reuses the SAME discovery + manifest shape as the low-privilege
     ``xp_dirtree`` review (``mssql_xp_dirtree_review_service``) and the SAME
     sensitive-phase execution pipeline (``WindowsSensitivePhaseExecutionService``
-    / ``WindowsArtifactAcquisitionService``) so credsweeper / loot-credential
+    / ``WindowsArtifactAcquisitionService``) so the secret review / loot-credential
     analysis is unchanged regardless of which transport discovered the files.
     """
     from adscan_internal.models.domain import resolve_dc_ip
@@ -4011,9 +4195,30 @@ def run_openrowset_bulk_read_on_instance(
         content_state_dir = domain_subpath(
             shell._get_workspace_cwd(), shell.domains_dir, domain
         )
-        budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
-            loot_dir, selected_entries
+        from adscan_internal.services.remote_content_review import (  # noqa: PLC0415
+            build_remote_content_review,
         )
+
+        content_review = build_remote_content_review(
+            phase=phase,
+            loot_dir=loot_dir,
+            reader=MssqlBackendContentReader(
+                backend,
+                domain=domain,
+                username=username,
+                secret=password,
+                linked_server=linked_server,
+            ),
+            entries=selected_entries,
+        )
+        deferred_file_count = 0
+        disk_budget_bytes = 0
+        if content_review is None:
+            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                loot_dir, selected_entries
+            )
+        else:
+            budgeted_entries = selected_entries
 
         def phase_fetcher() -> WindowsArtifactAcquisitionResult:
             file_targets = [
@@ -4031,6 +4236,7 @@ def run_openrowset_bulk_read_on_instance(
                 download_dir=loot_dir,
                 environment=policy_settings.policy_environment(shell),
                 file_fetcher=_bulk_read_fetcher,
+                content_review=content_review,
             )
 
         return (
@@ -4053,6 +4259,7 @@ def run_openrowset_bulk_read_on_instance(
                 content_state_dir=content_state_dir,
                 deferred_file_count=deferred_file_count,
                 disk_budget_bytes=disk_budget_bytes,
+                content_review=content_review,
             )
             .to_dict()
         )
@@ -6196,7 +6403,7 @@ def _select_takeover_da_target(
         "Add an already-controlled domain user to the domain's Administrators",
         "Cancel",
     ]
-    choice = shell._questionary_select(
+    choice = _prompt_events.ask_as("mssql.select_takeover_da_target.mssql_takeover_domain_admin", shell._questionary_select)(
         "MSSQL takeover — Domain Admin escalation mode:",
         options,
         default_idx=0,
@@ -6215,7 +6422,7 @@ def _select_takeover_da_target(
     selected_user = ""
     if owned_users:
         sel_options = owned_users + ["Enter username", "Cancel"]
-        sel_idx = shell._questionary_select(
+        sel_idx = _prompt_events.ask_as("mssql.select_takeover_da_target.select_controlled_domain_user", shell._questionary_select)(
             "Select the controlled domain user to add to the domain's Administrators:",
             sel_options,
             default_idx=0,
@@ -6226,7 +6433,7 @@ def _select_takeover_da_target(
             from adscan_core.output import prompt_ask  # noqa: PLC0415
 
             selected_user = (
-                prompt_ask("Existing domain username", default="") or ""
+                _prompt_events.ask_as("mssql.select_takeover_da_target.existing_domain_username", prompt_ask)("Existing domain username", default="") or ""
             ).strip()
         else:
             selected_user = sel_options[sel_idx]
@@ -6234,7 +6441,7 @@ def _select_takeover_da_target(
         from adscan_core.output import prompt_ask  # noqa: PLC0415
 
         selected_user = (
-            prompt_ask("Existing domain username", default="") or ""
+            _prompt_events.ask_as("mssql.select_takeover_da_target.existing_domain_username_2", prompt_ask)("Existing domain username", default="") or ""
         ).strip()
 
     if not selected_user:
@@ -6599,7 +6806,7 @@ def ask_for_mssql_access(
             f"on {host} with {username}."
         )
     else:
-        proceed = confirm_ask(
+        proceed = _prompt_events.ask_as("mssql.mssql_access", confirm_ask)(
             "Do you want to run the MSSQL post-auth workflow on "
             f"{marked_host} with {marked_user}?",
             default=True,
@@ -6628,7 +6835,7 @@ def ask_for_mssql_impersonate(
         "This exploit adds a new local administrator account to the target host. "
         "Revert after the engagement."
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("mssql.mssql_impersonate", Confirm.ask)(
         f"Exploit SeImpersonatePrivilege on {marked_host} and escalate to SYSTEM?",
         default=False,
     ):
@@ -6683,7 +6890,7 @@ def ask_for_mssql_steal(
         box=_BOX_ROUNDED,
         padding=(1, 2),
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("mssql.mssql_steal", Confirm.ask)(
         f"Trigger NTLMv2 capture for {marked_username} on {marked_host_steal}?",
         default=False,
     ):

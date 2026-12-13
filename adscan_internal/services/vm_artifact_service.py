@@ -36,7 +36,7 @@ random-access binary stream or a local path and is transport-agnostic.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO
 import importlib
 import importlib.util
 import json
@@ -184,69 +184,6 @@ def classify_vm_artifact(path: str) -> str:
         if lowered.endswith(ext):
             return "memory"
     return "unsupported"
-
-
-class RangedReaderStream:
-    """Seekable read-only binary stream backed by a ranged-read callable.
-
-    Lets a synchronous consumer (dissect) read a remote disk image sparsely: every
-    ``read``/``seek`` maps to a ranged fetch via ``read_range_fn(offset, length)``,
-    so only the bytes a parser actually touches cross the wire — a 60 GB disk yields
-    a few MB of real reads (partition table → MFT → ntds.dit extents). ``size`` is
-    the total artifact length (from share-discovery metadata or a stat); dissect
-    probes SEEK_END, so the size must be known up front without reading the image.
-    """
-
-    def __init__(self, *, size: int, read_range_fn: Callable[[int, int], bytes]) -> None:
-        """Wrap a ranged-read callable as a file-like object of known ``size``."""
-        self._size = int(size)
-        self._read_range_fn = read_range_fn
-        self._pos = 0
-
-    def readable(self) -> bool:
-        """Report the stream as readable (always)."""
-        return True
-
-    def seekable(self) -> bool:
-        """Report the stream as seekable (always)."""
-        return True
-
-    def writable(self) -> bool:
-        """Report the stream as non-writable (read-only forensic access)."""
-        return False
-
-    def tell(self) -> int:
-        """Return the current absolute position."""
-        return self._pos
-
-    def seek(self, offset: int, whence: int = 0) -> int:
-        """Move the cursor (SEEK_SET/CUR/END) and return the new position."""
-        if whence == 0:
-            new_pos = offset
-        elif whence == 1:
-            new_pos = self._pos + offset
-        elif whence == 2:
-            new_pos = self._size + offset
-        else:
-            raise ValueError(f"invalid whence: {whence}")
-        if new_pos < 0:
-            raise ValueError("negative seek position")
-        self._pos = new_pos
-        return self._pos
-
-    def read(self, size: int = -1) -> bytes:
-        """Read up to ``size`` bytes at the cursor via the ranged-read callable."""
-        if size is None or size < 0:
-            size = max(0, self._size - self._pos)
-        size = min(size, max(0, self._size - self._pos))
-        if size <= 0:
-            return b""
-        data = self._read_range_fn(self._pos, size)
-        self._pos += len(data)
-        return data
-
-    def close(self) -> None:
-        """No-op close (the underlying transport is owned by the caller)."""
 
 
 class NtdsSecretsExtractor:
@@ -532,12 +469,13 @@ class VMArtifactService(BaseService):
                         handled=False,
                         error_message="Could not resolve remote disk size for sparse read.",
                     )
-                stream = RangedReaderStream(
-                    size=resolved_size, read_range_fn=persistent_reader.read_range
-                )
-                return self.extract_from_disk_source(
-                    source_path=label, disk_stream=stream, just_user=just_user
-                )
+                stream = persistent_reader.seekable_file(name=label, size=int(resolved_size))
+                try:
+                    return self.extract_from_disk_source(
+                        source_path=label, disk_stream=stream, just_user=just_user
+                    )
+                finally:
+                    stream.close()
         except Exception as exc:  # noqa: BLE001 - any SMB/open failure is non-fatal
             telemetry.capture_exception(exc)
             print_exception(exception=exc)
@@ -870,7 +808,7 @@ class VMArtifactService(BaseService):
     ) -> Any:
         """Open a dissect Target from a local path or a random-access stream.
 
-        A ``disk_stream`` (e.g. a :class:`RangedReaderStream` over aiosmb sparse
+        A ``disk_stream`` (e.g. a :class:`~adscan_internal.services.share_remote_file.SeekableRemoteFile` over aiosmb sparse
         reads) is attached as a dissect container — only the clusters dissect
         touches are fetched, never the whole image. NOTE: a path-less stream is
         only sufficient for a SELF-CONTAINED disk image (monolithic ``.vhdx`` /

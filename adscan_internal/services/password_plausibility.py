@@ -2,14 +2,14 @@
 
 This module is the **single source of truth** for "does this string look
 like a password worth attempting against a domain controller?" Every
-credential source in ADscan (CredSweeper findings, LSASS dump parsing,
+credential source in ADscan (secret review findings, LSASS dump parsing,
 hash-crack output, ASRoast results, future scanners) routes through
 :func:`is_plausible_password` before the value reaches the spraying
 gate or the auditor-facing reports.
 
 Why a separate module:
 
-* CredSweeper's built-in ML (BiLSTM, English-trained) does not score
+* An English-trained secret classifier does not score
   candidates extracted by our custom multilingual rules (ES/CA/EUS/DE/
   FR/PT/IT), so those rules ship with ``use_ml: false`` and produce raw
   regex output with no ML guard.

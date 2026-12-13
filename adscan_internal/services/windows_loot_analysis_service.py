@@ -15,11 +15,8 @@ from adscan_internal.cli.scan_outcome_flow import (
     render_artifact_processing_summary,
     render_no_extracted_findings_preview,
 )
-from adscan_internal.services.credsweeper_service import (
-    get_default_credsweeper_jobs,
-)
 from adscan_internal.services.loot_credential_analysis_service import (
-    ENGINE_CREDSWEEPER,
+    ENGINE_SECRET_REVIEW,
     run_loot_credential_analysis,
 )
 from adscan_internal.services.share_content_retention import split_artifact_records
@@ -100,12 +97,15 @@ class WindowsLootAnalysisService:
         source_share: str,
         source_artifact: str,
         phase_root_abs: str,
-    ) -> WindowsCredentialLootAnalysisSummary | None:
-        """Run shared credential analysis over one local loot directory."""
-        credsweeper_path = str(getattr(shell, "credsweeper_path", "") or "").strip()
-        if not credsweeper_path:
-            return None
+        precomputed_findings: dict[str, list[tuple[Any, Any, Any, Any, Any]]] | None = None,
+    ) -> WindowsCredentialLootAnalysisSummary:
+        """Run shared credential analysis over one local loot directory.
 
+        ``precomputed_findings`` are the in-memory review's findings
+        (``services/remote_content_review``): the files it did not keep are not in
+        ``loot_dir``, so the loot is then not reviewed again.
+        """
+        del phase_root_abs  # the secret review writes nothing beside the loot
         analysis_result = run_loot_credential_analysis(
             shell,
             domain=domain,
@@ -115,13 +115,10 @@ class WindowsLootAnalysisService:
             candidate_files=len(list_files_under_path(loot_dir)),
             analysis_context={
                 "ai_configured": False,
-                "credential_analysis_engine_by_phase": {phase: ENGINE_CREDSWEEPER},
+                "credential_analysis_engine_by_phase": {phase: ENGINE_SECRET_REVIEW},
             },
             ai_history_path="",
-            credsweeper_path=credsweeper_path,
-            credsweeper_output_dir=os.path.join(phase_root_abs, "credsweeper"),
-            jobs=get_default_credsweeper_jobs(),
-            credsweeper_findings=None,
+            precomputed_findings=precomputed_findings,
         )
         findings = dict(analysis_result.findings)
         structured_stats = shell._get_spidering_service().process_local_structured_files(

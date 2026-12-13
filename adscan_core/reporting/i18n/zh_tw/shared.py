@@ -60,6 +60,10 @@ MESSAGES: dict[str, Message] = {
         "已在另一條路徑（從 {origin_source} 到 {origin_target}）證實，本路徑未再次執行。"
     ),
     "Proven on another route; not run again on this route.": "已在另一條路徑證實，本路徑未再次執行。",
+    "Proven on Path {path} (from {origin_source} to {origin_target}); not run again on this route.": (
+        "已在路徑 {path}（從 {origin_source} 到 {origin_target}）證實，本路徑未再次執行。"
+    ),
+    "Proven on Path {path}; not run again on this route.": "已在路徑 {path} 證實，本路徑未再次執行。",
     # ── adscan_core/reporting/attack_step_reason_codes.py ─────────────────────
     "The delegation is in place, but no account could be impersonated "
     "through it in this run. The target's own account and every Domain "
@@ -110,6 +114,7 @@ MESSAGES: dict[str, Message] = {
     "asset role\x04Relay target": "中繼目標",
     "asset role\x04Roastable account": "可遭 roasting 的帳戶",
     "asset role\x04Session host": "工作階段主機",
+    "asset role\x04Host or instance reached": "可存取的主機或執行個體",
     "asset role\x04Signed-in account": "已登入的帳戶",
     "asset role\x04Target service": "目標服務",
     "asset role\x04Vulnerable host": "有弱點的主機",

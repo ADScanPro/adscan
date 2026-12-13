@@ -259,7 +259,12 @@ def finish_post_overlay(graph: Graph, context: GraphBuildContext) -> dict[str, i
         build_technique_knowledge,
     )
 
-    counts = run_post_overlay(graph, domains_data=context.domains_data_for_passes())
+    counts = run_post_overlay(
+        graph,
+        domains_data=context.domains_data_for_passes(),
+        tier_overrides=context.tier_overrides,
+        domain=context.domain,
+    )
     graph["technique_knowledge"] = build_technique_knowledge(graph)
     return counts
 

@@ -42,9 +42,6 @@ from adscan_internal.services.collector.shadow_credentials_analyzer import (
 )
 from adscan_internal.services.collector.audit_analyzer import analyze_audit_findings
 from adscan_internal.services.collector.dns_resolver import resolve_computer_nodes
-from adscan_internal.services.collector.group_inference_analyzer import (
-    analyze_group_inferences,
-)
 from adscan_internal.services import attack_graph_service
 from adscan_internal.services.collector.ldap_collector import ADscanLDAPCollector
 from adscan_internal.services.collector.models import (
@@ -453,7 +450,6 @@ class CollectionOrchestrator:
         _t = time.monotonic()
         result.shadow_credential_findings = analyze_shadow_credentials(result)
         result.audit_findings = analyze_audit_findings(result, result.domain_policy)
-        analyze_group_inferences(result)
         # Well-known SID nodes and implicit Authenticated Users / Everyone
         # memberships are needed for any code path that consumes the graph
         # (path-builder, attack-step rendering, choke-point analysis), not
@@ -1161,7 +1157,12 @@ class CollectionOrchestrator:
         posture_sink: Optional["PostureSink"],
         posture_snapshot: Optional["DomainPosture"],
     ) -> None:
-        """Read the machine-account password rotation policy from GPO SYSVOL.
+        """Read the GPO SYSVOL security templates: rotation policy and logon rights.
+
+        One read per GPO template feeds two consumers: the machine-account
+        password rotation policy (aggregated here) and the per-GPO logon rights
+        (``result.gpo_security_templates``, stored for the graph build, which
+        decides Remote Desktop onto a domain controller from them).
 
         Reuses the GPO nodes already collected by the LDAP collector and the
         existing SMB transport (no new collector). Best-effort: any failure leaves
@@ -1216,6 +1217,7 @@ class CollectionOrchestrator:
                 dc_unc_host=dc_unc_host,
                 domain_fqdn=target_domain,
                 gpo_specs=gpo_specs,
+                templates_out=result.gpo_security_templates,
             )
             if policy is None:
                 observe_machine_password_rotation(

@@ -28,6 +28,11 @@ The rules every consumer inherits:
   not a regression: the domain did not change, the evidence did. A route only
   mapped, or one whose entry step alone is proven, never alerts (Exposure
   Validation).
+* **A replaced finding is neither new nor closed.** When a retired finding key
+  is replaced by successors (``adscan_core.engagement.finding_succession``), the
+  retired row closes as superseded into no bucket, a successor that continues it
+  stays open (not new) and inherits its first sighting, and a successor covering
+  exposure the retired key never covered is new.
 * **No figure without an assessment.** A period with no assessment carries the
   age of the last verification and nothing else, so an older scan's numbers can
   never read as the period's state.
@@ -44,12 +49,21 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from adscan_core.reporting.i18n import pgettext, pgettext_noop
+from adscan_core.reporting.i18n import gettext_noop, pgettext, pgettext_noop
 from adscan_core.reporting.execution_status import (
     DOMAIN_COMPROMISED_STATE,
     WEB_PROVEN_PATH_STATUSES,
+)
+from adscan_core.reporting.password_recovery_figures import (
+    PasswordRecoveryReading,
+    RemediatedPassword,
+    password_recovery_reading_view,
+)
+from adscan_core.reporting.privilege_tier_labels import (
+    PRIVILEGE_TIER_TOKEN_ORDER,
+    privilege_tier_label_for_token,
 )
 
 __all__ = [
@@ -77,6 +91,10 @@ __all__ = [
     "HeadlineFigures",
     "KindActivity",
     "MAPPED_EVIDENCE_LABEL",
+    "PasswordRecoveryPeriod",
+    "PasswordRecoveryReading",
+    "build_password_recovery_period",
+    "password_recovery_period_view",
     "ItemBuckets",
     "ItemRef",
     "PeriodActivity",
@@ -88,6 +106,10 @@ __all__ = [
     "StatusEvent",
     "TrackedItem",
     "TrendPoint",
+    "EXPOSURE_SERIES_BAND_NOTE",
+    "grades_moved_by_method_note",
+    "grading_method_break_note",
+    "re_expressed_note",
     "build_exposure_series",
     "compute_assessment_delta",
     "evidence_label",
@@ -113,6 +135,86 @@ FINDING_PRESENT_STATUSES = frozenset({"open", "reopened"})
 
 #: The closing status an assessment writes when it proved the item absent.
 REMEDIATED_STATUS = "remediated"
+
+#: What every per-assessment band count means: a finding is counted at the grade
+#: it carries today, because a past grade is not recorded per assessment. A grade
+#: method change (severity model 1.2) can therefore move a past point's band
+#: without anything in the directory changing; each surface that shows the
+#: series states it (auditor review 3, B3).
+EXPOSURE_SERIES_BAND_NOTE = gettext_noop(
+    "Assessments made before ADscan kept each finding's grade per assessment "
+    "show their findings at the grade they carry today, which can differ from "
+    "the grade that assessment reported."
+)
+
+
+def re_expressed_note(count: int) -> str:
+    """The one line stating findings re-expressed from a retired finding.
+
+    The shared wording the progress report and the platform print (auditor
+    review 3, B4): a successor that continues a retired finding is not new,
+    but the Tier 1 places it covers were never reported before. ``""`` when
+    there is none.
+    """
+    if count <= 0:
+        return ""
+    from adscan_core.reporting.i18n import trn  # noqa: PLC0415
+
+    return trn(
+        "{n} finding re-expressed from a retired finding; its Tier 1 places are "
+        "newly reported.",
+        "{n} findings re-expressed from a retired finding; their Tier 1 places are "
+        "newly reported.",
+        count,
+        n=count,
+    )
+
+def grading_method_break_note(version: str) -> str:
+    """The one line marking the first assessment graded by a new method version.
+
+    Shared by the platform's history and the Progress report (fourth review,
+    item 4): the series breaks there, because grades before it were set by
+    another method, not because the directory changed. ``""`` without a version.
+    """
+    if not version:
+        return ""
+    from adscan_core.reporting.i18n import tr  # noqa: PLC0415
+
+    return tr(
+        "First assessment graded by the ADscan attack-step model {version}. Grades "
+        "before it were set by an earlier method, so a band can move here without "
+        "anything changing in your directory.",
+        version=version,
+    )
+
+
+def grades_moved_by_method_note(count: int, version: str) -> str:
+    """The notice that some grades moved since the previous assessment because the method changed.
+
+    Counted from the bands each assessment stored, never from a report file, so
+    it holds on a new scan whatever the workspace kept. ``""`` when none moved.
+    """
+    if count <= 0:
+        return ""
+    from adscan_core.reporting.i18n import trn  # noqa: PLC0415
+
+    return trn(
+        "{n} finding shows a different grade from the previous assessment because the "
+        "grading method changed to the ADscan attack-step model {version}, not because "
+        "your directory did.",
+        "{n} findings show a different grade from the previous assessment because the "
+        "grading method changed to the ADscan attack-step model {version}, not because "
+        "your directory did.",
+        count,
+        n=count,
+        version=version,
+    )
+
+
+#: The closing status of a retired finding whose successors report the same
+#: exposure under new keys. It is neither fixed nor a team decision, so it
+#: closes into no bucket: the exposure goes on under the successors.
+SUPERSEDED_STATUS = "superseded"
 
 #: Execution tokens meaning the route was walked end to end (the shared SSOT).
 VALIDATED_EXECUTION_STATUSES = frozenset(WEB_PROVEN_PATH_STATUSES) | {
@@ -297,6 +399,44 @@ class ComplianceReading:
         }
 
 
+#: The Compromise Reach ladder, worst first (mirrors ``compromise_class.
+#: COMPROMISE_REACH_ORDER``, locked by test). ``none`` sits below it.
+REACH_LADDER: tuple[str, ...] = (
+    "domain_breaker",
+    "tier0_control",
+    "tier0_foothold",
+    "privileged_escalator",
+    "compromise_enabler",
+)
+REACH_NONE = "none"
+#: The classes that reach Tier 0 (the first four of the ladder).
+TIER0_REACH_CLASSES: frozenset[str] = frozenset(REACH_LADDER[:4])
+#: A raise into one of these is a regression the alert sends; every other
+#: reach change goes to the digest.
+REACH_ALERT_CLASSES: frozenset[str] = frozenset({"domain_breaker", "tier0_control"})
+
+
+def reach_rank(reach_class: Optional[str]) -> int:
+    """Ladder position of a reach class (0 = full domain compromise).
+
+    ``none`` and any unknown token rank below every class.
+    """
+    try:
+        return REACH_LADDER.index(str(reach_class or ""))
+    except ValueError:
+        return len(REACH_LADDER)
+
+
+@dataclass(frozen=True)
+class ObjectReachRef:
+    """One object's Compromise Reach as one assessment recorded it."""
+
+    object_id: str
+    label: str
+    kind: str
+    reach_class: str
+
+
 @dataclass(frozen=True)
 class Assessment:
     """One completed, ingested assessment of a workspace.
@@ -320,6 +460,17 @@ class Assessment:
     #: The domain whose coverage :attr:`compliance` describes (the one the
     #: compliance view follows), or ``""`` when not recorded.
     compliance_domain: str = ""
+    #: Per reach class (plus ``none``), the accounts whose best reach is that
+    #: class, as the scan stamped them (``exposure_kpis.reach_by_class``);
+    #: ``None`` when the scan recorded no reach.
+    reach_by_class: Optional[Mapping[str, int]] = None
+    #: Each account's reach at this assessment, keyed by durable object id;
+    #: ``None`` when the assessment recorded no reach (an older scan).
+    object_reach: Optional[Mapping[str, ObjectReachRef]] = None
+    #: How the workspace's weak passwords stood at this assessment, as the scan
+    #: stamped them (``adscan_core.reporting.password_recovery_figures``);
+    #: ``None`` when the assessment stamped no block ("Not recorded", never 0).
+    password_recovery: Optional[PasswordRecoveryReading] = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +516,27 @@ class TrackedItem:
     reaches_tier0: bool = False
     reaches_full_compromise: bool = False
     severity: Optional[str] = None
+    #: The ``item_id`` of a retired finding this one replaces and continues
+    #: (``adscan_core.engagement.finding_succession``): it covers the same
+    #: exposure under a new key, so while the retired one was open it is
+    #: not new, and its open stretch starts where the retired one's did. Left
+    #: empty for a successor that covers exposure the retired one never did.
+    continues_item_id: Optional[str] = None
+    #: The band each assessment stamped on this item, by scan id (the web's
+    #: ``finding_scan_band``). A point is drawn at the band it had then; a scan
+    #: with no entry (ingested before the band was kept) falls back to
+    #: :attr:`severity`, today's band, and the series says so.
+    band_by_scan: Optional[Mapping[str, str]] = None
+    #: The grading-method version each assessment graded this item under, by
+    #: scan id (the web's ``finding_scan_band.model_version``): ``""`` for a
+    #: grade set before the per-instance model, absent when not recorded. A
+    #: change between two assessments is a series break, never a change in the
+    #: directory (fourth review, item 4).
+    grading_version_by_scan: Optional[Mapping[str, str]] = None
+    #: For a successor that continues a retired finding: it also covers places
+    #: the retired finding never reported (its Tier 1 places). Those are newly
+    #: reported even though the finding itself is not new.
+    adds_places_beyond_predecessor: bool = False
 
 
 # ── Result types ────────────────────────────────────────────────────────────
@@ -418,6 +590,9 @@ class Regressions:
     new_validated_routes: tuple[ItemRef, ...] = ()
     domains_newly_compromised: tuple[str, ...] = ()
     newly_succeeding_routes: tuple[ItemRef, ...] = ()
+    #: Accounts whose reach rose into :data:`REACH_ALERT_CLASSES` (full domain
+    #: compromise or Tier 0 control), including accounts seen for the first time.
+    reach_raised: tuple["ReachChange", ...] = ()
 
     @property
     def any(self) -> bool:
@@ -426,6 +601,7 @@ class Regressions:
             self.new_validated_routes
             or self.newly_succeeding_routes
             or self.domains_newly_compromised
+            or self.reach_raised
         )
 
 
@@ -444,6 +620,24 @@ class AssessmentDelta:
     findings: ItemBuckets
     newly_validated: tuple[ItemRef, ...]
     regressions: Regressions
+    #: Findings that continue a retired finding and also cover places it never
+    #: reported (their Tier 1 places): still open, and partly newly reported.
+    re_expressed: tuple[ItemRef, ...] = ()
+    #: Whether every finding open at ``current`` is drawn at the band that
+    #: assessment stamped (``False`` when one fell back to today's band).
+    bands_recorded: bool = True
+    #: The grading-method version ``current`` graded its findings under
+    #: (``None`` when not recorded, ``""`` before the per-instance model).
+    grading_version: Optional[str] = None
+    #: ``current`` is the first assessment graded under its method version: the
+    #: grades before it were set by another method (a series break).
+    grading_method_changed: bool = False
+    #: Findings open at both assessments whose recorded band differs only
+    #: because the grading method changed between them (read from the bands
+    #: each assessment stored, never from a report file).
+    grades_moved_by_method: tuple[ItemRef, ...] = ()
+    #: Per-account reach changes; ``None`` when either assessment recorded none.
+    reach: Optional["ReachTransitions"] = None
 
     @property
     def is_baseline(self) -> bool:
@@ -529,7 +723,21 @@ class ExposureSeriesPoint:
     new_findings: SeverityBand
     closed_findings: SeverityBand
     routes_to_full_compromise: Optional[int] = None
+    #: Whether the bands of this point are the ones its assessment stamped.
+    #: ``False`` for an assessment ingested before the band was kept: its
+    #: findings are drawn at today's band (:data:`EXPOSURE_SERIES_BAND_NOTE`).
+    bands_recorded: bool = True
     routes_tier0_foothold: Optional[int] = None
+    #: The grading-method version of this assessment (``None`` not recorded).
+    grading_version: Optional[str] = None
+    #: This is the first assessment graded under its method version: the
+    #: series breaks here (:func:`grading_method_break_note`).
+    grading_method_changed: bool = False
+    #: Findings whose stored band moved from the previous assessment only
+    #: because the method changed (:func:`grades_moved_by_method_note`).
+    grades_moved_by_method: int = 0
+    #: The weak-password figures this assessment stamped (``None`` not recorded).
+    password_recovery: Optional[PasswordRecoveryReading] = None
 
     @property
     def routes_to_tier0_total(self) -> Optional[int]:
@@ -586,6 +794,11 @@ def build_exposure_series(
                 routes_tier0_foothold=(
                     figures.get("tier0_foothold_routes") if figures is not None else None
                 ),
+                bands_recorded=delta.bands_recorded,
+                grading_version=delta.grading_version,
+                grading_method_changed=delta.grading_method_changed,
+                grades_moved_by_method=len(delta.grades_moved_by_method),
+                password_recovery=assessment.password_recovery,
             )
         )
         previous = assessment
@@ -625,6 +838,9 @@ class KindActivity:
     open_at_end: int = 0
     remediation_days: tuple[float, ...] = ()
     remediation_severities: tuple[Optional[str], ...] = ()
+    #: Findings re-expressed from a retired finding whose Tier 1 places are
+    #: newly reported (:func:`re_expressed_note`), once each across the period.
+    re_expressed: tuple[ItemRef, ...] = ()
 
     @property
     def mean_days_to_remediate(self) -> Optional[float]:
@@ -680,6 +896,12 @@ class PeriodSummary:
     next_scheduled_at: Optional[datetime] = None
     baseline_in_period: bool = False
     activity: PeriodActivity = field(default_factory=PeriodActivity)
+    #: Accounts per reach class at each assessment of the trend.
+    reach_series: tuple["ReachSeriesPoint", ...] = ()
+    #: Time for an account to stop reaching full compromise, and Tier 0.
+    reach_exit: tuple["ReachExit", ...] = ()
+    #: Weak passwords at the start and end of the period, and the ones changed in it.
+    password_recovery: Optional["PasswordRecoveryPeriod"] = None
 
     @property
     def has_assessment(self) -> bool:
@@ -748,6 +970,12 @@ def _present_at(item: TrackedItem, boundary: datetime, timeline: _Timeline) -> b
     event = timeline.latest_at_or_before(item.status_events, boundary)
     if event is not None:
         return _token(event.status) in _present_statuses(item)
+    if item.continues_item_id:
+        # A successor that continues a retired finding inherits that finding's
+        # first sighting for time to remediate only. It did not exist before its
+        # own first status event, so it is never present before it: the retired
+        # finding is what an earlier period counts (auditor review 3, B4).
+        return False
     # A row written before its first history entry existed: present from the
     # moment it was first seen.
     return item.first_seen is not None and _utc(item.first_seen) <= boundary
@@ -762,7 +990,56 @@ def _execution_at(
     return _token(event.status) if event is not None else None
 
 
-def _ref(item: TrackedItem, execution_status: Optional[str]) -> ItemRef:
+def _band_at(
+    item: TrackedItem, scan_id: Optional[str], scan_order: Sequence[str] = ()
+) -> tuple[Optional[str], bool]:
+    """The band ``item`` carried at ``scan_id``, and whether it was recorded.
+
+    The band an assessment stamped when it graded the item. An assessment that
+    did not re-grade it (the item was not re-checked) carries the band of the
+    latest earlier assessment that did (``scan_order``, oldest first). With no
+    recorded band at or before ``scan_id`` it falls back to today's band
+    (``item.severity``) and the second value is ``False`` so the series says so.
+    """
+    recorded_bands = item.band_by_scan or {}
+    if scan_id and recorded_bands:
+        band = recorded_bands.get(scan_id)
+        if band:
+            return band, True
+        if scan_id in scan_order:
+            for earlier in reversed(scan_order[: list(scan_order).index(scan_id)]):
+                band = recorded_bands.get(earlier)
+                if band:
+                    return band, True
+    return item.severity, False
+
+
+def _grading_version(items: Iterable[TrackedItem], scan_id: Optional[str]) -> Optional[str]:
+    """The grading-method version an assessment graded its findings under.
+
+    Read from the version each finding's stored band carries for that scan
+    (the newest version wins when two coexist). ``None`` when no finding
+    recorded one: an assessment ingested before the version was kept.
+    """
+    if not scan_id:
+        return None
+    seen: list[str] = []
+    for item in items:
+        versions = item.grading_version_by_scan or {}
+        if scan_id in versions:
+            seen.append(str(versions[scan_id] or ""))
+    if not seen:
+        return None
+    return max(seen, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()) if v else ())
+
+
+def _ref(
+    item: TrackedItem,
+    execution_status: Optional[str],
+    scan_id: Optional[str] = None,
+    scan_order: Sequence[str] = (),
+) -> ItemRef:
+    severity, _recorded = _band_at(item, scan_id, scan_order)
     return ItemRef(
         item_id=item.item_id,
         kind=item.kind,
@@ -770,7 +1047,7 @@ def _ref(item: TrackedItem, execution_status: Optional[str]) -> ItemRef:
         title=item.title,
         execution_status=execution_status,
         validated=_token(execution_status) in VALIDATED_EXECUTION_STATUSES,
-        severity=item.severity,
+        severity=severity,
     )
 
 
@@ -812,6 +1089,7 @@ def _opened_at(
     """
     present = _present_statuses(item)
     open_since: Optional[datetime] = None
+    closed_before = False
     ordered = sorted(
         item.status_events, key=lambda e: (timeline.effective_at(e), _utc(e.at))
     )
@@ -824,9 +1102,16 @@ def _opened_at(
                 open_since = eff
         else:
             open_since = None
-    if open_since is None and item.first_seen is not None:
+            closed_before = True
+    if item.first_seen is not None:
         first = _utc(item.first_seen)
-        open_since = first if first <= closed_at else None
+        if open_since is None:
+            open_since = first if first <= closed_at else None
+        elif not closed_before and first < open_since:
+            # The first open stretch starts at ``first_seen`` when that is
+            # earlier: a finding that continues a retired one inherits its
+            # first sighting, so time to remediate counts from there.
+            open_since = first
     return open_since
 
 
@@ -847,7 +1132,11 @@ def _kind_activity(
     found: dict[str, ItemRef] = {}
     closed: dict[str, tuple[ItemRef, datetime]] = {}
     decided: dict[str, ItemRef] = {}
+    re_expressed: dict[str, ItemRef] = {}
     for step in steps:
+        if kind == "finding":
+            for ref in step.re_expressed:
+                re_expressed.setdefault(ref.item_id, ref)
         buckets = _buckets(step)
         for ref in buckets.new:
             found.setdefault(ref.item_id, ref)
@@ -880,6 +1169,7 @@ def _kind_activity(
         open_at_end=end.open_count,
         remediation_days=tuple(days),
         remediation_severities=tuple(severities),
+        re_expressed=_sort_refs(list(re_expressed.values())),
     )
 
 
@@ -914,6 +1204,9 @@ def compute_assessment_delta(
         if a is not None and a.scan_id not in {k.scan_id for k in known}:
             known.append(a)
     timeline = _timeline_for(known)
+    scan_order = tuple(
+        a.scan_id for a in sorted(known, key=lambda a: _utc(a.completed_at))
+    )
     cur_at = _utc(current.completed_at)
     prev_at = _utc(previous.completed_at) if previous is not None else None
 
@@ -928,6 +1221,13 @@ def compute_assessment_delta(
     compromised_by_regression: set[str] = set()
     compromised_before: set[str] = set()
 
+    items = list(items)
+    by_id = {item.item_id: item for item in items}
+    re_expressed: list[ItemRef] = []
+    #: Whether a finding open now was drawn at today's band for want of the
+    #: band this assessment stamped.
+    bands_unrecorded = False
+
     for item in items:
         if item.kind == "route" and not item.reaches_tier0:
             continue
@@ -941,7 +1241,11 @@ def compute_assessment_delta(
         exec_before = (
             _execution_at(item, prev_at, timeline) if prev_at is not None else None
         )
-        ref = _ref(item, exec_now)
+        ref = _ref(item, exec_now, current.scan_id, scan_order)
+        if item.kind == "finding" and present_now:
+            _, recorded = _band_at(item, current.scan_id, scan_order)
+            if not recorded:
+                bands_unrecorded = True
         target = buckets[item.kind]
         is_route = item.kind == "route"
         validated_before = _token(exec_before) in VALIDATED_EXECUTION_STATUSES
@@ -963,7 +1267,19 @@ def compute_assessment_delta(
             if present_before and validated_before:
                 compromised_before.add(item.domain)
 
-        if present_now and not present_before:
+        predecessor = by_id.get(item.continues_item_id or "")
+        continues_open = (
+            predecessor is not None
+            and prev_at is not None
+            and _present_at(predecessor, prev_at, timeline)
+        )
+
+        if present_now and not present_before and continues_open:
+            # The same exposure as an open retired finding, under a new key.
+            target["still_open"].append(ref)
+            if item.adds_places_beyond_predecessor:
+                re_expressed.append(ref)
+        elif present_now and not present_before:
             target["new"].append(ref)
         elif present_now and present_before:
             if _not_rechecked(item, current, latest_scan_id):
@@ -974,13 +1290,54 @@ def compute_assessment_delta(
                 newly_validated.append(ref)
         elif present_before and not present_now:
             closing = timeline.latest_in(item.status_events, prev_at, cur_at)
+            if closing is not None and _token(closing.status) == SUPERSEDED_STATUS:
+                # Replaced by its successors, which carry the exposure on.
+                continue
             verified = (
                 closing is not None
                 and _token(closing.status) == REMEDIATED_STATUS
                 and closing.by_assessment
                 and closing.scan_id is not None
             )
-            target["closed_verified" if verified else "closed_by_decision"].append(ref)
+            # A closed item is counted at the band it had when last seen.
+            closed_ref = _ref(
+                item,
+                exec_before,
+                previous.scan_id if previous is not None else None,
+                scan_order,
+            )
+            target["closed_verified" if verified else "closed_by_decision"].append(
+                closed_ref
+            )
+
+    version_now = _grading_version(items, current.scan_id)
+    version_before = (
+        _grading_version(items, previous.scan_id) if previous is not None else None
+    )
+    method_changed = (
+        previous is not None
+        and bool(version_now)
+        and (version_before or "") != version_now
+    )
+    moved: list[ItemRef] = []
+    if method_changed and previous is not None:
+        for item in items:
+            if item.kind != "finding":
+                continue
+            if not (
+                _present_at(item, cur_at, timeline) and _present_at(item, prev_at, timeline)
+            ):
+                continue
+            band_now, now_recorded = _band_at(item, current.scan_id, scan_order)
+            band_before, before_recorded = _band_at(item, previous.scan_id, scan_order)
+            if (
+                now_recorded
+                and before_recorded
+                and _token(band_now)
+                and _token(band_before)
+                and _token(band_now) != _token(band_before)
+            ):
+                moved.append(_ref(item, _execution_at(item, cur_at, timeline), current.scan_id, scan_order))
 
     def _buckets(kind: str) -> ItemBuckets:
         return ItemBuckets(**{name: _sort_refs(refs) for name, refs in buckets[kind].items()})
@@ -988,6 +1345,7 @@ def compute_assessment_delta(
     newly_compromised = tuple(
         sorted(compromised_by_regression - compromised_before, key=str.lower)
     )
+    reach = compute_reach_transitions(previous, current)
     return AssessmentDelta(
         previous=previous,
         current=current,
@@ -998,7 +1356,14 @@ def compute_assessment_delta(
             new_validated_routes=_sort_refs(new_validated_routes),
             domains_newly_compromised=newly_compromised,
             newly_succeeding_routes=_sort_refs(newly_succeeding_routes),
+            reach_raised=reach.alerting if reach is not None else (),
         ),
+        re_expressed=_sort_refs(re_expressed),
+        bands_recorded=not bands_unrecorded,
+        grading_version=version_now,
+        grading_method_changed=method_changed,
+        grades_moved_by_method=_sort_refs(moved),
+        reach=reach,
     )
 
 
@@ -1082,7 +1447,10 @@ def summarize_period(
     seen_routes: dict[str, ItemRef] = {}
     seen_succeeding: dict[str, ItemRef] = {}
     seen_domains: list[str] = []
+    seen_reach: dict[str, ReachChange] = {}
     for step in steps:
+        for change in step.regressions.reach_raised:
+            seen_reach.setdefault(change.object_id, change)
         for ref in step.regressions.new_validated_routes:
             seen_routes.setdefault(ref.item_id, ref)
         for ref in step.regressions.newly_succeeding_routes:
@@ -1111,6 +1479,12 @@ def summarize_period(
             new_validated_routes=_sort_refs(list(seen_routes.values())),
             domains_newly_compromised=tuple(seen_domains),
             newly_succeeding_routes=_sort_refs(list(seen_succeeding.values())),
+            reach_raised=_sort_reach(list(seen_reach.values())),
+        ),
+        reach_series=build_reach_series(trend_source),
+        reach_exit=(
+            reach_time_to_exit(ordered, REACH_EXIT_FULL_COMPROMISE, until=end),
+            reach_time_to_exit(ordered, REACH_EXIT_TIER0, until=end),
         ),
         trend=tuple(
             TrendPoint(
@@ -1127,6 +1501,333 @@ def summarize_period(
         next_scheduled_at=next_scheduled_at,
         baseline_in_period=baseline_in_period,
         activity=activity,
+        password_recovery=build_password_recovery_period(
+            ordered, start_state=start_state, end_state=final, window_start=start, window_end=end
+        ),
+    )
+
+
+# ── Weak passwords over time ────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class PasswordRecoveryPeriod:
+    """Weak passwords across a period, read from what each assessment stamped.
+
+    ``start`` and ``end`` are the readings of the period's first state and last
+    assessment (``None`` when that assessment stamped no block: "Not recorded").
+    ``remediated`` lists the weak passwords FIRST observed changed (and not
+    recovered again) by an assessment inside the period, once each: an account
+    every later assessment still reports as changed is not counted again, and
+    one recovered again after its change is not counted at all (it is weak
+    again). The time to remediate is from its recovery to its change.
+    """
+
+    start: Optional[PasswordRecoveryReading]
+    end: Optional[PasswordRecoveryReading]
+    remediated: tuple[RemediatedPassword, ...] = ()
+
+    def remediation_days_by_tier(self) -> dict[str, tuple[float, ...]]:
+        """Days to remediate per privilege tier token, for the closures with both dates."""
+        grouped: dict[str, list[float]] = {}
+        for row in self.remediated:
+            if row.days is not None:
+                grouped.setdefault(row.tier, []).append(row.days)
+        return {tier: tuple(days) for tier, days in grouped.items()}
+
+    def mean_days_to_remediate_by_tier(self) -> dict[str, float]:
+        """Mean of :meth:`remediation_days_by_tier`, per tier, rounded to 0.1 day."""
+        return {
+            tier: round(sum(days) / len(days), 1)
+            for tier, days in self.remediation_days_by_tier().items()
+            if days
+        }
+
+
+def _remediation_identity(row: RemediatedPassword) -> tuple[str, str, str]:
+    stamp = row.recovered_at.isoformat() if row.recovered_at is not None else ""
+    return (row.domain, row.account_key, stamp)
+
+
+def build_password_recovery_period(
+    assessments: Sequence[Assessment],
+    *,
+    start_state: Optional[Assessment],
+    end_state: Optional[Assessment],
+    window_start: datetime,
+    window_end: datetime,
+) -> Optional[PasswordRecoveryPeriod]:
+    """The weak-password figures of a period (``None`` when no assessment stamped any).
+
+    Only an assessment that observed the change counts a remediation: the
+    stamped ``remediated`` rows already require a password epoch read from the
+    directory that provably differs from the recovered one, so an account that
+    was simply not re-checked is never in it. Each remediation counts in the
+    period of the FIRST assessment that observed it. A remediation the LAST
+    assessment of the period no longer reports (the account was recovered
+    again, or is in progress again) is not counted.
+    """
+    ordered = sorted(assessments, key=lambda a: _utc(a.completed_at))
+    if not any(a.password_recovery is not None for a in ordered):
+        return None
+    start = _utc(window_start)
+    end = _utc(window_end)
+    first_seen: dict[tuple[str, str, str], tuple[datetime, RemediatedPassword]] = {}
+    for assessment in ordered:
+        reading = assessment.password_recovery
+        if reading is None or _utc(assessment.completed_at) >= end:
+            continue
+        for row in reading.remediated_accounts:
+            first_seen.setdefault(_remediation_identity(row), (_utc(assessment.completed_at), row))
+    final_reading = end_state.password_recovery if end_state is not None else None
+    still_remediated = (
+        {_remediation_identity(r) for r in final_reading.remediated_accounts}
+        if final_reading is not None
+        else None
+    )
+    in_period = tuple(
+        row
+        for identity, (seen_at, row) in first_seen.items()
+        if start <= seen_at < end and (still_remediated is None or identity in still_remediated)
+    )
+    return PasswordRecoveryPeriod(
+        start=start_state.password_recovery if start_state is not None else None,
+        end=final_reading,
+        remediated=tuple(sorted(in_period, key=lambda r: (r.domain, r.account_key))),
+    )
+
+
+def password_recovery_period_view(
+    period: Optional[PasswordRecoveryPeriod],
+    *,
+    tier_label: Any = privilege_tier_label_for_token,
+) -> Optional[dict[str, Any]]:
+    """The period's weak-password figures as the History and the Progress report show them.
+
+    ``None`` when no assessment of the period stamped the block ("Not
+    recorded"). ``start``/``end`` are the reading views (each ``None`` when that
+    assessment stamped nothing); ``remediated`` counts the passwords changed in
+    the period and ``remediation_by_tier`` gives, per tier, how many (and how
+    many of them carry both dates, ``dated``/``undated``) and the
+    mean days from recovery to change (``None`` when no closure has both dates).
+    """
+    if period is None:
+        return None
+    by_tier_days = period.remediation_days_by_tier()
+    counts_by_tier: dict[str, int] = {}
+    for row in period.remediated:
+        counts_by_tier[row.tier] = counts_by_tier.get(row.tier, 0) + 1
+    rows = []
+    for token in PRIVILEGE_TIER_TOKEN_ORDER:
+        count = counts_by_tier.get(token)
+        if not count:
+            continue
+        days = by_tier_days.get(token) or ()
+        rows.append(
+            {
+                "tier": token,
+                "label": str(tier_label(token) or ""),
+                "remediated": count,
+                # The average covers only the changes with both dates; ``dated``
+                # is how many those are, ``undated`` the rest of the tier.
+                "dated": len(days),
+                "undated": count - len(days),
+                "mean_days": round(sum(days) / len(days), 1) if days else None,
+            }
+        )
+    return {
+        "start": password_recovery_reading_view(period.start, tier_label=tier_label),
+        "end": password_recovery_reading_view(period.end, tier_label=tier_label),
+        "remediated": len(period.remediated),
+        "remediation_by_tier": rows,
+    }
+
+
+# ── Compromise Reach over time ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ReachChange:
+    """One account whose reach changed between two assessments.
+
+    ``previous_class`` is ``None`` when the account was not observed by the
+    earlier assessment (a new account, or one the earlier scan did not record).
+    """
+
+    object_id: str
+    label: str
+    kind: str
+    previous_class: Optional[str]
+    current_class: str
+
+
+@dataclass(frozen=True)
+class ReachTransitions:
+    """How each account's reach moved from one assessment to the next.
+
+    * ``lowered``: observed in both, its best reach went down (a fix worked).
+    * ``raised``: observed in both, its best reach went up.
+    * ``entered``: observed only now, and it reaches some class.
+    * ``not_observed``: reached some class before and is absent now. Counted
+      apart, never as lowered: an account the scan did not see is not fixed.
+    """
+
+    lowered: tuple[ReachChange, ...] = ()
+    raised: tuple[ReachChange, ...] = ()
+    entered: tuple[ReachChange, ...] = ()
+    not_observed: int = 0
+
+    @property
+    def alerting(self) -> tuple[ReachChange, ...]:
+        """Raises (and new accounts) into :data:`REACH_ALERT_CLASSES`."""
+        return _sort_reach(
+            [
+                change
+                for change in (*self.raised, *self.entered)
+                if change.current_class in REACH_ALERT_CLASSES
+            ]
+        )
+
+
+@dataclass(frozen=True)
+class ReachSeriesPoint:
+    """Accounts per reach class at one assessment; ``None`` = not recorded."""
+
+    scan_id: str
+    completed_at: datetime
+    by_class: Optional[Mapping[str, int]]
+
+    @property
+    def tier0(self) -> Optional[int]:
+        """Accounts whose best reach is any Tier 0 class."""
+        if self.by_class is None:
+            return None
+        return sum(int(self.by_class.get(cls) or 0) for cls in TIER0_REACH_CLASSES)
+
+
+#: The two exit figures the progress report states.
+REACH_EXIT_FULL_COMPROMISE = "domain_breaker"
+REACH_EXIT_TIER0 = "tier0"
+
+
+@dataclass(frozen=True)
+class ReachExit:
+    """How long accounts took to stop reaching a class.
+
+    ``scope`` is :data:`REACH_EXIT_FULL_COMPROMISE` or :data:`REACH_EXIT_TIER0`.
+    ``mean_days`` averages the accounts that exited (``None`` when none did);
+    ``still_open`` counts the accounts that reach it at the last recorded
+    assessment.
+    """
+
+    scope: str
+    exited: int = 0
+    still_open: int = 0
+    mean_days: Optional[float] = None
+
+
+def _sort_reach(changes: list[ReachChange]) -> tuple[ReachChange, ...]:
+    return tuple(
+        sorted(changes, key=lambda c: (reach_rank(c.current_class), c.label.lower(), c.object_id))
+    )
+
+
+def compute_reach_transitions(
+    previous: Optional[Assessment], current: Assessment
+) -> Optional[ReachTransitions]:
+    """Compare each account's reach between two assessments.
+
+    ``None`` when either assessment recorded no per-account reach (an older
+    scan), so a surface says "not recorded" rather than "no change".
+    """
+    if previous is None or previous.object_reach is None or current.object_reach is None:
+        return None
+    before = previous.object_reach
+    now = current.object_reach
+    lowered: list[ReachChange] = []
+    raised: list[ReachChange] = []
+    entered: list[ReachChange] = []
+    for object_id, ref in now.items():
+        old = before.get(object_id)
+        if old is None:
+            if reach_rank(ref.reach_class) < len(REACH_LADDER):
+                entered.append(
+                    ReachChange(object_id, ref.label, ref.kind, None, ref.reach_class)
+                )
+            continue
+        delta = reach_rank(ref.reach_class) - reach_rank(old.reach_class)
+        if delta == 0:
+            continue
+        change = ReachChange(object_id, ref.label, ref.kind, old.reach_class, ref.reach_class)
+        (lowered if delta > 0 else raised).append(change)
+    not_observed = sum(
+        1
+        for object_id, old in before.items()
+        if object_id not in now and reach_rank(old.reach_class) < len(REACH_LADDER)
+    )
+    return ReachTransitions(
+        lowered=_sort_reach(lowered),
+        raised=_sort_reach(raised),
+        entered=_sort_reach(entered),
+        not_observed=not_observed,
+    )
+
+
+def build_reach_series(assessments: Sequence[Assessment]) -> tuple[ReachSeriesPoint, ...]:
+    """Accounts per reach class at each assessment, oldest first."""
+    ordered = sorted(assessments, key=lambda a: _utc(a.completed_at))
+    return tuple(
+        ReachSeriesPoint(
+            scan_id=a.scan_id,
+            completed_at=_utc(a.completed_at),
+            by_class=dict(a.reach_by_class) if a.reach_by_class is not None else None,
+        )
+        for a in ordered
+    )
+
+
+def reach_time_to_exit(
+    assessments: Sequence[Assessment],
+    scope: str,
+    *,
+    until: Optional[datetime] = None,
+) -> ReachExit:
+    """Mean time for an account to stop reaching ``scope``.
+
+    An account enters at the first assessment where its reach is in scope
+    (``domain_breaker``, or any Tier 0 class) and exits at the first later
+    assessment that observed it below. Assessments without per-account reach
+    are skipped; an account a later assessment did not observe has not exited.
+    """
+    limit = (
+        reach_rank(REACH_EXIT_FULL_COMPROMISE) if scope == REACH_EXIT_FULL_COMPROMISE
+        else len(TIER0_REACH_CLASSES) - 1
+    )
+    recorded = [
+        a
+        for a in sorted(assessments, key=lambda a: _utc(a.completed_at))
+        if a.object_reach is not None and (until is None or _utc(a.completed_at) < _utc(until))
+    ]
+    entered_at: dict[str, datetime] = {}
+    durations: list[float] = []
+    for assessment in recorded:
+        at = _utc(assessment.completed_at)
+        for object_id, ref in (assessment.object_reach or {}).items():
+            in_scope = reach_rank(ref.reach_class) <= limit
+            if in_scope:
+                entered_at.setdefault(object_id, at)
+            elif object_id in entered_at:
+                start = entered_at.pop(object_id)
+                durations.append((at - start).total_seconds() / 86400.0)
+    still_open = 0
+    if recorded:
+        last = recorded[-1].object_reach or {}
+        still_open = sum(1 for ref in last.values() if reach_rank(ref.reach_class) <= limit)
+    return ReachExit(
+        scope=scope,
+        exited=len(durations),
+        still_open=still_open,
+        mean_days=(round(sum(durations) / len(durations), 1) if durations else None),
     )
 
 

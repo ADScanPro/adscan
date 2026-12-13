@@ -23,9 +23,8 @@ implementation (``_native_walk_host_share_tree`` in ``cli/smb.py``):
 
 The caller supplies ``on_file`` (sync or async), invoked once per file entry with the
 vendor ``SMBFile``; it decides what to extract (parse XML, read content, record
-metadata). This module owns only the bounding. Subprocess/mount-based searches
-(rclone, manspider, CredSweeper-over-CIFS) are a different pattern and do NOT belong
-here — this is strictly an aiosmb ``list_r`` wrapper.
+metadata). This module owns only the bounding: it is strictly an aiosmb
+``list_r`` wrapper.
 
 Pure async orchestration: it imports only the vendor SMB directory interface, the
 engagement-scope SSOT (lazily, to drop roots on an excluded host) and stdlib. Safe

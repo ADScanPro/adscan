@@ -1,8 +1,11 @@
 """The PRO release set: one version, four images, never a mismatched pair.
 
 A PRO release is the scan engine plus the three images of the PRO web console
-(backend, frontend, worker), all built from one commit at one product version
-(``pyproject.toml``). The release publishes a small signed document next to
+(backend, frontend, worker), all built at one product version
+(``pyproject.toml``) and all current for the set's commit: an image may have been
+built from an earlier commit when nothing it carries changed since (2026-12-07,
+``scripts/candidate_image_paths.py``); the document records each image's own
+build commit next to the set's. The release publishes a small signed document next to
 them, ``adscan/pro-release:<version>``, naming the digest of each. The launcher
 (``adscan web up``, ``adscan update``) resolves that document, pulls every image
 by digest, and switches to the set only when all four are present, so a console
@@ -29,7 +32,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 #: The engine repository (the image ``adscan ci`` and ``adscan start`` run).
@@ -101,11 +104,16 @@ def release_set_ref(host: str, version: str) -> str:
 
 @dataclass(frozen=True)
 class ReleaseSet:
-    """A validated release set: one version, one commit, one digest per component."""
+    """A validated release set: one version, the set's commit, one digest per component.
+
+    ``component_commits``: each image's own build commit, when the document
+    records it (sets published before 2026-12-07 do not).
+    """
 
     version: str
     commit: str
     digests: Mapping[str, str]
+    component_commits: Mapping[str, str] = field(default_factory=dict)
 
     def ref(self, host: str, component: str) -> str:
         """``<host>/<repository>@<digest>`` of one component."""
@@ -117,17 +125,24 @@ class ReleaseSet:
 
     def document(self) -> dict[str, Any]:
         """The document this set was parsed from (canonical form)."""
-        return build_release_set_document(self.version, self.commit, self.digests)
+        return build_release_set_document(self.version, self.commit, self.digests, self.component_commits)
 
 
-def build_release_set_document(version: str, commit: str, digests: Mapping[str, str]) -> dict[str, Any]:
+def build_release_set_document(
+    version: str,
+    commit: str,
+    digests: Mapping[str, str],
+    component_commits: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """The release-set document for ``version`` (validated before it is returned).
 
     Args:
         version: the product version every image of the set was built at.
-        commit: the commit every image was built from.
+        commit: the set's commit, the one every image is current for.
         digests: ``{component: "sha256:..."}`` for every component of
             :data:`RELEASE_SET_COMPONENTS`.
+        component_commits: optional ``{component: commit}``, each image's own
+            build commit (written as ``commit`` inside the component's entry).
 
     Raises:
         ReleaseSetError: a field is missing or malformed.
@@ -141,6 +156,9 @@ def build_release_set_document(version: str, commit: str, digests: Mapping[str, 
             for component in RELEASE_SET_COMPONENTS
         },
     }
+    for component, own in (component_commits or {}).items():
+        if component in document["components"] and own:
+            document["components"][component]["commit"] = own
     parse_release_set_document(document)
     return document
 
@@ -172,6 +190,7 @@ def parse_release_set_document(document: Any, *, expected_version: str | None = 
     if not isinstance(components, Mapping) or set(components) != set(RELEASE_SET_COMPONENTS):
         raise ReleaseSetError(f"the release set must list exactly {', '.join(RELEASE_SET_COMPONENTS)}")
     digests: dict[str, str] = {}
+    component_commits: dict[str, str] = {}
     for component in RELEASE_SET_COMPONENTS:
         entry = components[component]
         if not isinstance(entry, Mapping):
@@ -185,7 +204,12 @@ def parse_release_set_document(document: Any, *, expected_version: str | None = 
         if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
             raise ReleaseSetError(f"release-set component {component!r} has an invalid digest {digest!r}")
         digests[component] = digest
-    return ReleaseSet(version=version, commit=commit, digests=digests)
+        own = entry.get("commit")
+        if own is not None:
+            if not isinstance(own, str) or not _COMMIT_RE.fullmatch(own):
+                raise ReleaseSetError(f"release-set component {component!r} has an invalid commit {own!r}")
+            component_commits[component] = own
+    return ReleaseSet(version=version, commit=commit, digests=digests, component_commits=component_commits)
 
 
 def encode_label(document: Mapping[str, Any]) -> str:

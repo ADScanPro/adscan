@@ -204,6 +204,10 @@ class DockerRunConfig:
     # ``_host_uses_network_host`` so every call site inherits the correct mode
     # without passing the flag explicitly.
     network_host: bool = field(default_factory=_host_uses_network_host)
+    # ``--network none``: the container gets no network at all (the password
+    # recovery service, which only reads and writes the workspaces it is given).
+    # Wins over ``network_host`` and drops every host-gateway mapping.
+    network_none: bool = False
     interactive: bool = True
     remove: bool = True
     run_as_current_user: bool = True
@@ -1648,7 +1652,9 @@ def build_adscan_run_command(
         cmd.extend(["-it"])
     cmd.extend(scan_container_label_args())
     cmd.extend(runtime_container_identity_args(adscan_args))
-    if cfg.network_host:
+    if cfg.network_none:
+        cmd.extend(["--network", "none"])
+    elif cfg.network_host:
         cmd.extend(["--network", "host"])
     else:
         # Bridge/NAT networking (macOS Docker Desktop default: --network host only
@@ -1896,7 +1902,7 @@ def build_adscan_run_command(
     _interactive_sink = (
         str(os.environ.get("ADSCAN_INTERACTIVE_SINK", "") or "").strip().lower()
     )
-    if _interactive_sink == "redis":
+    if _interactive_sink == "redis" and not cfg.network_none:
         _host_redis_url = str(
             os.environ.get("ADSCAN_REDIS_URL") or os.environ.get("REDIS_URL") or ""
         ).strip()

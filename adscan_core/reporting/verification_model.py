@@ -31,7 +31,18 @@ CTEM and the didactic card)::
                              # "source_principal" | "local_admin[:<host>]" |
                              # "domain_admin" (adscan_core.reporting.command_principal)
         "unfilled": [str],   # <token> names still standing after the fill
+        "methods": [str],    # optional: option keys of the finding it checks, or "any"
+        "fixed_when": str,   # optional: what its output shows once the condition is fixed
     }
+
+A block may also declare ``gaps`` (``[{"method", "kind", "reason"}]``: a check no
+platform has for a method, and why) and ``exploitable`` (``False`` when the
+finding is not exploitable by itself). A check that exists on ONE platform is
+available there, never a gap (:func:`availability`). Per-method verification, spec
+``docs/superpowers/specs/2026-12-12-per-method-verification-design.md``: a command
+that declares no ``methods`` is "unassigned" and checks no method in particular, so
+it never counts towards :func:`method_coverage`. Every new key is emitted only when
+declared, so a block that declares none normalizes and renders as before.
 
 ``requires`` defaults by kind: a read-only ``verify`` command needs any
 authenticated account, an ``exploit`` command runs as the principal holding the
@@ -60,11 +71,25 @@ the finding catalog (PRO) and the web backend (appliance bundle, which ships
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Callable, Iterable, Mapping
 
 __all__ = [
     "AUDIENCES",
+    "CHECK_KINDS",
+    "GAP_KINDS",
+    "METHOD_ANY",
+    "WRITER_PENDING_PREFIX",
+    "add_check",
+    "availability",
+    "check_id",
+    "checks_for_method",
+    "gap_violations",
+    "is_writer_pending",
+    "method_coverage",
+    "writer_pending",
     "DEFAULT_REQUIREMENTS",
     "PRINCIPAL_TOKENS",
     "PLATFORMS",
@@ -286,6 +311,49 @@ DEFAULT_REQUIREMENTS: dict[str, str] = {
 PRINCIPAL_TOKENS: tuple[str, ...] = ("{executing_principal}", "{auth_user}", "<user>")
 
 
+#: The ``methods`` value of a command that checks every remediation method.
+METHOD_ANY = "any"
+#: What a gap is missing: a state check or an exploitation check.
+GAP_KINDS: tuple[str, ...] = VERIFICATION_KINDS
+#: Marks client prose still to be written by the writer (never rendered).
+WRITER_PENDING_PREFIX = "WRITER-PENDING:"
+
+
+def writer_pending(string_id: str) -> str:
+    """Return the marker standing for a client string the writer has not delivered."""
+    return f"{WRITER_PENDING_PREFIX}{string_id}"
+
+
+def is_writer_pending(text: Any) -> bool:
+    """Whether ``text`` is a writer-pending marker rather than client prose."""
+    return isinstance(text, str) and text.strip().startswith(WRITER_PENDING_PREFIX)
+
+
+def _clean_methods(raw: Any) -> list[str]:
+    values = [raw] if isinstance(raw, str) else list(raw or ()) if isinstance(raw, (list, tuple)) else []
+    out: list[str] = []
+    for value in values:
+        key = str(value or "").strip().lower()
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
+def _clean_gap(raw: Any) -> dict[str, str] | None:
+    # A gap says NO platform has the check, so one that names a platform is not a
+    # gap but a misread of availability: dropped here, reported by gap_violations.
+    if not isinstance(raw, Mapping) or raw.get("platform"):
+        return None
+    gap = {
+        "method": str(raw.get("method") or "").strip().lower(),
+        "kind": str(raw.get("kind") or "").strip().lower(),
+        "reason": str(raw.get("reason") or "").strip(),
+    }
+    if not gap["method"] or gap["kind"] not in GAP_KINDS:
+        return None
+    return gap if gap["reason"] else None
+
+
 def _clean_item(raw: Any, kind: str = "verify") -> dict[str, Any] | None:
     from adscan_core.reporting.command_principal import (  # noqa: PLC0415
         normalize_requirement,
@@ -314,6 +382,16 @@ def _clean_item(raw: Any, kind: str = "verify") -> dict[str, Any] | None:
     unfilled = raw.get("unfilled")
     if isinstance(unfilled, (list, tuple)):
         item["unfilled"] = [str(name) for name in unfilled if str(name).strip()]
+    if "methods" in raw:
+        methods = _clean_methods(raw.get("methods"))
+        if methods:
+            item["methods"] = methods
+    fixed_when = str(raw.get("fixed_when") or "").strip()
+    if fixed_when:
+        item["fixed_when"] = fixed_when
+    # Present only on an already rendered command (the resolved account).
+    if isinstance(raw.get("principal"), Mapping):
+        item["principal"] = dict(raw["principal"])
     return item
 
 
@@ -351,6 +429,11 @@ def normalize_verification(raw: Any) -> dict[str, list[Any]]:
             continue
         seen_urls.add(cleaned_ref["url"])
         block["references"].append(cleaned_ref)
+    gaps = [gap for gap in (_clean_gap(raw_gap) for raw_gap in raw.get("gaps") or ()) if gap]
+    if gaps:
+        block["gaps"] = gaps
+    if isinstance(raw.get("exploitable"), bool):
+        block["exploitable"] = raw["exploitable"]
     return block
 
 
@@ -593,6 +676,7 @@ def render_verification(
     *,
     substitute_intro: Callable[[str], str] | None = None,
     principal_for: Callable[[str], Any] | None = None,
+    with_methods: bool = False,
 ) -> dict[str, list[Any]]:
     """Fill a verification template and stamp each command's ``unfilled`` list.
 
@@ -610,6 +694,11 @@ def render_verification(
             requirement's fill-in token when nothing is proven, BEFORE
             ``substitute_command`` runs; the item carries ``principal``. Omitted,
             the command's own placeholders are left to ``substitute_command``.
+        with_methods: Also emit the per-method fields (each command's
+            ``methods`` and ``fixed_when``, the block's ``gaps`` and
+            ``exploitable``). Off by default, so every surface that renders today
+            gets exactly the block it always got until the per-method guide
+            consumes them; writer-pending client text is dropped either way.
 
     Returns:
         The rendered block in the contract shape.
@@ -640,6 +729,214 @@ def render_verification(
             }
             if principal is not None:
                 entry["principal"] = principal.to_dict()
+            if with_methods and "methods" in item:
+                entry["methods"] = list(item["methods"])
+            # Client prose still pending from the writer never reaches a surface.
+            if with_methods and item.get("fixed_when") and not is_writer_pending(item["fixed_when"]):
+                entry["fixed_when"] = intro_fill(item["fixed_when"])
             rendered[kind].append(entry)
     rendered["references"] = [dict(ref) for ref in block["references"]]
+    if with_methods and block.get("gaps"):
+        rendered["gaps"] = [
+            {**gap, "reason": "" if is_writer_pending(gap["reason"]) else intro_fill(gap["reason"])}
+            for gap in block["gaps"]
+        ]
+    if with_methods and "exploitable" in block:
+        rendered["exploitable"] = block["exploitable"]
     return rendered
+
+
+# ── Per-method coverage ───────────────────────────────────────────────────────
+
+
+def _check_platform(platform: Any) -> str:
+    """The verification platform a runbook check counts for (SQL runs on Windows)."""
+    value = str(platform or "").strip().lower()
+    return "windows" if value in ("windows", "sql") else value
+
+
+def checks_for_method(
+    block: Mapping[str, Any] | None,
+    key: str,
+    *,
+    kind: str = "verify",
+    option: Mapping[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """The commands that check one remediation method, per platform.
+
+    Order: the option's own ``validation_commands`` (``verify`` only), then the
+    block's commands declaring this method, then those declaring ``any``. A
+    command that declares no ``methods`` checks no method in particular and is
+    left out.
+    """
+    wanted = str(key or "").strip().lower()
+    out: dict[str, list[dict[str, Any]]] = {platform: [] for platform in PLATFORMS}
+    if kind == "verify" and isinstance(option, Mapping):
+        for item in option.get("validation_commands") or ():
+            if isinstance(item, Mapping) and str(item.get("command") or "").strip():
+                platform = _check_platform(item.get("platform") or "windows")
+                if platform in out:
+                    out[platform].append(dict(item))
+    items = normalize_verification(block)[kind] if isinstance(block, Mapping) else []
+    for target in (wanted, METHOD_ANY):
+        for item in items:
+            if target in item.get("methods", ()):
+                out[item["platform"]].append(item)
+    return out
+
+
+def _gap_covers(gap: Mapping[str, str], key: str, kind: str) -> bool:
+    return gap["kind"] == kind and gap["method"] in (key, METHOD_ANY)
+
+
+def _option_keys(options: Iterable[Mapping[str, Any]]) -> Iterable[tuple[str, Mapping[str, Any]]]:
+    for option in options:
+        if isinstance(option, Mapping) and str(option.get("key") or "").strip():
+            yield str(option["key"]).strip().lower(), option
+
+
+def method_coverage(
+    block: Mapping[str, Any] | None,
+    options: Iterable[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Every (method, kind) with no check on EITHER platform and no declared gap.
+
+    One platform is enough: many checks are naturally one-sided (a console step
+    lives on Windows, an enumeration tool on Linux) and that is availability, not
+    a gap. ``exploit`` is skipped when the block declares ``exploitable: False``.
+    A gap whose ``method`` is ``any`` covers every method of its kind.
+    """
+    normalized = normalize_verification(block)
+    # A gap is declared by its (method, kind); its ``reason`` is client prose
+    # that may still be writer-pending (blanked at render), so coverage reads
+    # the gaps with the reason optional rather than the render-blanked set.
+    gaps = [
+        {"method": method, "kind": kind}
+        for raw in (block or {}).get("gaps") or ()
+        if isinstance(raw, Mapping)
+        and not raw.get("platform")
+        and (method := str(raw.get("method") or "").strip().lower())
+        and (kind := str(raw.get("kind") or "").strip().lower()) in GAP_KINDS
+    ]
+    missing: list[dict[str, str]] = []
+    for key, option in _option_keys(options):
+        for kind in VERIFICATION_KINDS:
+            if kind == "exploit" and normalized.get("exploitable") is False:
+                continue
+            checks = checks_for_method(normalized, key, kind=kind, option=option)
+            if any(checks.values()) or any(_gap_covers(gap, key, kind) for gap in gaps):
+                continue
+            missing.append({"method": key, "kind": kind})
+    return missing
+
+
+_GAP_VIOLATION_TEXT: dict[str, str] = {
+    "names_platform": "{kind}/{method}: a gap names no platform (got {platform!r})",
+    "check_exists": "{kind}/{method}: a check exists for {keys}",
+}
+
+
+def gap_violations(
+    block: Mapping[str, Any] | None,
+    options: Iterable[Mapping[str, Any]],
+) -> list[str]:
+    """Declared gaps that are not gaps: one naming a platform, or one a check covers.
+
+    Reads the RAW block (a gap naming a platform is dropped by
+    :func:`normalize_verification`, so it would otherwise vanish unseen).
+    """
+    raw_gaps = [g for g in (block or {}).get("gaps") or () if isinstance(g, Mapping)]
+    problems = [
+        _GAP_VIOLATION_TEXT["names_platform"].format(
+            kind=gap.get("kind"), method=gap.get("method"), platform=gap["platform"]
+        )
+        for gap in raw_gaps
+        if gap.get("platform")
+    ]
+    normalized = normalize_verification(block)
+    keyed = list(_option_keys(options))
+    for gap in normalized.get("gaps", []):
+        covered = [
+            key
+            for key, option in keyed
+            if _gap_covers(gap, key, gap["kind"])
+            and any(checks_for_method(normalized, key, kind=gap["kind"], option=option).values())
+        ]
+        if covered:
+            problems.append(
+                _GAP_VIOLATION_TEXT["check_exists"].format(
+                    kind=gap["kind"], method=gap["method"], keys=", ".join(covered)
+                )
+            )
+    return problems
+
+
+# ── Availability and the shared check pool (the per-method guide) ─────────────
+
+
+def availability(platforms: Iterable[Any], gap_reason: str = "") -> dict[str, Any]:
+    """Where a block's commands run, as data a renderer reads and never guesses.
+
+    Returns:
+        ``{"platforms_available", "gap", "gap_reason"}``: ``gap`` is True only
+        when no platform has a command; ``gap_reason`` is then the declared
+        reason ("" while the writer has not delivered it).
+    """
+    present = {_check_platform(platform) for platform in platforms}
+    available = [platform for platform in PLATFORMS if platform in present]
+    reason = "" if available or is_writer_pending(gap_reason) else str(gap_reason or "").strip()
+    return {"platforms_available": available, "gap": not available, "gap_reason": reason}
+
+
+#: The guide's name of each verification kind ("does it still exist?" / "is it
+#: still exploitable?").
+CHECK_KINDS: dict[str, str] = {"verify": "existence", "exploit": "exploitation"}
+
+
+def check_id(kind: str, platform: str, commands: Iterable[Mapping[str, Any]]) -> str:
+    """A check's content id: the same commands on the same platform get the same id."""
+    body = json.dumps(
+        [kind, platform, [command for command in commands]],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return f"{kind}-{platform}-{hashlib.sha256(body.encode('utf-8')).hexdigest()[:12]}"
+
+
+def add_check(
+    pool: dict[str, dict[str, Any]],
+    kind: str,
+    checks: Mapping[str, list[dict[str, Any]]],
+    *,
+    gap_reason: str = "",
+) -> dict[str, Any]:
+    """Store one method's check in ``pool`` and return the method's reference to it.
+
+    Args:
+        pool: The guide's check pool, filled in place: each distinct check once.
+        kind: ``existence`` or ``exploitation``.
+        checks: The commands per platform (:func:`checks_for_method`).
+        gap_reason: The declared reason when no platform has one.
+
+    Returns:
+        ``{"windows": id | None, "linux": id | None, "availability": {...}}``.
+    """
+    ref: dict[str, Any] = {}
+    for platform in PLATFORMS:
+        commands: list[dict[str, Any]] = []
+        for command in checks.get(platform) or ():
+            # Which methods a command checks is what the reference says.
+            clean = {k: v for k, v in command.items() if k != "methods"}
+            if clean not in commands:
+                commands.append(clean)
+        if not commands:
+            ref[platform] = None
+            continue
+        identifier = check_id(kind, platform, commands)
+        pool.setdefault(identifier, {"kind": kind, "platform": platform, "commands": commands})
+        ref[platform] = identifier
+    ref["availability"] = availability(
+        [platform for platform in PLATFORMS if ref[platform]], gap_reason
+    )
+    return ref

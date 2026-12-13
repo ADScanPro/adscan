@@ -39,6 +39,7 @@ def build_crack_time_table(
     table.add_column("Hash type", min_width=18)
     for level in view.get("levels") or ():
         table.add_column(str(level.get("label") or ""), no_wrap=True)
+    table.add_column("Measured on", no_wrap=True)
     for row in view.get("rows") or ():
         is_lane = highlight_mode is not None and str(row.get("mode")) == str(highlight_mode)
         label = Text(str(row.get("label") or ""), style="bold" if is_lane else "")
@@ -57,6 +58,11 @@ def build_crack_time_table(
                 # stay one line so the table remains a glance.
                 text.append(f"\n{rules}", style="dim")
             cells.append(text)
+        device = Text(str((row.get("device") or {}).get("label") or ""), style="dim")
+        if row.get("measured_without_host_gpu"):
+            # The flag reads on its own in a terminal without colour.
+            device = Text(f"{device.plain} (!)", style="yellow")
+        cells.append(device)
         table.add_row(*cells)
     return table
 
@@ -64,7 +70,7 @@ def build_crack_time_table(
 def build_crack_time_renderable(
     view: Mapping[str, Any], *, highlight_mode: Optional[str] = None
 ) -> Group:
-    """The table with its caption lines: device, state, method, GPU advice."""
+    """The table with its caption lines: device, state, method, GPU warning or advice."""
     lines: list[Any] = []
     device = (view.get("device") or {}).get("label") or "Unknown device"
     state_label = str(view.get("calibration_state_label") or "")
@@ -80,6 +86,10 @@ def build_crack_time_renderable(
         text = str(view.get(key) or "")
         if text:
             lines.append(Text(text, style="dim"))
+    warning = view.get("gpu_on_cpu_warning") or {}
+    if warning:
+        lines.append(Text(f"(!) {warning.get('title', '')}", style="bold yellow"))
+        lines.append(Text(f"{warning.get('reason', '')} {warning.get('action', '')}".strip(), style="yellow"))
     advice = view.get("gpu_recommendation")
     if advice:
         lines.append(Text(str(advice), style="yellow"))

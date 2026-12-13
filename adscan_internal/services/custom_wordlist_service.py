@@ -53,6 +53,7 @@ import unicodedata
 
 # The wordlist path layout is shared with the workspace delete (CLI, platform
 # and its worker), which cannot import this module, so it lives in adscan_core.
+from adscan_core.graph_file_reader import inventory_dir_in
 from adscan_core.custom_wordlist_paths import custom_wordlist_dir
 from adscan_core.inventory_stream import iter_inventory_records
 
@@ -1439,7 +1440,7 @@ def inventory_source_paths(workspace_dir: str | Path, domain: str) -> list[Path]
     ``records`` envelope, or the unauthenticated user list (a JSON array).
     """
     domain_dir = Path(workspace_dir) / "domains" / domain
-    inventory_dir = domain_dir / "inventory"
+    inventory_dir = inventory_dir_in(domain_dir)
     paths: list[Path] = []
     for filename in ("users.json", "computers.json"):
         modern = inventory_dir / filename

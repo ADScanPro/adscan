@@ -36,6 +36,8 @@ enrollment and never dropped.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -149,7 +151,7 @@ def authorize_detection_change(
         if check_excluded(shell, check_id):
             refuse(shell, check_id, surface=REFUSAL_SURFACE, domain=domain)
             return None
-        if not confirm_directory_change(
+        if not _prompt_events.ask_as("detection_change_gate.authorize_detection_change", confirm_directory_change)(
             shell, prompt, check_id=check_id, statement=statement
         ):
             print_info_verbose(

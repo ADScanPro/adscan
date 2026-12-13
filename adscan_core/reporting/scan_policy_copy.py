@@ -480,6 +480,32 @@ def _policy_phrase(policy: Mapping[str, Any]) -> str:
     return tr("{policy} ({detail})", policy=phrase, detail=join_items(detail))
 
 
+#: The outcome of an excluded attack step that stays on the attack paths as
+#: not executed. Equals ``adscan_core.scan_policy.coverage.OUTCOME_MAPPED_NOT_EXECUTED``
+#: (kept literal: that module imports this one).
+_OUTCOME_MAPPED_NOT_EXECUTED = "mapped_not_executed"
+
+
+def _excluded_attack_step_checks_not_on_paths(block: Mapping[str, Any], steps: int) -> int:
+    """How many of the excluded attack-step checks are not drawn on any path.
+
+    Read from the block's own ``excluded`` rows (the same rows the not-assessed
+    list prints). Bounded by ``steps`` so a block whose rows and counts disagree
+    never yields a negative step count.
+    """
+    rows = block.get("excluded")
+    if not isinstance(rows, (list, tuple)):
+        return 0
+    count = sum(
+        1
+        for row in rows
+        if isinstance(row, Mapping)
+        and str(row.get("group") or "") == "attack_steps"
+        and str(row.get("outcome") or "") != _OUTCOME_MAPPED_NOT_EXECUTED
+    )
+    return max(0, min(count, steps))
+
+
 def coverage_statement(block: Mapping[str, Any]) -> str:
     """The one-paragraph statement of the run's policy (``scan_policy_coverage.statement``)."""
     if not block.get("policy_set"):
@@ -493,8 +519,17 @@ def coverage_statement(block: Mapping[str, Any]) -> str:
         steps = int((groups.get("attack_steps") or {}).get("excluded", 0) or 0)
         vulns = int((groups.get("vulnerabilities") or {}).get("excluded", 0) or 0)
         collection = int((groups.get("collection") or {}).get("excluded", 0) or 0)
+        # An excluded attack-step check whose outcome is not "mapped, not
+        # executed" (an active module such as the forced password rotation) is
+        # never drawn on an attack path: it is listed as not assessed. Count it
+        # as a check, so "N attack steps" matches the steps the paths mark as not
+        # executed (gate 15.1.0 read "8 attack steps" over 7 such steps).
+        other_checks = _excluded_attack_step_checks_not_on_paths(block, steps)
+        steps -= other_checks
         if steps:
             parts.append(trn("{n} attack step", "{n} attack steps", steps))
+        if other_checks:
+            parts.append(trn("{n} other check", "{n} other checks", other_checks))
         if vulns:
             parts.append(trn("{n} vulnerability check", "{n} vulnerability checks", vulns))
         if collection:

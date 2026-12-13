@@ -432,18 +432,95 @@ def offline_outcome_for(shell: Any, domain: str, account: str) -> str:
     return "resisted"
 
 
+#: ``{account key: reason code}`` for a captured hash no recovery pass ran
+#: against, and why (no engine on the assessment host, the operator skipped it).
+#: Cleared for an account when a pass starts against its hash.
+CRACK_NOT_RUN_KEY = "crack_not_run"
+
+
+def record_crack_not_run(shell: Any, domain: str, accounts: Iterable[str], reason_code: str) -> None:
+    """Record that no recovery pass ran against these accounts' hashes, and why.
+
+    Called where the crack is NOT started: the engine could not run on the
+    assessment host, or the operator chose to skip it. Best-effort.
+    """
+    try:
+        from adscan_core.reporting.recovery_passes import pass_account_key  # noqa: PLC0415
+
+        data = _domain_data(shell, domain)
+        if data is None:
+            return
+        store = data.get(CRACK_NOT_RUN_KEY)
+        store = dict(store) if isinstance(store, dict) else {}
+        for account in accounts:
+            if str(account or "").strip():
+                store[pass_account_key(account)] = str(reason_code)
+        data[CRACK_NOT_RUN_KEY] = store
+    except Exception as exc:  # noqa: BLE001 - coverage never fails a crack
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def clear_crack_not_run(shell: Any, domain: str, accounts: Iterable[str]) -> None:
+    """A recovery pass started against these accounts: they are no longer "not run"."""
+    try:
+        from adscan_core.reporting.recovery_passes import pass_account_key  # noqa: PLC0415
+
+        data = _domain_data(shell, domain)
+        store = data.get(CRACK_NOT_RUN_KEY) if data is not None else None
+        if not isinstance(store, dict) or not store:
+            return
+        keys = {pass_account_key(account) for account in accounts if str(account or "").strip()}
+        data[CRACK_NOT_RUN_KEY] = {k: v for k, v in store.items() if k not in keys}
+    except Exception as exc:  # noqa: BLE001 - coverage never fails a crack
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+
+
+def _crack_not_run_reason(shell: Any, domain: str, account: str) -> str:
+    from adscan_core.reporting.recovery_passes import pass_account_key  # noqa: PLC0415
+
+    data = _domain_data(shell, domain) or {}
+    store = data.get(CRACK_NOT_RUN_KEY)
+    if not isinstance(store, dict):
+        return ""
+    return str(store.get(pass_account_key(account)) or "")
+
+
 def roast_reason_code(shell: Any, domain: str, account: str) -> str:
     """The reason code for a roasted account whose password was not recovered.
 
-    ``crack_time_capped`` when a recovery pass against its hash stopped at its
-    time budget, so the step reads "tested only in part" rather than "the
-    password held"; ``crack_failed`` otherwise.
+    Every roasted account whose password was not recovered carries a cause:
+
+    * ``crack_time_capped``: a recovery pass stopped at its time budget, so the
+      step reads "tested only in part" rather than "the password held";
+    * ``crack_pending``: no pass has finished and one is running in the
+      background;
+    * ``crack_engine_unavailable`` / ``crack_skipped_by_operator``: no pass ran,
+      and the record says why (:func:`record_crack_not_run`);
+    * ``crack_failed`` otherwise. A pass whose wordlist has no client name
+      leaves no per-account record, so "no record" alone never claims the crack
+      did not run.
     """
-    from adscan_core.reporting.attack_step_reason_codes import ReasonCode  # noqa: PLC0415
+    from adscan_core.reporting.attack_step_reason_codes import (  # noqa: PLC0415
+        ReasonCode,
+        normalize_reason_code,
+    )
 
     try:
-        if offline_outcome_for(shell, domain, account) == "truncated":
+        outcome = offline_outcome_for(shell, domain, account)
+        if outcome == "truncated":
             return ReasonCode.CRACK_TIME_CAPPED.value
+        if outcome == "not_tested":
+            from adscan_internal.services.cracking.crack_outcome import (  # noqa: PLC0415
+                background_crack_pending,
+            )
+
+            if background_crack_pending(shell, account):
+                return ReasonCode.CRACK_PENDING.value
+            recorded = normalize_reason_code(_crack_not_run_reason(shell, domain, account))
+            if recorded:
+                return recorded
     except Exception as exc:  # noqa: BLE001 — fall back to the generic reason
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -636,6 +713,39 @@ def _environment_found_accounts(shell: Any, domain: str) -> list[str]:
         return []
 
 
+def _held_origin_records(shell: Any, domain: str) -> dict[str, list[dict[str, Any]]]:
+    """The acquisition records of every client plaintext the store holds (never the secret)."""
+    try:
+        from adscan_internal.services.recovered_password_finding import (  # noqa: PLC0415
+            held_origin_records,
+        )
+
+        return held_origin_records(shell, domain)
+    except Exception as exc:  # noqa: BLE001 - an unreadable store classifies nothing
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return {}
+
+
+def _held_epochs(shell: Any, domain: str, held_origins: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """``{account: {"pwdlastset", "kvno"}}``: the password epoch a held entry applies to."""
+    if not held_origins:
+        return {}
+    try:
+        from adscan_internal.services.credential_ledger_state import account_epochs  # noqa: PLC0415
+
+        epochs = account_epochs(shell, domain)
+    except Exception as exc:  # noqa: BLE001 - an epoch is optional to the entry
+        telemetry.capture_exception(exc)
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key, epoch in (epochs or {}).items():
+        record = {"pwdlastset": getattr(epoch, "pwdlastset", None), "kvno": getattr(epoch, "kvno", None)}
+        if any(v is not None for v in record.values()):
+            out[key] = record
+    return out
+
+
 def build_credential_testing_for_domain(
     shell: Any, domain: str, *, row_limit: int | None = None
 ) -> dict[str, Any] | None:
@@ -662,7 +772,16 @@ def build_credential_testing_for_domain(
     earlier = earlier_testing_by_account(shell, domain)
     environment_found = _environment_found_accounts(shell, domain)
     already_recovered = _already_recovered_routes(shell, domain)
-    if not attempts and not tried and not hits and not run and not earlier and not environment_found:
+    held_origins = _held_origin_records(shell, domain)
+    if (
+        not attempts
+        and not tried
+        and not hits
+        and not run
+        and not earlier
+        and not environment_found
+        and not held_origins
+    ):
         return None
     pass_by_account, executed = crack_pass_state(shell, domain)
     source_by_account = crack_source_state(shell, domain)
@@ -686,6 +805,7 @@ def build_credential_testing_for_domain(
         earlier = {k: v for k, v in earlier.items() if pass_account_key(k) not in own}
         environment_found = [a for a in environment_found if pass_account_key(a) not in own]
         already_recovered = {k: v for k, v in already_recovered.items() if pass_account_key(k) not in own}
+        held_origins = {k: v for k, v in held_origins.items() if pass_account_key(k) not in own}
     # Every per-account row and count is a client figure, so it reads the account
     # population: a disabled account (reported in the hygiene report's own
     # disabled-account block), a machine or managed account and ADscan's own
@@ -702,6 +822,7 @@ def build_credential_testing_for_domain(
         earlier = {k: v for k, v in earlier.items() if pass_account_key(k) in population}
         environment_found = [a for a in environment_found if pass_account_key(a) in population]
         already_recovered = {k: v for k, v in already_recovered.items() if pass_account_key(k) in population}
+        held_origins = {k: v for k, v in held_origins.items() if pass_account_key(k) in population}
     return build_credential_testing(
         offline_attempts=attempts,
         recovered_pass_by_account=pass_by_account,
@@ -714,18 +835,19 @@ def build_credential_testing_for_domain(
         earlier_by_account=earlier,
         environment_found=environment_found,
         already_recovered_by_account=already_recovered,
+        held_origins_by_account=held_origins,
+        epoch_by_account=_held_epochs(shell, domain, held_origins),
         **({"row_limit": row_limit} if row_limit is not None else {}),
     )
 
 
 def recovered_account_set(shell: Any, domain: str) -> dict[str, str]:
-    """``{account: pass}``: the ONE set of recovered accounts every surface reads.
+    """``{account: pass}``: the accounts the credential-testing rows read as recovered.
 
-    The credential-testing derivation over every account (no row limit): offline
-    recoveries with their pass, the environment as one more pass, spray hits and
-    an earlier scan's recoveries. The recovered-passwords finding, the Password
-    Hygiene Report and the credential-testing table all derive from it
-    (:func:`converge_recovered_surfaces`).
+    The per-row view (offline recoveries with their pass, the environment as one
+    more pass, spray hits, an earlier scan's recoveries), kept for the surfaces
+    that speak of a recovered HASH (the poisoning captures). Which passwords are
+    held and how is :func:`held_credential_map`.
     """
     from adscan_core.reporting.credential_testing import recovered_accounts  # noqa: PLC0415
 
@@ -733,40 +855,58 @@ def recovered_account_set(shell: Any, domain: str) -> dict[str, str]:
     return recovered_accounts(block) if block else {}
 
 
-def converge_recovered_surfaces(shell: Any, domain: str, recovered: Mapping[str, str]) -> None:
-    """Bring the finding and the hygiene block onto the ONE recovered set.
+def held_credential_map(shell: Any, domain: str) -> dict[str, dict[str, Any]]:
+    """``{account: held entry}``: THE answer to which passwords the assessment holds, and how.
+
+    ``credential_testing.held_credentials`` over the domain's current block
+    (:mod:`adscan_core.reporting.held_credentials`). ``{}`` when nothing ran.
+    """
+    from adscan_core.reporting.credential_testing import held_credentials  # noqa: PLC0415
+
+    block = build_credential_testing_for_domain(shell, domain)
+    return held_credentials(block) if block else {}
+
+
+def converge_recovered_surfaces(shell: Any, domain: str, held: Mapping[str, Mapping[str, Any]]) -> None:
+    """Bring the finding and the hygiene block onto the ONE held classification.
 
     The finding was a snapshot of the collection and the hygiene block is folded
     as recoveries arrive, so each could hold a different set than the
-    credential-testing table. Called wherever that table is rebuilt: the finding
-    is re-derived over the set and the enabled population, the hygiene block
-    folds in the accounts it does not yet count and re-counts its by-pass
-    figures from the set's pass per account. Best-effort: never raises.
+    credential-testing block. Called wherever that block is rebuilt:
+
+    * the recovered-passwords finding is re-derived over EVERY held cleartext
+      password (cracked, guessed or found stored) and the enabled population,
+      and retracted when none is left;
+    * the hygiene block folds in the weak accounts it does not yet count, moves
+      out the accounts held by a route that proves nothing about strength (found
+      stored, set by the assessment) into ``held_not_weak``, and re-counts its
+      by-pass figures from the weak accounts' passes.
+
+    Best-effort: never raises.
     """
-    if not domain or not recovered:
+    if not domain or not held:
         return
+    from adscan_core.reporting.held_credentials import WEAK_METHODS  # noqa: PLC0415
+
+    weak = [name for name, entry in held.items() if (entry or {}).get("method") in WEAK_METHODS]
     try:
         from adscan_internal.services.recovered_password_finding import (  # noqa: PLC0415
             refresh_recovered_password_finding,
         )
 
-        refresh_recovered_password_finding(shell, domain, list(recovered))
+        refresh_recovered_password_finding(shell, domain, held)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
     try:
-        from adscan_core.reporting.password_hygiene import rebase_recovered_by_pass  # noqa: PLC0415
-        from adscan_core.reporting.technical_report import read_password_hygiene_details  # noqa: PLC0415
         from adscan_internal.services.password_hygiene_persistence import (  # noqa: PLC0415
-            persist_password_hygiene_details,
             reconcile_password_hygiene_after_recovery,
+            refresh_hygiene_held_classification,
         )
 
-        reconcile_password_hygiene_after_recovery(shell, domain=domain, recovered_accounts=list(recovered))
-        stored = read_password_hygiene_details(shell, domain)
-        rebased = rebase_recovered_by_pass(stored, recovered)
-        if rebased is not None:
-            persist_password_hygiene_details(shell, domain, rebased)
+        if weak:
+            reconcile_password_hygiene_after_recovery(shell, domain=domain, recovered_accounts=weak)
+        refresh_hygiene_held_classification(shell, domain, held)
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -777,7 +917,9 @@ def converge_recovered_surfaces(shell: Any, domain: str, recovered: Mapping[str,
             record_poisoning_coverage,
         )
 
-        rebased_poisoning = rebase_poisoning_recovered(read_poisoning_coverage(shell, domain), recovered)
+        rebased_poisoning = rebase_poisoning_recovered(
+            read_poisoning_coverage(shell, domain), recovered_account_set(shell, domain)
+        )
         if rebased_poisoning is not None:
             record_poisoning_coverage(shell, domain, block=rebased_poisoning)
     except Exception as exc:  # noqa: BLE001
@@ -798,7 +940,9 @@ def record_credential_testing_for_domain(shell: Any, domain: str) -> dict[str, A
         from adscan_core.reporting.technical_report import record_credential_testing  # noqa: PLC0415
 
         record_credential_testing(shell, domain, block=block)
-        converge_recovered_surfaces(shell, domain, recovered_account_set(shell, domain))
+        from adscan_core.reporting.credential_testing import held_credentials  # noqa: PLC0415
+
+        converge_recovered_surfaces(shell, domain, held_credentials(block))
         offline = block.get("offline") if isinstance(block.get("offline"), dict) else {}
         if int(offline.get("accounts_tested") or 0) > 0:
             # The per-hash time cap is a coverage boundary of the crack, so the
@@ -823,6 +967,7 @@ __all__ = [
     "OFFLINE_ATTEMPTS_KEY",
     "client_account_population",
     "converge_recovered_surfaces",
+    "held_credential_map",
     "recovered_account_set",
     "SPRAY_HITS_KEY",
     "SPRAY_RUN_KEY",
@@ -837,5 +982,8 @@ __all__ = [
     "record_spray_hit",
     "record_spray_run_summary",
     "roast_reason_code",
+    "record_crack_not_run",
+    "clear_crack_not_run",
+    "CRACK_NOT_RUN_KEY",
     "spray_tried_by_account",
 ]

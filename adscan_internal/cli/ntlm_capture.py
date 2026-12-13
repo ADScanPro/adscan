@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass, field
@@ -1269,7 +1271,7 @@ def run_ntlm_auth_type_quick_win(shell: NtlmCaptureShell, target_domain: str) ->
         )
 
         listener_ip = str(resolve_listener_ip(shell, target=pdc).ip or "") or "N/A"
-        should_execute = confirm_operation(
+        should_execute = _prompt_events.ask_as("ntlm_capture.run_ntlm_auth_type_quick_win", confirm_operation)(
             operation_name="DC NTLM Auth-Type Check",
             description=(
                 "Coerces the PDC to authenticate back to the current listener to "
@@ -1744,7 +1746,7 @@ def _select_sweep_scope_mode(
         else _SWEEP_SCOPE_OPTION_DCS
     )
 
-    selected_idx = questionary_select_index(
+    selected_idx = _prompt_events.ask_as("ntlm_capture.select_sweep_scope_mode", questionary_select_index)(
         title=f"Choose the NTLM auth-type sweep scope for {domain}",
         options=options,
         default_idx=default_idx,

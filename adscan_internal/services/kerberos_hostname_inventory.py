@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_internal.workspaces import domain_subpath
 
 
@@ -233,9 +234,7 @@ def _load_computer_liveness(
     machine is actually live at an IP. Higher FILETIME = more recently
     authenticated = the live host. Best-effort: missing file / attribute → {}.
     """
-    path = Path(
-        domain_subpath(workspace_dir, domains_dir, domain, "inventory", "computers.json")
-    )
+    path = inventory_file_in_dir(domain_subpath(workspace_dir, domains_dir, domain), "computers.json")
     payload = _load_json(path)
     records = payload.get("records") if isinstance(payload, dict) else None
     liveness: dict[str, int] = {}

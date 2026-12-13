@@ -22,8 +22,8 @@ class Kirbi:
             return Kirbi.from_bytes(f.read())
         
     def to_file(self, fpath):
-        with open(fpath, 'wb') as f:
-            f.write(self.kirbiobj.dump())
+        from kerbad.common.utils import write_private_file
+        write_private_file(fpath, self.kirbiobj.dump())
     
     
     @staticmethod

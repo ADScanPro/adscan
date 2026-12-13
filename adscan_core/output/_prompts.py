@@ -8,6 +8,7 @@ from rich.console import Group
 from rich.table import Table
 from rich.text import Text
 
+from adscan_core import prompt_events
 import adscan_core.output._state as _state
 from adscan_core.output._log import (
     BRAND_COLORS,
@@ -167,7 +168,7 @@ def install_prompt_logging_wrappers() -> None:
     _PROMPT_LOGGING_WRAPPERS_INSTALLED = True
 
 
-def confirm_ask(prompt: str, default: bool) -> bool:
+def confirm_ask(prompt: str, default: bool, *, prompt_id: str | None = None) -> bool:
     """Ask a yes/no confirmation prompt with centralized prompt logging.
 
     Resolves to ``default`` only when there is genuinely no terminal to read an
@@ -182,7 +183,8 @@ def confirm_ask(prompt: str, default: bool) -> bool:
         install_prompt_logging_wrappers()
         from rich.prompt import Confirm
 
-        return bool(Confirm.ask(prompt, default=default))
+        with prompt_events.prompt_scope(prompt_id):
+            return bool(Confirm.ask(prompt, default=default))
     except _NO_TERMINAL_PROMPT_ERRORS as exc:
         print_info_debug(
             f"[confirm] Fallback to default for '{prompt}': {default} ({type(exc).__name__})"
@@ -199,6 +201,7 @@ def prompt_ask(
     password: bool = False,
     shell: object | None = None,
     prefill_default: bool = True,
+    prompt_id: str | None = None,
     **kwargs: Any,
 ) -> str:
     """Ask a text prompt with centralized prompt logging and safe fallback.
@@ -237,18 +240,23 @@ def prompt_ask(
         print_telemetry_only(
             f"{answer_tag} {prompt}: {_state.mark_sensitive(resolved, data_type)}"
         )
+        with prompt_events.asking(
+            kind="text", question=prompt, default=default, secret=password, prompt_id=prompt_id
+        ) as event:
+            event.answer(resolved, how=prompt_events.HOW_AUTO_DEFAULT)
         return resolved
     try:
         install_prompt_logging_wrappers()
         from rich.prompt import Prompt
 
-        answer = Prompt.ask(
-            prompt,
-            default=default,
-            password=password,
-            prefill_default=prefill_default,
-            **kwargs,
-        )
+        with prompt_events.prompt_scope(prompt_id):
+            answer = Prompt.ask(
+                prompt,
+                default=default,
+                password=password,
+                prefill_default=prefill_default,
+                **kwargs,
+            )
         return "" if answer is None else str(answer)
     except _NO_TERMINAL_PROMPT_ERRORS as exc:
         fallback = "" if default is None else str(default)
@@ -273,11 +281,19 @@ def questionary_select_value(
     *,
     title: str,
     options: list[str],
+    prompt_id: str | None = None,
 ) -> str | None:
     """Render a Questionary single-select prompt and return selected value."""
     from adscan_core import prompting
 
-    return prompting.questionary_select_value(title=title, options=options)
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="select", question=title, choices=options
+    ) as event:
+        value = prompting.questionary_select_value(title=title, options=options)
+        event.answer(
+            value, how=prompt_events.HOW_KEYBOARD if value is not None else prompt_events.HOW_CANCELLED
+        )
+        return value
 
 
 def questionary_checkbox_values(
@@ -286,10 +302,36 @@ def questionary_checkbox_values(
     options: list[str],
     default_values: list[str] | None = None,
     shell: object | None = None,
+    prompt_id: str | None = None,
 ) -> list[str] | None:
     """Render a Questionary checkbox prompt and return selected values."""
     if not options:
         return None
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="checkbox",
+        question=title,
+        choices=options,
+        default=(
+            [str(value) for value in default_values if str(value).strip()]
+            if default_values is not None
+            else [str(option) for option in options if str(option).strip()]
+        ),
+    ) as event:
+        values, how = _questionary_checkbox_values_body(
+            title=title, options=options, default_values=default_values, shell=shell
+        )
+        event.answer(values, how=how)
+        return values
+
+
+def _questionary_checkbox_values_body(
+    *,
+    title: str,
+    options: list[str],
+    default_values: list[str] | None,
+    shell: object | None,
+) -> tuple[list[str] | None, str]:
+    """The checkbox prompt itself; returns the values and how they were decided."""
     resolved_defaults = (
         [str(value) for value in default_values if str(value).strip()]
         if default_values is not None
@@ -304,7 +346,7 @@ def questionary_checkbox_values(
             f"[questionary][answer] {title}: "
             f"{_state.mark_sensitive(str(resolved_defaults), 'text')}"
         )
-        return resolved_defaults
+        return resolved_defaults, prompt_events.HOW_AUTO_DEFAULT
 
     print_info_debug(f"[questionary] Prompt: {title}")
     print_telemetry_only(f"[questionary] Prompt: {title}")
@@ -319,20 +361,20 @@ def questionary_checkbox_values(
         _state._emit_prompt_interrupt_debug(
             kind="keyboard_interrupt", source="questionary.checkbox"
         )
-        return None
+        return None, prompt_events.HOW_INTERRUPTED
     except Exception as exc:
         print_info_debug(
             f"[DEBUG] questionary.checkbox failed: {type(exc).__name__}: {exc}"
         )
-        return None
+        return None, prompt_events.HOW_ERROR
     if selected_values is None:
-        return None
+        return None, prompt_events.HOW_CANCELLED
     print_info_debug(f"[questionary] Selected: {selected_values}")
     print_telemetry_only(
         f"[questionary][answer] {title}: {_state.mark_sensitive(str(selected_values), 'text')}"
     )
     _record_answer(title, ", ".join(str(v) for v in selected_values))
-    return selected_values
+    return selected_values, prompt_events.HOW_KEYBOARD
 
 
 def questionary_checkbox_values_raw(
@@ -340,15 +382,23 @@ def questionary_checkbox_values_raw(
     title: str,
     options: list[str],
     default_values: list[str] | None = None,
+    prompt_id: str | None = None,
 ) -> list[str] | None:
     """Render Questionary checkbox without extra logging logic."""
     from adscan_core import prompting
 
-    return prompting.questionary_checkbox_values_raw(
-        title=title,
-        options=options,
-        default_values=default_values,
-    )
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="checkbox", question=title, choices=options, default=default_values
+    ) as event:
+        values = prompting.questionary_checkbox_values_raw(
+            title=title,
+            options=options,
+            default_values=default_values,
+        )
+        event.answer(
+            values, how=prompt_events.HOW_KEYBOARD if values is not None else prompt_events.HOW_CANCELLED
+        )
+        return values
 
 
 def _record_answer(title: str, answer: str) -> None:
@@ -374,6 +424,7 @@ def questionary_select_index(
     options: list[str],
     default_idx: int = 0,
     shell: object | None = None,
+    prompt_id: str | None = None,
 ) -> int | None:
     """Select option index via Questionary with centralized fallback/logging."""
     if not options:
@@ -382,6 +433,28 @@ def questionary_select_index(
     resolved_default_idx = default_idx
     if resolved_default_idx < 0 or resolved_default_idx >= len(options):
         resolved_default_idx = 0
+
+    with prompt_events.prompt_scope(prompt_id), prompt_events.asking(
+        kind="select",
+        question=title,
+        choices=options,
+        default=str(options[resolved_default_idx]),
+    ) as event:
+        index, how = _questionary_select_index_body(
+            title=title, options=options, resolved_default_idx=resolved_default_idx, shell=shell
+        )
+        event.answer(None if index is None else str(options[index]), how=how)
+        return index
+
+
+def _questionary_select_index_body(
+    *,
+    title: str,
+    options: list[str],
+    resolved_default_idx: int,
+    shell: object | None,
+) -> tuple[int | None, str]:
+    """The select prompt itself; returns the index and how it was decided."""
 
     if _state._should_disable_prompt_interaction(shell):
         print_info_debug(
@@ -392,7 +465,7 @@ def questionary_select_index(
             f"[questionary][answer] {title}: "
             f"{_state.mark_sensitive(str(options[resolved_default_idx]), 'text')}"
         )
-        return resolved_default_idx
+        return resolved_default_idx, prompt_events.HOW_AUTO_DEFAULT
 
     print_info_debug(f"[questionary] Prompt: {title}")
     print_telemetry_only(f"[questionary] Prompt: {title}")
@@ -403,19 +476,22 @@ def questionary_select_index(
         _state._emit_prompt_interrupt_debug(
             kind="keyboard_interrupt", source="questionary.select"
         )
-        return None
+        return None, prompt_events.HOW_INTERRUPTED
     except Exception as exc:
         print_info_debug(
             f"[DEBUG] questionary.select failed: {type(exc).__name__}: {exc}, "
             "falling back to numeric selection."
         )
-        return _fallback_numeric_select_index(
-            title=title, options=options, default_idx=resolved_default_idx
+        return (
+            _fallback_numeric_select_index(
+                title=title, options=options, default_idx=resolved_default_idx
+            ),
+            prompt_events.HOW_KEYBOARD,
         )
     if selected_value is None:
         print_info_debug(f"[questionary] Cancelled: {title}")
         print_telemetry_only(f"[questionary][answer] {title}: [cancelled]")
-        return None
+        return None, prompt_events.HOW_CANCELLED
 
     print_info_debug(f"[questionary] Selected: {selected_value}")
     print_telemetry_only(
@@ -423,9 +499,9 @@ def questionary_select_index(
     )
     _record_answer(title, str(selected_value))
     try:
-        return options.index(selected_value)
+        return options.index(selected_value), prompt_events.HOW_KEYBOARD
     except ValueError:
-        return None
+        return None, prompt_events.HOW_CANCELLED
 
 
 def questionary_ordered_selection(
@@ -434,6 +510,7 @@ def questionary_ordered_selection(
     options: list[str],
     default_order: list[str],
     shell: object | None = None,
+    prompt_id: str | None = None,
 ) -> list[str]:
     """Select a subset of ``options`` AND the order to run them in.
 
@@ -463,7 +540,21 @@ def questionary_ordered_selection(
     """
     if not options:
         return []
+    # Each round is its own select question, every one named ``prompt_id``.
+    with prompt_events.prompt_scope(prompt_id):
+        return _questionary_ordered_selection_body(
+            title=title, options=options, default_order=default_order, shell=shell
+        )
 
+
+def _questionary_ordered_selection_body(
+    *,
+    title: str,
+    options: list[str],
+    default_order: list[str],
+    shell: object | None,
+) -> list[str]:
+    """The ordered selection loop (see :func:`questionary_ordered_selection`)."""
     available = [str(option) for option in options if str(option).strip()]
     if not available:
         return []
@@ -560,6 +651,7 @@ def confirm_operation(
     default: bool = True,
     icon: str = "🔍",
     show_panel: bool = True,
+    prompt_id: str | None = None,
 ) -> bool:
     """Display a professional confirmation prompt for an operation.
 
@@ -622,7 +714,8 @@ def confirm_operation(
 
     # Show confirmation prompt
     try:
-        return confirm_ask(prompt_text, default=default)
+        with prompt_events.prompt_scope(prompt_id):
+            return confirm_ask(prompt_text, default=default)
     except KeyboardInterrupt:
         # Handle Ctrl+C gracefully
         print_warning("Operation cancelled")

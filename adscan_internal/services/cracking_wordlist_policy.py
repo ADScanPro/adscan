@@ -456,8 +456,7 @@ def _bundled_wordlists_dir() -> Optional[Path]:
     bundled assets, so without this seam the bundled combined is unreachable and
     audit cracking silently degrades to rockyou.
 
-    Mirrors the frozen + ``_MEIPASS`` guard in
-    :mod:`adscan_internal.services.credsweeper_service`. Returns ``None`` on any
+    Returns ``None`` on any
     non-frozen / non-Windows / dev checkout (``sys.frozen`` is absent), so the
     behaviour off a frozen bundle is byte-identical to before.
     """
@@ -477,8 +476,7 @@ def _bundled_wordlist_path(
 
     Handles both the direct-file layout (``<_MEIPASS>/wordlists/<filename>``) and
     the nested-dir layout PyInstaller may produce
-    (``<_MEIPASS>/wordlists/<filename>/<filename>``), matching the
-    credsweeper_service seam. When only an xz-compressed variant is bundled
+    (``<_MEIPASS>/wordlists/<filename>/<filename>``). When only an xz-compressed variant is bundled
     (``<filename>.xz`` — the Windows small-.exe case) it is decompressed once into
     ``decompress_dir`` (the caller's wordlists dir) and that plain path returned.
     Returns ``None`` when not frozen or the file (plain or .xz) is absent, so

@@ -168,12 +168,38 @@ def route_membership(
     return None
 
 
-def _route_step_count(path: Mapping[str, Any]) -> int:
+def _route_hop_count(path: Mapping[str, Any]) -> int:
+    """Every hop of the route, structural group membership included."""
     steps = path.get("steps")
     if isinstance(steps, list) and steps:
         return len(steps)
     relations = path.get("relations")
     return len(relations) if isinstance(relations, list) else 0
+
+
+def _route_step_count(path: Mapping[str, Any]) -> int:
+    """The route's TECHNIQUE steps: the one step count every client surface states.
+
+    A structural group-membership hop is a fact of the directory, not a step
+    ADscan validated, so it is not counted (the route card's reconciling
+    footnote, ``kit_facts.chain_reconcile_clause``, says how many hops were
+    structural). The headline counted every hop and stated "4 validated steps"
+    above a card reading "3 technique steps across a 4-hop chain" (gate 15.1.0).
+    SSOT: :func:`adscan_core.reporting.kit_facts.count_chain_reconciliation`.
+    """
+    from adscan_core.reporting.kit_facts import count_chain_reconciliation  # noqa: PLC0415
+
+    steps = path.get("steps")
+    if isinstance(steps, list) and steps:
+        technique_steps, _hops, _structural = count_chain_reconciliation(steps)
+        return technique_steps
+    relations = path.get("relations")
+    if isinstance(relations, list):
+        technique_steps, _hops, _structural = count_chain_reconciliation(
+            [{"relation": str(relation or "")} for relation in relations]
+        )
+        return technique_steps
+    return 0
 
 
 def _account_tier(paths: Iterable[Mapping[str, Any]], account: str) -> str:
@@ -217,7 +243,7 @@ def scan_account_route_rank(selection: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         0 if selection.get("executed") else 1,
         0 if reach == "domain_breaker" else 1,
-        int(selection.get("step_count") or 0),
+        int(selection.get("hop_count") or selection.get("step_count") or 0),
         reach_rank,
         len([part for part in selection.get("membership_chain") or () if part]),
         str(selection.get("source") or ""),
@@ -241,7 +267,7 @@ def select_scan_account_route(
         ``None`` when no listed route qualifies or the scan account is itself
         Tier 0. Otherwise ``{"index", "path", "account", "domain", "source",
         "target", "membership_chain", "executed", "compromise_class",
-        "step_count", "account_tier"}``: ``index`` is the route's position in
+        "step_count", "hop_count", "account_tier"}``: ``index`` is the route's position in
         ``paths``; ``membership_chain`` is ``(via, source)`` with "" for parts
         that do not apply (``("", "")`` for the account's own route).
     """
@@ -268,9 +294,10 @@ def select_scan_account_route(
         if membership is None:
             continue
         source_label, via_label = membership
-        step_count = _route_step_count(path)
-        if step_count <= 0:
+        hop_count = _route_hop_count(path)
+        if hop_count <= 0:
             continue
+        step_count = _route_step_count(path)
         candidates.append(
             {
                 "index": index,
@@ -283,6 +310,7 @@ def select_scan_account_route(
                 "executed": status in FULLY_EXECUTED_PATH_STATUSES,
                 "compromise_class": reach,
                 "step_count": step_count,
+                "hop_count": hop_count,
                 "account_tier": tier,
             }
         )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import sys
 import re
 from dataclasses import dataclass
@@ -624,7 +626,7 @@ def handle_backup_ops_sysvol_cleanup(
         border_style="yellow",
         expand=False,
     )
-    if not Confirm.ask("Remove SYSVOL artifacts now?", default=True):
+    if not _prompt_events.ask_as("backup_operators_escalation.handle_backup_ops_sysvol_cleanup.remove_sysvol_artifacts", Confirm.ask)("Remove SYSVOL artifacts now?", default=True):
         print_warning(
             "SYSVOL cleanup skipped. Please remove SAM/SYSTEM/SECURITY from SYSVOL manually."
         )
@@ -657,7 +659,7 @@ def handle_backup_ops_sysvol_cleanup(
             border_style="red",
             expand=False,
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("backup_operators_escalation.handle_backup_ops_sysvol_cleanup.stop_execution_clean_sysvol", Confirm.ask)(
             "Stop execution now to clean SYSVOL manually?",
             default=True,
         ):
@@ -816,7 +818,7 @@ def offer_backup_operators_escalation(
                     "Only proceed if explicitly authorized to read DC registry hives."
                 ),
             )
-            if not Confirm.ask("Proceed with Backup Operators escalation?", default=False):
+            if not _prompt_events.ask_as("backup_operators_escalation.offer_backup_operators_escalation", Confirm.ask)("Proceed with Backup Operators escalation?", default=False):
                 print_warning("Backup Operators escalation skipped by user.")
                 _update_backup_ops_da_edge(shell, domain=domain, status="discovered",
                                            target_label=edge_target_label,

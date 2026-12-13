@@ -143,7 +143,7 @@ TERMS: dict[str, GlossaryTerm] = {
         "控制平面 / 管理平面 / 資料平面", ("數據平面",), "MS-TERM; MS-PAM"
     ),
     "severity": GlossaryTerm("嚴重性", ("嚴重程度",), "MS-TERM (severity: 嚴重性)"),
-    "severity: Critical": GlossaryTerm("重大", ("危急",), "ADSCAN: the label Defender writes for its top band"),
+    "severity: Critical": GlossaryTerm("重大", ("危急", "「嚴重」"), "ADSCAN: the label Defender writes for its top band"),
     "severity: High": GlossaryTerm("高", (), "MS-TERM (high: 高)"),
     "severity: Medium": GlossaryTerm("中", (), "MS-TERM (medium: 中)"),
     "severity: Low": GlossaryTerm("低", (), "MS-TERM (low: 低)"),

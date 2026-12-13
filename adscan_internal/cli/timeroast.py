@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
 
@@ -887,7 +889,7 @@ def run_timeroast_quick_win(shell: TimeroastShell, target_domain: str) -> bool:
     if shell.auto or is_non_interactive(shell=shell):
         print_info("Auto mode detected. Proceeding with Timeroasting candidates.")
     else:
-        should_execute = Confirm.ask(
+        should_execute = _prompt_events.ask_as("timeroast.run_timeroast_quick_win", Confirm.ask)(
             "Do you want to try Timeroasting these machine-account candidates now?",
             default=True,
         )

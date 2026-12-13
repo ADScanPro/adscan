@@ -16,7 +16,7 @@ import contextlib
 import socket
 import struct
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from adscan_core import telemetry
 from adscan_internal.rich_output import (
@@ -221,6 +221,22 @@ def _delete_record_sync(config: ADIDNSConfig, record: ADIDNSRecord) -> bool:
         return False
 
 
+def _record_present_sync(config: ADIDNSConfig, record: ADIDNSRecord) -> bool | None:
+    """Re-read the dnsNode: True when it is still there, False when gone, None when unread."""
+    try:
+        with ADscanLDAPConnection(_ldap_cfg(config)) as conn:
+            conn.search(
+                search_base=record.zone_dn,
+                search_filter=f"(&(objectClass=dnsNode)(name={record.hostname}))",
+                attributes=["name"],
+            )
+            return bool(conn.entries)
+    except Exception as exc:  # noqa: BLE001 - an unread node is not a confirmed delete
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Async wrappers
 # ---------------------------------------------------------------------------
@@ -240,14 +256,31 @@ async def adidns_delete_record(config: ADIDNSConfig, record: ADIDNSRecord) -> bo
     return await asyncio.to_thread(_delete_record_sync, config, record)
 
 
+async def adidns_record_present(config: ADIDNSConfig, record: ADIDNSRecord) -> bool | None:
+    """Re-read an ADIDNS record (True present, False gone, None unread)."""
+    return await asyncio.to_thread(_record_present_sync, config, record)
+
+
 @contextlib.asynccontextmanager
 async def adidns_a_record_scope(
     config: ADIDNSConfig,
     hostname: str,
     ip: str,
     ttl: int = 180,
+    *,
+    on_revert: "Callable[[bool, ADIDNSRecord], None] | None" = None,
 ) -> AsyncIterator[ADIDNSRecord]:
-    """RAII context: add DNS A record on enter, delete on exit (even on exception)."""
+    """RAII context: add DNS A record on enter, delete on exit (even on exception).
+
+    ``on_revert`` (optional) is called once in the ``finally`` with
+    ``(confirmed, record)``: ``confirmed`` is True only when the directory
+    accepted the delete AND a re-read found the dnsNode gone, so a caller that
+    registered this write in the environment-change ledger settles it from a
+    confirming re-read (reverted when confirmed, left for cleanup otherwise).
+    Best-effort: a failing callback never stops the teardown. Callers that do
+    not track the write in the ledger pass nothing and keep the existing
+    behaviour (no re-read is spent for them).
+    """
     record = await adidns_add_a_record(config, hostname, ip, ttl)
     print_success(
         f"ADIDNS: added A record {mark_sensitive(record.fqdn, 'hostname')} → "
@@ -264,3 +297,17 @@ async def adidns_a_record_scope(
                 f"ADIDNS: failed to remove {mark_sensitive(record.fqdn, 'hostname')} — "
                 f"manual cleanup: ldapdelete {record.node_dn}"
             )
+        if on_revert is not None:
+            confirmed = False
+            if deleted:
+                confirmed = (await adidns_record_present(config, record)) is False
+                if not confirmed:
+                    print_warning(
+                        f"ADIDNS: the delete of {mark_sensitive(record.fqdn, 'hostname')} was "
+                        "accepted but a re-read did not confirm it is gone"
+                    )
+            try:
+                on_revert(confirmed, record)
+            except Exception as exc:  # noqa: BLE001 - settling the ledger must not break teardown
+                telemetry.capture_exception(exc)
+                print_exception(exception=exc)

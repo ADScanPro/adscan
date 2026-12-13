@@ -32,6 +32,9 @@ Writers:
 * a NetNTLM response from a share bait or a coerced authentication: nothing.
   No relation models that acquisition yet, and borrowing the poisoning one
   would tell the client a broadcast answered when it did not;
+* an Office document from a share (``CAPTURE_SHARE_DOCUMENT``): no edge and no
+  account; the protected document record takes the outcome
+  (``share_document_readability.apply_document_crack_outcome``);
 * an NT hash: no edge (the hash already was a usable credential). A drained
   background NT crack stores each password it PROVED to be the cleartext of the
   held hash through the same batch path the blocking stages use
@@ -65,8 +68,10 @@ from adscan_internal.services.credential_harvest_record import (
     CAPTURE_KERBEROAST,
     CAPTURE_POISONING,
     CAPTURE_SHARE,
+    CAPTURE_SHARE_DOCUMENT,
     CAPTURE_TIMEROAST,
 )
+from adscan_internal.services.cracking.office_hash_shapes import OFFICE_DOCUMENT_MODES
 
 KERBEROAST_MODES: frozenset[str] = frozenset({"13100", "19600", "19700"})
 ASREP_MODES: frozenset[str] = frozenset({"18200", "32100", "32200"})
@@ -81,6 +86,9 @@ FAMILY_TIMEROAST = "timeroast"
 FAMILY_NETNTLMV1 = "netntlmv1"
 FAMILY_NETNTLMV2 = "netntlmv2"
 FAMILY_NT = "nt"
+#: A password-protected Office document from a share: its "accounts" are the
+#: documents' labels, so nothing about it touches an account.
+FAMILY_OFFICE_DOCUMENT = "office_document"
 
 #: Roast families whose held accounts are stamped (a held timeroast hash is not:
 #: the foreground loop never stamped one, and a computer password that held is
@@ -107,6 +115,8 @@ def crack_family(mode: object) -> str:
         return FAMILY_NETNTLMV2
     if m == NT_MODE:
         return FAMILY_NT
+    if m in OFFICE_DOCUMENT_MODES:
+        return FAMILY_OFFICE_DOCUMENT
     return ""
 
 
@@ -121,6 +131,7 @@ def default_capture_origin(mode: object) -> str:
         FAMILY_ASREP: CAPTURE_ASREPROAST,
         FAMILY_TIMEROAST: CAPTURE_TIMEROAST,
         FAMILY_NT: CAPTURE_HELD_HASH,
+        FAMILY_OFFICE_DOCUMENT: CAPTURE_SHARE_DOCUMENT,
     }.get(crack_family(mode), "")
 
 
@@ -150,6 +161,13 @@ class CrackOutcome:
     held_settled: bool = True
     wordlist: str = ""
     ntlm_version: str = ""
+    #: ``details.credential_basis`` to stamp on each recovered account's step
+    #: (``step_evidence.EARLIER_RECOVERY_BASIS`` for a reused earlier-recovery
+    #: password), ``""`` for an ordinary crack. ``basis_detail`` carries the
+    #: display fields the basis needs (``recovered_on`` / ``password_set_on`` /
+    #: ``hash_match``), stamped on the same edge notes.
+    credential_basis: str = ""
+    basis_detail: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -159,6 +177,9 @@ class AppliedOutcome:
     edges_written: int = 0
     origins_appended: list[str] = field(default_factory=list)
     plaintexts_stored: list[str] = field(default_factory=list)
+    #: Office documents whose password this crack recovered, each with the
+    #: document's origin and the password (``share_document_readability``).
+    documents_recovered: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def graph_changed(self) -> bool:
@@ -230,6 +251,8 @@ def _write_roast_edges(shell: Any, outcome: CrackOutcome, family: str) -> int:
             status="success",
             username=account,
             wordlist=outcome.wordlist or None,
+            credential_basis=outcome.credential_basis or "",
+            basis_detail=dict(outcome.basis_detail or {}),
         ):
             written += 1
     if not outcome.held_settled or family not in _HELD_STAMPED_FAMILIES:
@@ -328,6 +351,23 @@ def apply_crack_outcome(
     applied = AppliedOutcome()
     family = crack_family(outcome.mode)
     if not family or not outcome.domain:
+        return applied
+    if family == FAMILY_OFFICE_DOCUMENT:
+        # A document is not an account: its outcome settles the protected
+        # document record, and nothing else here applies to it.
+        try:
+            from adscan_internal.services.share_document_readability import (  # noqa: PLC0415
+                apply_document_crack_outcome,
+            )
+
+            applied.documents_recovered.extend(apply_document_crack_outcome(shell, outcome))
+        except Exception as exc:  # noqa: BLE001 - a record write never fails a crack
+            telemetry.capture_exception(exc)
+            print_exception(exception=exc)
+        print_info_debug(
+            f"crack-outcome: domain={outcome.domain} family={family} "
+            f"documents={len(outcome.accounts)} recovered={len(applied.documents_recovered)}"
+        )
         return applied
     _record_recovered_products(shell, outcome)
     try:
@@ -517,9 +557,10 @@ def outcome_from_job_detail(detail: Mapping[str, Any], *, accounts: Iterable[str
 
 
 def background_crack_pending(shell: Any, account: str) -> bool:
-    """Whether a background crack job for ``account`` is still running.
+    """Whether a background crack job for ``account`` is still running or queued to run.
 
-    Read from the job registry, the SSOT of what runs off the scan flow. The
+    Read from the job registry, the SSOT of what runs off the scan flow, and,
+    when the password recovery service owns the workspace, from its job store. The
     roast executor asks it so that handing a hash to a background job is never
     recorded as a crack that failed: the job's outcome settles the step when it
     finishes.
@@ -542,6 +583,13 @@ def background_crack_pending(shell: Any, account: str) -> bool:
             user, _mode = parse_cracking_job_scope(getattr(job, "scope", ""))
             if _norm(user) == target:
                 return True
+        # With the password recovery service owning this workspace's cracks, an
+        # open job in the store is a crack that will run: never "not recovered".
+        # Without an owner an open job is only resumable, so it does not count.
+        from adscan_internal.services.password_recovery import routing  # noqa: PLC0415
+
+        if routing.service_owner_declared() and routing.open_job_for_account(shell, account):
+            return True
     except Exception as exc:  # noqa: BLE001 - unknown reads as not pending
         telemetry.capture_exception(exc)
         print_exception(exception=exc)

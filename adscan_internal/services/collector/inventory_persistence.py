@@ -6,7 +6,7 @@ import contextlib
 import os
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -93,6 +93,7 @@ def write_inventory_files(
     domain: str,
     result: CollectionResult,
     run_id: str = "",
+    object_reach_by_sid: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]]]:
     """Write every ``inventory/*.json`` of one domain from ``result``. No shell.
 
@@ -107,6 +108,12 @@ def write_inventory_files(
     and sorted in bounded chunks, and each file is written record by record.
     The bytes are exactly what ``write_json_file`` writes for the whole
     document (locked by ``tests/unit/services/graph_build/test_sidecar_streaming.py``).
+
+    ``object_reach_by_sid`` is each object's Compromise Reach keyed by upper-case
+    SID (``object_reach.object_reach_by_sid`` of the graph this export belongs
+    to); each record then carries ``reach_class`` and ``reach_distance``. The
+    collector's own persist has no graph and passes none: its records carry no
+    reach, which a reader takes as "not recorded".
     """
     from adscan_core.workspace_freeze import write_blocked  # noqa: PLC0415
     from adscan_internal.services.collector.inventory_streaming import (  # noqa: PLC0415
@@ -165,6 +172,8 @@ def write_inventory_files(
                 principal_tier_by_id,
                 principal_tier_basis_by_id,
             )
+            if object_reach_by_sid is not None:
+                _attach_reach(record, object_reach_by_sid)
             node_spools[_node_inventory_filename(node)].add(
                 _record_sort_key(record), encode_record(record)
             )
@@ -849,6 +858,19 @@ def _node_record_with_axes(
     if basis_value:
         record["privilege_tier_basis"] = basis_value
     return record
+
+
+def _attach_reach(record: dict[str, Any], reach_by_sid: Mapping[str, Mapping[str, Any]]) -> None:
+    """Add the object's Compromise Reach (axis 2) beside its Privilege Tier (axis 1)."""
+    sid = str(record.get("object_id") or "").strip().upper()
+    reach = reach_by_sid.get(sid) if sid else None
+    if isinstance(reach, Mapping):
+        record["reach_class"] = str(reach.get("class") or "none")
+        distance = reach.get("distance")
+        record["reach_distance"] = dict(distance) if isinstance(distance, Mapping) else {}
+    else:
+        record["reach_class"] = "none"
+        record["reach_distance"] = {}
 
 
 # OS strings that mark a member server (not a workstation). AD exposes the role

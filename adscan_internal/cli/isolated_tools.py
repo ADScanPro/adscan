@@ -1,7 +1,7 @@
 """Helpers for managing isolated Python tool virtual environments.
 
 This module provides functions for creating, managing, and verifying isolated
-Python tool virtual environments used by ADscan tools like manspider, netexec, etc.
+Python tool virtual environments used by ADscan tools like pypykatz and impacket.
 
 The functions here intentionally rely on dependency injection so we don't
 introduce import cycles back into `adscan.py`.
@@ -17,8 +17,6 @@ import shutil
 import subprocess
 import time
 from typing import Any, Dict
-from adscan_core.pal.process import current_user_name, effective_user_is_root
-from adscan_core.rich_output import print_exception
 from adscan_internal.services.numpy_baseline_diagnostic import (
     is_numpy_baseline_failure,
     numpy_baseline_instructions,
@@ -325,10 +323,10 @@ def check_executable_help_works(
         lowered = (output_text or "").lower()
 
         # NumPy 2.x refuses to import on a CPU that lacks its build-time baseline
-        # (x86-64-v2). This bites any tool that imports numpy/pandas (credsweeper,
-        # and others), typically inside a VM with a generic virtual CPU. Diagnose
-        # it via the shared SSOT BEFORE the generic traceback handling below (and
-        # before the traceback guard, since the RuntimeError line alone suffices).
+        # (x86-64-v2). This bites any tool that imports numpy/pandas, typically
+        # inside a VM with a generic virtual CPU. Diagnose it via the shared SSOT
+        # BEFORE the generic traceback handling below (and before the traceback
+        # guard, since the RuntimeError line alone suffices).
         # Reported by a user, 2026-09.
         if is_numpy_baseline_failure(output_text):
             deps.print_warning(numpy_baseline_warning(tool_name))
@@ -344,8 +342,8 @@ def check_executable_help_works(
             return
 
         # A missing/misconfigured libmagic runtime (the shared library `python-magic`
-        # wraps) is a common, precisely-diagnosable failure mode -- most notably for
-        # MANSPIDER, which imports `magic` at startup. Check for it before falling
+        # wraps) is a common, precisely-diagnosable failure mode for any tool that
+        # imports `magic` at startup. Check for it before falling
         # through to the generic import-error message below so the operator sees the
         # actionable fix on the first line, not a vague "Python import error".
         if "libmagic" in lowered or "magic.mgc" in lowered:
@@ -447,7 +445,6 @@ def check_executable_help_works(
         [executable_path, "--help"],
         [executable_path, "-h"],
     ]
-    attempted_manspider_fix = False
     diagnosed_help_failure = False
     for cmd in help_variants:
         timed_out, stdout_text, stderr_text, returncode, duration = _run_probe_command(
@@ -505,88 +502,6 @@ def check_executable_help_works(
             _diagnose_help_failure(combined)
             diagnosed_help_failure = True
 
-        # MANSPIDER writes logs to ~/.manspider/logs by default and can crash if
-        # that directory is owned by another user (legacy root installs).
-        if (
-            tool_name == "manspider"
-            and not attempted_manspider_fix
-            and "permissionerror" in combined.lower()
-            and ".manspider" in combined
-        ):
-            attempted_manspider_fix = True
-            manspider_dir = deps.expand_effective_user_path("~/.manspider")
-            manspider_logs_dir = os.path.join(manspider_dir, "logs")
-            deps.print_warning(
-                f"{tool_name} cannot write to its log directory ({manspider_logs_dir})."
-            )
-            if not fix:
-                deps.print_info_verbose(
-                    "Run `adscan check --fix` to attempt automatic permission repairs."
-                )
-                continue
-
-            try:
-                os.makedirs(manspider_logs_dir, exist_ok=True)
-
-                # Prefer fixing ownership to the effective invoking user.
-                current_name = current_user_name()
-                target_user = os.environ.get("SUDO_USER") or current_name
-                target_group = current_name
-
-                if effective_user_is_root():
-                    deps.run_command(
-                        [
-                            "chown",
-                            "-R",
-                            f"{target_user}:{target_group or target_user}",
-                            manspider_dir,
-                        ],
-                        check=False,
-                        capture_output=True,
-                        timeout=30,
-                    )
-                else:
-                    if deps.sudo_validate():
-                        deps.run_command(
-                            [
-                                "sudo",
-                                "-n",
-                                "chown",
-                                "-R",
-                                f"{target_user}:{target_group or target_user}",
-                                manspider_dir,
-                            ],
-                            check=False,
-                            capture_output=True,
-                            timeout=30,
-                        )
-
-                retry = deps.run_command(
-                    cmd,
-                    check=False,
-                    capture_output=True,
-                    env=env,
-                    timeout=timeout_seconds,
-                )
-                if retry.returncode == 0:
-                    deps.print_success(
-                        f"{tool_name} is now runnable after repairing permissions."
-                    )
-                    return True
-                result = retry
-                returncode = retry.returncode
-                stdout_text = retry.stdout or ""
-                stderr_text = retry.stderr or ""
-                combined = (
-                    f"{(result.stdout or '').strip()}\n{(result.stderr or '').strip()}"
-                )
-            except Exception as fix_e:  # pragma: no cover - environment dependent
-                deps.telemetry_capture_exception(fix_e)
-                print_exception(exception=fix_e)
-                deps.print_info_debug(
-                    f"[check] Failed to auto-repair manspider permissions: {fix_e}"
-                )
-
         output_preview = "\n".join(
             s for s in [(stdout_text or "").strip(), (stderr_text or "").strip()] if s
         )[:800]
@@ -612,7 +527,7 @@ def fix_isolated_python_tool_venv(
     This recreates the tool venv and reinstalls the tool spec defined in PipToolsConfig.
 
     Args:
-        tool_key: Key in PipToolsConfig (e.g., "manspider", "credsweeper").
+        tool_key: Key in PipToolsConfig (e.g., "pypykatz").
         tool_venvs_base_dir: Base directory for tool venvs (e.g., ~/.adscan/tool_venvs)
         venv_path: Path to the main ADscan venv
         python_version: Pyenv Python version to use for venv creation.
@@ -766,62 +681,3 @@ def fix_isolated_python_tool_venv(
         return False
 
 
-def diagnose_manspider_help_failure(
-    tool_python: str,
-    env: dict[str, str],
-    *,
-    deps: IsolatedToolsDeps,
-) -> None:
-    """Best-effort diagnosis for MANSPIDER runtime failures.
-
-    MANSPIDER imports `magic` (python-magic). When python-magic or its libmagic
-    runtime dependency is missing, `manspider --help` often crashes immediately.
-
-    Args:
-        tool_python: The isolated venv python executable for manspider.
-        env: Environment configured for the isolated venv execution.
-        deps: Dependency bundle for isolated tool operations
-    """
-    try:
-        probe = deps.run_command(
-            [tool_python, "-c", "import magic; print('ok')"],
-            check=False,
-            capture_output=True,
-            env=env,
-            timeout=6,
-        )
-    except Exception as e:  # pragma: no cover - runtime dependent
-        deps.telemetry_capture_exception(e)
-        deps.print_info_verbose("[check] manspider diagnosis probe failed to execute.")
-        deps.print_exception(exception=e)
-        return
-
-    combined = f"{(probe.stdout or '').strip()}\n{(probe.stderr or '').strip()}".strip()
-    if probe.returncode == 0:
-        deps.print_info_verbose(
-            "[check] manspider diagnosis: python-magic import ok; failure likely inside manspider itself."
-        )
-        return
-
-    lowered = combined.lower()
-    if "no module named" in lowered and "magic" in lowered:
-        deps.print_warning(
-            "manspider failed to start because the Python dependency `python-magic` is missing."
-        )
-        deps.print_instruction(
-            "Fix: re-run `adscan install` (it installs python-magic inside manspider's isolated venv)."
-        )
-        return
-
-    if "libmagic" in lowered or "magic.mgc" in lowered:
-        deps.print_warning(
-            "manspider failed to start because the system libmagic runtime is missing or misconfigured."
-        )
-        deps.print_instruction(
-            "Fix (Debian/Kali): `sudo apt-get update && sudo apt-get install -y libmagic1`"
-        )
-        return
-
-    deps.print_info_debug(
-        "[check] manspider diagnosis: unknown failure while importing `magic` (output sanitized)."
-    )

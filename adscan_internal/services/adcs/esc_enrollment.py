@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_internal.services.ledger_guard import ledger_or_warn
 
 from pathlib import Path
@@ -454,7 +456,7 @@ async def run_esc15_schannel(config: EscConfig) -> EscResult:
             confirm_directory_change,
         )
 
-        if not confirm_directory_change(
+        if not _prompt_events.ask_as("esc_enrollment.run_esc15_schannel", confirm_directory_change)(
             shell,
             "ESC15 method A grants replication rights on the domain object "
             "(reverted at cleanup). Proceed with this route?",

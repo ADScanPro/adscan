@@ -30,6 +30,8 @@ Subcommands of ``revert_interrupted``::
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 import shlex
 from typing import Any, Optional
@@ -120,7 +122,7 @@ def _ask_privileged(changes: list[Any]) -> bool:
         return False
     names = ", ".join(mark_sensitive(account, "user") for account in accounts)
     return bool(
-        confirm_ask(
+        _prompt_events.ask_as("interrupted_changes.ask_privileged", confirm_ask)(
             "Some of these changes may need a privileged account this workspace holds "
             f"({names}) to be undone. Allow ADscan to use it for the changes the accounts "
             "above cannot undo?",
@@ -160,7 +162,7 @@ def offer_review_at_load(shell: Any) -> None:
             )
             return
         _print_pending(changes, details=False)
-        if confirm_ask("Review and revert these leftover changes now?", default=False):
+        if _prompt_events.ask_as("interrupted_changes.offer_review_at_load", confirm_ask)("Review and revert these leftover changes now?", default=False):
             run_execute_verb(shell, "")
         else:
             print_info("Left as they are. Run `revert_interrupted` any time to review them.")
@@ -216,7 +218,7 @@ def run_execute_verb(shell: Any, arg: Any) -> None:
             show_pending(shell)
             return
         _print_pending(changes)
-        if not confirm_ask(
+        if not _prompt_events.ask_as("interrupted_changes.run_execute_verb", confirm_ask)(
             "Revert the changes ADscan can undo with the accounts shown?", default=False
         ):
             return

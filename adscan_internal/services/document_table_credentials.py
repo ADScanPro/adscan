@@ -1,26 +1,26 @@
 """Table-aware credential pre-extraction for PDF/XLSX/DOCX documents.
 
-CredSweeper misses credentials that live in document TABLES. Its per-format
+Line rules miss credentials that live in document TABLES. Its per-format
 extractors flatten a table so a secret cell (``R3dT3am@Acc3ss#01``) is scanned
-in isolation from its label cell (``Password``), while CredSweeper's rules are
+in isolation from its label cell (``Password``), while the line rules are
 line-based and need the key and value together on one line joined by ``:`` or
 ``=``. A password sitting in a table cell therefore reads as an anonymous token
 and is dropped.
 
 This module reads a document's TABLES per format, reconstructs each row into
-``key: value`` lines, and hands that reconstructed text to CredSweeper so the
-line-based rules fire. It is modeled on CredSweeper's own HTML table handler
+``key: value`` lines, and hands that reconstructed text to the secret review so the
+line-based rules fire. It is modeled on CredSweeper's HTML table handler
 (``data_content_provider._table_representation``), which already pairs each cell
 with its column header for HTML; this generalizes that proven approach to the
 three document formats ADscan scans off SMB shares.
 
-The layer only ADDS coverage: the caller still runs CredSweeper's own document
+The layer only ADDS coverage: the caller still runs the engine's own document
 scan, then merges these table-derived findings and deduplicates. Nothing in the
 existing scan path is replaced.
 
 Format handling:
     - PDF  -> ``pdfplumber`` (MIT). Not pymupdf/fitz (AGPL, license-incompatible).
-    - XLSX -> ``openpyxl`` (already a dependency via CredSweeper).
+    - XLSX -> ``openpyxl`` (a runtime dependency).
     - DOCX -> ``python-docx`` (already a dependency).
 """
 
@@ -35,7 +35,7 @@ from adscan_core.directory_locale import vocabulary
 # A cell whose header names one of these is a credential column: pair values in
 # that column with their own header. Deliberately excludes generic table labels
 # such as ``Field``/``Value``/``Name``/``Description`` so a ``Field | Value``
-# reference table is NOT paired as ``Value: <secret>`` (which CredSweeper's ML
+# reference table is NOT paired as ``Value: <secret>`` (which a line rule
 # scores far lower than ``Password: <secret>``); those tables fall to the
 # col0:col1 path where the real key column drives detection.
 CREDENTIAL_HEADER_KEYWORDS: frozenset[str] = frozenset(
@@ -53,7 +53,7 @@ CREDENTIAL_HEADER_KEYWORDS: frozenset[str] = frozenset(
 )
 
 # Reconstruction MUST join a key and its value with ``:`` (or ``=``). Measured
-# against CredSweeper: its rules do not fire on tab / pipe / multiple-space /
+# against line rules: they do not fire on tab / pipe / multiple-space /
 # comma joins. Do not change this to another separator without re-measuring.
 _KEY_VALUE_SEPARATOR = ": "
 
@@ -97,7 +97,7 @@ def _header_names_credential(header_cell: str) -> bool:
 
 
 def reconstruct_table_lines(rows: Sequence[Sequence[object]]) -> List[str]:
-    """Reconstruct one table into ``key: value`` lines for CredSweeper.
+    """Reconstruct one table into ``key: value`` lines for the secret review.
 
     The heuristic:
 
@@ -374,7 +374,7 @@ def reconstruct_document_table_text_from_bytes(
     """Return reconstructed ``key: value`` text from in-memory document bytes.
 
     This mirrors :func:`reconstruct_document_table_text` for the byte-payload
-    scan path (``CredSweeperLibraryService``), where the document is only
+    scan path (``SecretReviewService.analyze_texts``), where the document is only
     available as bytes and a logical file type rather than a disk path.
 
     Args:

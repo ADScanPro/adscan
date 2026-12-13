@@ -29,6 +29,8 @@ policy is shown.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import argparse
 import shlex
 from dataclasses import dataclass, replace
@@ -396,7 +398,7 @@ def browse_policy(shell: Any, policy: SavedPolicy) -> None:
         for f in families
     ] + ["Back"]
     while True:
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("scan_policy_library.browse_policy", questionary_select_index)(
             title="Open a family to see each check and its safety",
             options=options,
             default_idx=len(options) - 1,
@@ -581,7 +583,7 @@ def resolve_phase_dcsync_coupling(
     values = effective_settings(block, environment=environment, base=definition.base)
     if settings_coupling_error(values) is None:
         return items
-    if confirm_ask(
+    if _prompt_events.ask_as("scan_policy_library.resolve_phase_dcsync_coupling", confirm_ask)(
         "Post-compromise validation needs full DCSync. Enable full DCSync too?",
         default=False,
     ):
@@ -898,7 +900,7 @@ def edit_definition_interactive(shell: Any, source: SavedPolicy) -> ScanPolicyDe
         "clear a ticked family to turn all its checks off. A family partly on starts unticked "
         "and stays as it is unless you tick it; you can adjust single checks next."
     )
-    picked = questionary_checkbox_values(
+    picked = _prompt_events.ask_as("scan_policy_library.edit_definition_interactive.families_policy_runs", questionary_checkbox_values)(
         title="Families this policy runs",
         options=options,
         default_values=defaults,
@@ -917,18 +919,18 @@ def edit_definition_interactive(shell: Any, source: SavedPolicy) -> ScanPolicyDe
         elif family.family_id in fully_on:
             current.difference_update(members)
 
-    if confirm_ask("Choose individual checks inside a family?", False):
+    if _prompt_events.ask_as("scan_policy_library.edit_definition_interactive.choose_individual_checks_inside", confirm_ask)("Choose individual checks inside a family?", False):
         chosen = [f for f in families if any(cid in current for cid in members_of[f.family_id])]
         while chosen:
             labels = [f.label for f in chosen] + ["Done"]
-            idx = questionary_select_index(
+            idx = _prompt_events.ask_as("scan_policy_library.edit_definition_interactive.family_adjust", questionary_select_index)(
                 title="Family to adjust", options=labels, default_idx=len(labels) - 1, shell=shell
             )
             if idx is None or idx == len(labels) - 1:
                 break
             members = [c for c in reg.checks_in_family(chosen[idx].family_id) if _toggleable(c)]
             check_options = [f"{c.title} ({c.check_id})" for c in members]
-            ticked = questionary_checkbox_values(
+            ticked = _prompt_events.ask_as("scan_policy_library.edit_definition_interactive.checks", questionary_checkbox_values)(
                 title=f"Checks in {chosen[idx].label}",
                 options=check_options,
                 default_values=[o for o, c in zip(check_options, members) if c.check_id in current],
@@ -976,7 +978,7 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
     current = effective_settings(
         definition.settings, environment=environment, base=definition.base
     )
-    if not confirm_ask("Change how the scan behaves (objective, reach, what it keeps)?", False):
+    if not _prompt_events.ask_as("scan_policy_library.choose_settings.change_scan_behaves_objective", confirm_ask)("Change how the scan behaves (objective, reach, what it keeps)?", False):
         return dict(definition.settings or {}) or None
     chosen: dict[str, str] = dict(definition.settings or {})
     attended = effective_execution_mode(definition) == EXECUTION_ATTENDED
@@ -987,6 +989,9 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
             effective_settings(chosen, environment=environment, base=definition.base)
         ):
             continue
+        if not setting.offered(chosen, environment, definition.base):
+            # Retired (``background_crack_wait``): never offered, kept as saved.
+            continue
         if attended and setting.attended_note:
             # Governs unattended execution only; this policy decides each step live.
             print_info(f"{setting.label}: {setting.attended_note}")
@@ -994,7 +999,7 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
         if setting.number is not None:
             number_range = setting.number
             current_number = number_range.parse(current[setting.key])
-            answer = prompt_ask(
+            answer = _prompt_events.ask_as("scan_policy_library.choose_settings.prompt_ask", prompt_ask)(
                 f"{setting.label} ({setting.description}) "
                 f"[{number_range.minimum}-{number_range.maximum} {number_range.unit}]",
                 default=str(current_number if current_number is not None else current[setting.key]),
@@ -1005,7 +1010,7 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
                 # The number and the mode are two questions, so typing a new
                 # number never drops the mode the policy had.
                 mode_values = [m for m, _label, _desc in number_range.modes]
-                index = questionary_select_index(
+                index = _prompt_events.ask_as("scan_policy_library.choose_settings.after_wait", questionary_select_index)(
                     title=f"{setting.label}: after the wait",
                     options=[label for _m, label, _desc in number_range.modes],
                     default_idx=mode_values.index(mode) if mode in mode_values else 0,
@@ -1027,7 +1032,7 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
             )
 
             labels = {v: setting.value_label(v) for v in setting.allowed_for(environment)}
-            picked = questionary_checkbox_values(
+            picked = _prompt_events.ask_as("scan_policy_library.choose_settings.none", questionary_checkbox_values)(
                 title=f"{setting.label}: {setting.description} (none: {setting.empty_label.lower()})",
                 options=list(labels.values()),
                 default_values=[labels[v] for v in setting.selected(current[setting.key]) if v in labels],
@@ -1042,7 +1047,7 @@ def _choose_settings(shell: Any, definition: ScanPolicyDefinition) -> dict[str, 
             if len(allowed) < 2:
                 continue
             labels = [setting.value_label(v) for v in allowed]
-            index = questionary_select_index(
+            index = _prompt_events.ask_as("scan_policy_library.choose_settings.questionary_select_index", questionary_select_index)(
                 title=f"{setting.label}: {setting.description}",
                 options=labels,
                 default_idx=allowed.index(current[setting.key])
@@ -1123,21 +1128,21 @@ def save_interactive(
     if allow_unsaved:
         scopes.append("")
         labels.append("Use it without adding it to the saved policies")
-    idx = questionary_select_index(title="Save the policy", options=labels, default_idx=0, shell=shell)
+    idx = _prompt_events.ask_as("scan_policy_library.save_interactive.save_policy", questionary_select_index)(title="Save the policy", options=labels, default_idx=0, shell=shell)
     if idx is None:
         return None, False
     scope = scopes[idx]
     if not scope:
         return None, True
     while True:
-        name = prompt_ask("Policy name", default=default_name, shell=shell).strip()
+        name = _prompt_events.ask_as("scan_policy_library.save_interactive.policy_name", prompt_ask)("Policy name", default=default_name, shell=shell).strip()
         if not name:
             return None, False
-        description = prompt_ask("Description (optional)", default="", shell=shell).strip()
+        description = _prompt_events.ask_as("scan_policy_library.save_interactive.description_optional", prompt_ask)("Description (optional)", default="", shell=shell).strip()
         existing = store.find_policy(name, workspace_dir, scope=scope)
         overwrite = False
         if existing is not None:
-            overwrite = confirm_ask(
+            overwrite = _prompt_events.ask_as("scan_policy_library.save_interactive.policy_named_already_saved", confirm_ask)(
                 f"A policy named '{existing.name}' is already saved {SCOPE_LABELS[scope]}. Replace it?",
                 False,
             )
@@ -1463,7 +1468,7 @@ def _ask_environment(shell: Any, definition: ScanPolicyDefinition) -> str:
     """Ask what the new policy is for; unattended, the policy it starts from decides."""
     current = effective_environment(definition)
     options = [f"{ENVIRONMENT_LABELS[env]}" for env in ENVIRONMENTS]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("scan_policy_library.ask_environment", questionary_select_index)(
         title="What is this policy for? It sets the workspace type (lab makes a CTF workspace).",
         options=options,
         default_idx=ENVIRONMENTS.index(current),
@@ -1552,7 +1557,7 @@ def _cmd_delete(ctx: LibraryContext, args: argparse.Namespace) -> None:
         raise SavedPolicyError(_unknown_policy_message(args.target, ctx.workspace_dir))
     if policy.read_only:
         raise SavedPolicyError(f"'{policy.name}' is a built-in policy and cannot be deleted.")
-    if not getattr(args, "yes", False) and not confirm_ask(
+    if not getattr(args, "yes", False) and not _prompt_events.ask_as("scan_policy_library.cmd_delete", confirm_ask)(
         f"Delete the policy '{policy.name}' ({scope_label(policy)})?", False
     ):
         print_info("The policy was kept.")
@@ -1637,7 +1642,7 @@ def _cmd_review_new(ctx: LibraryContext, args: argparse.Namespace) -> None:
         )
     print_table(table)
     options = [_new_check_option(c) for c in notice.checks]
-    chosen = questionary_checkbox_values(
+    chosen = _prompt_events.ask_as("scan_policy_library.cmd_review_new", questionary_checkbox_values)(
         title="Keep these checks on (the others stay off). Saving acknowledges them.",
         options=options,
         default_values=new_checks_choice_defaults(notice),

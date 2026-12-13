@@ -332,6 +332,11 @@ VERIFIED_AUTO_REVERT_KINDS: frozenset[str] = frozenset(
         # WriteLogonScript restores the overwritten scriptPath with a
         # confirming re-read in _attempt_writelogonscript_cleanup_if_ready.
         "logon_script_path_modified",
+        # The ESC8 Kerberos-relay DNS alias is removed over LDAP by the ADIDNS
+        # RAII scope, and the delete is now confirmed by a re-read of the
+        # dnsNode in the same teardown (``adidns.adidns_a_record_scope`` ->
+        # ``esc_cleanup.settle_relay_dns_record`` -> ``mark_reverted_confirmed``).
+        "dns_record_added",
         # The MSSQL SeImpersonate escalation deletes the administrator account it
         # minted and confirms the deletion with a re-read
         # (``_settle_account_record`` -> ``mark_reverted_confirmed``).
@@ -373,9 +378,13 @@ VERIFIED_AUTO_REVERT_KINDS: frozenset[str] = frozenset(
 )
 
 #: Change kinds reverted at the end of their step WITHOUT a confirming re-read.
-#: Empty since every step-scoped revert goes through the shared revert seam; a
-#: kind belongs here only if a future step cannot re-read what it undid, and
-#: then it gets this weaker sentence instead of borrowing the verified one.
+#: A kind belongs here only if its revert is not followed by an independent
+#: re-read, and then it gets this weaker sentence instead of borrowing the
+#: verified one. Empty today: the ESC8 Kerberos-relay DNS alias
+#: (``dns_record_added``) moved to :data:`VERIFIED_AUTO_REVERT_KINDS` once its
+#: teardown gained a dnsNode-absence re-read. (The cross-org TGT delegation's
+#: own ADIDNS write is still unsettled and handled per-relation by
+#: ``LEDGER_UNSETTLED_WRITES``.)
 REVERTED_UNCONFIRMED_KINDS: frozenset[str] = frozenset()
 
 #: Change kinds that CANNOT be reverted by the tool, whatever the ledger's

@@ -57,6 +57,17 @@ class ReasonCode(str, Enum):
     #: A crackable hash was captured and no recovery pass has finished against it
     #: yet. Nothing is said about the password: it is untested, not strong.
     CRACK_PENDING = "crack_pending"
+    #: A roastable hash was captured and no password recovery pass ran against
+    #: it in this assessment (none was started, and none is running). Nothing is
+    #: said about the password: it is untested, not strong.
+    CRACK_NOT_RUN = "crack_not_run"
+    #: A roastable hash was captured, but no password recovery engine could run
+    #: on the assessment host (no compute device, no engine installed). A limit
+    #: of the assessment host, never a finding about the environment.
+    CRACK_ENGINE_UNAVAILABLE = "crack_engine_unavailable"
+    #: A roastable hash was captured and the operator chose not to run password
+    #: recovery against it in this assessment.
+    CRACK_SKIPPED_BY_OPERATOR = "crack_skipped_by_operator"
     #: An ADCS certificate was issued from a vulnerable template, but Pass-the-
     #: Certificate authentication with it did not complete. The template is still
     #: proven vulnerable; the authentication step is what stopped.
@@ -178,6 +189,19 @@ _REASON_CODE_NOTES: dict[str, str] = {
     ReasonCode.CRACK_PENDING.value: gettext_noop(
         "Hash captured; no password recovery pass has finished against it yet, "
         "so nothing is known about the password."
+    ),
+    ReasonCode.CRACK_NOT_RUN.value: gettext_noop(
+        "Hash captured; no password recovery pass ran against it in this "
+        "assessment, so nothing is known about the password."
+    ),
+    ReasonCode.CRACK_ENGINE_UNAVAILABLE.value: gettext_noop(
+        "Hash captured; no password recovery engine could run on the assessment "
+        "host, so the password was not tested. This is a limit of the assessment "
+        "host, not a finding about the environment."
+    ),
+    ReasonCode.CRACK_SKIPPED_BY_OPERATOR.value: gettext_noop(
+        "Hash captured; the operator chose not to run password recovery against "
+        "it in this assessment, so the password was not tested."
     ),
     ReasonCode.CERT_ISSUED_NOT_AUTHED.value: gettext_noop(
         "Certificate issued (the template is vulnerable); authentication with it "

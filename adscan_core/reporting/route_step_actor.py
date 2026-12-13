@@ -28,12 +28,14 @@ Pure logic, stdlib only: safe in ``adscan_core``, the engine and the web backend
 
 from __future__ import annotations
 
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
 import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from adscan_core.reporting.i18n import _
 from adscan_core.reporting.i18n.formatting import join_sentences
+from adscan_core.reporting.step_evidence import is_proven_status
 
 #: Edge-notes key of the per-route map.
 ROUTE_ACTORS_KEY = "actors_by_route"
@@ -54,7 +56,11 @@ __all__ = [
     "ACTOR_CREATED",
     "ACTOR_IMPERSONATED",
     "ACTOR_OWN",
+    "MAX_PROVING_CHAINS",
     "MAX_ROUTES_PER_EDGE",
+    "PROVEN_CHAINS_KEY",
+    "PROVEN_PATH_NUMBER_KEY",
+    "PROVEN_STEP_KEY",
     "ROUTE_ACTORS_KEY",
     "ROUTE_ACTOR_DETAIL_KEY",
     "ROUTE_ACTOR_NOTE_KEY",
@@ -65,7 +71,9 @@ __all__ = [
     "downgrade_route_status_for_foreign_material",
     "merge_route_actor",
     "name_proven_elsewhere_origins",
+    "number_proving_paths",
     "proven_elsewhere_sentence",
+    "proving_path_number",
     "route_key",
     "route_key_for_record",
     "route_step_actor",
@@ -401,6 +409,32 @@ def _entry_for_record(
     return _match_entry(by_route, record, step_index)[0]
 
 
+#: Keys of :data:`ROUTE_PROVEN_ELSEWHERE_KEY` that let a document name the
+#: proving route by its own number (gate 15.1.0: "Proven on another route (from
+#: CastelblackAdmins to …)" fitted three printed routes). ``step`` is the step's
+#: triple on the route being read, ``chains`` the executed chains that proved it,
+#: and ``path_number`` the number a document resolved (:func:`number_proving_paths`).
+PROVEN_STEP_KEY = "step"
+PROVEN_CHAINS_KEY = "chains"
+PROVEN_PATH_NUMBER_KEY = "path_number"
+#: Bound on the chains kept per step (one per run that executed it).
+MAX_PROVING_CHAINS = 8
+
+
+def _proving_chains(by_route: Any) -> list[list[str]]:
+    """The distinct executed chains on an edge, in a stable order (bounded)."""
+    chains: list[tuple[str, ...]] = []
+    if not isinstance(by_route, Mapping):
+        return []
+    for entry in by_route.values():
+        if not isinstance(entry, Mapping) or not entry.get("principal"):
+            continue
+        chain = tuple(t for t in _chain_of(entry) if t.count("|") == 2)
+        if chain and chain not in chains:
+            chains.append(chain)
+    return [list(c) for c in sorted(chains)[:MAX_PROVING_CHAINS]]
+
+
 def _proven_elsewhere(by_route: Any) -> dict[str, str] | None:
     """Where a step this route did NOT run was proven, or None.
 
@@ -430,10 +464,6 @@ def _proven_elsewhere(by_route: Any) -> dict[str, str] | None:
         if source and target:
             return {"source": source, "target": target}
     return {}
-
-
-#: Step statuses that read as proven, so "proven on another route" can be said.
-_PROVEN_STEP_STATUSES = frozenset({"success", "succeeded", "exploited"})
 
 
 def route_step_actor(
@@ -486,18 +516,110 @@ def stamp_route_step_actors(record: dict[str, Any]) -> None:
         else:
             new_details.pop(ROUTE_ACTOR_DETAIL_KEY, None)
             status = str(step.get("status") or "").strip().lower()
+            # ``is_proven_status`` is the shared SSOT (every vocabulary: step,
+            # path display, ``PathState``) for "did this step land" -- a local
+            # token set here previously missed ``domain_compromised`` and would
+            # have let a ``succeeded``/``cracked`` step read as unproven.
             origin = (
                 _proven_elsewhere(by_route)
-                if not ambiguous and status in _PROVEN_STEP_STATUSES
+                if not ambiguous and is_proven_status(status)
                 else None
             )
             if origin is not None:
+                origin = dict(origin)
+                aligned = _aligned_step_triples(record)
+                chains = _proving_chains(by_route)
+                if index < len(aligned) and aligned[index] and chains:
+                    origin[PROVEN_STEP_KEY] = aligned[index]
+                    origin[PROVEN_CHAINS_KEY] = chains
                 new_details[ROUTE_PROVEN_ELSEWHERE_KEY] = origin
         if new_steps is None:
             new_steps = list(steps)
         new_steps[index] = {**step, "details": new_details}
     if new_steps is not None:
         record["steps"] = new_steps
+
+
+def proving_path_number(
+    proven: Mapping[str, Any] | None,
+    numbered_routes: Sequence[tuple[Any, Sequence[str]]],
+    *,
+    own: Any = None,
+) -> Any:
+    """The number of the printed route that proved a step, or ``None``.
+
+    ``numbered_routes`` is the document's printed routes in reading order, each
+    ``(number, route_step_triples(record))``. A printed route proved the step
+    when it carries the step and reached it the same way as one of the executed
+    chains that ran it (:func:`_consistent_depth`). The first such route in
+    reading order is named; ``None`` when no printed route matches (the proving
+    route is folded or not printed), so the sentence keeps the endpoints only.
+    """
+    if not isinstance(proven, Mapping):
+        return None
+    step = str(proven.get(PROVEN_STEP_KEY) or "")
+    chains = [
+        [str(t) for t in chain]
+        for chain in proven.get(PROVEN_CHAINS_KEY) or ()
+        if isinstance(chain, (list, tuple)) and chain
+    ]
+    if not step or not chains:
+        return None
+    for number, triples in numbered_routes or ():
+        if own is not None and number == own:
+            continue
+        listed = [str(t) for t in triples or ()]
+        positions = [i for i, triple in enumerate(listed) if triple == step]
+        if not positions:
+            continue
+        prefix = listed[: positions[-1] + 1]
+        if any(_consistent_depth(prefix, chain) > 0 for chain in chains):
+            return number
+    return None
+
+
+def number_proving_paths(
+    numbered_records: Sequence[tuple[Any, dict[str, Any]]],
+    *,
+    number_of: Any = None,
+) -> None:
+    """Stamp each reused step with the number of the printed route that proved it.
+
+    ``numbered_records`` is the document's printed routes in reading order,
+    ``(number, record)``, whose steps carry ``details``. ``number_of`` turns the
+    document's number into the label the sentence prints (``"6"``, ``"01"``);
+    the number itself by default. Copy-on-write on the steps it changes,
+    idempotent, never raises.
+    """
+    try:
+        routes = [
+            (number, route_step_triples(record))
+            for number, record in numbered_records or ()
+            if isinstance(record, Mapping)
+        ]
+        label = number_of if callable(number_of) else str
+        for number, record in numbered_records or ():
+            steps = record.get("steps") if isinstance(record, dict) else None
+            if not isinstance(steps, list):
+                continue
+            new_steps: list[Any] | None = None
+            for index, step in enumerate(steps):
+                details = step.get("details") if isinstance(step, dict) else None
+                proven = details.get(ROUTE_PROVEN_ELSEWHERE_KEY) if isinstance(details, dict) else None
+                if not isinstance(proven, Mapping):
+                    continue
+                found = proving_path_number(proven, routes, own=number)
+                stamped = dict(proven)
+                stamped.pop(PROVEN_PATH_NUMBER_KEY, None)
+                if found is not None:
+                    stamped[PROVEN_PATH_NUMBER_KEY] = label(found)
+                if new_steps is None:
+                    new_steps = list(steps)
+                new_steps[index] = {**step, "details": {**details, ROUTE_PROVEN_ELSEWHERE_KEY: stamped}}
+            if new_steps is not None:
+                record["steps"] = new_steps
+    except Exception:  # noqa: BLE001 - naming only; the unnumbered sentence is still true
+        return
 
 
 def name_proven_elsewhere_origins(record: dict[str, Any], node_for_label: Any) -> None:
@@ -547,7 +669,7 @@ ROUTE_FOREIGN_MATERIAL_KEY = "route_foreign_material"
 #: Mirror of ``attack_graph_core._FULLY_EXECUTED_PATH_STATUSES`` (kept here so this
 #: dependency-light module does not import the engine). A route in one of these
 #: statuses was walked end to end; a foreign-material step downgrades it to partial.
-_FULLY_EXECUTED_STATUSES = frozenset({"exploited", "domain_compromised", "success"})
+_FULLY_EXECUTED_STATUSES = FULLY_EXECUTED_PATH_STATUSES
 
 
 def downgrade_route_status_for_foreign_material(record: dict[str, Any]) -> None:
@@ -651,13 +773,22 @@ def _who_sentence(entry: Mapping[str, Any], *, principal: str = "") -> str:
     return _("Run as {principal}.").format(principal=name)
 
 
-def proven_elsewhere_sentence(origin: Mapping[str, Any] | None) -> str:
+def proven_elsewhere_sentence(origin: Mapping[str, Any] | None, *, path: str = "") -> str:
     """The sentence for a proven step this route reused from another route.
 
     The already-proven skip: another route executed the step, this route did not
-    run it again, so no account is named for it on this route.
+    run it again, so no account is named for it on this route. ``path`` is the
+    number of the printed route that proved it, when the document resolved one.
     """
     found = _material_origin(origin)
+    path = _clean(path)
+    if path and found.get("source") and found.get("target"):
+        return _(
+            "Proven on Path {path} (from {origin_source} to {origin_target}); "
+            "not run again on this route."
+        ).format(path=path, origin_source=found["source"], origin_target=found["target"])
+    if path:
+        return _("Proven on Path {path}; not run again on this route.").format(path=path)
     if found.get("source") and found.get("target"):
         return _(
             "Proven on another route (from {origin_source} to {origin_target}); "
@@ -693,12 +824,14 @@ def route_step_actor_note(
             return ""
         domain = _clean(report_domain) or _clean(details.get("domain"))
         return proven_elsewhere_sentence(
-            {end: _endpoint_name(proven, end, domain) for end in ("source", "target")}
+            {end: _endpoint_name(proven, end, domain) for end in ("source", "target")},
+            path=_clean(proven.get(PROVEN_PATH_NUMBER_KEY)),
         )
     if (
         entry.get("how") not in {ACTOR_IMPERSONATED, ACTOR_CREATED}
         and entry.get("own_material") is not False
         and not _actor_attempts(entry.get("attempts"))
+        and _actor_is_step_source(entry, details)
     ):
         return ""
     from adscan_core.reporting.principal_display import (  # noqa: PLC0415
@@ -731,6 +864,29 @@ def route_step_actor_note(
     return route_step_actor_sentence(
         shown, principal=_name(entry.get("principal")), name_of=_name
     )
+
+
+def _account_part(value: Any) -> str:
+    """The account name of a label (``NAME@REALM`` or ``DOMAIN\\name``), lower-cased."""
+    text = _clean(value).split("@", 1)[0]
+    return text.rsplit("\\", 1)[-1].strip().lower()
+
+
+def _actor_is_step_source(entry: Mapping[str, Any], details: Mapping[str, Any]) -> bool:
+    """True when the account that ran the step IS the step's source.
+
+    Then the step's own sentence already names it. When the source is a group
+    (the step ran as one of its members), the account that ran it is not on the
+    page yet, so the note names it (gate 15.1.0: a
+    route's own DCSync ran as winterfell$, a member of Domain Controllers, and
+    named nobody).
+    """
+    source = _account_part(details.get("from"))
+    if not source:
+        # Without the step's source label there is nothing to compare against;
+        # the step's own sentence names its principals, so stay quiet.
+        return True
+    return source == _account_part(entry.get("principal"))
 
 
 #: Graph kinds named through the principal display SSOT (their account name).

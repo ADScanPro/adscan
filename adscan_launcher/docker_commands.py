@@ -21,9 +21,12 @@ import secrets
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.prompt import Confirm
+
+if TYPE_CHECKING:
+    from adscan_launcher.host_runtime_contract import HostRuntimeContract
 
 from adscan_core.outbound_links import cta_markup, cta_url
 from adscan_core.workspace_locks import WORKSPACE_IN_USE_TITLE
@@ -99,8 +102,20 @@ _DOCKER_RUN_HELP_HAS_GPUS_RE = re.compile(r"\s--gpus\b", re.IGNORECASE)
 #: Everything else the pass-through carries (`doctor`, `deliver`, `bonuses`,
 #: `demo`) has no use for one, so it skips the detection entirely.
 _GPU_RELEVANT_PASSTHROUGH_COMMANDS: frozenset[str] = frozenset(
-    {"ci", "tui", "execute", "start"}
+    {"ci", "tui", "execute", "start", "recover"}
 )
+
+
+def passthrough_is_offline_service(adscan_args: Sequence[str]) -> bool:
+    """Whether the run is the password recovery service (``adscan recover --serve``).
+
+    It cracks what the workspaces already hold and never contacts a network,
+    so it runs with ``--network none``, no host helper and no local resolver
+    (spec 2026-12-09 section 5.1; the appliance security claim
+    ``password-recovery-no-network`` checks the container's network mode).
+    """
+    args = [str(a) for a in adscan_args or ()]
+    return bool(args) and args[0] == "recover" and "--serve" in args[1:]
 _DOCKER_INSTALL_DOCS_URL = cta_url("docker_missing")
 _ALLOW_PODMAN_DOCKER_API_ENV = "ADSCAN_ALLOW_PODMAN_DOCKER_API"
 _ALLOW_LEGACY_IMAGE_FALLBACK_ENV = "ADSCAN_ALLOW_LEGACY_IMAGE_FALLBACK"
@@ -3485,7 +3500,9 @@ def _bind_host_helper_for_run(
     return acq.session_dir
 
 
-def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
+def _detect_gpu_docker_run_args(
+    contract: "HostRuntimeContract | None" = None,
+) -> tuple[tuple[str, ...], object | None]:
     """Best-effort GPU passthrough flags for docker run, with a health verdict.
 
     IMPORTANT:
@@ -3510,6 +3527,19 @@ def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
             `export ADSCAN_DOCKER_GPU=nvidia` (force --gpus all when supported)
             `export ADSCAN_DOCKER_GPU=all`    (dri + nvidia)
             `export ADSCAN_DOCKER_GPU=0`      (skip GPU entirely, probe included)
+
+        Every host-gated input here (the NVIDIA device nodes, ``/dev/dri``,
+        the NVIDIA runtime verdict) comes from the HOST runtime contract
+        (``adscan_launcher.host_runtime_contract``). In the PRO console this
+        launcher runs inside the worker container, whose filesystem has no
+        ``/dev/nvidia*`` and no ``nvidia-container-cli``; a direct probe there
+        gave every console scan and calibration the CPU of a machine with a
+        GPU. ``adscan web up`` probes the host and injects the decision. The
+        host CLI and the appliance (whose launcher runs on the host) carry no
+        contract and probe directly, lazily, exactly as before.
+
+    Args:
+        contract: The resolved host contract, when the caller already has it.
 
     Returns:
         ``(run_args, verdict)``. ``verdict`` is an
@@ -3537,15 +3567,21 @@ def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
         "nvidia-auto",
     }
 
+    from adscan_launcher.host_runtime_contract import (  # noqa: PLC0415
+        DRI_DEVICE_PATH,
+        resolve_host_runtime_contract,
+    )
+
+    if contract is None:
+        contract = resolve_host_runtime_contract()
+
     # Intel/AMD iGPU/dri devices (best-effort, opt-in).
-    if enable_dri and Path("/dev/dri").exists():
-        args.extend(["--device", "/dev/dri"])
+    if enable_dri and contract.dri_present:
+        args.extend(["--device", DRI_DEVICE_PATH])
 
     # NVIDIA: requires nvidia-container-toolkit + docker `--gpus`.
     verdict: object | None = None
-    has_nvidia_dev = enable_nvidia and any(
-        Path(p).exists() for p in ("/dev/nvidiactl", "/dev/nvidia0", "/dev/nvidia-uvm")
-    )
+    has_nvidia_dev = enable_nvidia and bool(contract.nvidia_devices_present)
     if has_nvidia_dev:
         try:
             help_proc = run_docker(
@@ -3569,7 +3605,11 @@ def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
                         probe_nvidia_runtime,
                     )
 
-                    verdict = probe_nvidia_runtime()
+                    # The host's verdict when ``adscan web up`` probed it
+                    # (the worker cannot); otherwise probe here, on the host.
+                    verdict = contract.nvidia_runtime
+                    if verdict is None:
+                        verdict = probe_nvidia_runtime()
                     # Fail-open: only a CONCLUSIVE failure withholds the GPU.
                     if not getattr(verdict, "degraded", False):
                         args.extend(["--gpus", "all"])
@@ -3580,6 +3620,25 @@ def _detect_gpu_docker_run_args() -> tuple[tuple[str, ...], object | None]:
     if args:
         print_info_debug(f"[docker] GPU passthrough enabled: {args}")
     return tuple(args), verdict
+
+
+def _host_gpu_env(contract: "HostRuntimeContract", gpu_args: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Tell the engine the host has a GPU this run did not get.
+
+    Only when the host has NVIDIA devices, the run got no ``--gpus`` and no
+    degradation code already explains it (Docker on the host does not offer
+    the nvidia runtime, GPU cracking turned off for the console, ...). A run
+    that HAS the GPU gets nothing extra, so its ``docker run`` is unchanged.
+    The engine records it so the crack-time table can say why numbers measured
+    on the CPU of a GPU machine are slow.
+    """
+    if "--gpus" in gpu_args or not contract.nvidia_devices_present:
+        return ()
+    if os.getenv("ADSCAN_DOCKER_GPU", "").strip().lower() in {"0", "false", "no", "off"}:
+        return ()
+    from adscan_core.gpu_runtime import ENV_HOST_GPU, format_host_gpu  # noqa: PLC0415
+
+    return ((ENV_HOST_GPU, format_host_gpu(contract.gpu_name)),)
 
 
 def resolve_gpu_passthrough(
@@ -3602,9 +3661,14 @@ def resolve_gpu_passthrough(
         ``(run_args, extra_env, proceed)``. ``proceed`` is ``False`` only when
         an interactive operator declined to run without GPU cracking.
     """
-    gpu_args, verdict = _detect_gpu_docker_run_args()
+    from adscan_launcher.host_runtime_contract import (  # noqa: PLC0415
+        resolve_host_runtime_contract,
+    )
+
+    contract = resolve_host_runtime_contract()
+    gpu_args, verdict = _detect_gpu_docker_run_args(contract)
     if verdict is None or not getattr(verdict, "degraded", False):
-        return gpu_args, (), True
+        return gpu_args, _host_gpu_env(contract, gpu_args), True
 
     print_info_debug(
         f"[docker] {command_name}: GPU withheld, code={getattr(verdict, 'code', '')}"
@@ -4643,11 +4707,14 @@ def run_adscan_passthrough_docker(
             return 1
 
         acq.session_dir = _prepare_runtime_session_dir(command_name="passthrough")
-        helper_run_dir = _bind_host_helper_for_run(
-            acq, command_name="passthrough", session_command=passthrough_command
-        )
-        if helper_run_dir is None:
-            return 1
+        offline_service = passthrough_is_offline_service(adscan_args)
+        helper_run_dir: Path | None = None
+        if not offline_service:
+            helper_run_dir = _bind_host_helper_for_run(
+                acq, command_name="passthrough", session_command=passthrough_command
+            )
+            if helper_run_dir is None:
+                return 1
 
         # A run that promised a JSON document on stdout (``--json``) never gets
         # a TTY: with one, Docker merges the container's stderr into stdout and
@@ -4659,12 +4726,17 @@ def run_adscan_passthrough_docker(
         )
 
         interactive = bool(
-            sys.stdin.isatty() and sys.stdout.isatty() and not machine_stdout_reserved()
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and not machine_stdout_reserved()
+            and not offline_service
         )
-        resolver_claim = _claim_container_local_resolver_ip(command_name="passthrough")
-        if resolver_claim is None:
-            return 1
-        local_resolver_ip, acq.resolver_ip_lock = resolver_claim
+        local_resolver_ip = ""
+        if not offline_service:
+            resolver_claim = _claim_container_local_resolver_ip(command_name="passthrough")
+            if resolver_claim is None:
+                return 1
+            local_resolver_ip, acq.resolver_ip_lock = resolver_claim
 
         # Only the commands that can actually crack pay for GPU resolution. A
         # report render or a doctor run has no use for a GPU, and the detection
@@ -4681,6 +4753,7 @@ def run_adscan_passthrough_docker(
             image=image,
             workspaces_host_dir=workspaces_dir,
             interactive=interactive,
+            network_none=offline_service,
             extra_run_args=gpu_args,
             extra_env=tuple(
                 list(_build_runtime_license_env(image))
@@ -4693,6 +4766,9 @@ def run_adscan_passthrough_docker(
                 # ADSCAN_TELEMETRY=0). Appended last so an explicit toggle wins
                 # over any inherited value; empty by default (behaviour unchanged).
                 + list(gpu_env)
+                # The recovery service has no network: nothing it could send
+                # would leave, so it records nothing to send.
+                + ([("ADSCAN_OFFLINE", "1"), ("ADSCAN_TELEMETRY", "0")] if offline_service else [])
                 + list(extra_env or [])
             ),
             extra_mounts=tuple(extra_mounts or []),

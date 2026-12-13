@@ -91,6 +91,10 @@ END_REASON_ENGINE_ERROR = "engine_error"
 #: untried (password recovery: a tier the cracker could not run, a hash list no
 #: longer in the workspace). A declared coverage gap, never an operator stop.
 END_REASON_ENDED_EARLY = "ended_early"
+#: Recorded by the ENGINE when the password recovery service took the work
+#: over (spec 2026-12-09 section 10): the accounts continue there, as jobs of
+#: the workspace's recovery store. Not a stop and not a gap.
+END_REASON_CONTINUED_BY_SERVICE = "continued_by_service"
 
 END_REASONS: frozenset[str] = frozenset(
     {
@@ -98,6 +102,7 @@ END_REASONS: frozenset[str] = frozenset(
         END_REASON_SAME_WORKSPACE_LAUNCH,
         END_REASON_ENGINE_ERROR,
         END_REASON_ENDED_EARLY,
+        END_REASON_CONTINUED_BY_SERVICE,
     }
 )
 
@@ -188,6 +193,8 @@ def end_phrase(kind: str, state: str, end_reason: Any = None) -> str:
         return spec.ended_early_phrase if spec else "ended before all its work was done"
     if reason == END_REASON_ENGINE_ERROR:
         return "ended with an error"
+    if reason == END_REASON_CONTINUED_BY_SERVICE:
+        return "continues in the password recovery service"
     if reason == END_REASON_SAME_WORKSPACE_LAUNCH:
         return "stopped when a new assessment of this workspace started"
     return "stopped"
@@ -200,6 +207,53 @@ def stop_request_key(continuation_id: str) -> str:
     the engine to stop through the workspace's control file, and clears it).
     """
     return f"adscan:continuation:{canonical_continuation_id(continuation_id)}:stop"
+
+
+def yield_request_key(continuation_id: str) -> str:
+    """The Redis key a kit's "yield the workspace" request is written under.
+
+    Set by the worker when a report a person asked for finds this continuation
+    holding the workspace (spec 2026-12-09 section 16: kits are never queued
+    behind password recovery). Unlike a stop, a yield ends nothing: the engine
+    stops its cracks, leaves the hand-over parked and the "continues" coverage
+    in place, and the worker queues the continuation again after the kit.
+    """
+    return f"adscan:continuation:{canonical_continuation_id(continuation_id)}:yield"
+
+
+#: The file the worker writes into the workspace so the engine tells a yield
+#: from a stop (the control file carries only "stop the current step").
+YIELD_MARKER_PREFIX = ".continuation_yield_"
+
+
+def yield_marker_path(workspace_dir: str | os.PathLike[str], continuation_id: str) -> str:
+    return os.path.join(
+        os.fspath(workspace_dir), YIELD_MARKER_PREFIX + canonical_continuation_id(continuation_id)
+    )
+
+
+def request_yield(workspace_dir: str | os.PathLike[str], continuation_id: str) -> bool:
+    """Write the yield marker for one continuation. Never raises."""
+    try:
+        path = yield_marker_path(workspace_dir, continuation_id)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(_utc_now_iso())
+        return True
+    except OSError:
+        return False
+
+
+def yield_requested(workspace_dir: str | os.PathLike[str], continuation_id: str) -> bool:
+    """Whether the worker asked this continuation to yield the workspace."""
+    return os.path.exists(yield_marker_path(workspace_dir, continuation_id))
+
+
+def clear_yield(workspace_dir: str | os.PathLike[str], continuation_id: str) -> None:
+    """Remove the yield marker. Never raises."""
+    try:
+        os.unlink(yield_marker_path(workspace_dir, continuation_id))
+    except OSError:
+        pass
 
 
 def canonical_continuation_id(continuation_id: Any) -> str:
@@ -365,6 +419,7 @@ __all__ = (
     "BOOT_FINISH_OR_REVERT",
     "END_REASONS",
     "END_REASON_ENDED_EARLY",
+    "END_REASON_CONTINUED_BY_SERVICE",
     "END_REASON_ENGINE_ERROR",
     "END_REASON_OPERATOR_STOP",
     "END_REASON_SAME_WORKSPACE_LAUNCH",
@@ -396,5 +451,11 @@ __all__ = (
     "record_handover",
     "stop_request_key",
     "canonical_continuation_id",
+    "YIELD_MARKER_PREFIX",
+    "clear_yield",
+    "request_yield",
     "update_continuation",
+    "yield_marker_path",
+    "yield_request_key",
+    "yield_requested",
 )

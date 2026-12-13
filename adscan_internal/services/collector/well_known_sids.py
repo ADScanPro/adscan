@@ -16,6 +16,7 @@ are re-exported here for the collector's own use, so there is ONE data source.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from adscan_core.directory_object_state import is_tombstoned
@@ -94,9 +95,7 @@ def inject_all_well_known_sid_nodes(result: "CollectionResult") -> int:
 #
 # Inferring these virtual MemberOf edges in the collector propagates them to
 # BOTH attack_graph.json and memberships.json via the existing persistence
-# pipeline (``graph_build.sidecars`` writes memberships from relation==MemberOf),
-# matching the architectural pattern used by ``analyze_group_inferences``
-# for CanRDP/CanPSRemote.
+# pipeline (``graph_build.sidecars`` writes memberships from relation==MemberOf).
 
 # OS-computed authentication groups — every authenticated principal is a
 # member regardless of identity (User or Computer, regular or DC).
@@ -170,8 +169,7 @@ def analyze_implicit_well_known_memberships(result: "CollectionResult") -> int:
        Controllers`` (e.g. DCSync rights), so DCs need an explicit
        MemberOf edge for paths that traverse those rights to surface.
 
-    Mirrors the convention of ``analyze_group_inferences``: edges carry
-    ``source="ldap"`` and ``method="group_inferred"``.  The notes field
+    Edges carry ``source="ldap"`` and ``method="group_inferred"``.  The notes field
     carries ``inference_kind`` so each class is identifiable for
     telemetry, debugging, and selective suppression.  Idempotent and
     cheap; safe to call multiple times.
@@ -306,6 +304,31 @@ _RATIONALE_BY_KIND: dict[str, str] = {
     "primary_group_membership": "primaryGroupID attribute (not in LDAP memberOf)",
     "enterprise_dc_membership": "implicit forest-level membership for DCs",
 }
+
+
+#: ``CN=<SID>,CN=ForeignSecurityPrincipals,...``: how a group's ``member``
+#: attribute names a principal that is not a directory object of the domain.
+_FSP_MEMBER_DN = re.compile(
+    r"^CN=(S-1-[0-9]+(?:-[0-9]+)+),CN=ForeignSecurityPrincipals,", re.IGNORECASE
+)
+
+
+def well_known_fsp_member_sid(member_dn: str) -> str:
+    """The well-known SID a group ``member`` value names, or ``""``.
+
+    A built-in group's ``member`` attribute holds a foreign security principal
+    for each well-known identity it contains (BUILTIN\\Users holds
+    ``CN=S-1-5-11,CN=ForeignSecurityPrincipals,<domain DN>`` for Authenticated
+    Users and ``CN=S-1-5-4,...`` for Interactive by default). Those objects are
+    not collected as nodes, so the membership is read from the DN itself. Only a
+    SID in the well-known table is returned (the collector has a node for it);
+    a foreign-domain principal is left to the trust handling.
+    """
+    match = _FSP_MEMBER_DN.match(str(member_dn or "").strip())
+    if not match:
+        return ""
+    sid = match.group(1).upper()
+    return sid if sid in _WELL_KNOWN else ""
 
 
 def inject_well_known_sid_nodes(result: "CollectionResult") -> int:

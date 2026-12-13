@@ -36,6 +36,12 @@ from __future__ import annotations
 
 from adscan_core.scan_control import ScanAbortRequested
 from adscan_core.async_bridge import run_on_new_loop
+from adscan_core.cleanup_account_cli import (
+    DOMAIN_DEST,
+    PASSWORD_DEST,
+    USERNAME_DEST,
+    CleanupAccountArguments,
+)
 import difflib
 import os
 from dataclasses import dataclass, field
@@ -272,7 +278,7 @@ EXECUTE_SAFE_VERBS: dict[str, ExecuteVerbSpec] = {
     # after the scan moved. The platform runs it only when a person asks.
     "rerun_recovered_routes": ExecuteVerbSpec(
         summary="Re-run the routes that passwords recovered after the scan moved "
-        "(`-- --continuation <id>`). Needs -w <workspace>.",
+        "(`-- --continuation <id>`, or `-- --job <key>` for the recovery service). Needs -w <workspace>.",
     ),
     # Machine-level, no domain, no auth, no collection: measures this host's
     # cracking hardware. The platform's worker runs
@@ -281,6 +287,13 @@ EXECUTE_SAFE_VERBS: dict[str, ExecuteVerbSpec] = {
         summary="Show or re-measure this machine's cracking hardware and the "
         "crack-time estimates (`-- estimates`, `-- calibrate [--if-needed] "
         "[--pass-minutes N]`).",
+    ),
+    # Workspace-local: writes the client's tier corrections (tier_overrides.json)
+    # through the shared guard; read at the next graph build. PRO only.
+    "tier": ExecuteVerbSpec(
+        summary="Record, clear or list the client's Privilege-Tier corrections "
+        "(`-- set <object> <tier> --reason \"...\"`, `-- clear <object>`, `-- list`). "
+        "Needs -w <workspace>.",
     ),
     "dump_host": ExecuteVerbSpec(
         summary="Dump LSA + DPAPI (+ LSASS) credentials from a single host. "
@@ -321,6 +334,8 @@ class ExecuteConfig:
         ephemeral: Delete the workspace this run created when it ends
             (``--ephemeral``; a failed run keeps only its logs).
         requested_pro: PRO licence requested for this run.
+        cleanup: The cleanup account passed with ``--cleanup-username`` /
+            ``--cleanup-password`` / ``--cleanup-domain`` (empty when absent).
     """
 
     verb: str
@@ -334,6 +349,7 @@ class ExecuteConfig:
     interface: Optional[str] = None
     ephemeral: bool = False
     requested_pro: bool = False
+    cleanup: CleanupAccountArguments = CleanupAccountArguments()
 
 
 @dataclass(frozen=True)
@@ -1087,6 +1103,11 @@ def _add_execute_session_flags(parser: Any) -> None:
         "--password",
         help="Auth password or hash. `-` reads it from standard input, so it stays off the command line.",
     )
+    # The client's cleanup account (only undoes ADscan's own changes), e.g. for
+    # `revert_interrupted`; the same flags `ci` and `doctor` take.
+    from adscan_core.cleanup_account_cli import add_cleanup_account_arguments  # noqa: PLC0415
+
+    add_cleanup_account_arguments(parser)
     parser.add_argument(
         "-w", "--workspace",
         help=(
@@ -1182,6 +1203,11 @@ def config_from_args(args: Any) -> ExecuteConfig:
         ephemeral=bool(
             getattr(args, "ephemeral", False) or getattr(tail_ns, "ephemeral", False)
         ),
+        cleanup=CleanupAccountArguments(
+            username=str(_pick(USERNAME_DEST, "") or "").strip(),
+            secret=str(_pick(PASSWORD_DEST, "") or ""),
+            domain=str(_pick(DOMAIN_DEST, "") or "").strip(),
+        ),
     )
 
 
@@ -1252,18 +1278,16 @@ def run_execute(*, config: ExecuteConfig, deps: ExecuteDeps) -> int:
     # that does not outlive the command.
     shell.workspace_is_ephemeral = bool(created and config.ephemeral)
 
-    # The client's cleanup-only account, exactly as `adscan ci` loads it: passed
-    # by reference (ADSCAN_CLEANUP_* from the platform worker, held for this run
-    # only), else the one saved in the workspace. After the workspace load on
-    # purpose: the load restores the saved account. Without it every revert an
-    # `execute` verb makes (the platform's Pending changes revert, a route's
-    # end-of-route undo) is offered only the account that made the change, and a
-    # change only the cleanup account can undo is left in the directory.
+    # The client's cleanup account for this run (--cleanup-* flags, then
+    # ADSCAN_CLEANUP_*, then the scan config), else the one saved in the
+    # workspace. After the workspace load, which restores the saved one, and
+    # before the credential checks, so the account is reserved from them. The
+    # platform's pending-change and continuation runs pass it in ADSCAN_CLEANUP_*.
     from adscan_internal.services.cleanup_credential_loader import (  # noqa: PLC0415
         load_cleanup_credential_for_run,
     )
 
-    load_cleanup_credential_for_run(shell)
+    load_cleanup_credential_for_run(shell, arguments=config.cleanup)
 
     # Best-effort myip auto-config from the interface (mirrors ci.py).
     if config.interface:

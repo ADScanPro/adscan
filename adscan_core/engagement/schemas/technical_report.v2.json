@@ -591,12 +591,12 @@
                 "exposure_bar_routes": {
                   "type": "integer",
                   "minimum": 0,
-                  "$comment": "Since 2.47. The open routes to the domain object that the report counts as exposure (the report's exposure_total)."
+                  "$comment": "Since 2.57. The open routes to the domain object that the report counts as exposure (the report's exposure_total)."
                 },
                 "unassessed_bar_routes": {
                   "type": "integer",
                   "minimum": 0,
-                  "$comment": "Since 2.47. The open routes to the domain object that rest on a step ADscan mapped but did not run itself; bar_routes = exposure_bar_routes + unassessed_bar_routes."
+                  "$comment": "Since 2.57. The open routes to the domain object that rest on a step ADscan mapped but did not run itself; bar_routes = exposure_bar_routes + unassessed_bar_routes."
                 }
               }
             },
@@ -783,11 +783,93 @@
         },
         "compliance": {
           "type": "object",
-          "$comment": "Per-framework compliance block (opaque). Since 2.44 frameworks.<framework>.scorecard.verified_clear_controls counts the framework's measures with no findings in the AD checks (the same figure as scorecard.evidence_counts.no_findings) and verified_clear_codes lists their citations; before 2.44 they counted the coverage checks that came back clear under the framework's codes, a different unit."
+          "$comment": "Per-framework compliance block (opaque). frameworks.<framework>.major_ncs and minor_ncs list the open findings mapped to a control in the first triage group (Critical and High) and the second (Medium and Low), the same mapping in every framework (adscan_core.reporting.adscan_severity.BAND_NONCONFORMITY); they sort evidence and are not a conformity opinion. Since 2.44 frameworks.<framework>.scorecard.verified_clear_controls counts the framework's measures with no findings in the AD checks (the same figure as scorecard.evidence_counts.no_findings) and verified_clear_codes lists their citations; before 2.44 they counted the coverage checks that came back clear under the framework's codes, a different unit."
         },
         "cracking_coverage": {
           "type": "object",
           "$comment": "Since 2.17 it may carry language_profile: the languages the password candidates covered and why (entries: code, label, share 0..1, confidence, origin detected|chosen|both|always, status run|detected_not_used|detected_over_cap, evidence: objects with a class and counts, never a name or a password), mode automatic|add|only, chosen, choice_source policy|run, countries [[ISO alpha-2, share]]. locale_statement then words it. Since 2.18 it may carry context_attribution: how many recovered passwords came from candidates built from the organisation's own context, as counts per class (service, site, organisation, account, account_identifier, culture, operator, other), never an account, a word or a password; context_statement then words it. 2.18 may also carry context_accounts_not_reached: how many accounts the per-account context attack did not reach within the chosen effort (a count, never an account); context_coverage_statement then words it. 2.18 may also carry corpus_tiers: for each extra password-list tier that ran (today kaonashi, the Kaonashi14M list filtered against the audit wordlist), {ran: true, recovered: how many recovered passwords it accounted for} (counts only); corpus_tier_statement then words it and names the list with its licence. Since 2.20 it may carry time_capped_accounts: how many accounts had a password recovery pass stop at its time budget (a per-hash cap) without recovering the password; complete is then false and statement says those passwords are not shown to be strong (a count, never an account)."
+        },
+        "password_recovery": {
+          "type": "object",
+          "$comment": "Since 2.53. How the domain's weak passwords (recovered by a crack or a guess; a password found stored is exposed, not weak, and is not counted) moved since earlier assessments of the workspace (record_password_recovery, built by adscan_core.reporting.password_recovery_figures from the credential ledger, the epoch the directory reports now and the stamped tiers). counts: new (the current password was recovered for the first time in this assessment), reused_still_weak (recovered by an earlier assessment and unchanged, including a password verified again by sign-in instead of cracked), remediated (an earlier recovered password was provably changed and the new one was not recovered), recovery_pending (as remediated, but the recovery service still works the new password), not_rechecked (the directory did not report the current password epoch, or the ledger cannot tell whether it changed). by_tier counts each state per privilege tier token, by_hash_kind the weak passwords per hash kind (kerberoast, asreproast, netntlm, nt, other, sign_in_guess). remediated names at most 500 accounts with the recovery date, the change date (pwdLastSet), days between them and the strongest effort of a completed pass against the new password (empty when none ran); remediated_not_listed counts the rest. Re-stamped after a later recovery is applied. Names, tokens and dates only.",
+          "properties": {
+            "schema_version": {
+              "type": "integer"
+            },
+            "scan": {
+              "type": "string"
+            },
+            "counts": {
+              "type": "object",
+              "properties": {
+                "new": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reused_still_weak": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "remediated": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "recovery_pending": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "not_rechecked": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "by_tier": {
+              "type": "object"
+            },
+            "by_hash_kind": {
+              "type": "object"
+            },
+            "remediated": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "account": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "type": "string"
+                  },
+                  "recovered_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "changed_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "days": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "effort": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "remediated_not_listed": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         },
         "credential_testing": {
           "type": "object",
@@ -842,6 +924,28 @@
                   "additionalProperties": {
                     "type": "object",
                     "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                },
+                "per_account": {
+                  "type": "object",
+                  "$comment": "Since 2.54. Each account's offline result counted over every account the block records, this scan's and an earlier scan's alike, as the account list states it: recovered (cracked offline, a password found stored in the environment excluded), resisted and truncated (only for an account no method recovered), and earlier_recovered (of recovered, those an earlier scan recovered).",
+                  "properties": {
+                    "recovered": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "resisted": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "truncated": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "earlier_recovered": {
                       "type": "integer",
                       "minimum": 0
                     }
@@ -1096,15 +1200,79 @@
             },
             "already_recovered": {
               "type": "object",
-              "$comment": "Since 2.25. Every account whose password the assessment holds, mapped to the route it came by (cracked_hash, guessed, environment, other). Not bounded by the account row limit. A finding whose kind of hash was never attacked for such an account reports it as already_recovered rather than not_tested, so a password ADscan holds is never rendered as one it did not reach. Never a password.",
+              "$comment": "Since 2.25. Every account whose password the assessment holds, mapped to the route it came by (cracked_hash, guessed, environment, other; since 2.49 set_by_assessment, and a password found stored reads environment even when its hash was later matched by the reuse pass). Not bounded by the account row limit. A finding whose kind of hash was never attacked for such an account reports it as already_recovered rather than not_tested, so a password ADscan holds is never rendered as one it did not reach. Never a password.",
               "additionalProperties": {
                 "type": "string",
                 "enum": [
                   "cracked_hash",
                   "guessed",
                   "environment",
+                  "set_by_assessment",
                   "other"
                 ]
+              }
+            },
+            "held": {
+              "type": "object",
+              "$comment": "Since 2.49. Every client-population account whose password the assessment holds, and how (adscan_core.reporting.held_credentials, the one derivation every surface reads). method: cracked (detail: the kind of hash), guessed (detail: the spray category or reuse), found_stored (detail: where: description, share, file, group_policy, autologon, vault, browser, lsa_secret, memory, dpapi, directory_secret, environment), set_by_assessment (detail: the step) or other. weak is true only for cracked and guessed: a password found stored shows it was exposed, not that it was weak, and one the assessment set shows neither. origin.kind is this_scan or earlier_scan (then original_method is the method that scan recorded). epoch is the password epoch the fact applies to (pwdlastset, kvno) when known. Not bounded by the account row limit. Never a password or a hash.",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "method": {
+                    "type": "string",
+                    "enum": [
+                      "cracked",
+                      "guessed",
+                      "found_stored",
+                      "set_by_assessment",
+                      "other"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string"
+                  },
+                  "weak": {
+                    "type": "boolean"
+                  },
+                  "origin": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "this_scan",
+                          "earlier_scan"
+                        ]
+                      },
+                      "at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  },
+                  "original_method": {
+                    "type": "string"
+                  },
+                  "evidence": {
+                    "type": "string"
+                  },
+                  "pass": {
+                    "type": "string"
+                  },
+                  "epoch": {
+                    "type": "object"
+                  }
+                }
+              }
+            },
+            "held_counts": {
+              "type": "object",
+              "$comment": "Since 2.49. The held map counted per method (cracked, guessed, found_stored, set_by_assessment, other), plus weak (cracked + guessed).",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
               }
             },
             "accounts_not_listed": {
@@ -1121,7 +1289,7 @@
         },
         "exposure_kpis": {
           "type": "object",
-          "$comment": "The exposure figures the deliverables and the web platform print, stamped by the engine and versioned by its own schema_version. Since 2.16 it may carry validated_accounts: an object of compromise class to the count of ordinary (Tier 2) accounts holding a route of that class that ADscan executed end to end, never a route proven only in part. Only domain_breaker is stamped today. Absent when the count cannot be stated (a validated route whose accounts were never named, or no tier data)."
+          "$comment": "The exposure figures the deliverables and the web platform print, stamped by the engine and versioned by its own schema_version. Since 2.16 it may carry validated_accounts: an object of compromise class to the count of ordinary (Tier 2) accounts holding a route of that class that ADscan executed end to end, never a route proven only in part. Only domain_breaker is stamped today. Absent when the count cannot be stated (a validated route whose accounts were never named, or no tier data). Since 2.48, when the scan derived each object's Compromise Reach: account_reach_basis (\"object_reach\": the per-class account figures count every account whose best reach is that class, united with the accounts the listed routes name), reach_completeness (per class, the accounts that reach it with no listed route: a capped list and the exact count, and how many listed accounts the reach does not place there) and reach_by_class (per reach class plus none, the accounts that may start a route (a password a person sets, not Tier 0) whose best reach is that class; every such account counted once). The per-class account figures count only those accounts too."
         },
         "exposure_score": {
           "type": "object"
@@ -1183,7 +1351,7 @@
         },
         "resource_coverage": {
           "type": "object",
-          "$comment": "Since 2.6. Every pipeline stage that stopped at the memory ceiling for this domain (adscan_core/reporting/resource_coverage.py): stage is collection, graph_build, graph_export, attack_paths, report or unknown (no stage was running); examined and total count the stage's unit; statement is the sentence the report prints. Absent when every stage finished. Since 2.12 a stage may also be mssql_post_auth (the work on a database server after sign-in) or mssql_file_review (the file listing on a database server), and reason may be listing_limit: the listing stopped at its fixed bound, with examined the files listed. Since 2.13 a stage may also be winrm_post_auth (the file search on a host over Windows Remote Management after sign-in) or winrm_file_review (the file listing on such a host, which stops at a fixed bound the same way), share_mapping (the file review of network shares, counted in shares, stopped for memory) or share_file_listing (shares whose file listing was cut short: examined counts the shares listed whole, total every share listed), and reason may also be listing_incomplete: a listing ran out of its time budget or ended on an error. Since 2.14 a stage may also be share_content_review (the review of file contents on network shares: examined counts the shares every phase read whole, total every share reviewed), and reason may be disk_limit: the copies the review may hold at one time reached their bound, or files flagged for a manual look could not all be kept. Since 2.15 a stage may also be winrm_content_review (the review of file contents on a host over Windows Remote Management, counted in hosts) or mssql_content_review (the review of file contents on a database server, counted in database servers), recorded on the same disk_limit bound. Since 2.46 a stage may also be share_content_analysis (the analysis of the files the review of network shares copied: the credential scan of each file and the parsing of archives and dumps, counted in files, stopped for memory; examined counts the files analysed, total every file the analysis had in front of it).",
+          "$comment": "Since 2.6. Every pipeline stage that stopped at the memory ceiling for this domain (adscan_core/reporting/resource_coverage.py): stage is collection, graph_build, graph_export, attack_paths, report or unknown (no stage was running); examined and total count the stage's unit; statement is the sentence the report prints. Absent when every stage finished. Since 2.12 a stage may also be mssql_post_auth (the work on a database server after sign-in) or mssql_file_review (the file listing on a database server), and reason may be listing_limit: the listing stopped at its fixed bound, with examined the files listed. Since 2.13 a stage may also be winrm_post_auth (the file search on a host over Windows Remote Management after sign-in) or winrm_file_review (the file listing on such a host, which stops at a fixed bound the same way), share_mapping (the file review of network shares, counted in shares, stopped for memory) or share_file_listing (shares whose file listing was cut short: examined counts the shares listed whole, total every share listed), and reason may also be listing_incomplete: a listing ran out of its time budget or ended on an error. Since 2.14 a stage may also be share_content_review (the review of file contents on network shares: examined counts the shares every phase read whole, total every share reviewed), and reason may be disk_limit: the copies the review may hold at one time reached their bound, or files flagged for a manual look could not all be kept. Since 2.15 a stage may also be winrm_content_review (the review of file contents on a host over Windows Remote Management, counted in hosts) or mssql_content_review (the review of file contents on a database server, counted in database servers), recorded on the same disk_limit bound. Since 2.50 a stage may also be share_content_analysis (the analysis of the files the review of network shares copied: the credential scan of each file and the parsing of archives and dumps, counted in files, stopped for memory; examined counts the files analysed, total every file the analysis had in front of it). Since 2.51 a stage may also be share_document_reading (the reading of the documents the review of network shares copied, counted in documents) with reason documents_unreadable: some documents could not be read because they are protected with a password, damaged or incomplete, or above the size the review reads; examined counts the documents read, total every document the review had in front of it, and the entry carries unread_documents with the breakdown.",
           "properties": {
             "complete": {
               "type": "boolean"
@@ -1221,6 +1389,21 @@
                   "run_id": {
                     "type": "string",
                     "$comment": "Since 2.7. The run that recorded the stop: the same run does not retry a stopped graph build, a later run does and clears the stop on success."
+                  },
+                  "unread_documents": {
+                    "type": "object",
+                    "$comment": "Since 2.51. On a share_document_reading entry (reason documents_unreadable): {protected, damaged, too_large}, how many documents were not read for each reason. The sentence is derived from these counts in the report language.",
+                    "properties": {
+                      "protected": {
+                        "type": "integer"
+                      },
+                      "damaged": {
+                        "type": "integer"
+                      },
+                      "too_large": {
+                        "type": "integer"
+                      }
+                    }
                   }
                 },
                 "required": [
@@ -1248,6 +1431,7 @@
         "vantage_coverage": {
           "type": "object"
         },
+        "tier_overrides": {"type": "object", "$comment": "From 2.46: the client's Privilege-Tier corrections applied when the attack graph was built (the attack graph's root tier_overrides block): applied, refused (refused_reason broad_identity, builtin_locked, control_locked, group_floor or locked_tier0), an applied one with optional warnings and, for a group, effect and unmatched entries, each with the object, the tier the client assigned, the engine's own verdict (engine_tier, engine_basis) and set_by / set_at / reason.", "properties": {"applied": {"type": "array", "items": {"type": "object"}}, "refused": {"type": "array", "items": {"type": "object"}}, "unmatched": {"type": "array", "items": {"type": "object"}}}},
         "forest_dns_name": {
           "type": "string",
           "$comment": "Since 2.39. DNS name of the forest root this domain belongs to, from the engine's forest record (CLDAP netlogon answer or WITHIN_FOREST trusts; never guessed from the name). Absent when the forest is unknown. Read by the scope block every deliverable prints (adscan_core.reporting.assessment_scope_block)."
@@ -1296,7 +1480,7 @@
         },
         "details": {
           "type": "object",
-          "$comment": "Opaque per finding key. Since 2.31 each entry of a file finding's secret_locations (smb_share_secrets) may carry readers: who can read that file and on what proof, from the share read set ({principals: [{sid, label, verification, method}], others: [same shape], source_basis, verification_reason}). verification is one of self_mxac, ntfs_computed, folder_acl_only, share_acl_only. source_basis scan_account_read means no read set was measured for the share and principals names the account that read the file, whose own access is proven. The attack step built from the same file carries the same record on notes.origins[*].readers. Since 2.42 an AD CS finding's attack_graph_edges[*].notes may carry adcs_instances, ca_used_for_run and ca_host_used_for_run (see adscan.attack_graph/2, notes), and each template (type template) or authority (type ca) entry of _affected_assets_struct carries adcs_state (executed, attempted, confirmed_by_configuration, data_gap, not_run or hygiene: its state as an instance of the step) and adcs_state_label."
+          "$comment": "Opaque per finding key. Since 2.31 each entry of a file finding's secret_locations (smb_share_secrets) may carry readers: who can read that file and on what proof, from the share read set ({principals: [{sid, label, verification, method}], others: [same shape], source_basis, verification_reason}). verification is one of self_mxac, ntfs_computed, folder_acl_only, share_acl_only. source_basis scan_account_read means no read set was measured for the share and principals names the account that read the file, whose own access is proven. The attack step built from the same file carries the same record on notes.origins[*].readers. Since 2.42 an AD CS finding's attack_graph_edges[*].notes may carry adcs_instances, ca_used_for_run and ca_host_used_for_run (see adscan.attack_graph/2, notes), and each template (type template) or authority (type ca) entry of _affected_assets_struct carries adcs_state (executed, attempted, confirmed_by_configuration, data_gap, not_run or hygiene: its state as an instance of the step) and adcs_state_label. Since 2.47 a finding built from attack-step instances carries severity_instances: [{vector, from, to, relation}], one per graded instance, worst first, which the finding's adscan_severity is graded from. Since 2.52 each entry of a file finding's secret_locations may carry likelihood: high, medium or low, how likely the value found there is a password someone chose (the share secret engine's judge band; the highest band of the values found at that place). Absent when the value was not graded. Since 2.55 a _affected_assets_struct entry may be of type ou (an organizational unit) or container (a directory container), typed from the graph node kind; such an entry is identified by its distinguished name and carries dn. A template entry (type template) of an AD CS finding carries location, the certification authority it is an instance on: a template published by several authorities is one entry per authority, each with its own adcs_state."
         },
         "evidence": {
           "type": "array",
@@ -1348,6 +1532,53 @@
         "adscan_severity_elevated": {
           "type": "boolean"
         },
+        "adscan_severity_score": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "$comment": "Since 2.47. The rating on ADscan's internal 0-100 scale, for ordering only; client surfaces print the band and the vector, never this number. adscan_priority_score (0-10) carries the same value divided by ten for the deprecation window."
+        },
+        "adscan_severity_model": {
+          "type": "string",
+          "$comment": "Since 2.47. Present when the per-instance severity model graded the finding from its attack-step instances (details.severity_instances): the model version, e.g. 1.2."
+        },
+        "adscan_severity_vector": {
+          "type": "string",
+          "pattern": "^ads[0-9]+\\.",
+          "$comment": "Since 2.47. The ADscan severity vector of the worst instance: ads<major>.<technique>.<jump>.<control>.<reach>.<evidence>[.k-<account flags>]. The public ADscan severity calculator reads the same string. The prefix names the vector major: ads2 is model 1.2 (since 2.46); a vector of an earlier major (ads1) recomputes only from the archived tables of that major (adscan_core.severity_model.archive_tables)."
+        },
+        "adscan_severity_reason": {
+          "type": "object",
+          "$comment": "Since 2.47. The worst instance's factors as stable keys: rule, technique, jump, control, reach, evidence."
+        },
+        "adscan_severity_distribution": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "$comment": "Since 2.47. Graded instances per band."
+        },
+        "adscan_severity_method": {
+          "enum": ["instance_model", "posture_rule"],
+          "$comment": "Since 2.47. Which method produced the final grade: instance_model when the per-instance attack-step model graded at least one instance of the finding (its band is then the model band, never raised by the per-finding rule), posture_rule when the model graded none (a configuration, or a CVE or coercion the scanner observes). Present on every rated finding."
+        },
+        "adscan_severity_previous": {
+          "type": "object",
+          "properties": {
+            "band": {"$ref": "#/$defs/severity"},
+            "method": {"enum": ["pre_model"]}
+          },
+          "$comment": "Since 2.47. The grade an engine older than the per-instance model gave the finding (method pre_model), kept the first time a later engine re-grades it. Lets a report state that a band moved because the grading method changed, and only when one did. Never cleared."
+        },
+        "adscan_severity_tables": {
+          "type": "string",
+          "$comment": "Since 2.47. The first 12 hex of the severity-model tables fingerprint the vector was graded under, so a printed vector recomputes at a pinned model. Present only when the instance model graded the finding."
+        },
+        "adscan_severity_reach": {
+          "type": "object",
+          "$comment": "Since 2.47. The worst instance's reach as the client reads it: n of N enabled accounts outside Tier 0, a sample of who (reachers) with the overflow, whether it is reachable unauthenticated, routes_to_domain (how many routes to domain compromise start here) and account_routes (for a step that exposes a credential, how many routes the exposed account starts). Present only when the instance model graded the finding."
+        },
         "severity_once_confirmed": {
           "$ref": "#/$defs/severity",
           "$comment": "Since 2.22. Present only while the finding rests on an inference the client has to confirm (adscan_core.reporting.finding_confidence): severity then holds the grade the evidence supports, and this field the grade the finding takes once confirmed."
@@ -1389,7 +1620,7 @@
         },
         "details": {
           "type": "object",
-          "$comment": "Opaque per key. Since 2.19 the password_hygiene entry's details may carry recovered_by_pass ({counts: {pass: n}, executed: [pass], total: the sum of counts, unattributed: recoveries no pass accounts for}, so total + unattributed equals recovered_total; pass is one of reuse, account_context, org_context, language, generic, kaonashi; a pass absent from executed did not run), predictable_pattern_count (how many recovered passwords follow a predictable pattern, null when none were analysed) and predictable_assessed_total (how many were analysed). Counts only, never an account or a password. Since 2.23 it may also carry latent_disabled, the disabled accounts kept apart from the figures: accounts (the disabled accounts extracted, by name; krbtgt and the built-in Guest, DefaultAccount and WDAGUtilityAccount are never listed), recovered (each disabled account whose password was recovered: account, tier, last_logon as a date or empty, last_logon_days or null) and reuse_with_enabled (each password a disabled account shares with enabled accounts: disabled_accounts, enabled_accounts, recovered, enabled_segment_counts). Names and tiers only, never a password or a hash."
+          "$comment": "Opaque per key. Since 2.19 the password_hygiene entry's details may carry recovered_by_pass ({counts: {pass: n}, executed: [pass], total: the sum of counts, unattributed: recoveries no pass accounts for}, so total + unattributed equals recovered_total; pass is one of reuse, account_context, org_context, language, generic, kaonashi; a pass absent from executed did not run), predictable_pattern_count (how many recovered passwords follow a predictable pattern, null when none were analysed) and predictable_assessed_total (how many were analysed). Counts only, never an account or a password. Since 2.23 it may also carry latent_disabled, the disabled accounts kept apart from the figures: accounts (the disabled accounts extracted, by name; krbtgt and the built-in Guest, DefaultAccount and WDAGUtilityAccount are never listed), recovered (each disabled account whose password was recovered: account, tier, last_logon as a date or empty, last_logon_days or null) and reuse_with_enabled (each password a disabled account shares with enabled accounts: disabled_accounts, enabled_accounts, recovered, enabled_segment_counts). Names and tiers only, never a password or a hash. Since 2.49 its recovered figures (recovered_total, recovered_accounts, segments, tier0_recovered_accounts, high_value_recovered, recovered_by_pass, the pattern counts) count WEAK passwords only (cracked or guessed, per credential_testing.held), and held_not_weak lists every other held password apart ({account, method, detail}: found_stored or set_by_assessment or other) with held_not_weak_total, so a password found stored or set by the assessment is never counted as weak."
         },
         "evidence": {
           "type": "array",

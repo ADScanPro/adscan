@@ -40,6 +40,8 @@ exit pass stays the safety net for both.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_internal.services.ledger_guard import active_ledger, ledger_or_warn
 
 from typing import Any
@@ -431,7 +433,7 @@ def execute_deferred_mssql_admin_account_reverts(
         # declined delete is never a silent orphan — it is settled to
         # manual_required with the native remediation command so the kept
         # account is a DISCLOSED artifact in the cleanup report.
-        keep_account = not confirm_ask(
+        keep_account = not _prompt_events.ask_as("mssql_admin_account_cleanup.execute_deferred_mssql_admin_account_reverts", confirm_ask)(
             f"Delete the privileged account ADscan created ({account_label})?",
             default=True,
         )

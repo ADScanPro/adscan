@@ -319,6 +319,8 @@ class EffectiveReadSet:
 
 def _contains(outer: str, inner: str, membership: SidMembership | None) -> bool:
     """Every principal of ``inner`` is in ``outer``, provably."""
+    # Default built-in memberships stay off: an effective read must be proven,
+    # and an administrator can remove Authenticated Users from BUILTIN\\Users.
     if sid_population_contains(outer, inner):
         return True
     if membership is None:

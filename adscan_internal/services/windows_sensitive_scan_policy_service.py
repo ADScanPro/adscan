@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from typing import Any
@@ -30,7 +32,7 @@ class WindowsSensitiveScanPolicyService:
                 "Skip sensitive-data analysis",
             ]
             if callable(selector):
-                idx = selector(
+                idx = _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.select_analysis_mode.select_sensitive_data_analysis", selector)(
                     f"Select {workflow_label} sensitive-data analysis mode:",
                     options,
                     default_idx=0,
@@ -45,7 +47,7 @@ class WindowsSensitiveScanPolicyService:
         ]
         if callable(selector):
             idx = int(
-                selector(
+                _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.select_analysis_mode.select_sensitive_data_analysis_2", selector)(
                     f"Select {workflow_label} sensitive-data analysis mode:",
                     options,
                     default_idx=0,
@@ -90,8 +92,8 @@ class WindowsSensitiveScanPolicyService:
             )
         confirmer = getattr(shell, "_questionary_confirm", None)
         if callable(confirmer):
-            return bool(confirmer(prompt, default=True))
-        return Confirm.ask(prompt, default=True)
+            return bool(_prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_with_deeper_scan.confirmer", confirmer)(prompt, default=True))
+        return _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_with_deeper_scan.confirm_ask", Confirm.ask)(prompt, default=True)
 
     def should_continue_with_heavy_artifacts(
         self,
@@ -110,12 +112,12 @@ class WindowsSensitiveScanPolicyService:
             return False
         prompt = (
             f"Do you want to continue with heavy {workflow_label} artifact analysis "
-            "(ZIP/DMP/PCAP/VDI)? This is slower and more resource-intensive."
+            "(ZIP archives and memory dumps)? This is slower and more resource-intensive."
         )
         confirmer = getattr(shell, "_questionary_confirm", None)
         if callable(confirmer):
-            return bool(confirmer(prompt, default=True))
-        return Confirm.ask(prompt, default=True)
+            return bool(_prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_with_heavy_artifacts.confirmer", confirmer)(prompt, default=True))
+        return _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_with_heavy_artifacts.confirm_ask", Confirm.ask)(prompt, default=True)
 
     def select_ai_triage_scope(self, *, shell: Any) -> str | None:
         """Select one AI triage scope after filesystem mapping."""
@@ -131,7 +133,7 @@ class WindowsSensitiveScanPolicyService:
         selector = getattr(shell, "_questionary_select", None)
         if not callable(selector):
             return "credentials"
-        selected_idx = selector("AI triage scope:", options, default_idx=0)
+        selected_idx = _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.select_ai_triage_scope", selector)("AI triage scope:", options, default_idx=0)
         if selected_idx is None:
             return "credentials"
         if selected_idx == 1:
@@ -152,8 +154,8 @@ class WindowsSensitiveScanPolicyService:
         prompt = f"Do you want AI to inspect these prioritized {workflow_label} files?"
         confirmer = getattr(shell, "_questionary_confirm", None)
         if callable(confirmer):
-            return bool(confirmer(prompt, default=True))
-        return Confirm.ask(prompt, default=True)
+            return bool(_prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_inspect_ai_prioritized_files.confirmer", confirmer)(prompt, default=True))
+        return _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_inspect_ai_prioritized_files.confirm_ask", Confirm.ask)(prompt, default=True)
 
     def should_continue_after_ai_findings(
         self,
@@ -176,8 +178,8 @@ class WindowsSensitiveScanPolicyService:
         )
         confirmer = getattr(shell, "_questionary_confirm", None)
         if callable(confirmer):
-            return bool(confirmer(prompt, default=default_continue))
-        return Confirm.ask(prompt, default=default_continue)
+            return bool(_prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_after_ai_findings.confirmer", confirmer)(prompt, default=default_continue))
+        return _prompt_events.ask_as("windows_sensitive_scan_policy.WindowsSensitiveScanPolicyService.should_continue_after_ai_findings.confirm_ask", Confirm.ask)(prompt, default=default_continue)
 
 
 __all__ = ["WindowsSensitiveScanPolicyService"]

@@ -24,6 +24,8 @@ reaches any of this: its runtime image bakes the corpus in.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import hashlib
 import os
 import threading
@@ -398,7 +400,7 @@ def ensure_audit_wordlist_before_crack(shell: Any, wordlists_dir: str) -> None:
         if not is_non_interactive(shell):
             asset = store.current_asset()
             size_note = f" ({_mb(asset.xz_size)}, once)" if asset.xz_size else " (once)"
-            if not confirm_ask(
+            if not _prompt_events.ask_as("audit_wordlist_fetch.ensure_audit_wordlist_before_crack", confirm_ask)(
                 "The audit wordlist is not on this machine. Download it now"
                 f"{size_note}?",
                 default=True,

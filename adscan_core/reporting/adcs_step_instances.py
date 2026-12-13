@@ -37,6 +37,7 @@ backend call it.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, PROVEN_STATUSES
 from typing import Any, Final, Mapping, Sequence
 
 from adscan_core.reporting.i18n import pgettext, pgettext_noop, tr
@@ -71,8 +72,8 @@ _REACH_UNREACHABLE: Final[str] = "unreachable"
 _REACH_ORPHANED: Final[str] = "orphaned"
 _REACH_NOT_CONTACTED: Final[str] = "not_contacted"
 
-_PROVEN_STATUSES: Final[frozenset[str]] = frozenset({"success", "exploited", "domain_compromised"})
-_ATTEMPTED_STATUSES: Final[frozenset[str]] = frozenset({"attempted", "failed", "error"})
+_PROVEN_STATUSES: Final[frozenset[str]] = PROVEN_STATUSES
+_ATTEMPTED_STATUSES: Final[frozenset[str]] = FAILED_STATUSES
 #: Only a run that found no authority answering makes an instance a data gap. An
 #: ``unsupported`` step (detected and not exercised) leaves each instance at its
 #: reach: an authority that answered stays "mapped, not executed", never "did not
@@ -192,7 +193,28 @@ def step_instance_records(notes: Any) -> list[dict[str, str]]:
         records = [dict(entry) for entry in stored if isinstance(entry, Mapping)]
         if records:
             return records
-    return build_step_instances(notes_map.get("vulnerable_resources"), notes_map.get("publishing_cas"))
+    built = build_step_instances(notes_map.get("vulnerable_resources"), notes_map.get("publishing_cas"))
+    if built:
+        return built
+    # A step recorded by its run alone (an authority escalation relayed at run
+    # time carries no resources): the authority the run went through is its
+    # instance, so the step still names the authority it was proven on. The
+    # run's template there is the vehicle, not the weakness, so it is no
+    # instance of its own.
+    ca_used = _clean(notes_map.get(CA_USED_KEY))
+    ca_host_used = _clean(notes_map.get(CA_HOST_USED_KEY)).rstrip(".").lower()
+    if ca_used or ca_host_used:
+        return [
+            {
+                "template": "",
+                "template_object_id": "",
+                "template_dn": "",
+                "ca": ca_used.split("@", 1)[0].strip(),
+                "ca_host": ca_host_used,
+                "reach": _REACH_REACHABLE,
+            }
+        ]
+    return []
 
 
 def _template_keys(instance: Mapping[str, Any]) -> set[str]:
@@ -444,10 +466,49 @@ def object_instance_state(
     states = [
         str(i.get("state") or "")
         for i in instances
-        if (template_key and template_key in _template_keys(i))
+        if (
+            template_key
+            and template_key in _template_keys(i)
+            # A template named WITH its authority is that one instance.
+            and (not ca_key or ca_key in _ca_keys(i))
+        )
         or (not template_key and ca_key and ca_key in _ca_keys(i))
     ]
     return _strongest(states)
+
+
+def template_authorities(
+    instances: Sequence[Mapping[str, Any]], *names: Any
+) -> list[dict[str, str]]:
+    """The authorities a template is an instance on, the strongest state first.
+
+    ``names`` are the spellings the template may carry (display name, common
+    name, object id); an instance matches when any of them is one of its
+    template keys. Each entry is ``{"ca", "ca_host"}``, one per authority, so a
+    template published by two authorities is named as two instances. ``[]`` when
+    no instance of the template records an authority.
+    """
+    keys = {_key(name) for name in names if _key(name)}
+    if not keys:
+        return []
+    order = {state: rank for rank, state in enumerate(INSTANCE_STATES)}
+    matched = [
+        i
+        for i in instances
+        if keys & _template_keys(i) and (_clean(i.get("ca")) or _clean(i.get("ca_host")))
+    ]
+    matched.sort(key=lambda i: (order.get(str(i.get("state") or ""), len(order)), _key(i.get("ca"))))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for instance in matched:
+        ca = _clean(instance.get("ca"))
+        host = _clean(instance.get("ca_host"))
+        ident = _key(ca or host)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        out.append({"ca": ca or host, "ca_host": host})
+    return out
 
 
 _SHORT_MARKERS: Final[dict[str, str]] = {
@@ -514,4 +575,5 @@ __all__ = [
     "step_instance_records",
     "step_instance_views",
     "step_state_from_instances",
+    "template_authorities",
 ]

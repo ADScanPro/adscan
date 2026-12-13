@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 import json
-from pathlib import Path
 from typing import Any
 
 from rich.box import ROUNDED
@@ -13,6 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from adscan_core.graph_file_reader import inventory_file_in_dir
 from adscan_core.rich_output import get_console
 from adscan_core.theme import ADSCAN_PRIMARY, ADSCAN_PRIMARY_DIM
 from adscan_internal import print_info, print_info_debug, print_warning, telemetry
@@ -504,9 +506,7 @@ def _load_computer_inventory_index(
     knowing which form ``winrm/ips.txt`` (or any other target file) used.
     """
 
-    inventory_path = Path(
-        domain_subpath(workspace_dir, domains_dir, domain, "inventory", "computers.json")
-    )
+    inventory_path = inventory_file_in_dir(domain_subpath(workspace_dir, domains_dir, domain), "computers.json")
     try:
         if not inventory_path.exists() or inventory_path.stat().st_size == 0:
             return {}
@@ -900,7 +900,7 @@ def maybe_offer_pivot_opportunity_followup(
             for item in candidates
         ]
         selected_options = (
-            shell._questionary_checkbox(  # type: ignore[attr-defined]
+            _prompt_events.ask_as("pivot_opportunity.maybe_offer_pivot_opportunity_followup.questionary_checkbox", shell._questionary_checkbox)(  # type: ignore[attr-defined]
                 prompt_text,
                 options,
                 default_values=options,
@@ -965,7 +965,7 @@ def maybe_offer_pivot_opportunity_followup(
             for item in candidates
         ]
         selected_options = (
-            shell._questionary_checkbox(  # type: ignore[attr-defined]
+            _prompt_events.ask_as("pivot_opportunity.maybe_offer_pivot_opportunity_followup.questionary_checkbox_2", shell._questionary_checkbox)(  # type: ignore[attr-defined]
                 prompt_text,
                 options,
                 default_values=options,
@@ -1011,7 +1011,7 @@ def maybe_offer_pivot_opportunity_followup(
         confirmer = getattr(shell, "_questionary_confirm", None)
         rerun = (
             bool(
-                confirmer(
+                _prompt_events.ask_as("pivot_opportunity.maybe_offer_pivot_opportunity_followup.previously_tested_pivot_capable", confirmer)(
                     "Previously tested pivot-capable access paths exist but none are confirmed. Re-check them now?",
                     default=False,
                 )

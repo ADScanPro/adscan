@@ -1471,53 +1471,23 @@ def _persist_defensive_posture_inventory(
         print_info_debug(f"[intelligence] defensive posture inventory write failed: {exc}")
 
 
-#: The finding for a password an earlier scan recovered and nobody changed.
-KNOWN_UNROTATED_PASSWORD_FINDING_KEY = "password_known_not_rotated"
+def _observe_collected_password_epochs(shell: Any, domain: str, result: Any) -> None:
+    """Record in the credential testing ledger the password epochs the collection just read.
 
-
-def _record_known_unrotated_password_finding(
-    shell: Any,
-    domain: str,
-    result: Any,
-    safe_record: Any,
-) -> None:
-    """Record the accounts that still have a password an earlier scan recovered.
-
-    The collection just read each account's key version (``kvno``) and
-    ``pwdLastSet``; the credential testing ledger holds when an earlier scan of
-    this workspace recovered which account's password, per password epoch. An
-    account whose epoch is unchanged since that recovery still authenticates
-    with a password that was reported. The epochs are also recorded in the
-    ledger here (for the accounts it holds), which is what dates a password
-    change between two scans. Names and dates only: never the password.
+    The collection read each active account's key version (``kvno``) and
+    ``pwdLastSet``. Recording them for the accounts the ledger holds is what
+    dates a password change between two scans, so a later scan does not repeat
+    tests against a password already tested and re-tests one that changed.
+    Names and epochs only: never the password.
     """
     from adscan_internal.services.credential_ledger_state import (  # noqa: PLC0415
         epochs_from_collected_users,
-        known_unrotated_passwords,
         observe_collected_epochs,
     )
 
     epochs = epochs_from_collected_users(getattr(result, "nodes", {}).values())
-    if not epochs:
-        return
-    rows = known_unrotated_passwords(shell, domain, epochs=epochs)
-    observe_collected_epochs(shell, domain, epochs)
-    if not rows:
-        return
-    safe_record(
-        key=KNOWN_UNROTATED_PASSWORD_FINDING_KEY,
-        details={
-            "count": len(rows),
-            "oldest_known_since": rows[0]["known_since"],
-            # One record per account, oldest first, with the date its password
-            # was first recovered: the affected-assets qualifier shows it.
-            "accounts": [
-                {"samaccountname": row["account"], "known_since": row["known_since"][:10]}
-                for row in rows
-            ],
-            "username": rows[0]["account"],
-        },
-    )
+    if epochs:
+        observe_collected_epochs(shell, domain, epochs)
 
 
 def _record_recovered_password_finding(
@@ -1528,9 +1498,9 @@ def _record_recovered_password_finding(
 ) -> None:
     """Record the measured password-recovery outcome as a client finding.
 
-    Intersects the ONE recovered set (``services.recovered_password_finding``:
-    the credential store's client-side recoveries and the credential-testing
-    derivation) with the ENABLED-user population. The ratio is against enabled
+    Intersects EVERY held cleartext password (cracked, guessed or found stored:
+    the held classification ``credential_testing_state.held_credential_map``)
+    with the ENABLED-user population. The ratio is against enabled
     users because that is the population the client can act on and the only
     denominator they can check against their own directory, and the severity
     keys on the admin-like count rather than the volume. The same derivation
@@ -1560,21 +1530,22 @@ def _record_recovered_password_finding(
         if getattr(entry, "is_admin_like", False)
         and str(getattr(entry, "samaccountname", "") or "").strip()
     ]
-    extra: list[str] = []
+    held: dict[str, Any] = {}
     try:
         from adscan_internal.services.credential_testing_state import (  # noqa: PLC0415
-            recovered_account_set,
+            held_credential_map,
         )
 
-        extra = list(recovered_account_set(shell, domain))
-    except Exception as exc:  # noqa: BLE001 - the store alone still reports
+        held = held_credential_map(shell, domain)
+    except Exception as exc:  # noqa: BLE001 - no classification, no finding yet
+        telemetry.capture_exception(exc)
         print_exception(exception=exc)
     details = recovered_password_finding_details(
         shell,
         domain,
         enabled_usernames=enabled,
         admin_like_usernames=admin_like,
-        extra_recovered=extra,
+        held=held,
     )
     if details is None:
         return
@@ -1916,18 +1887,17 @@ def _persist_collector_findings(
         print_exception(exception=exc)
         print_info_debug(f"[intelligence] recovered-password finding failed: {exc}")
 
-    # ── Passwords an earlier scan recovered and nobody changed ──
-    # Recorded HERE for the same reason: the collection holds the key versions
-    # just read, and the credential testing ledger holds what earlier scans
-    # recovered. The finding is the date gap between the two.
+    # ── Password epochs read by the collection, recorded in the ledger ──
+    # The collection holds the key versions just read; the credential testing
+    # ledger dates a password change between two scans from them.
     try:
-        _record_known_unrotated_password_finding(shell, domain, result, _safe_record)
-    except Exception as exc:  # noqa: BLE001 — a finding never breaks persistence
+        _observe_collected_password_epochs(shell, domain, result)
+    except Exception as exc:  # noqa: BLE001 — a ledger write never breaks persistence
         from adscan_internal import telemetry as _tel
 
         _tel.capture_exception(exc)
         print_exception(exception=exc)
-        print_info_debug(f"[intelligence] known-unrotated-password finding failed: {exc}")
+        print_info_debug(f"[intelligence] password epoch observation failed: {exc}")
 
     # ── Shadow credentials ────────────────────────────────────────────────
     shadow = getattr(result, "shadow_credential_findings", None) or []
@@ -3454,11 +3424,14 @@ def _adcs_edge_display_status(edge: dict[str, Any]) -> str:
     stays ``attempted`` and never attributes the stop to a defensive control;
     everything else (``discovered`` / unset) is ``theoretical``.
     """
-    from adscan_internal.services.path_state import _PROVEN_STATUSES
+    from adscan_core.reporting.step_evidence import (  # noqa: PLC0415
+        is_failed_step,
+        is_proven_status,
+    )
 
     status = str(edge.get("status") or "").strip().lower()
     notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
-    if status in _PROVEN_STATUSES:
+    if is_proven_status(status):
         return "confirmed"
     if _note_flag_is_true(notes.get("esc15_confirmed")) or _note_flag_is_true(
         notes.get("esc14_confirmed")
@@ -3468,7 +3441,7 @@ def _adcs_edge_display_status(edge: dict[str, Any]) -> str:
         return "hardened"
     if _note_flag_is_true(notes.get("confirmation_pending")) or status == "unsupported":
         return "confirmation-pending"
-    if status == "attempted":
+    if is_failed_step(status, notes):
         return "attempted"
     return "theoretical"
 

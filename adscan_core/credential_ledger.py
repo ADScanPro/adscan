@@ -84,6 +84,9 @@ KNOWN_PASSWORDS_SCHEMA = "adscan.credential_ledger_known/1"
 MAX_EPOCHS_PER_ACCOUNT = 3
 MAX_CANDIDATES_PER_EPOCH = 256
 MAX_RUNS_PER_EPOCH = 64
+#: Outbox results of the password recovery job store already applied to this
+#: workspace (``adscan_core.password_recovery_store``), oldest dropped first.
+MAX_APPLIED_RECOVERIES = 4096
 
 #: A crack pass that ran to its end.
 RUN_COMPLETED = "completed"
@@ -270,6 +273,34 @@ def same_password(a: PasswordEpoch | None, b: PasswordEpoch | None) -> bool:
     return False
 
 
+def different_password(a: PasswordEpoch | None, b: PasswordEpoch | None) -> bool:
+    """Whether two epochs are provably DIFFERENT passwords (the mirror of :func:`same_password`).
+
+    Not the negation of :func:`same_password`: an epoch pair neither function
+    can settle (one side has no signal both sides share) is neither the same
+    nor a change. A figure that claims a password was changed (the password
+    recovery history) asks this, so an unprovable pair is never reported as a
+    remediation. The same signal order decides: the key version when both carry
+    it, then ``pwdLastSet``, then the keyed secret fingerprint.
+    """
+    if a is None or b is None:
+        return False
+    if a.kvno is not None and b.kvno is not None:
+        return a.kvno != b.kvno
+    if a.pwdlastset is not None and b.pwdlastset is not None:
+        return a.pwdlastset != b.pwdlastset
+    if (
+        a.kvno is None
+        and b.kvno is None
+        and a.pwdlastset is None
+        and b.pwdlastset is None
+        and a.secret_fp
+        and b.secret_fp
+    ):
+        return a.secret_fp != b.secret_fp
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Fingerprints                                                                 #
 # --------------------------------------------------------------------------- #
@@ -440,6 +471,10 @@ class CredentialLedger:
         data = dict(payload) if isinstance(payload, Mapping) else {}
         domains = data.get("domains")
         self.domains: dict[str, Any] = dict(domains) if isinstance(domains, Mapping) else {}
+        applied = data.get("recovery_applied")
+        self.applied: list[str] = (
+            [str(a) for a in applied if str(a)] if isinstance(applied, list) else []
+        )
 
     # -- persistence ------------------------------------------------------- #
 
@@ -454,7 +489,28 @@ class CredentialLedger:
         return cls(payload if isinstance(payload, Mapping) else None)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": LEDGER_SCHEMA, "domains": self.domains}
+        out: dict[str, Any] = {"schema": LEDGER_SCHEMA, "domains": self.domains}
+        if self.applied:
+            out["recovery_applied"] = list(self.applied)
+        return out
+
+    # -- password recovery results applied --------------------------------- #
+
+    def recovery_applied(self, result_id: str) -> bool:
+        """Whether the recovery result ``result_id`` was applied to this workspace.
+
+        Recorded HERE, in the ledger that travels with the snapshot, so a run
+        that applied a result but was never promoted applies it again later.
+        """
+        return str(result_id) in self.applied
+
+    def mark_recovery_applied(self, result_id: str) -> None:
+        rid = str(result_id or "")
+        if not rid or rid in self.applied:
+            return
+        self.applied.append(rid)
+        if len(self.applied) > MAX_APPLIED_RECOVERIES:
+            del self.applied[: len(self.applied) - MAX_APPLIED_RECOVERIES]
 
     def save(self, workspace_root: str | os.PathLike[str]) -> None:
         """Write the ledger atomically (0600)."""
@@ -1044,6 +1100,35 @@ def remember_known_password(
     return True
 
 
+def forget_known_password(known: dict[str, Any], domain: str, account: str, epoch: PasswordEpoch) -> bool:
+    """Drop the remembered plaintext of ``account`` at exactly ``epoch`` (in memory).
+
+    Called when a reuse of an earlier-recovered password fails its verifying
+    sign-in despite an equal epoch (an administrator reset to the same key
+    version, a stale ``pwdLastSet`` read): the remembered secret is no longer
+    valid for that epoch, so a later scan must not try it again. Only the
+    matching epoch is dropped; another epoch's remembered password stays.
+
+    Returns:
+        True when an entry was removed, False when none matched.
+    """
+    if not epoch.known:
+        return False
+    dkey, akey = domain_key(domain), account_key(account)
+    entries = (known.get(dkey) or {}).get(akey)
+    if not isinstance(entries, list):
+        return False
+    kept = [
+        item
+        for item in entries
+        if not (isinstance(item, Mapping) and same_password(PasswordEpoch.from_dict(item.get("epoch")), epoch))
+    ]
+    if len(kept) == len(entries):
+        return False
+    known[dkey][akey] = kept
+    return True
+
+
 def save_known_passwords(workspace_root: str | os.PathLike[str], known: Mapping[str, Any]) -> None:
     """Write the recovered plaintexts atomically (0600)."""
     from adscan_core import workspace_sealing as _sealing
@@ -1074,6 +1159,7 @@ def iter_known_passwords(known: Mapping[str, Any]) -> Iterator[str]:
 
 
 __all__ = [
+    "different_password",
     "KNOWN_PASSWORDS_FILENAME",
     "LEDGER_DIRNAME",
     "LEDGER_FILENAME",
@@ -1095,6 +1181,7 @@ __all__ = [
     "domain_key",
     "ensure_ledger_key",
     "file_digest",
+    "forget_known_password",
     "iter_known_passwords",
     "known_password_for",
     "ledger_dir",

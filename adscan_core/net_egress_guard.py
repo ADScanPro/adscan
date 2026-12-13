@@ -58,6 +58,18 @@ Never refused: loopback, link-local, multicast, the limited broadcast address,
 the unspecified address, the scanner's own interface addresses, Unix sockets and
 every non-IP family. An IPv4-mapped IPv6 address is judged as its IPv4 address.
 
+The same wrappers carry a second, independent hold: the OFFLINE ANALYSIS hold
+(:func:`hold_offline_analysis`). A run that only computes over a saved workspace
+(``adscan remediation``: the remediation plan and its simulations) promises to
+contact no host of the assessed environment. While the hold is on, every
+connection or datagram to a non-public address, to an address the workspace
+records for the environment, or to port 53 is refused, and so is the resolution
+of a name under one of the environment's DNS suffixes, whatever the scope says.
+Loopback, the scanner's own addresses and the product's configured endpoints
+(the licence proxy, the control queue) stay reachable. It is the net under the
+analysis' own checks (``adscan_core.offline_analysis``): a network fallback
+that is reached anyway fails before any packet leaves.
+
 What this guard cannot see (child processes, link-layer frames, sockets opened
 inside C extensions, a proxy's far side) is listed in the design
 (``docs/superpowers/specs/2026-11-13-asset-scope-allow-deny-list.md`` §5.3).
@@ -83,12 +95,16 @@ __all__ = (
     "PASS_THIS_PORT_ONLY",
     "REFUSAL_MARKER",
     "SIGNAL",
+    "OFFLINE_ANALYSIS",
     "has_address_verdict_provider",
+    "hold_offline_analysis",
     "install",
     "installed_primitives",
     "is_egress_refusal",
     "is_installed",
+    "offline_analysis_held",
     "recent_hits",
+    "release_offline_analysis",
     "reset_cache",
     "route_source_ip",
     "self_test",
@@ -128,6 +144,10 @@ NOT_IN_ALLOW_LIST = "not_in_allow_list"
 #: out of the engagement scope (the trust decision, or the engagement domain
 #: list). A deny-like decision: it never yields to the product's own endpoints.
 DOMAIN_OUTSIDE_SCOPE = "domain_outside_scope"
+
+#: Entry token of a refusal made by the offline analysis hold: the run analyses a
+#: saved workspace and contacts no host of the assessed environment.
+OFFLINE_ANALYSIS = "offline_analysis"
 
 #: Verdict tokens that mean "could not be confirmed inside the scope" (the
 #: knowledge that would cover the address has lapsed and could not be
@@ -178,6 +198,12 @@ def describe_refusal(entry: str) -> tuple[str, str]:
         return (
             "an address outside the scope's allow list",
             "the address is not in the engagement scope's allow list.",
+        )
+    if entry == OFFLINE_ANALYSIS:
+        return (
+            "a host of the assessed environment, during an offline analysis",
+            "this run analyses a saved workspace offline and contacts no host of the "
+            "assessed environment.",
         )
     if entry == DOMAIN_OUTSIDE_SCOPE:
         return (
@@ -288,6 +314,11 @@ _hits: list[dict[str, Any]] = []
 _announced_modules: set[str] = set()
 _infrastructure_cache: tuple[float, frozenset[tuple[str, int | None]]] = (0.0, frozenset())
 
+#: The offline analysis hold: ``(environment addresses, environment DNS
+#: suffixes)`` while held, ``None`` otherwise. One immutable tuple, swapped
+#: whole, so a reader never sees half of an update.
+_offline: tuple[frozenset[str], tuple[str, ...]] | None = None
+
 # The real socket primitives the module-level wrappers call (set at install).
 _o_getaddrinfo: Any = socket.getaddrinfo
 _o_connect: Any = socket.socket.connect
@@ -373,6 +404,136 @@ def set_address_verdict_provider(
         _on_hit_takes_detail = on_hit is not None and _takes_hit_detail(on_hit)
         _on_resolve = on_resolve
         reset_cache()
+
+
+def hold_offline_analysis(
+    *, addresses: Iterable[Any] = (), name_suffixes: Iterable[Any] = ()
+) -> bool:
+    """Hold this process off the assessed environment's network (offline analysis).
+
+    Called by ``adscan_core.offline_analysis`` for a run that computes over a
+    saved workspace. Calling it again replaces the environment's addresses and
+    suffixes (the workspace is read after the hold is taken). Independent of
+    the engagement scope: both checks apply while both are armed.
+
+    Args:
+        addresses: Addresses the workspace records for the environment (domain
+            controllers, hosts). Refused even when publicly routable.
+        name_suffixes: The environment's DNS suffixes (its domains). A name
+            under one of them is never resolved.
+
+    Returns:
+        True when the socket primitives are wrapped.
+    """
+    global _offline  # noqa: PLW0603
+    known: set[str] = set()
+    for value in addresses or ():
+        ip = _parse_ip(str(value or "").strip())
+        if ip is not None:
+            known.add(str(ip))
+    suffixes = sorted(
+        {
+            str(value or "").strip().strip(".").lower()
+            for value in name_suffixes or ()
+            if str(value or "").strip().strip(".")
+        }
+    )
+    with _lock:
+        _offline = (frozenset(known), tuple(suffixes))
+        reset_cache()
+    return install()
+
+
+def release_offline_analysis() -> None:
+    """End the offline analysis hold; the scope guard (if armed) stays as it was."""
+    global _offline  # noqa: PLW0603
+    with _lock:
+        _offline = None
+        reset_cache()
+        if _verdict_fn is None or _version_fn() is None:
+            _uninstall_now()
+
+
+def offline_analysis_held() -> bool:
+    """Whether the offline analysis hold is on for this process."""
+    return _offline is not None
+
+
+def _offline_name_refused(name: str) -> bool:
+    hold = _offline
+    if hold is None:
+        return False
+    text = str(name or "").strip().rstrip(".").lower()
+    if not text:
+        return False
+    return any(text == suffix or text.endswith("." + suffix) for suffix in hold[1])
+
+
+def _offline_address_refused(ip: Any, port: int | None) -> bool:
+    """Whether the offline analysis hold refuses ``ip`` (on ``port``)."""
+    hold = _offline
+    if hold is None:
+        return False
+    if port == 53:
+        # Name service: an offline analysis resolves nothing over the network,
+        # and a local resolver forwards to the environment's own DNS servers.
+        return True
+    exempt = _exempt_override or _default_exempt
+    if exempt(ip):
+        return False
+    text = str(ip)
+    if text in hold[0]:
+        return True
+    if text in _own_addresses() or _is_infrastructure(text, port):
+        return False
+    return not ip.is_global
+
+
+def _admit_offline(sock: Any, address: Any, operation: str, *, resolve_names: bool) -> Any:
+    """The offline analysis check of one contact; returns the address to use.
+
+    Raises:
+        AssetScopeEgressRefused: The contact would reach the assessed environment.
+    """
+    if type(address) is not tuple or len(address) < 2:
+        return address
+    host = address[0]
+    if isinstance(host, (bytes, bytearray)):
+        try:
+            host = bytes(host).decode("ascii")
+        except UnicodeDecodeError:
+            return address
+    if not isinstance(host, str):
+        return address
+    try:
+        family = sock.family
+    except Exception:  # noqa: BLE001 - not a socket we can read
+        return address
+    if family not in (_AF_INET, _AF_INET6):
+        return address
+    port = address[1] if isinstance(address[1], int) else None
+    ip = _parse_ip(host)
+    admitted = address
+    if ip is None:
+        if host in ("", "<any>", "<broadcast>"):
+            return address
+        if _offline_name_refused(host):
+            _record_hit(host, operation, OFFLINE_ANALYSIS)
+            raise AssetScopeEgressRefused(host, port, OFFLINE_ANALYSIS)
+        if not resolve_names:
+            return address
+        pinned = _pin_name(sock, address, family)
+        ip = _parse_ip(str(pinned[0])) if pinned is not None else None
+        if pinned is None or ip is None:
+            # A name that cannot be judged is not contacted during an offline
+            # analysis (fail closed: the analysis needs no network at all).
+            _record_hit(host, operation, OFFLINE_ANALYSIS)
+            raise AssetScopeEgressRefused(host, port, OFFLINE_ANALYSIS)
+        admitted = pinned
+    if _offline_address_refused(ip, port):
+        _record_hit(str(ip), operation, OFFLINE_ANALYSIS)
+        raise AssetScopeEgressRefused(str(ip), port, OFFLINE_ANALYSIS)
+    return admitted
 
 
 def has_address_verdict_provider() -> bool:
@@ -602,6 +763,8 @@ def _admit(
     Raises:
         AssetScopeEgressRefused: The address is excluded from the engagement scope.
     """
+    if _offline is not None:
+        address = _admit_offline(sock, address, operation, resolve_names=resolve_names)
     if type(address) is not tuple or len(address) < 2:
         return address
     token = _version_fn()
@@ -742,7 +905,9 @@ def _record_hit(address: str, operation: str, entry: str) -> None:
         del _hits[:-_HITS_KEPT]
         first = module not in _announced_modules
         _announced_modules.add(module)
-    recorder = _on_hit
+    # The scope's hit recorder writes the scope record: an offline analysis
+    # refusal is not a scope event and stays out of it.
+    recorder = _on_hit if entry != OFFLINE_ANALYSIS else None
     if recorder is not None:
         try:
             with _hit_lock:
@@ -762,8 +927,9 @@ def _record_hit(address: str, operation: str, entry: str) -> None:
         shown = mark_sensitive(escape(address), "ip")
         if first:
             what = describe_refusal(entry)[0]
+            heading = "Offline analysis" if entry == OFFLINE_ANALYSIS else "Engagement scope"
             print_warning(
-                f"Engagement scope: ADscan stopped its own {escape(operation)} to {shown}, "
+                f"{heading}: ADscan stopped its own {escape(operation)} to {shown}, "
                 f"{what}, before any packet left this machine. The request "
                 f"came from {escape(module)} and should have been skipped earlier; please report it."
             )
@@ -795,6 +961,12 @@ def _observing_getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
     address this process is about to contact is known without any caller's
     cooperation. The answer is returned untouched.
     """
+    if _offline is not None:
+        name = host.decode("ascii", "replace") if isinstance(host, (bytes, bytearray)) else host
+        if isinstance(name, str) and _parse_ip(name) is None and _offline_name_refused(name):
+            port = args[0] if args and isinstance(args[0], int) else None
+            _record_hit(name, "name resolution", OFFLINE_ANALYSIS)
+            raise AssetScopeEgressRefused(name, port, OFFLINE_ANALYSIS)
     result = _o_getaddrinfo(host, *args, **kwargs)
     observer = _on_resolve
     if observer is not None and result and _version_fn() is not None:
@@ -863,7 +1035,7 @@ def route_source_ip(target: str, port: int = 9) -> str | None:
 def _guarded_connect(self: Any, address: Any) -> Any:
     try:
         cache = _cache
-        known = address[0] in cache[1] and cache[0] == _version_fn()
+        known = _offline is None and address[0] in cache[1] and cache[0] == _version_fn()
     except Exception:  # noqa: BLE001 - an address shape the fast path cannot read
         known = False
     if not known and not _is_route_query(self):
@@ -874,7 +1046,7 @@ def _guarded_connect(self: Any, address: Any) -> Any:
 def _guarded_connect_ex(self: Any, address: Any) -> Any:
     try:
         cache = _cache
-        known = address[0] in cache[1] and cache[0] == _version_fn()
+        known = _offline is None and address[0] in cache[1] and cache[0] == _version_fn()
     except Exception:  # noqa: BLE001
         known = False
     if not known and not _is_route_query(self):
@@ -887,7 +1059,7 @@ def _guarded_sendto(self: Any, data: Any, *args: Any) -> Any:
         address = args[-1]
         try:
             cache = _cache
-            known = address[0] in cache[1] and cache[0] == _version_fn()
+            known = _offline is None and address[0] in cache[1] and cache[0] == _version_fn()
         except Exception:  # noqa: BLE001
             known = False
         if not known:
@@ -902,7 +1074,7 @@ def _guarded_sendmsg(self: Any, buffers: Any, *args: Any) -> Any:
         address = args[2]
         try:
             cache = _cache
-            known = address[0] in cache[1] and cache[0] == _version_fn()
+            known = _offline is None and address[0] in cache[1] and cache[0] == _version_fn()
         except Exception:  # noqa: BLE001
             known = False
         if not known:
@@ -1043,7 +1215,19 @@ def install(*, proactors: Iterable[type] = ()) -> bool:
 
 
 def uninstall() -> None:
-    """Restore every wrapped primitive to exactly what it was before :func:`install`."""
+    """Restore every wrapped primitive to exactly what it was before :func:`install`.
+
+    A no-op while the offline analysis hold is on: the scope no longer needing
+    the guard does not release the hold (:func:`release_offline_analysis` does).
+    """
+    with _lock:
+        if _offline is not None:
+            reset_cache()
+            return
+        _uninstall_now()
+
+
+def _uninstall_now() -> None:
     with _lock:
         while _patches:
             owner, name, had_own, original, wrapper = _patches.pop()

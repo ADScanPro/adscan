@@ -14,7 +14,7 @@ Two modes:
 
 * **Determinate** (``total`` is an int): full ``X / N`` bar + rate + ETA.
 * **Indeterminate** (``total is None``): spinner + elapsed + "found N so far".
-  Used by opaque subprocess ops (manspider, nmap) and subprocess ops whose
+  Used by opaque subprocess ops (nmap) and subprocess ops whose
   stdout is not reliably parseable (kerbrute userenum).
 
 Optionally, a dashboard can render a **bounded "recent found" section** below
@@ -245,7 +245,7 @@ class ProgressDashboardConfig:
             ``working… found {done} {unit}`` wording, so every existing
             indeterminate caller renders byte-identically. When set, the line
             renders ``{spinner} {indeterminate_label} · elapsed X`` instead —
-            for an OPAQUE blocking scan (e.g. the CredSweeper secret scan) that
+            for an OPAQUE blocking scan (e.g. the secret review) that
             has NO per-item tick and NO honest ETA, so "found N" would be
             misleading. Rendered verbatim; pass non-sensitive text only.
     """

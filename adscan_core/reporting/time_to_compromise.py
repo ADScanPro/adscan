@@ -82,11 +82,21 @@ COMPROMISE_STATUS_DOMAIN = "domain"
 #: report first and the paid kit later sees one label for one number.
 CARD_LABEL = gettext_noop("Time to domain compromise")
 
-#: The one qualifier. States the measurement's boundary without hedging the
-#: result, and without implying a prediction about other attackers.
+#: The qualifier of a figure measured from the network position the scan ran
+#: on (an unauthenticated scan's single figure). States the measurement's
+#: boundary without hedging the result, and without implying a prediction about
+#: other attackers.
 QUALIFIER = gettext_noop(
     "Measured from the start of this scan to proven domain compromise, on the "
     "network position this engagement ran from."
+)
+#: The qualifier of a figure that does not measure a network position: the
+#: supplied-account figure (its card already names the account), and a record
+#: written before the per-position block, which cannot say which position its
+#: one time belongs to. Naming "the network position" there was false on a
+#: cover whose other card IS the network-position route (gate 15.1.0).
+QUALIFIER_SCAN = gettext_noop(
+    "Measured from the start of this scan to proven domain compromise."
 )
 
 #: Sub-line under the figure when the entry point was proven credential-free.
@@ -235,7 +245,7 @@ class TimeToCompromise:
     headline_before: str = ""
     headline_after: str = ""
     #: The measurement's boundary, in one sentence.
-    qualifier: str = QUALIFIER
+    qualifier: str = QUALIFIER_SCAN
     #: The starting position this figure measures (``network_position``,
     #: ``supplied_account``), or empty for a record that does not say.
     start: str = ""
@@ -399,7 +409,7 @@ def time_to_compromise_figures(
                     label=label,
                     headline_message=HEADLINE_SUPPLIED_ACCOUNT,
                     card_sub=CARD_SUB_SUPPLIED_ACCOUNT,
-                    qualifier=QUALIFIER,
+                    qualifier=QUALIFIER_SCAN,
                     unauthenticated_start=False,
                     start=START_SUPPLIED_ACCOUNT,
                 )
@@ -414,7 +424,7 @@ def time_to_compromise_figures(
                     label=label,
                     headline_message=_HEADLINE_UNAUTHENTICATED if proven else _HEADLINE_NEUTRAL,
                     card_sub=CARD_SUB_UNAUTHENTICATED if proven else CARD_SUB_DEFAULT,
-                    qualifier=QUALIFIER,
+                    qualifier=QUALIFIER_SCAN,
                     unauthenticated_start=proven,
                     start="",
                 )

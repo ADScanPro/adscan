@@ -1622,13 +1622,16 @@ def _ca_outside_engagement_scope(config: CertRequestConfig) -> Optional[str]:
 
     Asked before anything is sent to the certification authority, for a request
     and for the retrieval of a pending one. The refusal is recorded and printed
-    once by the scope engine; ``None`` means the CA host may be contacted (also
-    when no asset scope is recorded).
+    once by the scope engine; ``None`` means the CA host may be contacted.
+
+    Two axes: the domain that owns the CA host (a CA of a domain the scope keeps
+    out never issues, even for an in-scope target), then the asset scope.
     """
     from adscan_core.reporting.engagement_scope import (  # noqa: PLC0415
         NOT_EXECUTED_OUTSIDE_SCOPE,
     )
     from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+        require_authority_in_scope,
         require_host_in_scope,
     )
     from adscan_internal.services.engagement_scope_targets import (  # noqa: PLC0415
@@ -1642,6 +1645,15 @@ def _ca_outside_engagement_scope(config: CertRequestConfig) -> Optional[str]:
     # A bare label carries no domain of its own: tell the engine which domain
     # the CA was listed for. An FQDN or an address is resolved by the engine.
     listed_for = None if "." in named or ":" in named else (config.target_domain or config.domain)
+    if not require_authority_in_scope(
+        getattr(config, "ledger_shell", None),
+        ca_host=named,
+        ca_name=str(getattr(config, "ca_name", "") or ""),
+        origin_domain=str(config.target_domain or config.domain or ""),
+        surface="adcs_cert_request",
+        technique=str(getattr(config, "ledger_technique", "") or ""),
+    ):
+        return NOT_EXECUTED_OUTSIDE_SCOPE
     # One CA host: the session is told about it, then judges it.
     prepare_targets_for_scope(None, [named], address=lambda _named: ca_host, domain=listed_for)
     if require_host_in_scope(

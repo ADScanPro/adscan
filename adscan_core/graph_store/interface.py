@@ -71,6 +71,10 @@ class GraphStoreError(Exception):
     """The store could not be opened, read or written."""
 
 
+class GraphStoreLockedError(GraphStoreError):
+    """Another process holds the store for writing; this one may open it read-only."""
+
+
 class GraphStoreVersionError(GraphStoreError):
     """The store on disk was written by an incompatible schema major."""
 
@@ -290,6 +294,19 @@ def open_graph_store(
     )
 
 
+def open_ephemeral_graph_store(domain: str) -> GraphStore:
+    """A store held in process memory, for an analysis that must write nothing.
+
+    The offline remediation analysis of a 14.0.x workspace (no store on disk,
+    read frozen) imports the workspace's graph into one to simulate fixes on it:
+    nothing is persisted, nothing is written inside or outside the workspace,
+    and it is gone with the process.
+    """
+    from adscan_core.graph_store.memory_backend import MemoryGraphStore  # noqa: PLC0415
+
+    return MemoryGraphStore(domain)
+
+
 def scrub_graph_store(domain_dir: str | Path, transform: Callable[[Any], Any]) -> int:
     """Rewrite every JSON document of one domain's store through ``transform``.
 
@@ -319,6 +336,7 @@ __all__ = (
     "UnitWriter",
     "graph_store_dir",
     "graph_store_exists",
+    "open_ephemeral_graph_store",
     "open_graph_store",
     "scrub_graph_store",
 )

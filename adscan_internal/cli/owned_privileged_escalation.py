@@ -12,6 +12,8 @@ centralized in ``adscan.py``.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from typing import Any
 
 from rich.prompt import Confirm
@@ -172,7 +174,7 @@ def offer_owned_privileged_escalation(shell: Any, domain: str) -> bool:
                 "Proceed with privileged escalation checks/actions using "
                 f"{marked_principal}?"
             )
-        if interactive and not Confirm.ask(
+        if interactive and not _prompt_events.ask_as("owned_privileged_escalation.offer_owned_privileged_escalation", Confirm.ask)(
             prompt,
             default=True,
         ):

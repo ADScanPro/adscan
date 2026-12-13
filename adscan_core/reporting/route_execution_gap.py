@@ -40,6 +40,7 @@ Stdlib only, dependency-light: the web backend imports it directly.
 
 from __future__ import annotations
 
+from adscan_core.reporting.step_evidence import FAILED_STATUSES, PROVEN_STATUSES
 from typing import Any, Iterable, Mapping
 
 from adscan_core.reporting.attack_step_reason_codes import ReasonCode as _ReasonCode
@@ -209,6 +210,7 @@ DECLARED_NOT_EXECUTED_REASONS: frozenset[str] = frozenset(
         REASON_AWAITING_APPROVAL,
         "outside_engagement_scope",
         "reversal_not_proven",
+        "authority_not_contacted",
         "revert_not_permitted",
         "local_admin_creation_off",
         "tier0_account_creation_off",
@@ -437,8 +439,8 @@ def forced_refresh_note(detail: Any) -> str:
 
 # ── Where a partly validated route's gap sits ────────────────────────────────
 _STRUCTURAL_RELATIONS = frozenset({"memberof", "contains", "trustedby"})
-_PROVEN = frozenset({"success", "succeeded", "exploited", "domain_compromised"})
-_ATTEMPTED = frozenset({"attempted", "failed", "error"})
+_PROVEN = PROVEN_STATUSES
+_ATTEMPTED = FAILED_STATUSES
 _NOT_RUN = frozenset({"", "discovered", "theoretical", "pending", "unknown", "not_executed"})
 
 POSITION_ENTRY = "entry"
@@ -534,9 +536,14 @@ def _gap_reason_label(reason: str, details: Mapping[str, Any]) -> str:
         from adscan_core.reporting.attack_path_execution_events import (  # noqa: PLC0415
             DECLINED_REASONS,
             NOT_NEEDED_REASONS,
+            declined_reason,
         )
 
-        entry = NOT_NEEDED_REASONS.get(reason) or DECLINED_REASONS.get(reason) or {}
+        entry = (
+            NOT_NEEDED_REASONS.get(reason)
+            or DECLINED_REASONS.get(declined_reason(details) or reason)
+            or {}
+        )
         label = str(entry.get("label") or "")
     if not label:
         return ""

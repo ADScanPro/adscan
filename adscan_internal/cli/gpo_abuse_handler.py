@@ -23,6 +23,8 @@ beyond delegated calls into the exploitation service.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.output._state import markup_object_label
 from adscan_internal.services.ledger_guard import ledger_or_warn
@@ -2620,7 +2622,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
         return False
 
     if not candidates:
-        if Confirm.ask(
+        if _prompt_events.ask_as("gpo_abuse_handler.run_wizard.no_linked_writable_gpo", Confirm.ask)(
             "No linked writable GPO found. Also search unlinked GPOs "
             "(wider surface, no immediate impact)?",
             default=False,
@@ -2677,7 +2679,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
 
     selected_idx: int | None
     if hasattr(shell, "_questionary_select"):
-        selected_idx = shell._questionary_select(
+        selected_idx = _prompt_events.ask_as("gpo_abuse_handler.run_wizard.select_gpo_exploit", shell._questionary_select)(
             "Select the GPO to exploit:",
             options,
             default_idx=0,
@@ -2687,7 +2689,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
             _console.print(f"  [{i}] {opt}")
         try:
             selected_idx = (
-                IntPrompt.ask(
+                _prompt_events.ask_as("gpo_abuse_handler.run_wizard.select_index", IntPrompt.ask)(
                     "Select index",
                     default=1,
                     choices=[str(i) for i in range(1, len(options) + 1)],
@@ -2705,7 +2707,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
 
     # ---- Phase 5: impact preview -------------------------------------------
     _console.print(_impact_panel(chosen, domain_dn))
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("gpo_abuse_handler.run_wizard.continue_will_modify_sysvol", Confirm.ask)(
         "Continue? This will modify SYSVOL and LDAP on this DC.",
         default=False,
     ):
@@ -2732,7 +2734,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
             border_style=COLOR_STEEL,
         )
     )
-    if not Confirm.ask("Confirm payload?", default=False):
+    if not _prompt_events.ask_as("gpo_abuse_handler.run_wizard.confirm_payload", Confirm.ask)("Confirm payload?", default=False):
         print_info("Cancelled by operator.")
         return False
 
@@ -2746,7 +2748,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
         # mirrors the "severe = require resource name input" pattern from the
         # TUI dialogs table; it cannot be bypassed by reflex.
         short_id = _gpo_short_id(chosen)
-        confirmation = Prompt.ask(
+        confirmation = _prompt_events.ask_as("gpo_abuse_handler.run_wizard.will_compromise_every_domain", Prompt.ask)(
             f"This will compromise every Domain Controller in {domain}. "
             f"Type the GPO name to proceed",
             default="",
@@ -2756,12 +2758,12 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
             return False
 
     # ---- Phase 7: dry-run ---------------------------------------------------
-    if Confirm.ask(
+    if _prompt_events.ask_as("gpo_abuse_handler.run_wizard.run_dry_run_first", Confirm.ask)(
         "Run a dry-run first? (recommended on first use against this GPO)",
         default=True,
     ):
         _print_dry_run(chosen, payload, domain_dn)
-        if not Confirm.ask("Apply for real now?", default=False):
+        if not _prompt_events.ask_as("gpo_abuse_handler.run_wizard.apply_real", Confirm.ask)("Apply for real now?", default=False):
             print_info("Cancelled after dry-run.")
             return False
 
@@ -2940,7 +2942,7 @@ def _run_wizard(shell: Any) -> bool:  # noqa: PLR0911,PLR0912,PLR0915
             border_style=COLOR_STEEL,
         )
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("gpo_abuse_handler.run_wizard.roll_back_choose_no", Confirm.ask)(
         "Roll back now? (Choose No only if you need the access to escalate "
         "to DA; the deferred rollback will still run at session end.)",
         default=True,
@@ -3023,7 +3025,7 @@ def _payload_wizard(default_admin_user: str) -> GPOPayload | None:
     for i, opt in enumerate(options, start=1):
         _console.print(f"  [{i}] {opt}")
     try:
-        sel = IntPrompt.ask(
+        sel = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.select_payload", IntPrompt.ask)(
             "Select payload",
             default=1,
             choices=[str(i) for i in range(1, len(options) + 1)],
@@ -3033,8 +3035,8 @@ def _payload_wizard(default_admin_user: str) -> GPOPayload | None:
     if sel == len(options):
         return None
     if sel == 1:
-        target_user = Prompt.ask("User to promote", default=default_admin_user)
-        password = Prompt.ask(
+        target_user = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.user_promote", Prompt.ask)("User to promote", default=default_admin_user)
+        password = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.password_set_leave_blank", Prompt.ask)(
             "Password to set (leave blank to skip)", default=""
         )
         return GPOPayload(
@@ -3042,9 +3044,9 @@ def _payload_wizard(default_admin_user: str) -> GPOPayload | None:
             params={"username": target_user, "password": password},
         )
     if sel == 2:
-        lhost = Prompt.ask("LHOST")
+        lhost = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.lhost", Prompt.ask)("LHOST")
         try:
-            lport = IntPrompt.ask("LPORT", default=4444)
+            lport = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.lport", IntPrompt.ask)("LPORT", default=4444)
         except Exception:  # noqa: BLE001
             return None
         if not lhost or not (0 < lport < 65536):
@@ -3055,7 +3057,7 @@ def _payload_wizard(default_admin_user: str) -> GPOPayload | None:
             params={"ip": lhost, "port": lport},
         )
     if sel == 3:
-        cmd = Prompt.ask("Command")
+        cmd = _prompt_events.ask_as("gpo_abuse_handler.payload_wizard.command", Prompt.ask)("Command")
         if not cmd:
             return None
         return GPOPayload(kind="raw_command", params={"command": cmd})
@@ -3172,12 +3174,12 @@ def run_exploit_gpo_rollback(shell: Any, ledger_id: str | None = None) -> bool:
                 f"{e.get('kind', '')} -> {e.get('target', '')[:50]}" for e in gpo_entries
             ] + ["Cancel"]
             if hasattr(shell, "_questionary_select"):
-                pick = shell._questionary_select(
+                pick = _prompt_events.ask_as("gpo_abuse_handler.run_exploit_gpo_rollback.select_entry_revert", shell._questionary_select)(
                     "Select the entry to revert:", options, default_idx=0
                 )
             else:
                 pick = (
-                    IntPrompt.ask(
+                    _prompt_events.ask_as("gpo_abuse_handler.run_exploit_gpo_rollback.index", IntPrompt.ask)(
                         "Index",
                         default=1,
                         choices=[str(i) for i in range(1, len(options) + 1)],
@@ -3214,7 +3216,7 @@ def run_exploit_gpo_rollback(shell: Any, ledger_id: str | None = None) -> bool:
                 border_style=COLOR_AMBER,
             )
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("gpo_abuse_handler.run_exploit_gpo_rollback.mark_entry_reverted_ledger", Confirm.ask)(
             "Mark the entry as reverted in the ledger? "
             "(only after you confirm the manual cleanup ran successfully).",
             default=False,

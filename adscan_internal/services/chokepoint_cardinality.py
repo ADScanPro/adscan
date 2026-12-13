@@ -55,7 +55,7 @@ Complexity:
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -546,6 +546,37 @@ def tier2_exposure_ratio(
     reachable = _reverse_reach(reverse, terminals)
     with_path = sum(1 for node_id in standard_users if node_id in reachable)
     return Tier2ExposureRatio(with_path=with_path, total=total)
+
+
+def tier2_exposure_ratio_from_reach(
+    graph: dict[str, Any], object_reach: Mapping[str, Any]
+) -> Tier2ExposureRatio:
+    """The standard-user -> Tier 0 ratio read from each object's Compromise Reach.
+
+    ``with_path`` counts the standard users (:func:`_node_is_standard_user`) whose
+    reach (``object_reach.object_reach_for_graph``) includes any Tier 0 class
+    (full domain compromise, Tier 0 control, Tier 0 foothold or Tier 0 group
+    takeover); ``total`` counts every standard user. The per-object reach is the
+    one derivation every account figure reads, so this ratio and the account
+    figures of the user axis cannot disagree.
+    """
+    from adscan_internal.services.object_reach import (  # noqa: PLC0415
+        TIER0_REACH_CLASSES,
+        reach_of,
+    )
+
+    nodes = _iter_nodes(graph)
+    standard_users = [
+        node_id
+        for node_id, node in nodes.items()
+        if isinstance(node, dict) and _node_is_standard_user(node)
+    ]
+    with_path = sum(
+        1
+        for node_id in standard_users
+        if TIER0_REACH_CLASSES.intersection(reach_of(object_reach, str(node_id))["distance"])
+    )
+    return Tier2ExposureRatio(with_path=with_path, total=len(standard_users))
 
 
 def edge_key(from_id: str, relation: str, to_id: str) -> str:

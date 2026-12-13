@@ -51,7 +51,6 @@ edge; ``relations`` exists for records that never carried step detail.
 
 from __future__ import annotations
 
-import math
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -649,18 +648,58 @@ def listing_account_routes(
     )
 
 
-def route_exposure_weight(accounts: int, evidence: int) -> float:
-    """The weight of ONE open route: ``evidence x (1 + log2(accounts that can start it))``.
+def route_exposure_weight(
+    route: Mapping[str, Any], population_keys: set[str] | None = None
+) -> float:
+    """The weight of ONE open route, from the per-instance severity model's factors.
 
-    More accounts weigh more, with diminishing returns: a route any of 11
-    accounts can start weighs about 4.5 times its evidence, not 11 times, so
-    narrowing fifty routes to one account does not look like closing them and a
-    route a single account can start still counts in full. A route nobody in the
+    ``reach(accounts that can start it) x product of each step's likelihood``,
+    the same reach brackets and the same likelihood (executed steps 1.0, the
+    others discounted by the technique's exploitability) that grade a finding's
+    instances (``adscan_core.severity_model.route``, spec 2026-12-07 section 7).
+    One model orders the plan and grades the findings. A route nobody in the
     population can start weighs 0, like a closed one.
     """
-    if accounts <= 0:
+    from adscan_core.severity_model.route import route_weight  # noqa: PLC0415
+
+    starters = route_starting_accounts(route, population_keys)
+    if not starters:
         return 0.0
-    return float(evidence) * (1.0 + math.log2(accounts))
+    population = len(population_keys) if population_keys is not None else len(starters)
+    return route_weight(
+        starting_accounts=len(starters),
+        population=population,
+        steps=_route_steps_for_weight(route),
+    )
+
+
+def _route_steps_for_weight(route: Mapping[str, Any]) -> list[Any]:
+    """One ``RouteStep`` per step: its technique and what this run observed of it."""
+    from adscan_core.severity_model import evidence_for_status  # noqa: PLC0415
+    from adscan_core.severity_model.route import RouteStep  # noqa: PLC0415
+    from adscan_core.severity_model.tables import Evidence  # noqa: PLC0415
+
+    route_status = normalize_path_status(route.get("status"))
+    route_evidence = (
+        Evidence.PROVEN
+        if route_status == "exploited"
+        else Evidence.ATTEMPTED
+        if route_status == "attempted"
+        else Evidence.THEORETICAL
+    )
+    steps = route.get("steps")
+    out: list[Any] = []
+    if isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)):
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            technique = str(step.get("action") or step.get("relation") or "")
+            if technique.strip().lower() == "memberof":
+                continue
+            status = step.get("status")
+            evidence = evidence_for_status(status) if status else route_evidence
+            out.append(RouteStep(technique=technique, evidence=evidence))
+    return out or [RouteStep(technique="", evidence=route_evidence)]
 
 
 def listing_exposure(
@@ -674,9 +713,7 @@ def listing_exposure(
     step appears in. Rounded to two decimals so stored figures compare equal.
     """
     total = sum(
-        route_exposure_weight(len(route_starting_accounts(route, population_keys)), route_evidence_weight(route))
-        for route in routes
-        if isinstance(route, Mapping)
+        route_exposure_weight(route, population_keys) for route in routes if isinstance(route, Mapping)
     )
     return round(total, 2)
 

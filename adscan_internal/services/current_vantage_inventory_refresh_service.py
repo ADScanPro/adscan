@@ -19,6 +19,8 @@ Design contract (post-2026-05 redesign):
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass
@@ -504,9 +506,9 @@ def maybe_offer_workspace_current_vantage_refresh(
     confirmer = getattr(shell, "_questionary_confirm", None)
     prompt = "Refresh current-vantage inventory now?"
     should_refresh = (
-        bool(confirmer(prompt, default=False))
+        bool(_prompt_events.ask_as("current_vantage_inventory_refresh.maybe_offer_workspace_current_vantage_refresh.confirmer", confirmer)(prompt, default=False))
         if callable(confirmer)
-        else bool(Confirm.ask(prompt, default=False))
+        else bool(_prompt_events.ask_as("current_vantage_inventory_refresh.maybe_offer_workspace_current_vantage_refresh.confirm_ask", Confirm.ask)(prompt, default=False))
     )
     if not should_refresh:
         print_info("Skipping current-vantage inventory refresh by user choice.")
@@ -524,7 +526,7 @@ def maybe_offer_workspace_current_vantage_refresh(
             f"{'missing report' if not status.report_exists else 'has report'}"
             for status in selected_statuses
         ]
-        selected_labels = checkbox(
+        selected_labels = _prompt_events.ask_as("current_vantage_inventory_refresh.maybe_offer_workspace_current_vantage_refresh.select_domains_whose_current", checkbox)(
             "Select domains whose current-vantage inventory should be refreshed now:",
             options,
             default_values=list(options),

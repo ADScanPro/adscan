@@ -71,13 +71,25 @@ from adscan_core.reporting.adscan_severity import (
     ADSCAN_SEVERITY_ELEVATED_FIELD,
     ADSCAN_SEVERITY_FIELD,
     ADSCAN_SEVERITY_FIELDS,  # noqa: F401  (re-exported for existing importers)
+    ADSCAN_SEVERITY_METHOD_FIELD,
+    ADSCAN_SEVERITY_SCORE_FIELD,
+    ADSCAN_SEVERITY_REACH_FIELD,
+    ADSCAN_SEVERITY_VECTOR_FIELD,
+    ADSCAN_SEVERITY_TABLES_FIELD,
+    INSTANCE_SEVERITY_FIELDS,
+    SEVERITY_METHOD_INSTANCE_MODEL,
+    SEVERITY_METHOD_POSTURE_RULE,
+    SEVERITY_METHOD_PRE_MODEL,
+    ADSCAN_SEVERITY_PREVIOUS_FIELD,
     reported_finding_severity,
 )
+from adscan_core.severity_model.finding import SEVERITY_INSTANCES_DETAIL_KEY
 from adscan_core.reporting.engagement_timeline import ENGAGEMENT_TIMELINE_KEY
 from adscan_core.reporting.finding_enablement import stamp_finding_enablement
 from adscan_core.reporting.finding_confidence import (
     SEVERITY_ONCE_CONFIRMED_FIELD,
     confirmation_pending_grade,
+    finding_requires_client_confirmation,
 )
 from adscan_core.reporting.finding_aliases import (
     collapse_finding_aliases,
@@ -536,9 +548,12 @@ def stamp_adscan_severity(finding: dict[str, Any]) -> bool:
         return False
 
     details = finding.get("details")
+    recorded_rows_added = _derive_recorded_disclosure_instances(finding, key, details)
+    details = finding.get("details")
     grade_changed, band, ceiling = _apply_confirmation_pending_grade(
         finding, key, band, details
     )
+    grade_changed = grade_changed or recorded_rows_added
 
     try:
         baseline = _baseline_score_for_band(key, band)
@@ -557,22 +572,176 @@ def stamp_adscan_severity(finding: dict[str, Any]) -> bool:
     score = float(result.adscan.score)
     contextual_band = result.adscan.severity
     elevated = bool(result.adscan.is_elevated)
-    if ceiling and _BAND_WORST_FIRST.index(contextual_band) < _BAND_WORST_FIRST.index(ceiling):
+    if ceiling and _BAND_WORST_FIRST.index(contextual_band) <= _BAND_WORST_FIRST.index(ceiling):
         # A pending finding is never lifted past the grade its evidence supports:
         # the context raising it further is exactly what "once confirmed" names.
+        # It sits at the floor of that band, so an inferred finding never scores
+        # above a proven one of the same band (fourth review, item 6).
         contextual_band = ceiling
-        score = _band_ceiling_score(ceiling)
+        score = _band_floor_score(ceiling)
         elevated = score > float(baseline)
-    stamped = {
+    stamped: dict[str, Any] = {
         ADSCAN_SEVERITY_FIELD: contextual_band,
         ADSCAN_PRIORITY_SCORE_FIELD: round(score, 1),
         ADSCAN_BASELINE_SCORE_FIELD: round(float(baseline), 1),
         ADSCAN_SEVERITY_ELEVATED_FIELD: elevated,
+        ADSCAN_SEVERITY_SCORE_FIELD: int(round(score * 10)),
     }
-    if all(finding.get(field) == value for field, value in stamped.items()):
+    stamped[ADSCAN_SEVERITY_METHOD_FIELD] = SEVERITY_METHOD_POSTURE_RULE
+    if (
+        finding.get(ADSCAN_SEVERITY_FIELD)
+        and ADSCAN_SEVERITY_METHOD_FIELD not in finding
+        and ADSCAN_SEVERITY_PREVIOUS_FIELD not in finding
+    ):
+        # A grade with no method stamp was written by an engine older than the
+        # per-instance model: keep it once, so a report can say a band moved
+        # because the method changed, and only when one did (auditor review 3).
+        stamped[ADSCAN_SEVERITY_PREVIOUS_FIELD] = {
+            "band": str(finding.get(ADSCAN_SEVERITY_FIELD)).strip().lower(),
+            "method": SEVERITY_METHOD_PRE_MODEL,
+        }
+    instance_grade = _instance_finding_grade(details)
+    if instance_grade is not None:
+        # Per-instance model (spec 2026-12-07, second review B1): a finding the
+        # model grades takes the model's band, never the worse of the model and
+        # the per-finding (posture) rule, so the printed band is the one its
+        # vector recomputes to. The posture rule grades only the findings the
+        # model does not grade at all (no graded instance).
+        instance_stamp = instance_grade.stamp()
+        band_now = str(instance_stamp[ADSCAN_SEVERITY_FIELD])
+        score100 = float(instance_grade.score)
+        method = SEVERITY_METHOD_INSTANCE_MODEL
+        band_now, score100, once_changed = _hold_pending_model_grade(
+            finding, key, details, band_now, score100
+        )
+        grade_changed = grade_changed or once_changed
+        stamped.update(instance_stamp)
+        stamped[ADSCAN_SEVERITY_FIELD] = band_now
+        stamped[ADSCAN_SEVERITY_SCORE_FIELD] = int(round(score100))
+        stamped[ADSCAN_PRIORITY_SCORE_FIELD] = round(score100 / 10.0, 1)
+        stamped[ADSCAN_SEVERITY_ELEVATED_FIELD] = score100 / 10.0 > float(baseline)
+        stamped[ADSCAN_SEVERITY_METHOD_FIELD] = method
+        # The tables fingerprint beside the version, so a printed vector
+        # recomputes later at a pinned model (review item B6).
+        stamped[ADSCAN_SEVERITY_TABLES_FIELD] = _severity_tables_digest()
+        # The worst instance's reach and route-start count, as the client reads
+        # them (review items B4 / B5), copied from its severity_instances row.
+        if method == SEVERITY_METHOD_INSTANCE_MODEL:
+            reach = _worst_instance_reach(details, stamped.get(ADSCAN_SEVERITY_VECTOR_FIELD))
+            if reach is not None:
+                stamped[ADSCAN_SEVERITY_REACH_FIELD] = reach
+    _cap_disclosure_grade(key, stamped)
+    stale = [
+        name for name in INSTANCE_SEVERITY_FIELDS if name not in stamped and name in finding
+    ]
+    if not stale and all(finding.get(name) == value for name, value in stamped.items()):
         return grade_changed
+    for name in stale:
+        finding.pop(name, None)
     finding.update(stamped)
     return True
+
+
+def _worst_instance_reach(details: Any, vector: Any) -> dict[str, Any] | None:
+    """The reach numbers of the ``severity_instances`` row matching ``vector``."""
+    if not isinstance(details, dict) or not vector:
+        return None
+    rows = details.get(SEVERITY_INSTANCES_DETAIL_KEY)
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, dict) and row.get("vector") == vector:
+            return {
+                "n": int(row.get("reach_n") or 0),
+                "population": int(row.get("reach_population") or 0),
+                "reachers": list(row.get("reachers") or []),
+                "overflow": int(row.get("reachers_overflow") or 0),
+                "unauthenticated": bool(row.get("unauthenticated")),
+                "routes_to_domain": int(row.get("routes_to_domain") or 0),
+                "account_routes": int(row.get("account_routes") or 0),
+            }
+    return None
+
+
+def _severity_tables_digest() -> str:
+    """The first 12 hex of the severity-model tables fingerprint (memoised)."""
+    from adscan_core.severity_model.tables import tables_digest  # noqa: PLC0415
+
+    return tables_digest()[:12]
+
+
+def _instance_finding_grade(details: Any) -> Any:
+    """Grade a step finding from its stamped instance vectors.
+
+    Returns the model's finding grade, or ``None`` when no instance vector is
+    readable (an instance the model refuses or a vector of an earlier major is
+    skipped, never guessed). The vectors are written by the engine
+    (``instance_severity_facts``) on the finding's ``details``.
+    """
+    if not isinstance(details, dict):
+        return None
+    rows = details.get(SEVERITY_INSTANCES_DETAIL_KEY)
+    if not isinstance(rows, list) or not rows:
+        return None
+    from adscan_core.severity_model import (  # noqa: PLC0415
+        InstanceGrade,
+        VectorError,
+        decode,
+        grade_finding,
+        grade_instance,
+    )
+
+    grades = []
+    for row in rows:
+        vector = row.get("vector") if isinstance(row, dict) else None
+        try:
+            grade = grade_instance(decode(str(vector or "")))
+        except VectorError:
+            continue
+        if isinstance(grade, InstanceGrade):
+            grades.append(grade)
+    return grade_finding(grades) if grades else None
+
+
+def _hold_pending_model_grade(
+    finding: dict[str, Any], key: str, details: Any, band: str, score100: float
+) -> tuple[str, float, bool]:
+    """Hold a model-graded finding that rests on an inference at its evidence grade.
+
+    One rule for every confirmation-pending finding the model grades (auditor
+    review 3, N2; CLAUDE.md "Grading a condition that is indistinguishable from
+    benign"): while the client's fact is pending, the band is held at
+    :data:`~adscan_core.reporting.finding_confidence.PENDING_MODEL_EVIDENCE_BAND`
+    and the model's own band, when worse, is recorded as the grade once
+    confirmed. A model band at or under the hold is printed as is, and the
+    once-confirmed field is removed (confirmation would not raise it).
+
+    Returns:
+        ``(band, score100, changed)``: the band and 0-100 score to print, and
+        whether the once-confirmed field changed.
+    """
+    from adscan_core.reporting.finding_confidence import (  # noqa: PLC0415
+        PENDING_MODEL_EVIDENCE_BAND,
+    )
+
+    if not finding_requires_client_confirmation(key, details):
+        return band, score100, False
+    hold = PENDING_MODEL_EVIDENCE_BAND
+    floor100 = _band_floor_score(hold) * 10
+    changed = False
+    if _BAND_WORST_FIRST.index(band) < _BAND_WORST_FIRST.index(hold):
+        if finding.get(SEVERITY_ONCE_CONFIRMED_FIELD) != band:
+            finding[SEVERITY_ONCE_CONFIRMED_FIELD] = band
+            changed = True
+        # Held at the floor of the hold band: an inferred finding never scores
+        # above a proven finding of that band (fourth review, item 6).
+        return hold, floor100, changed
+    if SEVERITY_ONCE_CONFIRMED_FIELD in finding:
+        finding.pop(SEVERITY_ONCE_CONFIRMED_FIELD, None)
+        changed = True
+    if band == hold:
+        score100 = min(score100, floor100)
+    return band, score100, changed
 
 
 #: Severity bands, worst first, for the confirmation-pending cap.
@@ -585,6 +754,58 @@ def _band_ceiling_score(band: str) -> float:
     if index == 0:
         return 10.0
     return round(baseline_score_for_band(_BAND_WORST_FIRST[index - 1]) - 0.1, 1)
+
+
+def _band_floor_score(band: str) -> float:
+    """Return the lowest score that reads as *band* (its published floor)."""
+    return round(baseline_score_for_band(band), 1)
+
+
+def _derive_recorded_disclosure_instances(finding: dict[str, Any], key: str, details: Any) -> bool:
+    """Give an older disclosure record the instance its details already name.
+
+    SSOT: :func:`adscan_core.severity_model.disclosure.recorded_disclosure_instance_rows`.
+    The rows are written into the record's details, as the current writer
+    does, so the printed vector and the stored instances agree.
+    """
+    from adscan_core.severity_model.disclosure import (  # noqa: PLC0415
+        recorded_disclosure_instance_rows,
+    )
+
+    rows = recorded_disclosure_instance_rows(key, details)
+    if not rows or not isinstance(details, dict):
+        return False
+    details["severity_instances"] = rows
+    return True
+
+
+def _cap_disclosure_grade(key: str, stamped: dict[str, Any]) -> None:
+    """Hold every finding of the disclosure class at Medium or under.
+
+    Information read without a credential is never graded above Medium, on the
+    model's path or on the per-finding rule's (fourth review, item 1). The model
+    already caps its disclosure instances; this keeps a finding of the class that
+    reached the stamp with no instance (an older workspace, a writer that only
+    recorded the flag) inside the same cap, so no surface prints it higher.
+    """
+    from adscan_core.severity_model.tables import (  # noqa: PLC0415
+        DISCLOSURE_BAND_CAP,
+        disclosure_finding_keys,
+    )
+
+    if key not in disclosure_finding_keys():
+        return
+    cap = DISCLOSURE_BAND_CAP.value
+    band = str(stamped.get(ADSCAN_SEVERITY_FIELD) or "")
+    if band not in _BAND_WORST_FIRST or _BAND_WORST_FIRST.index(band) >= _BAND_WORST_FIRST.index(cap):
+        return
+    ceiling = _band_ceiling_score(cap)
+    stamped[ADSCAN_SEVERITY_FIELD] = cap
+    stamped[ADSCAN_PRIORITY_SCORE_FIELD] = ceiling
+    stamped[ADSCAN_SEVERITY_SCORE_FIELD] = int(round(ceiling * 10))
+    stamped[ADSCAN_SEVERITY_ELEVATED_FIELD] = ceiling > float(
+        stamped.get(ADSCAN_BASELINE_SCORE_FIELD) or 0.0
+    )
 
 
 def _apply_confirmation_pending_grade(
@@ -912,6 +1133,7 @@ def record_technical_finding(
     details: dict[str, Any] | None = None,
     evidence: list[dict[str, Any]] | None = None,
     from_attack_graph: bool | None = None,
+    severity: str | None = None,
 ) -> None:
     """Record or update a technical finding for a domain.
 
@@ -924,6 +1146,9 @@ def record_technical_finding(
         details: Additional structured details to merge.
         evidence: Optional evidence entries.
         from_attack_graph: Whether the finding originated from the attack graph.
+        severity: The band a MEASURED grade gives this instance (e.g. the
+            privileged-population model's concentration band), replacing the
+            catalog's baseline band. ``None`` keeps the catalog band.
     """
     report = _load_technical_report(shell)
     domain_entry = _ensure_technical_domain(report, domain)
@@ -1048,6 +1273,9 @@ def record_technical_finding(
             finding["cvss_base"] = cvss_base
             finding["cvss_base_vector"] = cvss_base_vector
 
+    measured = str(severity or "").strip().lower()
+    if measured in ADSCAN_SEVERITY_BANDS:
+        finding["severity"] = measured
     if summary:
         finding["details"].update(summary)
     if details:
@@ -1251,6 +1479,39 @@ def record_collection_coverage(
     _save_technical_report(shell, report)
 
 
+def record_tier_overrides(
+    shell: ReportShell,
+    domain: str,
+    *,
+    block: dict[str, Any] | None,
+) -> None:
+    """Persist (or clear) the client's tier corrections for *domain*.
+
+    ``block`` is the attack graph's root ``tier_overrides`` block, written by
+    the tier-finalisation step (``adscan_internal.services.tier_finalization``):
+    ``applied`` / ``refused`` / ``unmatched``, each entry naming the object, the
+    tier the client assigned, the engine's own verdict and who set it, when and
+    why. Stamped onto ``domains[<domain>]["tier_overrides"]`` so the PDF report
+    and ``adscan_web`` show the same provenance. ``None`` or an empty block
+    removes it (the client cleared every override). Writes only on a change;
+    best-effort, never raises into the caller.
+    """
+    if not domain:
+        return
+    payload = block if isinstance(block, dict) and any(block.get(k) for k in ("applied", "refused", "unmatched")) else None
+    report = _load_technical_report(shell)
+    domains = report.get("domains") if isinstance(report.get("domains"), dict) else {}
+    current = (domains.get(domain) or {}).get("tier_overrides") if isinstance(domains.get(domain), dict) else None
+    if current == payload:
+        return
+    domain_entry = _ensure_technical_domain(report, domain)
+    if payload is None:
+        domain_entry.pop("tier_overrides", None)
+    else:
+        domain_entry["tier_overrides"] = payload
+    _save_technical_report(shell, report)
+
+
 def record_cracking_coverage(
     shell: ReportShell,
     domain: str,
@@ -1280,6 +1541,40 @@ def record_cracking_coverage(
     report = _load_technical_report(shell)
     domain_entry = _ensure_technical_domain(report, domain)
     domain_entry["cracking_coverage"] = coverage
+    _save_technical_report(shell, report)
+
+
+def record_password_recovery(
+    shell: ReportShell,
+    domain: str,
+    *,
+    block: dict[str, Any],
+) -> None:
+    """Persist the password recovery figures of *domain* for this assessment.
+
+    Write-side single source of truth for how the domain's weak passwords moved
+    since earlier assessments (recovered now, still weak from an earlier one,
+    changed and not recovered again, recovery still in progress). Built by
+    :func:`adscan_core.reporting.password_recovery_figures.build_password_recovery_figures`
+    and stamped on ``domains[<domain>]["password_recovery"]``; the platform's
+    History and the Executive Progress Report read it per assessment through
+    ``adscan_core.reporting.assessment_progress``. Best-effort: ignores an
+    invalid payload and never raises into the caller.
+    """
+    from adscan_core.reporting.password_recovery_figures import (  # noqa: PLC0415
+        PASSWORD_RECOVERY_KEY,
+        PASSWORD_RECOVERY_SCHEMA_VERSION,
+    )
+
+    if (
+        not domain
+        or not isinstance(block, dict)
+        or block.get("schema_version") != PASSWORD_RECOVERY_SCHEMA_VERSION
+    ):
+        return
+    report = _load_technical_report(shell)
+    domain_entry = _ensure_technical_domain(report, domain)
+    domain_entry[PASSWORD_RECOVERY_KEY] = block
     _save_technical_report(shell, report)
 
 
@@ -2456,6 +2751,38 @@ def load_compliance_decision(workspace_dir: Any) -> Any:
         )
     except Exception:  # noqa: BLE001 - an unreadable report records no decision
         return None
+
+
+def method_changed_in_report(report: Any, workspace_dir: Any = None) -> int:
+    """How many findings of a report show a band moved by the grading method.
+
+    Reads the given ``technical_report.json`` payload, or the workspace's file
+    when the payload carries no per-domain findings. Never raises: an
+    unreadable report counts zero, so the method-change notice is omitted rather
+    than printed without cause.
+    """
+    from adscan_core.reporting.adscan_severity import method_changed_findings  # noqa: PLC0415
+
+    def _findings(payload: Any) -> list[Any]:
+        domains = payload.get("domains") if isinstance(payload, dict) else None
+        if not isinstance(domains, dict):
+            return []
+        out: list[Any] = []
+        for entry in domains.values():
+            rows = entry.get("findings") if isinstance(entry, dict) else None
+            if isinstance(rows, list):
+                out.extend(rows)
+        return out
+
+    try:
+        findings = _findings(report)
+        if not findings and workspace_dir:
+            path = Path(str(workspace_dir)) / "technical_report.json"
+            if path.is_file():
+                findings = _findings(json.loads(path.read_text(encoding="utf-8")))
+        return method_changed_findings(findings)
+    except Exception:  # noqa: BLE001 - wording only, never blocks a render
+        return 0
 
 
 def no_framework_decision_recorded(workspace_dir: Any) -> bool:

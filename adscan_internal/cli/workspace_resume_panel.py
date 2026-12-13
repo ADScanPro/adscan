@@ -18,6 +18,8 @@ Design tenets:
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 from typing import Any
 
@@ -249,7 +251,7 @@ def _prompt_action(shell: Any, snapshot: WorkspaceSnapshot) -> WorkspaceAction:
 
     if callable(selector):
         try:
-            result = selector(
+            result = _prompt_events.ask_as("workspace_resume_panel.prompt_action.workspace_action", selector)(
                 title=f"Workspace action for {mark_sensitive(snapshot.domain, 'domain')}",
                 options=options,
             )
@@ -266,7 +268,7 @@ def _prompt_action(shell: Any, snapshot: WorkspaceSnapshot) -> WorkspaceAction:
     # Fallback: questionary directly (shell may not expose the helper yet).
     from adscan_core.prompting import questionary_select_value
 
-    selected = questionary_select_value(
+    selected = _prompt_events.ask_as("workspace_resume_panel.prompt_action.workspace_action_2", questionary_select_value)(
         title=f"Workspace action for {snapshot.domain}",
         options=options,
     )

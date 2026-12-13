@@ -33,6 +33,8 @@ lockout guard and the spray eligibility SSOT are untouched).
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import hashlib
 import os
 import random
@@ -40,6 +42,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from adscan_core.graph_file_reader import inventory_dir_in
 from adscan_core.directory_locale.profile import (
     MODE_ADD,
     MODE_AUTOMATIC,
@@ -127,7 +130,7 @@ def language_option(shell: Any) -> LanguageOption:
 
 def _inventory_paths(workspace_dir: str, domain: str) -> dict[str, Path]:
     domain_dir = Path(workspace_dir) / "domains" / domain
-    inventory = domain_dir / "inventory"
+    inventory = inventory_dir_in(domain_dir)
     out: dict[str, Path] = {}
     users = inventory / "users.json"
     if users.is_file():
@@ -498,7 +501,7 @@ def offer_detected_languages(
             asked.add(key)
             reason = language_reason(entry.to_dict())
             question = f"Detected {entry.label} ({round(entry.share * 100)}%: {reason}). Add it for this run?"
-            if confirm_ask(question, default=False):
+            if _prompt_events.ask_as("environment_language_profile.offer_detected_languages", confirm_ask)(question, default=False):
                 added.append(entry.code)
         setattr(shell, "_environment_languages_asked", asked)
         if not added:

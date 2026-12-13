@@ -275,7 +275,7 @@ async def get_dc_time_via_smb_negotiate(
 
     Retries up to ``max_attempts`` times with exponential backoff
     (0.5s, 1s, 2s) for transient connection failures — connection pool
-    exhaustion from a previous SMB-heavy operation (rclone share spider),
+    exhaustion from a previous SMB-heavy operation (a share review),
     DC ratelimit, or a brief network blip — all of which usually clear
     within a couple of seconds. Each attempt re-opens a fresh aiosmb
     ``SMBConnection`` so a stuck session cannot poison the retry chain.
@@ -1159,6 +1159,14 @@ async def ensure_clock_synced_fresh(
         return ClockSyncResult(
             outcome=ClockSyncOutcome.FELL_BACK_TO_REQUEST_SKEW,
             detail="missing domain or dc_ip",
+        )
+    from adscan_core.offline_analysis import offline_analysis_active  # noqa: PLC0415
+
+    if offline_analysis_active(shell):
+        # An offline analysis contacts no host and never moves the host clock.
+        return ClockSyncResult(
+            outcome=ClockSyncOutcome.FELL_BACK_TO_REQUEST_SKEW,
+            detail="offline analysis: the domain controller is not contacted",
         )
 
     domain_norm = domain_str.lower()

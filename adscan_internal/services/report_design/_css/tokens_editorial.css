@@ -48,21 +48,21 @@
   --accent-3: #1b97a1;
 
   /* Semantic colours — readable on warm light, warm-tinted backgrounds */
-  --critical:    #9b1c1c;
-  --critical-bg: rgba(155,28,28,0.09);
-  --critical-bd: rgba(155,28,28,0.30);
-  --red:         #b8431f;
-  --red-bg:      rgba(184,67,31,0.09);
-  --red-bd:      rgba(184,67,31,0.34);
-  --amber:       #9a6b00;
+  --critical:    #640b19;
+  --critical-bg: rgba(100,11,25,0.08);
+  --critical-bd: rgba(100,11,25,0.30);
+  --red:         #96300c;
+  --red-bg:      rgba(150,48,12,0.08);
+  --red-bd:      rgba(150,48,12,0.30);
+  --amber:       #a26000;
   /* The "Partially validated" gold of the proof chips (components.css) and the
      route diagrams' "entry step proven" line. */
   --partial:     #B8860B;
-  --amber-bg:    rgba(154,107,0,0.10);
-  --amber-bd:    rgba(154,107,0,0.36);
-  --blue:        #3f6f8f;
-  --blue-bg:     rgba(63,111,143,0.10);
-  --blue-bd:     rgba(63,111,143,0.34);
+  --amber-bg:    rgba(162,96,0,0.08);
+  --amber-bd:    rgba(162,96,0,0.30);
+  --blue:        #6f93ae;
+  --blue-bg:     rgba(111,147,174,0.08);
+  --blue-bd:     rgba(111,147,174,0.30);
   --gray:        #6b6258;
   /* Deepened from #2f6f4f for the same reason the corporate-light token was:
      green and amber differing mainly in hue collapse into one ink in
@@ -117,18 +117,18 @@
 
   /* Severity scale — same hues the report uses, so a finding reads identically
      across the report and the playbook/checklist. */
-  --sev-critical:    #9b1c1c;
-  --sev-critical-bg: rgba(155,28,28,0.10);
-  --sev-critical-bd: rgba(155,28,28,0.30);
-  --sev-high:        #b8431f;
-  --sev-high-bg:     rgba(184,67,31,0.10);
-  --sev-high-bd:     rgba(184,67,31,0.30);
-  --sev-medium:      #9a6b00;
-  --sev-medium-bg:   rgba(154,107,0,0.10);
-  --sev-medium-bd:   rgba(154,107,0,0.30);
-  --sev-low:         #3f6f8f;
-  --sev-low-bg:      rgba(63,111,143,0.10);
-  --sev-low-bd:      rgba(63,111,143,0.30);
+  --sev-critical:    #640b19;
+  --sev-critical-bg: rgba(100,11,25,0.08);
+  --sev-critical-bd: rgba(100,11,25,0.30);
+  --sev-high:        #96300c;
+  --sev-high-bg:     rgba(150,48,12,0.08);
+  --sev-high-bd:     rgba(150,48,12,0.30);
+  --sev-medium:      #a26000;
+  --sev-medium-bg:   rgba(162,96,0,0.08);
+  --sev-medium-bd:   rgba(162,96,0,0.30);
+  --sev-low:         #6f93ae;
+  --sev-low-bg:      rgba(111,147,174,0.08);
+  --sev-low-bd:      rgba(111,147,174,0.30);
   --sev-info:        #6b6258;
   --sev-info-bg:     rgba(107,98,88,0.08);
 

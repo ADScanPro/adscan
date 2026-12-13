@@ -117,6 +117,11 @@ _RULES: tuple[tuple[str, ArtifactClass], ...] = (
     # (keyed candidate fingerprints). Node-only; the console reads the
     # per-account projection in technical_report.json.
     ("credential_ledger/**", _S),
+    # The password recovery vault (adscan_core.password_recovery_store): the
+    # hash lists the recovery jobs crack, the batch files with their pots and
+    # the outbox of recovered passwords not yet applied. The job metadata
+    # (password_recovery/) holds no secret.
+    ("recovery_vault/**", _S),
     ("domains/_unattributed/**", _S),  # captured hashes not yet tied to a domain
     ("domains/captured/**", _S),  # legacy name of the same bucket
     ("domains/*/smb/**/*.zip", _S),  # files retrieved from hosts

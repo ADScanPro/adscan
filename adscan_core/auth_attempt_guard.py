@@ -133,6 +133,16 @@ guard fails closed: one failed sign-in per principal per hour.
    from then on and every rule applies), and outside the block a declared name
    is judged like any other account. A caller that can read whether the account
    exists without sending its secret (a directory lookup) does that first.
+10. A domain controller that says its sign-in service is not available yet
+   (``KDC_ERR_SVC_UNAVAILABLE``: it is still starting) has judged nothing. The
+   realm is remembered (:func:`record_service_not_ready`) and, for
+   ``SERVICE_NOT_READY_WINDOW_SECONDS`` or until a sign-in in the realm
+   succeeds, a refusal from that realm over any protocol is neither counted nor
+   remembered as a rejected secret: a starting controller refuses sign-ins it
+   never checked, and poisoning the secret would withhold the correct
+   credential for the whole session. The live counter is dropped from the cache
+   instead, so rule 5 reads the controller's own count again before the next
+   sign-in. Only an observed answer marks the realm, never a timeout.
 
 What counts as a failure, an unusable account, or neither is decided by ONE
 classifier, :mod:`adscan_core.auth_outcome`: only a verdict the domain controller
@@ -220,6 +230,7 @@ __all__ = [
     "register_live_headroom_provider",
     "register_policy_provider",
     "register_scope_provider",
+    "register_success_sink",
     "remaining_failures",
     "unregister_policy_provider",
     "reset_for_tests",
@@ -539,6 +550,9 @@ _GUEST_EXISTS: dict[tuple[str, str], str] = {}
 _GUEST_REFUSED: dict[tuple[str, str], str] = {}
 #: Rule 9. (realm, name) -> the probes spent waiting for an account ADscan is creating.
 _PENDING_ACCOUNTS: dict[tuple[str, str], "_PendingAccount"] = {}
+#: Rule 10. Realm -> (monotonic time, reason) of the last answer from its domain
+#: controller that its authentication service is not available yet.
+_SERVICE_NOT_READY: dict[str, tuple[float, str]] = {}
 _BUDGETS: dict[str, tuple[LockoutBudget, float]] = {}
 _PROVIDER: Optional[PolicyProvider] = None
 _CANONICALIZER: Optional[RealmCanonicalizer] = None
@@ -637,6 +651,7 @@ def reset_for_tests() -> None:
         _GUEST_EXISTS.clear()
         _GUEST_REFUSED.clear()
         _PENDING_ACCOUNTS.clear()
+        _SERVICE_NOT_READY.clear()
     register_guest_exists_sink(None)
     register_guest_gap_sink(None)
 
@@ -1458,6 +1473,15 @@ def record_failure(
                 pending.probes += 1
                 pending.last_probe = now
                 return
+    if _service_not_ready_at(key[0], now):
+        # Rule 10: the domain controller said moments ago that its authentication
+        # service is not available yet, so this refusal is not a judgement of the
+        # secret. Neither counted nor remembered as rejected; the live counter is
+        # read again before the next sign-in, so if the controller did count it,
+        # its own counter still decides.
+        with _LOCK:
+            _LIVE_CACHE.pop(key, None)
+        return
     digest = _digest(secret)
     with _LOCK:
         state = _STATES.setdefault(key, _PrincipalState())
@@ -1474,6 +1498,46 @@ def record_failure(
         _LIVE_CACHE.pop(key, None)
 
 
+#: How long after a "service not available" answer a refusal from the same realm
+#: is still not read as a wrong secret (rule 10). A sign-in the domain accepts
+#: ends it earlier.
+SERVICE_NOT_READY_WINDOW_SECONDS = 300.0
+
+
+def _service_not_ready_at(realm_key: str, now: float) -> bool:
+    if not realm_key or is_host_scoped_realm(realm_key):
+        return False
+    with _LOCK:
+        entry = _SERVICE_NOT_READY.get(realm_key)
+        if entry is None:
+            return False
+        if now - entry[0] > SERVICE_NOT_READY_WINDOW_SECONDS:
+            _SERVICE_NOT_READY.pop(realm_key, None)
+            return False
+        return True
+
+
+def record_service_not_ready(realm: str, reason: str = "") -> None:
+    """Rule 10: the realm's domain controller said its sign-in service is not ready.
+
+    Recorded from an observed answer only (``KDC_ERR_SVC_UNAVAILABLE``), never
+    from a timeout. For :data:`SERVICE_NOT_READY_WINDOW_SECONDS`, or until a
+    sign-in in the realm succeeds, a refusal from that realm over any protocol
+    is not counted and the secret is not remembered as rejected: a domain
+    controller that is still starting refuses sign-ins it never checked.
+    """
+    realm_key = _canonical_realm(realm)
+    if not realm_key or is_host_scoped_realm(realm_key):
+        return
+    with _LOCK:
+        _SERVICE_NOT_READY[realm_key] = (time.monotonic(), str(reason or ""))
+
+
+def realm_service_not_ready(realm: str) -> bool:
+    """Whether the realm's domain controller reported, recently, that it is not ready."""
+    return _service_not_ready_at(_canonical_realm(realm), time.monotonic())
+
+
 def record_unusable(realm: str, principal: str, reason: str) -> None:
     """Remember that the domain reported the account as disabled or locked."""
     key = _key(realm, principal)
@@ -1485,6 +1549,18 @@ def record_unusable(realm: str, principal: str, reason: str) -> None:
         state = _STATES.setdefault(key, _PrincipalState())
         state.unusable_reason = str(reason or "disabled or locked out")
         _LIVE_CACHE.pop(key, None)
+
+
+#: ``sink(realm, principal)`` called after every accepted sign-in, so the session can
+#: record which logons on a directory account were ADscan's own.
+SuccessSink = Callable[[str, str], None]
+_SUCCESS_SINK: Optional[SuccessSink] = None
+
+
+def register_success_sink(sink: Optional[SuccessSink]) -> None:
+    """Install the callable told after each accepted sign-in."""
+    global _SUCCESS_SINK  # noqa: PLW0603 - process-wide seam by design
+    _SUCCESS_SINK = sink
 
 
 def record_success(realm: str, principal: str, secret: Optional[str] = None) -> None:
@@ -1499,6 +1575,8 @@ def record_success(realm: str, principal: str, secret: Optional[str] = None) -> 
         return
     digest = _digest(secret) if secret else None
     with _LOCK:
+        # The domain judged a sign-in: its service is ready (rule 10 ends).
+        _SERVICE_NOT_READY.pop(key[0], None)
         # The domain controller reset its counter: read it again next time.
         _LIVE_CACHE.pop(key, None)
         # The account exists now: rule 9 ends and every rule applies to it.
@@ -1512,6 +1590,12 @@ def record_success(realm: str, principal: str, secret: Optional[str] = None) -> 
         state.unusable_reason = ""
         if digest is not None:
             state.accepted_secrets.add(digest)
+    sink = _SUCCESS_SINK
+    if sink is not None:
+        try:
+            sink(key[0], key[1])
+        except Exception:  # noqa: BLE001 - recording must never change the verdict
+            pass
 
 
 def record_verdict(
@@ -1526,8 +1610,8 @@ def record_verdict(
     """Apply a classified outcome (:mod:`adscan_core.auth_outcome`) to the ledger.
 
     Only ``WRONG_SECRET`` counts, only ``ACCOUNT_STATE`` stops the principal,
-    and ``SUCCESS`` clears it. ``METHOD_OR_CONFIG`` and ``UNKNOWN`` leave the
-    ledger untouched, so the caller's fallback runs with the same secret.
+    and ``SUCCESS`` clears it. ``SERVICE_NOT_READY`` marks the realm (rule 10).
+    ``METHOD_OR_CONFIG`` and ``UNKNOWN`` leave the ledger untouched, so the caller's fallback runs with the same secret.
     ``signal`` is the protocol's own name for the answer (a Kerberos error code
     name), kept with a rejected secret in place of the classified reason.
     """
@@ -1542,6 +1626,8 @@ def record_verdict(
         )
     elif outcome is AuthOutcome.ACCOUNT_STATE:
         record_unusable(realm, principal, verdict.reason or "disabled or locked out")
+    elif outcome is AuthOutcome.SERVICE_NOT_READY:
+        record_service_not_ready(realm, signal or verdict.reason)
 
 
 def refusal_in_chain(exc: Optional[BaseException]) -> Optional[AuthAttemptRefused]:

@@ -77,6 +77,7 @@ _KNOWN_UNITS: tuple[str, ...] = (
     gettext_noop("cracking passes"),
     gettext_noop("hash groups"),
     gettext_noop("MB"),
+    gettext_noop("documents"),
 )
 
 #: The labels of the long steps the scan control plane declares, and the titles
@@ -86,6 +87,7 @@ _KNOWN_UNITS: tuple[str, ...] = (
 #: unit and phase title the engine declares and fails when one is missing here.
 _STEP_LABELS: tuple[str, ...] = (
     gettext_noop("Audit wordlist download"),
+    gettext_noop("Cracking protected documents"),
     gettext_noop("Credential cracking"),
     gettext_noop("DC candidate discovery"),
     gettext_noop("DPAPI bulk dump"),
@@ -97,12 +99,14 @@ _STEP_LABELS: tuple[str, ...] = (
     gettext_noop("Local credential reuse check"),
     gettext_noop("Measuring remediation impact"),
     gettext_noop("Owned account privilege check"),
+    gettext_noop("Password recovery"),
     gettext_noop("Password recovery after the assessment"),
     gettext_noop("Preparing the remediation choices"),
     gettext_noop("SAM bulk dump"),
     gettext_noop("Simulating the selected remediation"),
     gettext_noop("Waiting for a user to browse a baited folder"),
     gettext_noop("Waiting for background password cracks"),
+    gettext_noop("Waiting for the domain controller to finish starting"),
     gettext_noop("Waiting for the target user to log on"),
     gettext_noop("Waiting for Group Policy to apply on the target"),
     gettext_noop("Validating attack routes"),

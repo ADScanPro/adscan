@@ -415,6 +415,18 @@ def normalize_technical_report(report: Any) -> bool:
         findings = entry.get("findings")
         if not isinstance(findings, list) or not findings:
             continue
+        # A finding retired into another one (``password_known_not_rotated``,
+        # 15.2) is folded into its successor, so an older workspace renders the
+        # current shape everywhere (recovered_passwords SSOT).
+        from adscan_core.reporting.recovered_passwords import (  # noqa: PLC0415
+            fold_retired_unrotated_finding,
+        )
+
+        folded = fold_retired_unrotated_finding(findings)
+        if folded is not None:
+            findings = folded
+            entry["findings"] = folded
+            changed = True
         collapsed = collapse_finding_aliases(findings)
         if len(collapsed) != len(findings):
             entry["findings"] = collapsed

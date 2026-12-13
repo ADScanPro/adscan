@@ -24,6 +24,8 @@ logged, telemetered or put in a report; only category COUNTS leave this module.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import datetime as _dt
 import os
 from dataclasses import dataclass, field
@@ -694,7 +696,7 @@ def review_pass(
             title=f"[bold]Spray pass {pass_number}: {len(plan.combos)} account(s), one password each[/bold]",
             expand=False,
         )
-        idx = shell._questionary_select(  # noqa: SLF001
+        idx = _prompt_events.ask_as("spray_queue.review_pass.spray_pass_next", shell._questionary_select)(  # noqa: SLF001
             f"Spray pass {pass_number}: what next?", list(_REVIEW_ACTIONS), default_idx=0
         )
         action = _REVIEW_ACTIONS[idx] if isinstance(idx, int) and 0 <= idx < len(_REVIEW_ACTIONS) else REVIEW_STOP
@@ -707,7 +709,7 @@ def review_pass(
             present = [c for c in present if c not in cache.priority[:1]]
         if not present:
             continue
-        pick = shell._questionary_select(  # noqa: SLF001
+        pick = _prompt_events.ask_as("spray_queue.review_pass.category", shell._questionary_select)(  # noqa: SLF001
             "Which category?", [CATEGORY_LABEL[c] for c in present], default_idx=0
         )
         if not isinstance(pick, int) or not 0 <= pick < len(present):

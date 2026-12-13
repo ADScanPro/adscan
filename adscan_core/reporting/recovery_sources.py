@@ -326,12 +326,14 @@ def _non_negative(value: object) -> int:
         return 0
 
 
-def recovered_by_source_statement(block: object, *, recovered_total: int) -> str:
+def recovered_by_source_statement(block: object, *, recovered_total: int, this_scan: bool = False) -> str:
     """The client sentence: how many recovered passwords sit in a published list.
 
     ``recovered_total`` is the count the sentence is "of" (the offline
     recoveries of the same block), so the figure can never exceed it. ``""``
-    when no recovered password was traced to a published list.
+    when no recovered password was traced to a published list. ``this_scan``
+    says the figures cover this scan's recoveries only, for a table beside it
+    that also counts an earlier scan's.
     """
     if not isinstance(block, Mapping):
         return ""
@@ -352,7 +354,31 @@ def recovered_by_source_statement(block: object, *, recovered_total: int) -> str
         len(listed) if SOURCE_AUDIT_BASE not in listed else 2,
         lists=names,
     )
-    if published == total == 1:
+    if this_scan:
+        if published == total == 1:
+            lead = tr(
+                "The password recovered offline in this scan appears in {where}, as written or as a close variant.",
+                where=where,
+            )
+        elif published == total:
+            lead = tr(
+                "All {total} passwords recovered offline in this scan appear in {where}, as written or as a "
+                "close variant.",
+                total=format_int(total),
+                where=where,
+            )
+        else:
+            lead = trn(
+                "{n} of the {total} passwords recovered offline in this scan appears in {where}, as written or "
+                "as a close variant.",
+                "{n} of the {total} passwords recovered offline in this scan appear in {where}, as written or "
+                "as a close variant.",
+                published,
+                n=format_int(published),
+                total=format_int(total),
+                where=where,
+            )
+    elif published == total == 1:
         lead = tr(
             "The password recovered offline appears in {where}, as written or as a close variant.",
             where=where,
@@ -397,7 +423,7 @@ def recovered_by_source_action(block: object) -> str:
     )
 
 
-def recovered_by_source_view(block: object, *, recovered_total: int) -> dict[str, Any]:
+def recovered_by_source_view(block: object, *, recovered_total: int, this_scan: bool = False) -> dict[str, Any]:
     """The render shape: the statement, the action and one row per list.
 
     ``present`` is ``False`` when nothing was traced to a list, so a surface
@@ -415,7 +441,7 @@ def recovered_by_source_view(block: object, *, recovered_total: int) -> dict[str
         for token in ordered_sources(by_list)
         if source_label(token) and _non_negative(by_list.get(token))
     ]
-    statement = recovered_by_source_statement(data, recovered_total=recovered_total)
+    statement = recovered_by_source_statement(data, recovered_total=recovered_total, this_scan=this_scan)
     return {
         "present": bool(rows),
         "rows": rows,

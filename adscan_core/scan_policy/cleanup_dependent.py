@@ -41,6 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from adscan_core.cleanup_account_cli import DOMAIN_FLAGS, PASSWORD_FLAGS, USERNAME_FLAGS
 from adscan_core.scan_policy.cleanup_dependent_labels import (
     NO_ACCOUNT_STEP_LABEL,
     NOT_YET_CONFIRMED_STEP_LABEL,
@@ -101,6 +102,10 @@ SURFACES: tuple[str, ...] = (SURFACE_CI, SURFACE_SHELL)
 
 #: The commands that exist today, per surface (kept here so a renamed flag or
 #: variable is changed once; the env names are locked by a test against the store).
+_CLEANUP_FLAG_COMMAND = (
+    f"adscan ci ... {USERNAME_FLAGS[0]} <account> {DOMAIN_FLAGS[0]} <domain> "
+    f"{PASSWORD_FLAGS[0]} -   (asks for the password or NT hash without showing it)"
+)
 _CLEANUP_ENV_COMMAND = (
     "ADSCAN_CLEANUP_USERNAME=<account> ADSCAN_CLEANUP_SECRET=<password or NT hash> "
     "ADSCAN_CLEANUP_DOMAIN=<domain> adscan ci ..."
@@ -451,7 +456,7 @@ def ways_out(cause: str, checks: Iterable[CleanupDependentCheck]) -> tuple[WayOu
                 "any of these steps runs."
             ),
             commands={
-                SURFACE_CI: (_CLEANUP_ENV_COMMAND, _CLEANUP_SCAN_CONFIG),
+                SURFACE_CI: (_CLEANUP_FLAG_COMMAND, _CLEANUP_ENV_COMMAND, _CLEANUP_SCAN_CONFIG),
                 SURFACE_SHELL: (_CLEANUP_SHELL_COMMAND,),
             },
         ),

@@ -943,6 +943,14 @@ def load_membership_snapshot(
 
     if is_placeholder_domain(domain_key):
         return None
+    # The file is an export of the store: bring it up to the store first when
+    # this session holds the store open, so this reader and a reader that
+    # builds from the store (a projection, the live graph) see the same
+    # memberships. One generation read when current; a process with no open
+    # store (the web backend) reads the file as it is.
+    from adscan_internal.services import graph_runtime  # noqa: PLC0415
+
+    graph_runtime.ensure_sidecars_current(shell, domain)
     if domain_key in _MEMBERSHIP_SNAPSHOT_CACHE:
         increment_stats(_MEMBERSHIP_SNAPSHOT_STATS, "hits")
         cached = _MEMBERSHIP_SNAPSHOT_CACHE[domain_key]

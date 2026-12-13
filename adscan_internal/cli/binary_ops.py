@@ -19,6 +19,8 @@ Commands
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -173,7 +175,7 @@ def _run_binary_ops_interactive(shell: Any, domain_hint: str) -> None:
 
     # --- Step 8: confirm & deploy ---
     _print_deploy_summary(binary, auth, tier, exec_args, remote_dir)
-    if not Confirm.ask("Proceed?", default=True):
+    if not _prompt_events.ask_as("binary_ops.run_binary_ops_interactive", Confirm.ask)("Proceed?", default=True):
         print_info("Cancelled.")
         return
 
@@ -210,7 +212,7 @@ def _select_domain(shell: Any, hint: str) -> str | None:
     if selector is None:
         return domains[0]
 
-    idx = selector("Select domain:", domains, default_idx)
+    idx = _prompt_events.ask_as("binary_ops.select_domain", selector)("Select domain:", domains, default_idx)
     if idx is None:
         return None
     return domains[idx]
@@ -240,15 +242,15 @@ def _select_host(shell: Any, domain: str) -> str | None:
     selector = getattr(shell, "_questionary_select", None)
 
     if not fqdn_list:
-        raw = Prompt.ask("Target host (FQDN or IP)")
+        raw = _prompt_events.ask_as("binary_ops.select_host.target_host_fqdn_ip", Prompt.ask)("Target host (FQDN or IP)")
         return raw.strip() or None
 
-    idx = selector("Select target host:", options) if selector else 0
+    idx = _prompt_events.ask_as("binary_ops.select_host.select_target_host", selector)("Select target host:", options) if selector else 0
     if idx is None:
         return None
 
     if options[idx] == "[ Enter manually ]":
-        raw = Prompt.ask("Target host (FQDN or IP)")
+        raw = _prompt_events.ask_as("binary_ops.select_host.target_host_fqdn_ip_2", Prompt.ask)("Target host (FQDN or IP)")
         return raw.strip() or None
 
     return options[idx]
@@ -263,7 +265,7 @@ def _select_binary(shell: Any) -> WindowsBinary | None:
     ] + ["[ Custom local path ]"]
 
     selector = getattr(shell, "_questionary_select", None)
-    idx = selector("Select binary to deploy:", options) if selector else 0
+    idx = _prompt_events.ask_as("binary_ops.select_binary", selector)("Select binary to deploy:", options) if selector else 0
     if idx is None:
         return None
 
@@ -275,7 +277,7 @@ def _select_binary(shell: Any) -> WindowsBinary | None:
 
 def _select_custom_binary() -> WindowsBinary | None:
     """Let the user provide a local binary path not in the catalog."""
-    path = Prompt.ask("Local binary path")
+    path = _prompt_events.ask_as("binary_ops.select_custom_binary", Prompt.ask)("Local binary path")
     path = path.strip()
     if not path or not Path(path).is_file():
         print_error(f"File not found: {path}")
@@ -374,13 +376,13 @@ def _select_auth(shell: Any, domain: str, host: str) -> RemoteWindowsAuth | None
 
     labels = [opt[0] for opt in options]
     selector = getattr(shell, "_questionary_select", None)
-    idx = selector("Select authentication:", labels) if selector and labels else 0
+    idx = _prompt_events.ask_as("binary_ops.select_auth.select_authentication", selector)("Select authentication:", labels) if selector and labels else 0
     if idx is None:
         return None
 
     if options[idx][0] == "[ Enter manually ]":
-        username = Prompt.ask("Username")
-        secret = Prompt.ask("Password / NTLM hash / ccache path", password=True)
+        username = _prompt_events.ask_as("binary_ops.select_auth.username", Prompt.ask)("Username")
+        secret = _prompt_events.ask_as("binary_ops.select_auth.password_ntlm_hash_ccache", Prompt.ask)("Password / NTLM hash / ccache path", password=True)
         if not username or not secret:
             print_error("Username and secret are required.")
             return None
@@ -419,7 +421,7 @@ def _select_tier(shell: Any, binary: WindowsBinary) -> int:
 
     labels = [t[0] for t in tier_options]
     selector = getattr(shell, "_questionary_select", None)
-    idx = selector("Preparation tier:", labels) if selector else 0
+    idx = _prompt_events.ask_as("binary_ops.select_tier", selector)("Preparation tier:", labels) if selector else 0
     if idx is None:
         return 1
 
@@ -448,7 +450,7 @@ def _select_exec_args(shell: Any, binary: WindowsBinary) -> str:
     options = presets + ["[ Custom arguments ]", "[ No arguments ]"]
 
     selector = getattr(shell, "_questionary_select", None)
-    idx = selector("Execution arguments:", options) if selector else len(options) - 1
+    idx = _prompt_events.ask_as("binary_ops.select_exec_args.execution_arguments", selector)("Execution arguments:", options) if selector else len(options) - 1
     if idx is None:
         return ""
 
@@ -456,13 +458,13 @@ def _select_exec_args(shell: Any, binary: WindowsBinary) -> str:
     if chosen == "[ No arguments ]":
         return ""
     if chosen == "[ Custom arguments ]":
-        return Prompt.ask("Enter arguments").strip()
+        return _prompt_events.ask_as("binary_ops.select_exec_args.enter_arguments", Prompt.ask)("Enter arguments").strip()
     return chosen
 
 
 def _select_remote_dir(binary: WindowsBinary) -> str:
     default = binary.default_remote_dir
-    answer = Prompt.ask("Remote destination directory", default=default)
+    answer = _prompt_events.ask_as("binary_ops.select_remote_dir", Prompt.ask)("Remote destination directory", default=default)
     return answer.strip() or default
 
 
@@ -496,7 +498,7 @@ def _execute_deploy(
         icon="🚀",
     )
 
-    cleanup = Confirm.ask("Delete binary from remote host after execution?", default=True)
+    cleanup = _prompt_events.ask_as("binary_ops.execute_deploy", Confirm.ask)("Delete binary from remote host after execution?", default=True)
 
     svc = BinaryDeployService(shell)
     result = svc.deploy_and_run(

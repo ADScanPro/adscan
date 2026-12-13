@@ -55,6 +55,8 @@ a safe default and proceed only when feasibility is viable.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_internal.services.ledger_guard import active_ledger, ledger_or_warn
 
 import os
@@ -67,6 +69,7 @@ from adscan_internal.interaction import is_non_interactive
 from adscan_internal.models.domain import (
     resolve_dc_ip,
     resolve_domain_controllers,
+    self_relay_only,
 )
 from adscan_internal.rich_output import (
     mark_sensitive,
@@ -80,7 +83,7 @@ from adscan_internal.services.environment_change_ledger import (
     CHANGE_CLASS_OPERATOR_CONFIRMED,
 )
 from adscan_internal.services.listener_ip import present_pending_callback_advice
-from adscan_core.workspace_runtime_files import ticket_file_path
+from adscan_core.workspace_runtime_files import domain_ticket_file_path
 from adscan_core.rich_output import print_exception
 
 # Supported write methods (selector + feasibility key).
@@ -464,7 +467,7 @@ def _select_method(shell: Any, parsed: RelayRbcdArgs, *, adcs_pki_present: Optio
             "Shadow Credentials — [unavailable: no CA / NTAuth PKI detected]"
         )
     options = [rbcd_label, shadow_label]
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("relay_rbcd.select_method", questionary_select_index)(
         title="Select the LDAP-modify relay method",
         options=options,
         default_idx=0,  # safe default: RBCD (always viable when relay is viable)
@@ -710,7 +713,8 @@ def _alternate_dc_available(
     if not coerce:
         return None
     dd = (domains_data or {}).get(domain) or {}
-    return resolve_domain_controllers(dd).has_alternate_dc(coerce)
+    reflection_only = self_relay_only(resolve_domain_controllers(dd), coerce)
+    return None if reflection_only is None else not reflection_only
 
 
 def _evaluate_feasibility(
@@ -845,7 +849,7 @@ def _confirm_proceed_after_feasibility(
         else "coerce + relay + S4U"
     )
     return bool(
-        confirm_ask(
+        _prompt_events.ask_as("relay_rbcd.confirm_proceed_after_feasibility", confirm_ask)(
             f"Proceed with the {label} relay chain ({chain})?",
             default=True,
         )
@@ -1801,12 +1805,12 @@ def _run_s4u(
     primary_ccache: Optional[str] = None
     for svc_spn in spns_to_mint:
         svc_class = svc_spn.split("/", 1)[0].strip().lower()
-        # In memory on the appliance (workspace sealing); the same path elsewhere.
-        ccache_path = ticket_file_path(
-            os.path.join(
-                workspace_dir,
-                f"{impersonate}@{safe_target}.{svc_class}.{domain}.ccache",
-            )
+        # The domain's kerberos/tickets directory: in memory on the appliance
+        # (workspace sealing), never at the workspace root.
+        ccache_path = domain_ticket_file_path(
+            workspace_dir,
+            domain,
+            f"{impersonate}@{safe_target}.{svc_class}.{domain}.ccache",
         )
         print_info(
             f"Requesting S4U ticket as {mark_sensitive(delegate.sam, 'user')} "
@@ -2802,7 +2806,7 @@ def _exit_revert_decision(shell: Any, entries: list[dict[str, Any]]) -> list[dic
     for opt in options:
         print_info(f"  • {opt}")
 
-    idx = questionary_select_index(
+    idx = _prompt_events.ask_as("relay_rbcd.exit_revert_decision.revert_ad_changes", questionary_select_index)(
         title="Revert these AD changes now?",
         options=["Revert all", "Keep all", "Select which to revert"],
         # The automatic-reversion default for this workspace type: Revert in an
@@ -2820,7 +2824,7 @@ def _exit_revert_decision(shell: Any, entries: list[dict[str, Any]]) -> list[dic
         return list(entries)
 
     # idx == 2 -> select. Default: none checked (keep is the conservative default).
-    chosen_labels = questionary_checkbox_values(
+    chosen_labels = _prompt_events.ask_as("relay_rbcd.exit_revert_decision.select_ad_changes_revert", questionary_checkbox_values)(
         title="Select the AD changes to revert (unchecked = keep)",
         options=options,
         default_values=[],

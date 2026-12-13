@@ -8,6 +8,8 @@ CLI modules (e.g. cracking and Kerberos user enumeration):
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import json
 import os
 from pathlib import Path
@@ -59,6 +61,7 @@ def _read_positive_int_env(name: str, *, default: int) -> int:
     return value if value > 0 else default
 
 
+@_prompt_events.names_prompt
 def select_host_file_via_gui(
     shell: HostFilePickerShell,
     *,

@@ -75,7 +75,7 @@ from adscan_core.reporting.i18n.stored import localized_stored_text
 from adscan_core.reporting.affected_assets_contract import (
     AFFECTED_ASSETS_DISPLAY_ONLY_KEY,
 )
-from adscan_core.reporting.tier_basis import describe_tier_basis
+from adscan_core.reporting.tier_basis import describe_tier_basis, tier_control_of
 from adscan_core.reporting.unauthenticated_entry import is_unauthenticated_entry_label
 
 from adscan_internal.services.affected_asset_rules import (
@@ -126,6 +126,12 @@ TYPE_ARTIFACT = "artifact"
 # it is not an account: filed as its own type so it never reaches the client's
 # user inventory.
 TYPE_GPO = "gpo"
+# An organizational unit and a directory container (``CN=Users``, the AdminSDHolder
+# object, a Group Policy object's ``User``/``Machine`` subcontainers): objects a
+# right can be held over that are neither accounts nor policies. Typed from the
+# graph node kind so a right on one is never filed under the client's accounts.
+TYPE_OU = "ou"
+TYPE_CONTAINER = "container"
 TYPE_CREDENTIAL = "credential"
 # A pre-authentication ACCESS VECTOR (e.g. a null/guest session that reached the
 # affected file with no credential). Not a directory principal — it is how the
@@ -297,7 +303,10 @@ class AffectedAssetEntity:
     gpo_reach: dict[str, Any] | None = None
     # For a FILE (an artifact found on a share): where it lives, as the UNC of
     # the share that holds it (``\\host\share``). The file is the object to
-    # correct; the share and its host are its location. ``None`` otherwise.
+    # correct; the share and its host are its location. For a CERTIFICATE
+    # TEMPLATE: the certification authority it is an instance on (one entity per
+    # template on each authority). For a SQL Server login: the instance.
+    # ``None`` otherwise.
     location: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -415,6 +424,12 @@ class _ResolvedNode:
     # a ticket request targets) instead of a fill-in.
     dn: str = ""
     spns: tuple[str, ...] = ()
+    # For a principal Tier 0 BY CONTROL (basis ``admin_grant`` /
+    # ``admin_grant_group``): the host whose administration confers it and, for
+    # the group basis, the group holding the grant, in display form, so the
+    # basis phrase names them (read off ``tier_admin_floor.via``).
+    tier_control_host: str = ""
+    tier_control_group: str = ""
 
 
 @dataclass
@@ -467,6 +482,38 @@ class AssetIndex:
     #: Certification authorities by object id and common name, so a CA a finding
     #: names is filed as a CA (with its host) and never as a certificate template.
     _authorities_by_token: dict[str, _ResolvedAuthority] = field(default_factory=dict)
+    #: Directory objects that are not principals (Group Policy objects,
+    #: organizational units, containers) by every name that reaches a step: the
+    #: label, the directory name, the distinguished name, the object id and the
+    #: node id. Kept apart from the principal index and consulted after it, so an
+    #: object never shadows an account or a group that shares its name (the
+    #: ``Users`` container and the ``Users`` group).
+    _objects_by_token: dict[str, _ResolvedNode] = field(default_factory=dict)
+
+    def _register_object(self, node: _ResolvedNode, *aliases: Any) -> None:
+        for raw in (node.name, node.dn, node.node_id, *aliases):
+            token = _norm_key(raw)
+            if token:
+                self._objects_by_token.setdefault(token, node)
+                self._objects_by_token.setdefault(_strip_realm(token), node)
+
+    def lookup_object(self, *candidates: Any, kinds: Iterable[str] = ()) -> _ResolvedNode | None:
+        """Return the non-principal directory object a name resolves to.
+
+        ``kinds`` restricts the answer to those entity types (``gpo``, ``ou``,
+        ``container``); empty accepts any of them.
+        """
+        wanted = {str(kind) for kind in kinds}
+        for candidate in candidates:
+            token = _norm_key(candidate)
+            if not token:
+                continue
+            node = self._objects_by_token.get(token) or self._objects_by_token.get(
+                _strip_realm(token)
+            )
+            if node is not None and (not wanted or node.kind in wanted):
+                return node
+        return None
 
     def _register_authority(self, authority: _ResolvedAuthority) -> None:
         for raw in (authority.object_id, authority.name):
@@ -623,6 +670,54 @@ def _node_spns(props: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(spn).strip() for spn in raw if str(spn or "").strip())
 
 
+#: Graph node kinds that are directory containers, and the entity type each is
+#: filed as. Lower-cased graph ``kind`` values.
+_CONTAINER_GRAPH_KINDS: dict[str, str] = {
+    "ou": TYPE_OU,
+    "organizationalunit": TYPE_OU,
+    "container": TYPE_CONTAINER,
+    "ntauthstore": TYPE_CONTAINER,
+}
+
+#: The entity type a step endpoint is, from its graph node kind (the stamped
+#: ``source_kind`` / ``target_kind`` of a step). Only kinds that are NOT
+#: principals are listed: a user, group or computer is resolved through the
+#: principal index, never typed from a hint alone.
+_TYPE_BY_GRAPH_KIND: dict[str, str] = {
+    **_CONTAINER_GRAPH_KINDS,
+    "gpo": TYPE_GPO,
+    "grouppolicyobject": TYPE_GPO,
+    "domain": TYPE_DOMAIN,
+    "enterpriseca": TYPE_CA,
+    "rootca": TYPE_CA,
+    "aiaca": TYPE_CA,
+    "certtemplate": TYPE_TEMPLATE,
+    "cert_template": TYPE_TEMPLATE,
+}
+
+
+def entity_type_for_graph_kind(kind: Any) -> str:
+    """The entity type of a non-principal graph node kind, or ``""``."""
+    return _TYPE_BY_GRAPH_KIND.get(str(kind or "").strip().lower().replace(" ", ""), "")
+
+
+_OBJECT_ID_RE = re.compile(
+    r"^(?:name:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+
+
+def _looks_like_object_id(value: str) -> bool:
+    """True for a directory object GUID (or a graph node id built from one)."""
+    return bool(_OBJECT_ID_RE.match(str(value or "").strip()))
+
+
+def _rdn_value(dn: str) -> str:
+    """The value of a distinguished name's first component, as the directory spells it."""
+    first = str(dn or "").split(",", 1)[0].strip()
+    _, sep, value = first.partition("=")
+    return value.strip() if sep else ""
+
+
 def build_asset_index_from_graph(graph: Mapping[str, Any]) -> AssetIndex:
     """Build an :class:`AssetIndex` from a parsed ``attack_graph.json`` graph.
 
@@ -691,15 +786,38 @@ def build_asset_index_from_graph(graph: Mapping[str, Any]) -> AssetIndex:
         if kind == "gpo":
             # A Group Policy object is indexed under its display name and node
             # id, so a right held over it resolves to a GPO and not, by default,
-            # to an account named after it.
+            # to an account named after it. Its other names (the bare display
+            # name a step may carry, the DN, the GUID, the object id) resolve it
+            # too, from the object index consulted after the principals.
             props = _node_props(node)
-            index._register(
+            gpo = _ResolvedNode(
+                kind=TYPE_GPO,
+                name=str(node.get("label") or props.get("name") or "").strip(),
+                node_id=str(node.get("id") or "").strip(),
+                dn=_node_dn(props),
+            )
+            index._register(gpo)
+            index._register_object(
+                gpo,
+                props.get("displayname"),
+                props.get("gpo_guid"),
+                props.get("objectid") or node.get("objectId"),
+            )
+            continue
+        if kind in _CONTAINER_GRAPH_KINDS:
+            props = _node_props(node)
+            dn = _node_dn(props)
+            index._register_object(
                 _ResolvedNode(
-                    kind=TYPE_GPO,
-                    name=str(node.get("label") or props.get("name") or "").strip(),
+                    kind=_CONTAINER_GRAPH_KINDS[kind],
+                    name=_rdn_value(dn) or str(props.get("name") or node.get("label") or "").strip(),
                     node_id=str(node.get("id") or "").strip(),
-                    dn=_node_dn(props),
-                )
+                    sid=str(props.get("objectid") or node.get("objectId") or "").strip(),
+                    dn=dn,
+                ),
+                node.get("label"),
+                props.get("name"),
+                props.get("objectid") or node.get("objectId"),
             )
             continue
         if kind not in ("computer", "user", "group"):
@@ -743,7 +861,10 @@ def build_asset_index_from_graph(graph: Mapping[str, Any]) -> AssetIndex:
             )
             index._register(resolved, is_dc=_is_dc_node(node, props))
         else:
+            control_host, control_group = tier_control_of(props)
             resolved = _ResolvedNode(
+                tier_control_host=control_host,
+                tier_control_group=control_group,
                 kind=TYPE_GROUP if kind == "group" else TYPE_USER,
                 samaccountname=sam,
                 name=str(props.get("name") or node.get("label") or "").strip(),
@@ -896,7 +1017,12 @@ def _tier_basis_fields(node: _ResolvedNode | None) -> tuple[str | None, str | No
     """
     if node is None:
         return None, None
-    display = describe_tier_basis(node.tier_basis or None, node.tier or None)
+    display = describe_tier_basis(
+        node.tier_basis or None,
+        node.tier or None,
+        control_host=node.tier_control_host or None,
+        control_group=node.tier_control_group or None,
+    )
     return display.confidence if display.qualified else None, display.qualified
 
 
@@ -1066,8 +1192,16 @@ def _entity_for_principal(
     pair_relation: str = "",
     metric_kind: str = "",
     metric_label: str = "",
+    kind_hint: str = "",
 ) -> AffectedAssetEntity | None:
     """Resolve one principal token into a typed :class:`AffectedAssetEntity`.
+
+    ``kind_hint`` is the graph node kind of the object when the caller knows it
+    (a step's stamped ``target_kind``): a Group Policy object, an organizational
+    unit, a container, a certification authority, a certificate template or a
+    domain is then typed as such even when its name does not resolve in the
+    index. A principal kind (user, group, computer) is never taken from the hint
+    alone; it still comes from the directory.
 
     ``forced_type`` overrides the principal resolution for records that are not
     principals at all (a trust's partner domain). ``qualifier`` names the part of
@@ -1096,7 +1230,36 @@ def _entity_for_principal(
             qualifier,
         )
 
+    hinted = entity_type_for_graph_kind(kind_hint)
+    if hinted:
+        typed = _typed_object_entity(
+            text, hinted, role=role, index=index, role_label=role_label,
+            pairing_id=pairing_id, pair_relation=pair_relation,
+        )
+        if typed is not None:
+            return _qualified_entity(typed, qualifier)
+
     node = index.lookup(text, sid_hint) if index is not None else None
+    if node is None and index is not None:
+        # Not an account, group or computer: a directory object the graph holds
+        # is filed as that object, never as an account named after it. Without
+        # the graph's kind, only a name that cannot be an account's resolves
+        # here: a Group Policy object under another of its names, any object by
+        # its distinguished name or object id, a certification authority. A bare
+        # container name (``Users``, ``System``) is also a built-in group's or
+        # an account's, so it needs the kind the step records.
+        obj = index.lookup_object(text, sid_hint, kinds=(TYPE_GPO,))
+        if obj is None and ("=" in text or _looks_like_object_id(text)):
+            obj = index.lookup_object(text, sid_hint)
+        if obj is not None:
+            node = obj
+        elif index.lookup_authority(text) is not None:
+            typed = _typed_object_entity(
+                text, TYPE_CA, role=role, index=index, role_label=role_label,
+                pairing_id=pairing_id, pair_relation=pair_relation,
+            )
+            if typed is not None:
+                return _qualified_entity(typed, qualifier)
     if node is None and index is not None and index.is_domain_name(text):
         # The directory says this is a domain object (a forest root, a trusted
         # domain), so it is filed as a domain, not as an account named after it.
@@ -1104,20 +1267,14 @@ def _entity_for_principal(
         return _qualified_entity(
             replace(entity, role=role, pair_relation=pair_relation), qualifier
         )
-    if node is not None and node.kind == TYPE_GPO:
-        # The directory says this is a Group Policy object: named as the
-        # directory names it, never humanised as an account.
+    if node is not None and node.kind in _DIRECTORY_OBJECT_TYPES:
+        # The directory says this is a Group Policy object, an OU or a
+        # container: named as the directory names it, never humanised as an
+        # account.
         return _qualified_entity(
-            AffectedAssetEntity(
-                type=TYPE_GPO,
-                identifier=node.name or text,
-                display=node.name or text,
-                role=role,
-                node_id=node.node_id or None,
-                role_label=role_label,
-                pairing_id=pairing_id,
-                pair_relation=pair_relation,
-                dn=node.dn or None,
+            _directory_object_entity(
+                node, text, role=role, role_label=role_label,
+                pairing_id=pairing_id, pair_relation=pair_relation,
             ),
             qualifier,
         )
@@ -1227,6 +1384,96 @@ def _entity_for_principal(
     )
 
 
+#: Entity types of directory objects that are not principals and are named as
+#: the directory names them (never humanised as an account).
+_DIRECTORY_OBJECT_TYPES: frozenset[str] = frozenset({TYPE_GPO, TYPE_OU, TYPE_CONTAINER})
+
+
+def _directory_object_entity(
+    node: _ResolvedNode,
+    text: str,
+    *,
+    role: str,
+    role_label: str | None,
+    pairing_id: str | None,
+    pair_relation: str | None,
+) -> AffectedAssetEntity:
+    """A Group Policy object, OU or container as one entity.
+
+    A Group Policy object keeps its display name as identifier (the existing
+    join key). An OU or a container is identified by its distinguished name,
+    the one name that is unique (``CN=User`` exists under every policy), and
+    displayed by its own relative name.
+    """
+    name = node.name or _strip_realm(text)
+    identifier = name if node.kind == TYPE_GPO else (node.dn or name)
+    return AffectedAssetEntity(
+        type=node.kind,
+        identifier=identifier,
+        display=name,
+        role=role,
+        node_id=node.node_id or None,
+        role_label=role_label,
+        pairing_id=pairing_id,
+        pair_relation=pair_relation,
+        dn=node.dn or None,
+    )
+
+
+def _typed_object_entity(
+    text: str,
+    entity_type: str,
+    *,
+    role: str,
+    index: AssetIndex | None,
+    role_label: str | None,
+    pairing_id: str | None,
+    pair_relation: str | None,
+) -> AffectedAssetEntity | None:
+    """The entity of a non-principal object whose type the graph already states.
+
+    The index resolves it when it can (to carry the node id, DN and host); an
+    unresolved name keeps the stated type with the name as given.
+    """
+    bare = _strip_realm(text).strip()
+    if entity_type in _DIRECTORY_OBJECT_TYPES:
+        node = index.lookup_object(text, kinds=(entity_type,)) if index is not None else None
+        if node is None and index is not None:
+            candidate = index.lookup(text)
+            node = candidate if candidate is not None and candidate.kind == entity_type else None
+        if node is None:
+            node = _ResolvedNode(kind=entity_type, name=deshout_display_label(bare) or bare)
+        return _directory_object_entity(
+            node, text, role=role, role_label=role_label,
+            pairing_id=pairing_id, pair_relation=pair_relation,
+        )
+    if entity_type == TYPE_CA:
+        authority = index.lookup_authority(text, bare) if index is not None else None
+        entity = _authority_entity(
+            authority.name if authority else bare,
+            authority.object_id if authority else "",
+            index=index,
+            role_label=role_label,
+        )
+        return replace(entity, role=role, pairing_id=pairing_id, pair_relation=pair_relation)
+    if entity_type == TYPE_TEMPLATE:
+        identifier, display, node_id = _resolve_template_fields(text, index)
+        return AffectedAssetEntity(
+            type=TYPE_TEMPLATE,
+            identifier=identifier,
+            display=display,
+            role=role,
+            node_id=node_id or None,
+            role_label=role_label,
+            pairing_id=pairing_id,
+            pair_relation=pair_relation,
+        )
+    if entity_type == TYPE_DOMAIN:
+        entity = _domain_entity(text.rstrip(".").lower(), role_label=role_label, pairing_id=pairing_id)
+        return replace(entity, role=role, pair_relation=pair_relation)
+    return None
+
+
 def _domain_entity(
     domain: str, *, role_label: str | None = None, pairing_id: str | None = None
 ) -> AffectedAssetEntity:
@@ -1324,6 +1571,40 @@ def _edge_principals(
     return sources, targets
 
 
+def _edge_endpoint_kinds(details: Mapping[str, Any]) -> dict[str, str]:
+    """The graph node kind of each edge endpoint a finding's edges record.
+
+    A finding's ``attack_graph_edges`` (and a step's notes) carry the kind of
+    the node at each end (``source_kind`` / ``target_kind``: ``GPO``, ``OU``,
+    ``Container``, ``User`` ...), stamped from the graph. Keyed by the endpoint
+    label, as written and without its realm, so the resolver types an object
+    from the directory's own answer even when the index cannot resolve its name.
+    """
+    out: dict[str, str] = {}
+    edges = details.get("attack_graph_edges")
+    if not isinstance(edges, list):
+        return out
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        notes = edge.get("notes") if isinstance(edge.get("notes"), dict) else {}
+        for end, label_keys in (("source", ("source", "from")), ("target", ("target", "to"))):
+            kind = str(edge.get(f"{end}_kind") or notes.get(f"{end}_kind") or "").strip()
+            if not kind:
+                continue
+            for key in label_keys:
+                for label in _extract_strings(edge.get(key)):
+                    for token in (_norm_key(label), _norm_key(_strip_realm(label))):
+                        if token:
+                            out.setdefault(token, kind)
+    return out
+
+
+def _endpoint_kind(kinds: Mapping[str, str], name: str) -> str:
+    """The recorded graph kind of one endpoint label, or ``""``."""
+    return kinds.get(_norm_key(name)) or kinds.get(_norm_key(_strip_realm(name))) or ""
+
+
 def _edge_pairs(
     details: Mapping[str, Any],
     relation_aliases: set[str],
@@ -1401,9 +1682,17 @@ def _edge_source_entities(
     if getattr(rule, "source", None) is not SourceMode.PRINCIPALS:
         return []
     sources, _targets = _edge_principals(view, aliases)
+    endpoint_kinds = _edge_endpoint_kinds(view)
     out: list[AffectedAssetEntity] = []
+    vectors: list[AffectedAssetEntity] = []
     for name in sources:
         if _norm_key(_strip_realm(name)) in _SCANNER_SOURCE_TOKENS:
+            continue
+        if is_unauthenticated_entry_label(name):
+            # The step starts from the synthetic ``Unauthenticated`` entry (AS-REP
+            # roasting, with network access alone): who can exploit it is anyone
+            # holding no account, stated as the access vector, never as an account.
+            vectors.append(_unauthenticated_entry_vector_entity(name))
             continue
         entity = _entity_for_principal(
             name,
@@ -1411,10 +1700,33 @@ def _edge_source_entities(
             index=index,
             domain_hint=domain_hint,
             role_label=role_label or "",
+            kind_hint=_endpoint_kind(endpoint_kinds, name),
         )
         if entity is not None:
             out.append(entity)
+    if vectors:
+        # No account at all subsumes "any account that can sign in": a broad
+        # built-in identity (the ones that carry a ``scope_note``) is dropped so
+        # the finding names its widest exposure once.
+        out = [entity for entity in out if not entity.scope_note]
+        return _dedupe(vectors) + out
     return out
+
+
+def _unauthenticated_entry_vector_entity(label: str) -> AffectedAssetEntity:
+    """The access-vector entity for a step sourced at a synthetic entry node."""
+    from adscan_core.reporting.unauthenticated_reach import (  # noqa: PLC0415
+        reached_via_from_entry_label,
+        unauthenticated_vector_display,
+    )
+
+    reached_via = reached_via_from_entry_label(label)
+    return AffectedAssetEntity(
+        type=TYPE_ACCESS_VECTOR,
+        identifier=f"unauthenticated-{reached_via}",
+        display=unauthenticated_vector_display(reached_via),
+        role=ROLE_SOURCE,
+    )
 
 
 #: ``vulnerable_resources`` kinds that name a principal rather than an ADCS object.
@@ -1493,17 +1805,20 @@ def _prefer_precise_share_entities(
 
 def _dedupe(entities: Iterable[AffectedAssetEntity]) -> list[AffectedAssetEntity]:
     out: list[AffectedAssetEntity] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
     for entity in entities:
         # ``pairing_id`` is part of the key so a host that holds TWO sessions
         # (one edge pair each) keeps a copy per pair — collapsing them would lose
         # the per-pair "user @ host" linkage. A non-paired asset has pairing_id
         # ``None`` and dedupes exactly as before.
+        # ``location`` too: the same certificate template on two authorities is
+        # two instances (``template on CA``), each with its own state.
         key = (
             entity.type,
             _norm_key(entity.identifier),
             entity.role,
             entity.pairing_id or "",
+            _norm_key(entity.location),
         )
         if key in seen:
             continue
@@ -1860,6 +2175,62 @@ def _authority_entity(
     )
 
 
+def _finding_adcs_instances(view: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The AD CS step instances of a finding (template on authority), or ``[]``."""
+    try:
+        from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+            finding_step_instances,
+        )
+
+        return finding_step_instances(view)
+    except Exception as exc:  # noqa: BLE001 - an instance never breaks the assets
+        from adscan_core import telemetry  # noqa: PLC0415
+        from adscan_core.rich_output import print_exception  # noqa: PLC0415
+
+        telemetry.capture_exception(exc)
+        print_exception(exception=exc)
+        return []
+
+
+def _templates_per_authority(
+    entities: list[AffectedAssetEntity], details: Any
+) -> list[AffectedAssetEntity]:
+    """Name each certificate template WITH the authority that issues from it.
+
+    One entity per template on each authority the finding's AD CS step
+    instances record (``adcs_step_instances``), the authority as the
+    template's ``location``, so "template on CA" is one unit wherever several
+    authorities publish it, or two authorities publish templates of one name.
+    A template no instance places on an authority is kept as it is. Every
+    template entity reaches this seam (the builder's and the ones lifted from
+    the flat extractor), so the pairing is made once.
+    """
+    if not any(entity.type == TYPE_TEMPLATE and not entity.location for entity in entities):
+        return entities
+    instances = _finding_adcs_instances(details if isinstance(details, Mapping) else {})
+    if not instances:
+        return entities
+    from adscan_core.reporting.adcs_step_instances import (  # noqa: PLC0415
+        template_authorities,
+    )
+
+    out: list[AffectedAssetEntity] = []
+    for entity in entities:
+        if entity.type != TYPE_TEMPLATE or entity.location:
+            out.append(entity)
+            continue
+        authorities = template_authorities(
+            instances, entity.identifier, entity.display, entity.node_id
+        )
+        if not authorities:
+            out.append(entity)
+            continue
+        # The authority's name only: its host belongs to the CA entity, never
+        # to the template (a host field would join the template to a computer).
+        out.extend(replace(entity, location=authority["ca"]) for authority in authorities)
+    return _dedupe(out)
+
+
 def _share_location_entity(location: str) -> AffectedAssetEntity:
     """One share-borne location as the object it names.
 
@@ -2065,6 +2436,10 @@ def build_affected_asset_entities(
     )
     drop_breaker = rule.target is TargetMode.DROP_BREAKER
 
+    # The graph kind of each edge endpoint (a GPO, an OU, a container ...), so an
+    # object whose name the index does not resolve is still typed as what it is.
+    endpoint_kinds = _edge_endpoint_kinds(view)
+
     pairs_emitted = False
     if rep is Representation.PAIRING:
         # Preserve who-can-do-what-to-whom: each edge becomes one pair sharing a
@@ -2093,6 +2468,7 @@ def build_affected_asset_entities(
                     role_label=source_label,
                     pairing_id=pairing_id,
                     pair_relation=pair_relation,
+                    kind_hint=_endpoint_kind(endpoint_kinds, name),
                 )
                 if entity is not None:
                     entities.append(entity)
@@ -2107,6 +2483,7 @@ def build_affected_asset_entities(
                         role_label=target_label,
                         pairing_id=pairing_id,
                         pair_relation=pair_relation,
+                        kind_hint=_endpoint_kind(endpoint_kinds, name),
                     )
                     if entity is not None and pair_reach is not None:
                         # A controlled Group Policy object: carry its full reach
@@ -2143,6 +2520,7 @@ def build_affected_asset_entities(
                 index=index,
                 domain_hint=domain_hint,
                 role_label=source_label,
+                kind_hint=_endpoint_kind(endpoint_kinds, name),
             )
             if entity is not None:
                 entities.append(entity)
@@ -2153,6 +2531,7 @@ def build_affected_asset_entities(
                 index=index,
                 domain_hint=domain_hint,
                 role_label=target_label,
+                kind_hint=_endpoint_kind(endpoint_kinds, name),
             )
             if entity is not None:
                 entities.append(entity)
@@ -2599,6 +2978,7 @@ def serialize_affected_asset_entities(
                 *_typed_entities_from_flat_strings(flat_assets, index, finding_key=finding_key),
             ]
         )
+    entities = _templates_per_authority(entities, details)
     entities = _prefer_precise_share_entities(entities)
     if member_example_for is not None:
         entities = [
@@ -2895,12 +3275,14 @@ def annotate_adcs_instance_states(
             if kind not in (TYPE_TEMPLATE, "ca"):
                 continue
             names = [entity.get("identifier"), entity.get("display")]
+            # A template named with its authority is that one instance.
+            template_ca = str(entity.get("location") or "") if kind == TYPE_TEMPLATE else ""
             state = ""
             for name in names:
                 state = object_instance_state(
                     instances,
                     template=name if kind == TYPE_TEMPLATE else "",
-                    ca=name if kind != TYPE_TEMPLATE else "",
+                    ca=template_ca if kind == TYPE_TEMPLATE else name,
                 )
                 if state:
                     break
@@ -3223,6 +3605,16 @@ _STORED_CREDENTIAL_STEP_RELATIONS: frozenset[str] = frozenset(
     {"passwordinshare", "passwordinfile", "gpppassword"}
 )
 
+#: Steps that read a credential stored in an attribute of the account itself,
+#: and the finding whose derivation names that account and attribute: the
+#: account is where the weakness lives, as the attribute (``jdoe · description``).
+_ATTRIBUTE_CREDENTIAL_STEP_FINDINGS: dict[str, str] = {
+    "userdescription": "credential_in_ldap_attribute",
+}
+#: The attribute a description-credential step read when its record predates
+#: the ``field`` note: the step is the description review.
+_DEFAULT_CREDENTIAL_ATTRIBUTE = "description"
+
 #: Note keys that name the computer a step runs on when it is not an endpoint.
 _STEP_HOST_NOTE_KEYS: tuple[str, ...] = ("target_host_node_id", "target_host")
 
@@ -3300,6 +3692,10 @@ def build_step_asset_entities(
                     "target": str(target or ""),
                     "status": str(status or "discovered"),
                     "notes": dict(step_notes),
+                    # The graph kind of each end, so an object the index does not
+                    # resolve is still typed from the directory's own answer.
+                    "source_kind": str(step_notes.get("source_kind") or ""),
+                    "target_kind": str(step_notes.get("target_kind") or ""),
                 }
             ]
         }
@@ -3315,6 +3711,16 @@ def build_step_asset_entities(
             for entity in details.get(SERIALIZED_KEY) or []
             if isinstance(entity, dict)
         ]
+        if rel_key in _SQL_LOGIN_STEP_RELATIONS:
+            # A SQL Server login belongs to the principal it maps into the
+            # instance; the instance is where it lives (same rule as below, for
+            # the steps that are findings since the cross-tier access findings).
+            host_entity = next((e for e in entities if e.get("role") == ROLE_TARGET), None)
+            if host_entity is not None:
+                host = host_entity.get("display") or host_entity.get("identifier")
+                for entity in entities:
+                    if entity.get("role") == ROLE_SOURCE and host:
+                        entity["location"] = _SQL_INSTANCE_LOCATION.format(host)
         delegated_spn = str(step_notes.get("delegated_spn") or "").strip()
         if delegated_spn:
             # The service the delegation is allowed for on the target host: the
@@ -3333,12 +3739,20 @@ def build_step_asset_entities(
     )
     if not same_object and _norm_key(_strip_realm(str(source or ""))) not in _SCANNER_SOURCE_TOKENS:
         entity = _entity_for_principal(
-            str(source or ""), role=ROLE_SOURCE, index=index, domain_hint=domain
+            str(source or ""),
+            role=ROLE_SOURCE,
+            index=index,
+            domain_hint=domain,
+            kind_hint=str(step_notes.get("source_kind") or ""),
         )
         if entity is not None:
             built.append(entity)
     target_entity = _entity_for_principal(
-        str(target or ""), role=ROLE_TARGET, index=index, domain_hint=domain
+        str(target or ""),
+        role=ROLE_TARGET,
+        index=index,
+        domain_hint=domain,
+        kind_hint=str(step_notes.get("target_kind") or ""),
     )
     if target_entity is not None:
         built.append(target_entity)
@@ -3383,6 +3797,28 @@ def build_step_asset_entities(
                             ip=file_entity.ip,
                         )
                     )
+    weakness_entities: list[dict[str, Any]] = []
+    attribute_finding = _ATTRIBUTE_CREDENTIAL_STEP_FINDINGS.get(rel_key)
+    if attribute_finding and target_entity is not None:
+        # The account whose own attribute holds the credential is where the
+        # weakness lives, named with that attribute, through the finding's own
+        # derivation (the same entity the finding page lists).
+        record_details: dict[str, Any] = {
+            "findings": [
+                {
+                    "samaccountname": target_entity.identifier,
+                    "field": str(step_notes.get("field") or _DEFAULT_CREDENTIAL_ATTRIBUTE),
+                }
+            ]
+        }
+        stamp_structured_affected_assets(
+            [{"key": attribute_finding, "details": record_details}],
+            domain_name=domain,
+            index=index,
+        )
+        for raw in record_details.get(SERIALIZED_KEY) or []:
+            if isinstance(raw, dict) and raw.get("type") != TYPE_DOMAIN:
+                weakness_entities.append(dict(raw, role=ROLE_AFFECTED))
     if same_object or rel_key not in _SHARE_STEP_RELATIONS | _STORED_CREDENTIAL_STEP_RELATIONS:
         # A step that runs ON a computer that is not its endpoint (a memory read
         # of a signed-in account) names that computer in its notes.
@@ -3396,4 +3832,4 @@ def build_step_asset_entities(
             if host_entity is not None and host_entity.type == TYPE_COMPUTER:
                 built.append(host_entity)
                 break
-    return [entity.to_dict() for entity in _dedupe(built)]
+    return [entity.to_dict() for entity in _dedupe(built)] + weakness_entities

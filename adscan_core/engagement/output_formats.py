@@ -39,6 +39,10 @@ licence ends) and ``license_check`` the output of ``adscan license check
 ``control_evidence`` is the export by control ID for a client's GRC tool,
 written into the deliverable kit by ``adscan deliver`` and served by the web
 console's compliance page (``adscan_internal/pro/reporting/control_evidence_export.py``).
+``kit_manifest`` is the deliverable kit's ``manifest.json`` (``adscan deliver``,
+``adscan_internal/cli/deliver.py``), which the platform persists as the kit's file
+list; it starts at major 5 so the marker agrees with the integer
+``manifest_version`` it has carried since before the marker existed.
 ``policy_matrix`` is the release-time export behind the public "What each scan
 policy runs" table (``scripts/export_policy_matrix.py``, written to
 ``adscan-site/data/policy_matrix.json``).
@@ -121,13 +125,13 @@ class OutputFormat:
 OUTPUT_FORMATS: dict[str, OutputFormat] = {
     fmt.name: fmt
     for fmt in (
-        OutputFormat("technical_report", 2, 47, ("technical_report.json",)),
-        OutputFormat("attack_graph", 2, 2, ("domains/*/attack_graph.json",)),
+        OutputFormat("technical_report", 2, 57, ("technical_report.json",)),
+        OutputFormat("attack_graph", 2, 6, ("domains/*/attack_graph.json",)),
         OutputFormat("attack_paths_snapshot", 1, 3, ("domains/*/attack_paths_snapshot.json",)),
         OutputFormat("environment_changes", 1, 7, ("environment_changes.json",)),
         OutputFormat("scan_summary", 1, 4, ("scan_summary.json",)),
         OutputFormat(
-            "inventory", 1, 4, ("domains/*/inventory/*.json",), marker_prefix="inventory-"
+            "inventory", 1, 5, ("domains/*/inventory/*.json",), marker_prefix="inventory-"
         ),
         OutputFormat(
             "memberships", 1, 0, ("domains/*/memberships.json",), marker_prefix="membership-"
@@ -156,6 +160,7 @@ OUTPUT_FORMATS: dict[str, OutputFormat] = {
         OutputFormat(
             "engagement_scope", 1, 3, ("scope.json",), marker_prefix="scope-"
         ),
+        OutputFormat("tier_overrides", 1, 0, ("tier_overrides.json",)),
         OutputFormat(
             "policy_matrix",
             1,
@@ -169,6 +174,13 @@ OUTPUT_FORMATS: dict[str, OutputFormat] = {
             3,
             ("deliverables/*/control_evidence.json", "compliance/evidence-export (console)"),
             display="control_evidence.json",
+        ),
+        OutputFormat(
+            "kit_manifest",
+            5,
+            0,
+            ("deliverables/manifest.json", "deliverables/*-manifest.json"),
+            display="deliverables/manifest.json",
         ),
         OutputFormat(
             "unauth_users",

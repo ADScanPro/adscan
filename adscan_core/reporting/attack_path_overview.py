@@ -31,6 +31,7 @@ block unchanged.
 
 from __future__ import annotations
 
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -48,7 +49,7 @@ from adscan_core.reporting.posture_inputs import (
 OVERVIEW_VERSION = 2
 
 #: Route statuses that mean "walked end to end" (the reports' proven bucket).
-PROVEN_ROUTE_STATUSES: frozenset[str] = frozenset({"exploited", "domain_compromised", "success"})
+PROVEN_ROUTE_STATUSES: frozenset[str] = FULLY_EXECUTED_PATH_STATUSES
 
 #: Why a route of the listing is not drawn: it carries no exposure the client
 #: still has (``posture_inputs.carries_client_exposure``, the filter every KPI

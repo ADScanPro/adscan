@@ -7,6 +7,8 @@ behaviour stable for the current CLI.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from dataclasses import dataclass
@@ -973,7 +975,7 @@ def check_pivot_reachability_via_winrm(
         )
 
         default_confirm = policy_settings.expands_scope_automatically(shell)
-        if not Confirm.ask(
+        if not _prompt_events.ask_as("winrm.check_pivot_reachability_via_winrm", Confirm.ask)(
             (
                 f"Do you want to probe {len(selected_targets)} likely pivot target(s) from "
                 f"{mark_sensitive(host, 'hostname')}?"
@@ -1243,25 +1245,25 @@ def ask_for_winrm_access(
     marked_username = mark_sensitive(username, "user")
     normalized_intent = str(workflow_intent or "default").strip().lower()
     if normalized_intent == "pivot_search":
-        answer = Confirm.ask(
+        answer = _prompt_events.ask_as("winrm.winrm_access.test_winrm_pivot_reachability", Confirm.ask)(
             "Do you want to test WinRM pivot reachability and try a Ligolo pivot on "
             f"{marked_host} as user {marked_username}?",
             default=True,
         )
     elif normalized_intent == "pivot_host_bound_resume":
-        answer = Confirm.ask(
+        answer = _prompt_events.ask_as("winrm.winrm_access.test_winrm_pivot_reachability_2", Confirm.ask)(
             "Do you want to test WinRM pivot reachability and try a Ligolo pivot on "
             f"{marked_host} as user {marked_username} to continue the blocked host-bound workflow?",
             default=True,
         )
     elif normalized_intent == "pivot_relaunch":
-        answer = Confirm.ask(
+        answer = _prompt_events.ask_as("winrm.winrm_access.restore_previous_ligolo_pivot", Confirm.ask)(
             "Do you want to restore the previous Ligolo pivot via WinRM on "
             f"{marked_host} as user {marked_username}?",
             default=True,
         )
     else:
-        answer = Confirm.ask(
+        answer = _prompt_events.ask_as("winrm.winrm_access.enumerate_host_winrm_user", Confirm.ask)(
             f"Do you want to enumerate host {marked_host} via WinRM as user {marked_username}?",
             default=True,
         )
@@ -1884,7 +1886,7 @@ def show_powershell_history(
 
             shell.console.print(history_table)
 
-        credentials = shell.analyze_log_with_credsweeper(history_local_path)
+        credentials = shell.analyze_log_for_secrets(history_local_path)
 
         if not credentials:
             render_no_extracted_findings_preview(
@@ -2045,7 +2047,7 @@ def check_powershell_transcripts(
         # ``artifact_filesystem`` provenance origin for any recovered credential.
         aggregated_credentials: dict[str, list] = {}
         for local_path in downloaded_files:
-            credentials = shell.analyze_log_with_credsweeper(local_path)
+            credentials = shell.analyze_log_for_secrets(local_path)
             if not credentials:
                 continue
             for cred_type, entries in credentials.items():
@@ -2645,15 +2647,30 @@ def _run_winrm_sensitive_scan_phase(
         content_state_dir = domain_subpath(
             shell._get_workspace_cwd(), shell.domains_dir, domain
         )
-        budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
-            loot_dir, selected_entries
-        )
         service = _build_winrm_psrp_service(
             domain=domain,
             host=host,
             username=username,
             password=password,
         )
+        from adscan_internal.services.remote_content_review import (  # noqa: PLC0415
+            build_remote_content_review,
+        )
+
+        # A credential phase reviews each file in memory and writes only what it
+        # keeps, so the disk budget is claimed per kept file, not up front.
+        content_review = build_remote_content_review(
+            phase=phase,
+            loot_dir=loot_dir,
+            reader=WinRMContentReader(service),
+            entries=selected_entries,
+        )
+        if content_review is None:
+            budgeted_entries, deferred_file_count, disk_budget_bytes = budget_phase_entries(
+                loot_dir, selected_entries
+            )
+        else:
+            budgeted_entries = selected_entries
 
         def fetcher():  # type: ignore[misc]
             result = _fetch_winrm_phase_files(
@@ -2661,6 +2678,8 @@ def _run_winrm_sensitive_scan_phase(
                 selected_entries=budgeted_entries,
                 loot_dir=loot_dir,
                 environment=environment or None,
+                content_review=content_review,
+                staging_dir=phase_root_abs,
             )
             if loot_meta_path:
                 _write_winrm_loot_cache_metadata(
@@ -2692,9 +2711,31 @@ def _run_winrm_sensitive_scan_phase(
             content_state_dir=content_state_dir,
             deferred_file_count=deferred_file_count,
             disk_budget_bytes=disk_budget_bytes,
+            content_review=content_review,
         )
         .to_dict()
     )
+
+
+class WinRMContentReader:
+    """The in-memory review's reader over one PSRP session (``services/remote_content_review``)."""
+
+    supports_ranges = True
+
+    def __init__(self, service: WinRMPSRPService) -> None:
+        self._service = service
+
+    def read_bytes(self, remote_path: str, *, max_bytes: int) -> bytes:
+        from adscan_internal.services.remote_content_review import RemoteFileTooLarge  # noqa: PLC0415
+        from adscan_internal.services.winrm_psrp_service import WinRMPSRPFileTooLarge  # noqa: PLC0415
+
+        try:
+            return self._service.read_file_bytes(remote_path, max_bytes=max_bytes)
+        except WinRMPSRPFileTooLarge as exc:
+            raise RemoteFileTooLarge(str(exc)) from exc
+
+    def read_range(self, remote_path: str, offset: int, length: int) -> bytes:
+        return self._service.read_file_range(remote_path, offset, length)
 
 
 def _fetch_winrm_phase_files(
@@ -2704,8 +2745,14 @@ def _fetch_winrm_phase_files(
     loot_dir: str,
     environment: str | None = None,
     batch_threshold: int = 8,
+    content_review: Any = None,
+    staging_dir: str | None = None,
 ) -> WindowsArtifactAcquisitionResult:
-    """Fetch WinRM candidates with batch staging when the candidate set is large."""
+    """Fetch WinRM candidates with batch staging when the candidate set is large.
+
+    With ``content_review`` each file (or staged member) is reviewed in memory and
+    written only when kept (``services/remote_content_review``).
+    """
     file_targets = [
         (
             entry.full_name,
@@ -2725,10 +2772,11 @@ def _fetch_winrm_phase_files(
     ) -> WindowsArtifactAcquisitionResult:
         try:
             check_enclosing_stage()
-            batch_result = service.fetch_files_batched(
-                files=targets,
-                download_dir=download_dir,
-            )
+            batch_kwargs: dict[str, Any] = {"files": targets, "download_dir": download_dir}
+            if content_review is not None:
+                batch_kwargs["member_review"] = content_review.review_archive_member
+                batch_kwargs["staging_dir"] = staging_dir
+            batch_result = service.fetch_files_batched(**batch_kwargs)
             return WindowsArtifactAcquisitionResult(
                 downloaded_files=batch_result.downloaded_files,
                 staged_file_count=batch_result.staged_file_count,
@@ -2751,6 +2799,7 @@ def _fetch_winrm_phase_files(
         batch_fetcher=_batch_fetcher,
         file_fetcher=_file_fetcher,
         is_auth_invalid_error=_is_winrm_ctf_auth_invalid_error,
+        content_review=content_review,
     )
 
     if result.skipped_files:

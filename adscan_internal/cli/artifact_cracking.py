@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import os
 import shlex
 from typing import Any, Sequence
@@ -251,29 +253,14 @@ def run_file2john_artifact_flow(
 ) -> str | None:
     """Convert one artifact to John format, crack it, and return the recovered secret."""
     try:
-        converter_name = f"{file_type}2john"
-        converter_path = JohnArtifactCrackingService.resolve_converter_path(
-            converter_name
+        from adscan_internal.services.cracking.artifact_hash_extract import (
+            extract_artifact_hashes,
+            write_hash_file,
         )
-        if not converter_path:
-            print_error(f"Required converter not found: {converter_name}")
-            return None
 
-        if file_type == "ansible":
-            files_str = " ".join(shlex.quote(str(path)) for path in input_files)
-        else:
-            files_str = shlex.quote(str(input_files))
-        command = JohnArtifactCrackingService._build_converter_command(
-            converter_path=converter_path,
-            files_str=files_str,
-            hash_file=str(hash_file),
-        )
-        print_info_verbose(f"Generating hash with {file_type}2john: {command}")
-        shell.run_command(command, timeout=300)
-        JohnArtifactCrackingService.normalize_hash_file(str(hash_file))
-
-        if not os.path.exists(hash_file):
-            print_error(f"Error generating hash with {file_type}2john")
+        hashes = extract_artifact_hashes(file_type, input_files)
+        if not write_hash_file(hashes, str(hash_file)):
+            print_error(f"Could not read a crackable {file_type} hash from the artifact.")
             return None
 
         print_success_verbose(f"Hash saved in {hash_file}")
@@ -352,7 +339,7 @@ def run_john_cracking(
                 f"wordlist={marked_wordlist} previous_result={previous_attempt.get('result')} previous_timestamp={previous_attempt.get('timestamp')}"
             )
             if not getattr(shell, "auto", False):
-                if not Confirm.ask(
+                if not _prompt_events.ask_as("artifact_cracking.run_john_cracking", Confirm.ask)(
                     "Do you want to continue with this John cracking attempt?",
                     default=False,
                 ):
@@ -490,6 +477,12 @@ def apply_artifact_post_action(
 ) -> None:
     """Run artifact-specific follow-up logic after cracking a secret."""
     if file_type == "pfx":
+        _record_pfx_certificate_finding(
+            shell, input_files=input_files, password=password
+        )
+        # A recovered PFX with a client-auth EKU is a PKINIT credential: the
+        # existing certificate credential path is Pass-the-Certificate (native
+        # PKINIT + UnPAC-the-hash).
         shell.ptc_certipy(domain, input_files, pfx_password=password)
         return
     if file_type == "zip":
@@ -519,7 +512,7 @@ def _decrypt_ansible_vaults(
     """Decrypt Ansible vault files with a cracked password."""
     marked_password = mark_sensitive(password, "password")
     print_info(f"Attempting to decrypt vaults with password: {marked_password}")
-    pass_file = f"domains/{domain}/smb/manspider/cracked_vault_pass.txt"
+    pass_file = f"domains/{domain}/smb/share_artifacts/cracked_vault_pass.txt"
     os.makedirs(os.path.dirname(pass_file), exist_ok=True)
     with open(pass_file, "w", encoding="utf-8") as handle:
         handle.write(password)
@@ -543,6 +536,43 @@ def _decrypt_ansible_vaults(
             print_exception(show_locals=False, exception=exc)
 
 
+def _record_pfx_certificate_finding(
+    shell: Any,
+    *,
+    input_files: object,
+    password: str,
+) -> None:
+    """Record the certificate in a cracked PFX as an artefact finding.
+
+    Parses the recovered bundle and surfaces the certificate subject, issuer,
+    EKUs and whether a private key is present. A client-auth EKU plus a private
+    key is a PKINIT credential, which the caller hands to Pass-the-Certificate.
+    """
+    from adscan_internal.services.cracking.artifact_decrypt import describe_pfx
+
+    for pfx_file in _coerce_input_files(input_files):
+        description = describe_pfx(str(pfx_file), password)
+        if description is None:
+            continue
+        pkinit = description.client_auth and description.has_private_key
+        body_lines = [
+            f"Subject: {description.subject or 'unknown'}",
+            f"Issuer: {description.issuer or 'unknown'}",
+            "Extended key usage: "
+            + (", ".join(description.eku_oids) if description.eku_oids else "unrestricted"),
+            f"Private key present: {'yes' if description.has_private_key else 'no'}",
+        ]
+        if pkinit:
+            body_lines.append(
+                "Usable for Kerberos PKINIT: handed to Pass-the-Certificate for "
+                "authentication (native PKINIT + UnPAC-the-hash)."
+            )
+        print_panel(
+            "\n".join(body_lines),
+            title=f"Recovered certificate · {mark_sensitive(str(pfx_file), 'path')}",
+        )
+
+
 def _coerce_input_files(input_files: object) -> Sequence[str]:
     """Normalize one or many input files to a sequence."""
     if isinstance(input_files, (list, tuple, set)):
@@ -557,32 +587,45 @@ def extract_protected_zip(
     password: str,
     domain: str,
 ) -> None:
-    """Extract a password-protected ZIP archive and reprocess extracted files."""
+    """Extract a password-protected ZIP archive and reprocess extracted members.
+
+    The members are extracted only into a private scratch directory removed as
+    soon as the review ends, and memory-backed on the Enterprise appliance
+    through the sealing SSOT, so the decrypted content never persists on disk
+    beside the original. Each member goes through the normal file routing.
+    """
+    from adscan_internal.services.cracking.artifact_decrypt import (
+        document_review_scratch,
+    )
+
     try:
         print_info(
             f"Attempting to extract protected ZIP with found password: {zip_file}"
         )
-        output_dir = f"domains/{domain}/smb/manspider/extracted"
-        os.makedirs(output_dir, exist_ok=True)
-
-        escaped_password = shlex.quote(password)
-        command = (
-            f"unzip -P {escaped_password} -d {shlex.quote(output_dir)} "
-            f"{shlex.quote(str(zip_file))}"
+        workspace_dir = (
+            shell._get_workspace_cwd()
+            if callable(getattr(shell, "_get_workspace_cwd", None))
+            else None
         )
-        proc = shell.run_command(command, timeout=300)
-        time.sleep(5)
-        if proc.returncode != 0:
-            stderr = str(getattr(proc, "stderr", "") or "").strip()
-            print_error(f"Error extracting ZIP: {stderr}")
-            return
+        with document_review_scratch(workspace_dir) as output_dir:
+            escaped_password = shlex.quote(password)
+            command = (
+                f"unzip -P {escaped_password} -d {shlex.quote(output_dir)} "
+                f"{shlex.quote(str(zip_file))}"
+            )
+            proc = shell.run_command(command, timeout=300)
+            time.sleep(5)
+            if proc.returncode != 0:
+                stderr = str(getattr(proc, "stderr", "") or "").strip()
+                print_error(f"Error extracting ZIP: {stderr}")
+                return
 
-        print_success(f"ZIP extracted successfully in {output_dir}")
-        for root, _dirs, files in os.walk(output_dir):
-            for file_name in files:
-                file_path = os.path.join(root, file_name)
-                print_info(f"Processing extracted file: {file_name}")
-                shell.process_found_file(file_path, domain, "ext")
+            print_success("ZIP extracted successfully for review.")
+            for root, _dirs, files in os.walk(output_dir):
+                for file_name in files:
+                    file_path = os.path.join(root, file_name)
+                    print_info(f"Processing extracted file: {file_name}")
+                    shell.process_found_file(file_path, domain, "ext")
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_error("Error extracting protected ZIP.")
@@ -669,7 +712,7 @@ def extract_zip(shell: Any, *, zip_file: object, domain: str) -> None:
             return
 
         print_success("ZIP file is not protected, extracting...")
-        output_dir = f"domains/{domain}/smb/manspider/extracted"
+        output_dir = f"domains/{domain}/smb/share_artifacts/extracted"
         os.makedirs(output_dir, exist_ok=True)
         command = (
             f"unzip -q -n {shlex.quote(str(zip_file))} "

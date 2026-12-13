@@ -6,6 +6,8 @@ to keep `adscan.py` slimmer while preserving the exact runtime behaviour.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.async_bridge import run_on_new_loop
 from adscan_core.scan_policy import settings as policy_settings
 
@@ -292,7 +294,7 @@ def _infer_domain_from_candidate_ip_with_ux(
     if not interactive_mode:
         return inferred_domain
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("start.infer_domain_from_candidate_ip_with_ux", Confirm.ask)(
         Text(f"Use {marked_domain} and validate?", style="cyan"),
         default=True,
     ):
@@ -405,7 +407,7 @@ def _reconcile_hostname_domain_with_ip_fingerprints(
         )
         return ip_domain, None
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("start.reconcile_hostname_domain_with_ip_fingerprints.instead_recommended", Confirm.ask)(
         Text(
             f"Use {marked_ip_domain} instead of {marked_hostname_domain}? (recommended)",
             style="cyan",
@@ -414,7 +416,7 @@ def _reconcile_hostname_domain_with_ip_fingerprints(
     ):
         return ip_domain, None
 
-    if Confirm.ask(
+    if _prompt_events.ask_as("start.reconcile_hostname_domain_with_ip_fingerprints.keep_hostname_suffix_continue", Confirm.ask)(
         Text(
             f"Keep {marked_hostname_domain} from the hostname suffix and continue?",
             style="cyan",
@@ -563,7 +565,7 @@ def maybe_offer_post_scan_lab_confirmation(shell: Any) -> None:
             padding=(1, 2),
         )
         try:
-            if Confirm.ask("Use this inferred lab context?", default=True):
+            if _prompt_events.ask_as("start.maybe_offer_post_scan_lab_confirmation", Confirm.ask)("Use this inferred lab context?", default=True):
                 _accept_inferred_lab_context(shell)
                 if hasattr(shell, "save_workspace_data"):
                     try:
@@ -673,7 +675,7 @@ def _prompt_workspace_cleanup(shell: Any) -> None:
     prompt_text = Text(
         "Do you want to clean the workspace before starting the scan?", style="cyan"
     )
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("start.prompt_workspace_cleanup.confirm_ask", Confirm.ask)(
         prompt_text,
         default=False,
     ):
@@ -692,7 +694,7 @@ def _prompt_workspace_cleanup(shell: Any) -> None:
         confirmation_prompt = Text("Type exactly: ", style="cyan")
         confirmation_prompt.append(confirmation_name, style="bold yellow")
         confirmation_prompt.append(" (or 'exit' to cancel)")
-        confirmation = Prompt.ask(
+        confirmation = _prompt_events.ask_as("start.prompt_workspace_cleanup.prompt_ask", Prompt.ask)(
             confirmation_prompt,
             default="",
             show_default=False,
@@ -736,9 +738,9 @@ def _select_option_interactive(
         selector = getattr(shell, "_questionary_select", None)
         if callable(selector):
             try:
-                idx = selector(message, options, default_index)
+                idx = _prompt_events.ask_as("start.select_option_interactive.selector", selector)(message, options, default_index)
             except TypeError:
-                idx = selector(message, options)
+                idx = _prompt_events.ask_as("start.select_option_interactive.selector_2", selector)(message, options)
             if idx is None:
                 return None
             if isinstance(idx, int) and 0 <= idx < len(options):
@@ -746,7 +748,7 @@ def _select_option_interactive(
     except Exception:
         pass
 
-    return questionary_select_index(
+    return _prompt_events.ask_as("start.select_option_interactive.questionary_select_index", questionary_select_index)(
         title=message,
         options=options,
         default_idx=default_index,
@@ -1105,7 +1107,7 @@ def _prompt_domain_discovery_hosts(
     # operator a full scan of an unrelated range, an empty one costs a keystroke.
     prompt_kwargs = {"default": default_value} if default_value else {}
     while True:
-        hosts_input = Prompt.ask(
+        hosts_input = _prompt_events.ask_as("start.prompt_domain_discovery_hosts", Prompt.ask)(
             Text(
                 "Enter a host range/IP for domain discovery "
                 "(single IP or CIDR, e.g., 10.10.10.100 or 10.10.10.0/24)",
@@ -1402,7 +1404,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
             ("start_auth", "bold"),
             (" instead)", ""),
         )
-        if Confirm.ask(cred_prompt, default=False):
+        if _prompt_events.ask_as("start.run_start_unauth_impl.confirm_ask", Confirm.ask)(cred_prompt, default=False):
             print_panel(
                 "[bold green]✓[/bold green]  [bold]Switching to authenticated scan.[/bold]\n\n"
                 "We will guide you through:\n"
@@ -1465,7 +1467,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
             padding=(1, 2),
         )
 
-        if Confirm.ask(
+        if _prompt_events.ask_as("start.run_start_unauth_impl.know_domain_information_domain", Confirm.ask)(
             Text(
                 "Do you know any domain information (domain/IP/hostname)?", style="cyan"
             ),
@@ -1501,7 +1503,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
                     f"DC/PDC set to: {mark_sensitive(known_pdc_ip, 'ip')}\n"
                     "[dim]Skipping host-range discovery, proceeding with direct enumeration...[/dim]"
                 )
-            elif result.cancelled and not confirm_ask(
+            elif result.cancelled and not _prompt_events.ask_as("start.run_start_unauth_impl.still_no_target_context", confirm_ask)(
                 "Still no target context. Scan a host range to discover the domain instead?",
                 default=False,
             ):
@@ -1560,7 +1562,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
                     "Could not infer the domain automatically; requesting input."
                 )
                 domain = (
-                    Prompt.ask(
+                    _prompt_events.ask_as("start.run_start_unauth_impl.enter_domain_name_e", Prompt.ask)(
                         Text(
                             "Enter the domain name (e.g., contoso.local)", style="cyan"
                         )
@@ -1629,7 +1631,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
                         padding=(1, 2),
                     )
                     if sys.stdin.isatty():
-                        if Confirm.ask(
+                        if _prompt_events.ask_as("start.run_start_unauth_impl.validate_scan", Confirm.ask)(
                             Text(
                                 f"Validate and use {marked_pdc} for this scan?",
                                 style="cyan",
@@ -1658,7 +1660,7 @@ def _run_start_unauth_impl(shell, args: str | None) -> bool:
                     )
                     return False
                 print_info("PDC discovery failed; please provide a DC/DNS IP.")
-                candidate_ip = Prompt.ask(
+                candidate_ip = _prompt_events.ask_as("start.run_start_unauth_impl.enter_dc_dns_ip", Prompt.ask)(
                     Text(
                         "Enter a DC/DNS IP address for this domain (e.g., 10.10.10.100)",
                         style="cyan",
@@ -2466,7 +2468,7 @@ def _maybe_offer_interface_switch_on_route_mismatch(
     # Recovery defaults the confirm to YES (a single Enter adopts the interface
     # ADscan already proved routes to the target); the advisory regime keeps the
     # conservative default of NO.
-    if not confirm_ask(prompt, default=is_recovery):
+    if not _prompt_events.ask_as("start.maybe_offer_interface_switch_on_route_mismatch.confirm_ask", confirm_ask)(prompt, default=is_recovery):
         return None
 
     interfaces = _list_local_interfaces_with_ipv4()
@@ -2487,7 +2489,7 @@ def _maybe_offer_interface_switch_on_route_mismatch(
         if iface_name == route_interface:
             default_idx = idx
 
-    selected_idx = questionary_select_index(
+    selected_idx = _prompt_events.ask_as("start.maybe_offer_interface_switch_on_route_mismatch.select_interface_scan", questionary_select_index)(
         title="Select the interface to use for this scan:",
         options=options,
         default_idx=default_idx,
@@ -2900,7 +2902,7 @@ def _run_start_network_preflight(
         return True
 
     if interactive:
-        continue_anyway = Confirm.ask(
+        continue_anyway = _prompt_events.ask_as("start.run_start_network_preflight", Confirm.ask)(
             Text(
                 "Continue scan anyway despite failed network preflight checks?",
                 style="cyan",
@@ -3032,7 +3034,7 @@ def _ensure_unauth_target_list(
 
         default_hosts = str(getattr(shell, "hosts", "") or pdc_ip or "").strip()
         while True:
-            ranges_input = Prompt.ask(
+            ranges_input = _prompt_events.ask_as("start.ensure_unauth_target_list.enter_smb_target_ranges", Prompt.ask)(
                 Text(
                     "Enter SMB target ranges/IPs "
                     "(comma/space-separated, e.g., 192.168.10.0/24, 192.168.11.0/24)",
@@ -3075,7 +3077,7 @@ def _ensure_unauth_target_list(
             # prompt if the picker is unavailable.
             if in_container_runtime:
                 file_path = (
-                    select_host_file_via_gui(
+                    _prompt_events.ask_as("start.ensure_unauth_target_list.select_file_smb_target", select_host_file_via_gui)(
                         shell,
                         title=(
                             "Select the file with SMB target IPs/ranges for domain "
@@ -3093,7 +3095,7 @@ def _ensure_unauth_target_list(
                     )
 
             if not file_path:
-                file_path = Prompt.ask(
+                file_path = _prompt_events.ask_as("start.ensure_unauth_target_list.enter_path_file_smb", Prompt.ask)(
                     Text("Enter path to file with SMB targets", style="cyan")
                 ).strip()
             if not file_path:
@@ -3238,7 +3240,7 @@ def _domain_context_wizard(
     def _prompt_domain() -> str | None:
         while True:
             domain_input = (
-                Prompt.ask(
+                _prompt_events.ask_as("start.domain_context_wizard.prompt_domain", Prompt.ask)(
                     Text("Enter the domain name (e.g., contoso.local)", style="cyan")
                 )
                 .strip()
@@ -3270,7 +3272,7 @@ def _domain_context_wizard(
 
     def _prompt_ip() -> str | None:
         while True:
-            ip_input = Prompt.ask(
+            ip_input = _prompt_events.ask_as("start.domain_context_wizard.prompt_ip", Prompt.ask)(
                 Text("Enter a DC/DNS IP address (e.g., 10.10.10.100)", style="cyan"),
                 default="",
             ).strip()
@@ -3330,7 +3332,7 @@ def _domain_context_wizard(
                 border_style="green",
                 padding=(1, 2),
             )
-            if Confirm.ask(
+            if _prompt_events.ask_as("start.domain_context_wizard.validate_scan", Confirm.ask)(
                 Text(f"Validate and use {marked_pdc} for this scan?", style="cyan"),
                 default=True,
             ):
@@ -3387,7 +3389,7 @@ def _domain_context_wizard(
             border_style="yellow",
             padding=(1, 2),
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("start.domain_context_wizard.know_dc_dns_ip", Confirm.ask)(
             Text("Do you know a DC/DNS IP for this domain?", style="cyan"),
             default=True,
         ):
@@ -3428,7 +3430,7 @@ def _domain_context_wizard(
 
     # 3) hostname only
     hostname = (
-        Prompt.ask(
+        _prompt_events.ask_as("start.domain_context_wizard.enter_dc_hostname_fqdn", Prompt.ask)(
             Text(
                 "Enter the DC hostname (FQDN) (e.g., dc01.contoso.local)", style="cyan"
             )
@@ -3509,7 +3511,7 @@ def _domain_context_wizard(
         border_style="green",
         padding=(1, 2),
     )
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("start.domain_context_wizard.validate_proceed_values", Confirm.ask)(
         Text("Validate and proceed with these values?", style="cyan"),
         default=True,
     ):
@@ -4460,7 +4462,7 @@ def _run_start_auth_impl(shell, args: str | None) -> bool:
         # dead-end the operator: offer the unauthenticated scan, which discovers
         # the domain and can surface a first credential on its own. Guarded on
         # interactivity so a non-interactive session never blocks on the offer.
-        if not is_non_interactive(shell) and confirm_ask(
+        if not is_non_interactive(shell) and _prompt_events.ask_as("start.run_start_auth_impl.no_credentials_entered_switch", confirm_ask)(
             "No credentials entered. Switch to start_unauth to discover the domain first?",
             default=False,
         ):
@@ -4512,7 +4514,7 @@ def _run_start_auth_impl(shell, args: str | None) -> bool:
             border_style="yellow",
             padding=(1, 2),
         )
-        if Confirm.ask(
+        if _prompt_events.ask_as("start.run_start_auth_impl.switch_start_unauth_instead", Confirm.ask)(
             Text("Switch to start_unauth instead?", style="cyan"),
             default=False,
         ):
@@ -4520,7 +4522,7 @@ def _run_start_auth_impl(shell, args: str | None) -> bool:
             # call must not also emit one.
             run_start_unauth(shell, None)
             return False
-        if not Confirm.ask(
+        if not _prompt_events.ask_as("start.run_start_auth_impl.try_entering_target_context", Confirm.ask)(
             Text("Try entering the target context again?", style="cyan"), default=True
         ):
             return False
@@ -4569,14 +4571,14 @@ def _prompt_auth_credentials_interactive(shell: Any) -> tuple[str, str] | None:
     # A small retry allowance covers the "not these creds, re-enter" path only.
     # Empty input is never a retry — it always cancels (returns None).
     for _attempt in range(3):
-        username = prompt_ask(
+        username = _prompt_events.ask_as("start.prompt_auth_credentials_interactive.enter_username_blank_cancel", prompt_ask)(
             Text("Enter the username (blank to cancel)", style="cyan"), default=""
         ).strip()
         if not username:
             print_info("No username entered — cancelling credential entry.")
             return None
 
-        password = prompt_ask(
+        password = _prompt_events.ask_as("start.prompt_auth_credentials_interactive.enter_password_ntlm_hash", prompt_ask)(
             Text(
                 "Enter the password or NTLM hash (input hidden, blank to cancel)",
                 style="cyan",
@@ -4601,10 +4603,10 @@ def _prompt_auth_credentials_interactive(shell: Any) -> tuple[str, str] | None:
             padding=(1, 2),
         )
 
-        if confirm_ask("Proceed with these credentials?", default=True):
+        if _prompt_events.ask_as("start.prompt_auth_credentials_interactive.proceed_credentials", confirm_ask)("Proceed with these credentials?", default=True):
             return username, password
 
-        if not confirm_ask("Re-enter credentials?", default=True):
+        if not _prompt_events.ask_as("start.prompt_auth_credentials_interactive.re_enter_credentials", confirm_ask)("Re-enter credentials?", default=True):
             return None
 
     return None

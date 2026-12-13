@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from adscan_core.reporting.control_evidence_state import (
     COUNTS_NOTE,
@@ -55,10 +55,17 @@ from adscan_core.reporting.assessment_progress import (
     ItemRef,
     KindActivity,
     PeriodSummary,
+    REACH_EXIT_FULL_COMPROMISE,
+    REACH_LADDER,
     StartHereAction,
     TrendPoint,
     evidence_label,
     previous_period_window,
+    EXPOSURE_SERIES_BAND_NOTE,
+    grades_moved_by_method_note,
+    grading_method_break_note,
+    re_expressed_note,
+    password_recovery_period_view,
 )
 
 __all__ = [
@@ -68,6 +75,7 @@ __all__ = [
     "ReportPeriod",
     "build_progress_report",
     "measure_history_view",
+    "password_recovery_lines",
     "resolve_report_period",
 ]
 
@@ -380,7 +388,32 @@ def _lifecycle(activity: KindActivity) -> dict[str, Any]:
         "open_at_end": activity.open_at_end,
         "found_by_severity": _severity_counts(activity.found),
         "closed_by_severity": _severity_counts(activity.closed_verified),
+        # The shared sentence the platform prints too (assessment_progress).
+        "re_expressed_note": re_expressed_note(len(activity.re_expressed)),
     }
+
+
+def _grade_notes(summary: Any) -> list[str]:
+    """What the period's grades rest on, in the shared wording the platform prints.
+
+    The today's-grade note when an assessment of the period had no stored band
+    (its findings are drawn at today's grade), the series break when an
+    assessment of the period is the first a new grading method graded, and how
+    many grades moved because of it, counted from the bands each assessment
+    stored (fourth review, item 4). Empty when none applies.
+    """
+    steps = tuple(getattr(summary, "steps", ()) or ())
+    notes: list[str] = []
+    if any(not step.bands_recorded for step in steps):
+        notes.append(gettext(EXPOSURE_SERIES_BAND_NOTE))
+    for step in steps:
+        if step.grading_method_changed:
+            version = step.grading_version or ""
+            notes.append(grading_method_break_note(version))
+            moved = grades_moved_by_method_note(len(step.grades_moved_by_method), version)
+            if moved:
+                notes.append(moved)
+    return [note for note in notes if note]
 
 
 def _route_entry(ref: ItemRef) -> dict[str, Any]:
@@ -727,6 +760,222 @@ def _mttr(summary: PeriodSummary) -> dict[str, Any]:
     }
 
 
+def password_recovery_lines(view: Optional[dict[str, Any]]) -> list[str]:
+    """The sentences under the weak-password table, worded once.
+
+    ``view`` is :func:`~adscan_core.reporting.assessment_progress.password_recovery_period_view`.
+    The PDF prints them and the History page serves them verbatim, so the two
+    cannot word the same figures differently.
+    """
+    if not view:
+        return []
+    lines: list[str] = []
+    changed = int(view.get("remediated") or 0)
+    if changed:
+        lines.append(
+            trn(
+                "{n} weak password was changed during this period.",
+                "{n} weak passwords were changed during this period.",
+                changed,
+                n=format_int(changed),
+            )
+        )
+        for row in view.get("remediation_by_tier") or ():
+            count = int(row.get("remediated") or 0)
+            mean = row.get("mean_days")
+            undated = int(row.get("undated") or 0)
+            dated = int(row.get("dated") or 0) if row.get("dated") is not None else count - undated
+            tier = row.get("label") or ""
+            if mean is not None and dated:
+                # The average states the count it covers: the dated changes only.
+                lines.append(
+                    trn(
+                        "{tier}, {n} password with both dates known took {days} from recovery to change.",
+                        "{tier}, {n} passwords with both dates known took {days} on average from recovery to change.",
+                        dated,
+                        tier=tier,
+                        n=format_int(dated),
+                        days=_days(round(mean)),
+                    )
+                )
+                if undated:
+                    lines.append(
+                        trn(
+                            "{tier}, {n} more password was changed with no date to measure and is excluded from the average.",
+                            "{tier}, {n} more passwords were changed with no date to measure and are excluded from the average.",
+                            undated,
+                            tier=tier,
+                            n=format_int(undated),
+                        )
+                    )
+            else:
+                lines.append(
+                    trn(
+                        "{tier}, {n} password changed with no date to measure.",
+                        "{tier}, {n} passwords changed with no date to measure.",
+                        count,
+                        tier=tier,
+                        n=format_int(count),
+                    )
+                )
+    else:
+        lines.append(gettext("No weak passwords were changed during this period."))
+    end = view.get("end") or {}
+    counts = end.get("counts") or {}
+    pending = int(counts.get("recovery_pending") or 0)
+    if pending:
+        lines.append(
+            trn("{n} account changed a recovered password, and its new password is still being tested, so it is not yet counted as changed or weak.", "{n} accounts changed a recovered password, and their new passwords are still being tested, so they are not yet counted as changed or weak.", pending, n=format_int(pending))
+        )
+    not_rechecked = int(counts.get("not_rechecked") or 0)
+    if not_rechecked:
+        lines.append(
+            trn(
+                "{n} weak password could not be re-checked in the last assessment, so it is not counted as changed.",
+                "{n} weak passwords could not be re-checked in the last assessment, so they are not counted as changed.",
+                not_rechecked,
+                n=format_int(not_rechecked),
+            )
+        )
+    return lines
+
+
+#: The rows of the weak-password table: (state key in the reading view, label).
+_PASSWORD_RECOVERY_ROWS: tuple[tuple[str, str], ...] = (
+    ("still_weak", gettext_noop("Still weak in this assessment")),
+    ("new", gettext_noop("Recovered in this assessment")),
+    ("reused_still_weak", gettext_noop("Recovered earlier and still unchanged")),
+    ("remediated", gettext_noop("Changed since ADscan recovered them")),
+    ("recovery_pending", gettext_noop("Changed, new password still being tested")),
+    ("not_rechecked", gettext_noop("Not re-checked in this assessment")),
+)
+
+
+def _reading_value(reading: Optional[dict[str, Any]], key: str) -> Optional[int]:
+    if not reading:
+        return None
+    if key == "still_weak":
+        return int(reading.get("still_weak") or 0)
+    return int((reading.get("counts") or {}).get(key) or 0)
+
+
+def _password_recovery(summary: PeriodSummary) -> dict[str, Any]:
+    """Weak passwords at the start and end of the period, and the ones changed.
+
+    ``present`` is False when no assessment of the period recorded the figures.
+    A column whose assessment recorded nothing reads "Not recorded", never 0.
+    """
+    view = password_recovery_period_view(summary.password_recovery)
+    if view is None:
+        return {"present": False}
+    not_recorded = gettext("Not recorded")
+    start, end = view.get("start"), view.get("end")
+
+    def _cell(reading: Optional[dict[str, Any]], key: str) -> str:
+        value = _reading_value(reading, key)
+        return not_recorded if value is None else format_int(value)
+
+    return {
+        "present": True,
+        "start_assessment": (
+            _day(summary.baseline.completed_at) if summary.baseline is not None else ""
+        ),
+        "end_assessment": _day(summary.end.completed_at) if summary.end is not None else "",
+        "rows": [
+            {"key": key, "label": gettext(label), "start": _cell(start, key), "end": _cell(end, key)}
+            for key, label in _PASSWORD_RECOVERY_ROWS
+        ],
+        "remediated": int(view.get("remediated") or 0),
+        "lines": password_recovery_lines(view),
+    }
+
+
+#: Accounts named in the regressions block before "and N more".
+_REACH_ACCOUNT_LIMIT = 8
+
+
+def _reach(
+    summary: PeriodSummary, reach_label: Optional[Callable[[str], str]]
+) -> dict[str, Any]:
+    """Accounts per Compromise Reach class at the start and end of the period.
+
+    Read from the per-scan figures the scans stamped (``build_reach_series``)
+    and the account transitions between the period's first and last
+    assessments. ``present`` is False when no assessment of the period
+    recorded reach, or when the caller passed no label owner.
+    """
+    series = [p for p in summary.reach_series if p.by_class is not None]
+    if reach_label is None or not series:
+        return {"present": False}
+    start, end = series[0], series[-1]
+    rows = [
+        {
+            "class": cls,
+            "label": reach_label(cls),
+            "start": int(start.by_class.get(cls) or 0),
+            "end": int(end.by_class.get(cls) or 0),
+        }
+        for cls in REACH_LADDER
+    ]
+    lines: list[str] = []
+    moves = summary.overall.reach if summary.overall is not None else None
+    if moves is not None:
+        lines.append(
+            tr(
+                "Compared with the first assessment of the period, accounts that reach "
+                "less: {lowered}; that reach more: {raised}; seen for the first time: {entered}.",
+                lowered=format_int(len(moves.lowered)),
+                raised=format_int(len(moves.raised)),
+                entered=format_int(len(moves.entered)),
+            )
+        )
+        if moves.not_observed:
+            lines.append(
+                trn(
+                    "{n} account the earlier assessment placed on a route was not observed "
+                    "in the last one, so it is not counted as fixed.",
+                    "{n} accounts the earlier assessment placed on a route were not observed "
+                    "in the last one, so they are not counted as fixed.",
+                    moves.not_observed,
+                    n=format_int(moves.not_observed),
+                )
+            )
+    for exit_figure in summary.reach_exit:
+        if exit_figure.mean_days is None:
+            continue
+        days = _days(round(exit_figure.mean_days))
+        count = exit_figure.exited
+        if exit_figure.scope == REACH_EXIT_FULL_COMPROMISE:
+            lines.append(
+                trn(
+                    "Accounts took {days} on average to stop reaching full domain "
+                    "compromise ({n} account).",
+                    "Accounts took {days} on average to stop reaching full domain "
+                    "compromise ({n} accounts).",
+                    count,
+                    days=days,
+                    n=format_int(count),
+                )
+            )
+        else:
+            lines.append(
+                trn(
+                    "Accounts took {days} on average to stop reaching Tier 0 ({n} account).",
+                    "Accounts took {days} on average to stop reaching Tier 0 ({n} accounts).",
+                    count,
+                    days=days,
+                    n=format_int(count),
+                )
+            )
+    return {
+        "present": True,
+        "start_assessment": _day(start.completed_at),
+        "end_assessment": _day(end.completed_at),
+        "rows": rows,
+        "lines": lines,
+    }
+
+
 def _verdict(summary: PeriodSummary, period: ReportPeriod) -> dict[str, str]:
     start = summary.baseline.figures if summary.baseline is not None else None
     end = summary.end.figures if summary.end is not None else None
@@ -863,6 +1112,7 @@ def build_progress_report(
     period: ReportPeriod,
     generated_at: datetime,
     client_name: Optional[str] = None,
+    reach_label: Optional[Callable[[str], str]] = None,
 ) -> dict[str, Any]:
     """Return the JSON-safe document model of the executive progress report.
 
@@ -874,6 +1124,9 @@ def build_progress_report(
         period: The resolved window.
         generated_at: When the report is generated (the caller's clock).
         client_name: Optional client display name for the masthead.
+        reach_label: The Compromise Reach label owner (class -> short client
+            label, ``compromise_class.compromise_reach_label_short``). Without
+            it the account-reach block is omitted.
 
     A period with no assessment carries the coverage line and nothing else, so
     an older scan's numbers can never read as the period's state.
@@ -914,6 +1167,8 @@ def build_progress_report(
             "routes_to_tier0": None,
             "lifecycle": None,
             "regressions": None,
+            "reach": {"present": False},
+            "password_recovery": {"present": False},
             "not_rechecked": None,
             "mttr": None,
             "exposure_trend": None,
@@ -952,14 +1207,29 @@ def build_progress_report(
         },
         "lifecycle": {
             "routes": _lifecycle(summary.activity.routes),
-            "findings": _lifecycle(summary.activity.findings),
+            "findings": {
+                **_lifecycle(summary.activity.findings),
+                "grade_notes": _grade_notes(summary),
+            },
         },
         "regressions": {
-            "count": len(regression_refs),
+            "count": len(regression_refs)
+            + (len(regressions.reach_raised) if reach_label is not None else 0),
             "routes": regression_items,
             "more": regression_more,
             "domains_newly_compromised": list(regressions.domains_newly_compromised),
             "note": gettext(_REGRESSION_NOTE),
+            # Accounts whose reach rose to full domain compromise or Tier 0
+            # control (the alert's reach regression), shown with their class.
+            "accounts": [
+                {"label": change.label, "reach": reach_label(change.current_class)}
+                for change in regressions.reach_raised[:_REACH_ACCOUNT_LIMIT]
+            ]
+            if reach_label is not None
+            else [],
+            "accounts_more": max(0, len(regressions.reach_raised) - _REACH_ACCOUNT_LIMIT)
+            if reach_label is not None
+            else 0,
         },
         "not_rechecked": {
             "count": len(summary.activity.routes.not_reevaluated),
@@ -968,6 +1238,8 @@ def build_progress_report(
             "note": gettext(_NOT_RECHECKED_NOTE),
         },
         "mttr": _mttr(summary),
+        "reach": _reach(summary, reach_label),
+        "password_recovery": _password_recovery(summary),
         "exposure_trend": _exposure_trend(summary),
         "compliance": _compliance_trend(summary),
         # Beside the per-framework counts: they are not a degree of compliance,

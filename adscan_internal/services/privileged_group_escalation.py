@@ -310,10 +310,26 @@ def _writable_dc_node_ids_for_domain(
     """Return the WRITABLE domain-controller Computer nodes of one domain.
 
     Writable only: an RODC holds partial secrets and no full replication, so it
-    is not the controller this escalation is exercised against. Membership of the
-    domain is decided by the node's own domain SID, falling back to its
-    ``properties.domain`` label — never by "it is the only DC in the file", which
-    would cross a forest boundary in a merged multi-domain graph.
+    is not the controller this escalation is exercised against.
+    """
+    return domain_controller_node_ids_for_domain(
+        graph, domain_node_id, roles=frozenset({"writable_dc"})
+    )
+
+
+def domain_controller_node_ids_for_domain(
+    graph: dict[str, Any],
+    domain_node_id: str,
+    *,
+    roles: frozenset[str] = frozenset({"writable_dc", "rodc"}),
+) -> list[str]:
+    """Return the domain-controller Computer nodes of one domain whose role is in ``roles``.
+
+    The role comes from ``classify_computer_node_role`` (``writable_dc`` /
+    ``rodc``), read from the directory data on the node, never from its name.
+    Membership of the domain is decided by the node's own domain SID, falling
+    back to its ``properties.domain`` label — never by "it is the only DC in the
+    file", which would cross a forest boundary in a merged multi-domain graph.
 
     Returned in sorted node-id order so the candidate set is deterministic.
     """
@@ -339,7 +355,7 @@ def _writable_dc_node_ids_for_domain(
         if not isinstance(node, dict) or _node_kind(node) != "Computer":
             continue
         try:
-            if classify_computer_node_role(node) != "writable_dc":
+            if classify_computer_node_role(node) not in roles:
                 continue
         except Exception:  # noqa: BLE001 — a malformed node is simply not a DC
             continue

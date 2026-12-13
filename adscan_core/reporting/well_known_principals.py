@@ -26,6 +26,8 @@ backend alike.
 
 from __future__ import annotations
 
+from typing import Any
+
 #: The broad LOGON populations, keyed by name, for graphs that carry only a label
 #: (no SID). This is a STRICT SUBSET of the structural well-known set — it names
 #: only the whole authenticated / standard-user populations, NOT every built-in
@@ -311,15 +313,39 @@ def is_broad_logon_principal(sid: str, name: str | None = None) -> bool:
 #: Authenticated Users: every principal that signed in with a credential.
 _AUTHENTICATED_USERS_SID = "S-1-5-11"
 
-#: Built-in groups whose membership can reach beyond authenticated principals
-#: (BUILTIN\\Users holds INTERACTIVE, Pre-Windows 2000 Compatible Access can
-#: hold Everyone and Anonymous Logon, Guests holds the Guest account). They are
-#: never treated as contained in Authenticated Users.
+#: The broad populations, and whether each is WITHIN Authenticated Users (every
+#: member necessarily signed in with a credential). Decided by SID, never by name.
+#:
+#: ============================================  ==========  ==================================
+#: Population (SID)                              Within AU?  Why
+#: ============================================  ==========  ==================================
+#: Authenticated Users (S-1-5-11)                yes         itself
+#: Domain Users (<domain>-513), other domain     yes         domain accounts sign in with a
+#: and built-in groups                                       credential (Guest and Domain
+#:                                                           Guests excepted)
+#: Everyone (S-1-1-0)                            no          includes Guest and, by policy,
+#:                                                           Anonymous Logon
+#: Anonymous Logon (S-1-5-7)                     no          a session with no credential
+#: Interactive (S-1-5-4)                         no          a console logon, the Guest's too
+#: Network (S-1-5-2)                             no          a network logon, null sessions too
+#: BUILTIN\\Users (S-1-5-32-545)                  no          holds Interactive by default
+#: Pre-Windows 2000 Compatible Access            no          can hold Everyone and Anonymous
+#: (S-1-5-32-554)                                            Logon
+#: Guests (S-1-5-32-546)                         no          holds the Guest account
+#: ============================================  ==========  ==================================
+#:
+#: The "no" rows are listed here; Interactive and Network also fail every rule of
+#: ``_within_authenticated_users`` on their own, and are named so the table is
+#: closed. The default MEMBERS of BUILTIN\\Users (Authenticated Users,
+#: Interactive, Domain Users on a domain controller) are the other direction,
+#: ``sid_population_contains(..., assume_default_builtin_memberships=True)``.
 _NOT_WITHIN_AUTHENTICATED_USERS: frozenset[str] = frozenset(
     {
         _EVERYONE_SID,
         _ANONYMOUS_LOGON_SID,
         _BUILTIN_GUESTS_SID,
+        "S-1-5-4",  # Interactive
+        "S-1-5-2",  # Network
         "S-1-5-32-545",  # BUILTIN\Users
         "S-1-5-32-554",  # Pre-Windows 2000 Compatible Access
     }
@@ -340,7 +366,33 @@ def _within_authenticated_users(sid: str) -> bool:
     return False
 
 
-def sid_population_contains(outer: str, inner: str) -> bool:
+#: Graph node property the collector sets on a group whose ``member`` attribute
+#: it read (foreign security principals included). Only when it is absent may a
+#: reader fall back to a built-in group's Windows default members.
+GROUP_MEMBERS_READ_PROPERTY = "members_read"
+
+
+def group_members_were_read(node: Any) -> bool:
+    """Whether the collector read this group node's real ``member`` attribute."""
+    if not isinstance(node, dict):
+        return False
+    props = node.get("properties")
+    value = props.get(GROUP_MEMBERS_READ_PROPERTY) if isinstance(props, dict) else None
+    if value is None:
+        value = node.get(GROUP_MEMBERS_READ_PROPERTY)
+    return value is True
+
+
+#: BUILTIN\\Users.
+_BUILTIN_USERS_SID = "S-1-5-32-545"
+
+#: INTERACTIVE: every principal signed in at the console of the host.
+_INTERACTIVE_SID = "S-1-5-4"
+
+
+def sid_population_contains(
+    outer: str, inner: str, *, assume_default_builtin_memberships: bool = False
+) -> bool:
     """Whether every principal in ``inner`` is necessarily also in ``outer``.
 
     Decided from the SIDs alone, conservatively: equality, Everyone (contains
@@ -348,6 +400,20 @@ def sid_population_contains(outer: str, inner: str) -> bool:
     whose members all sign in with a credential). Anything else answers
     ``False``, so a caller intersecting two access layers never assumes a
     membership the SIDs do not prove.
+
+    ``assume_default_builtin_memberships`` adds the memberships Windows gives a
+    built-in group by default, for callers whose question is not effective
+    access. Today that is BUILTIN\\Users, whose default members are
+    Authenticated Users and INTERACTIVE (and Domain Users on a domain
+    controller), so it contains every authenticated population. An administrator
+    can remove them, so a caller uses the default ONLY when the group's real
+    ``member`` attribute was not read (the collector records the foreign
+    security principals it holds as ``MemberOf`` edges and marks the group
+    ``members_read``), and it is never used to decide who can read something
+    (``share_effective_readers`` leaves it off). The attack
+    path listing uses it to recognise a route that steps back into a group its
+    origin already belongs to: cutting such a route keeps both of its parts, so a
+    wrong default costs a display split, never reach.
     """
     o = str(outer or "").strip().upper()
     i = str(inner or "").strip().upper()
@@ -357,6 +423,10 @@ def sid_population_contains(outer: str, inner: str) -> bool:
         return True
     if o == _AUTHENTICATED_USERS_SID:
         return _within_authenticated_users(i)
+    if o == _BUILTIN_USERS_SID and assume_default_builtin_memberships:
+        return i in {_AUTHENTICATED_USERS_SID, _INTERACTIVE_SID} or (
+            _within_authenticated_users(i)
+        )
     return False
 
 

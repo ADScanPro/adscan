@@ -7,6 +7,8 @@ to avoid import cycles into `adscan.py`.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.reporting.engagement_scope import (
     DECIDED_BY_CONFIGURATION,
     DECIDED_BY_DEFAULT,
@@ -1108,7 +1110,7 @@ def _prompt_scope_selection(
         # hid them.
         interactive_default = [d for d in options if d in set(scope_default)]
 
-        selected = prompting.questionary_checkbox_values_raw(
+        selected = _prompt_events.ask_as("domains.prompt_scope_selection", prompting.questionary_checkbox_values_raw)(
             title="Select domains to include in scope:",
             options=options,
             default_values=interactive_default or _origin_only_scope(options, source_domain),
@@ -1280,7 +1282,7 @@ def _remote_trust_scope_selection(
     context["remote_interaction"] = True
 
     try:
-        selected_values = selector(
+        selected_values = _prompt_events.ask_as("domains.remote_trust_scope_selection", selector)(
             "Select trusted domains to include in enumeration scope:",
             candidates,
             default_values=preselect_default,

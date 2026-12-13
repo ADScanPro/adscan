@@ -75,3 +75,26 @@ def TGTTicket2hashcat(res):
 	tgt_checksum           = cipher[:16]
 	tgt_encrypted_data2    = cipher[16:]
 	return '$krb5asrep$%s$%s@%s:%s$%s' % (tgt_encryption_type,tgt_name_string, tgt_realm, tgt_checksum.hex(), tgt_encrypted_data2.hex())
+
+
+def write_private_file(path, data: bytes) -> None:
+	"""Write credential bytes (a ccache, a kirbi, a keytab) readable by the owner only.
+
+	ADscan fork (locally maintained): upstream used ``open(path, 'wb')``, which
+	leaves the file at the umask's mode (usually 0644, world-readable). A
+	ticket or key file is a credential, so it is created 0600 and an existing
+	file is narrowed to 0600 before it is rewritten. Locked by
+	``tests/unit/vendor/test_kerbad_credential_files_are_private.py``.
+	"""
+	import os
+	flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0)
+	fd = os.open(str(path), flags, 0o600)
+	try:
+		if hasattr(os, 'fchmod'):
+			os.fchmod(fd, 0o600)
+		view = memoryview(bytes(data))
+		while view:
+			written = os.write(fd, view)
+			view = view[written:]
+	finally:
+		os.close(fd)

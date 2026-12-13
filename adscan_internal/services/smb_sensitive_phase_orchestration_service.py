@@ -6,6 +6,8 @@ while leaving acquisition and backend execution inside the CLI module.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 
@@ -55,7 +57,7 @@ def select_sensitive_scan_phases(
 
     Non-interactive runs (CI / pipe / auto mode) mirror the interactive defaults:
     CTF auto-selects all phases; audit auto-selects the three lighter phases and
-    excludes heavy artifacts (ZIP/DMP/PCAP/VDI deep analysis) to bound unattended
+    excludes heavy artifacts (ZIP archives and memory dumps) to bound unattended
     runtime and OPSEC exposure on real client environments.
 
     Returns an empty frozenset when the domain is already pwned (CTF) or when
@@ -73,7 +75,7 @@ def select_sensitive_scan_phases(
     # Non-interactive (CI / pipe / auto mode): skip the checkbox entirely.
     # Defaults mirror the interactive defaults (single source of truth):
     # CTF wants maximum coverage (all phases); audit excludes the heavy-artifact
-    # phase (ZIP/DMP/PCAP/VDI deep analysis) to bound unattended runtime/OPSEC
+    # phase (ZIP archives and memory dumps) to bound unattended runtime/OPSEC
     # on real clients — the operator opts into it interactively.
     from adscan_internal.interaction import is_non_interactive as _is_non_interactive
     if _is_non_interactive(shell):
@@ -114,14 +116,14 @@ def select_sensitive_scan_phases(
 
     checkbox = getattr(shell, "_questionary_checkbox", None)
     if callable(checkbox):
-        selected_options = checkbox(
+        selected_options = _prompt_events.ask_as("smb_sensitive_phase_orchestration.select_sensitive_scan_phases.select_credential_hunt_phases", checkbox)(
             f"Select {transport_label} credential-hunt phases to run:",
             options,
             default_values=default_labels,
         )
     else:
         from adscan_internal.questionary_prompts import prompt_questionary_checkbox
-        selected_options = prompt_questionary_checkbox(
+        selected_options = _prompt_events.ask_as("smb_sensitive_phase_orchestration.select_sensitive_scan_phases.select_credential_hunt_phases_2", prompt_questionary_checkbox)(
             title=f"Select {transport_label} credential-hunt phases to run:",
             options=options,
             default_values=default_labels,
@@ -189,9 +191,9 @@ def should_continue_with_deeper_sensitive_scan(
         )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        response = confirmer(prompt, default=True)
+        response = _prompt_events.ask_as("smb_sensitive_phase_orchestration.should_continue_with_deeper_sensitive_scan.confirmer", confirmer)(prompt, default=True)
         return bool(response)
-    return Confirm.ask(prompt, default=True)
+    return _prompt_events.ask_as("smb_sensitive_phase_orchestration.should_continue_with_deeper_sensitive_scan.confirm_ask", Confirm.ask)(prompt, default=True)
 
 
 def should_run_credential_phase(
@@ -231,8 +233,8 @@ def should_run_credential_phase(
             )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        return bool(confirmer(prompt, default=True))
-    return Confirm.ask(prompt, default=True)
+        return bool(_prompt_events.ask_as("smb_sensitive_phase_orchestration.should_run_credential_phase.confirmer", confirmer)(prompt, default=True))
+    return _prompt_events.ask_as("smb_sensitive_phase_orchestration.should_run_credential_phase.confirm_ask", Confirm.ask)(prompt, default=True)
 
 
 def should_continue_with_heavy_artifact_analysis(
@@ -250,13 +252,13 @@ def should_continue_with_heavy_artifact_analysis(
     default = policy_settings.reaches_wide(shell)
     prompt = (
         "Do you want to continue with heavy artifact analysis "
-        "(ZIP/DMP/PCAP/VDI)? This is slower and more resource-intensive."
+        "(ZIP archives and memory dumps)? This is slower and more resource-intensive."
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        response = confirmer(prompt, default=default)
+        response = _prompt_events.ask_as("smb_sensitive_phase_orchestration.should_continue_with_heavy_artifact_analysis.confirmer", confirmer)(prompt, default=default)
         return bool(response)
-    return Confirm.ask(prompt, default=default)
+    return _prompt_events.ask_as("smb_sensitive_phase_orchestration.should_continue_with_heavy_artifact_analysis.confirm_ask", Confirm.ask)(prompt, default=default)
 
 
 def run_staged_smb_sensitive_scan(
@@ -269,7 +271,6 @@ def run_staged_smb_sensitive_scan(
     username: str,
     password: str,
     backend: str,
-    cifs_mount_root: str | None,
     ai_configured: bool,
     prepare_backend_context: Callable[..., dict[str, Any]],
     run_phase: Callable[..., dict[str, Any]],
@@ -297,7 +298,7 @@ def run_staged_smb_sensitive_scan(
         "ai_configured": bool(ai_configured),
     }
     backend_context: dict[str, Any] | None = None
-    if backend in {"rclone_direct", "rclone_mapped"}:
+    if backend:
         backend_context = prepare_backend_context(
             shell=shell,
             domain=domain,
@@ -340,7 +341,6 @@ def run_staged_smb_sensitive_scan(
             password=password,
             backend=backend,
             phase=phase,
-            cifs_mount_root=cifs_mount_root,
             backend_context=backend_context,
             analysis_context=analysis_context,
         )

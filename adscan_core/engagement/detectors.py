@@ -237,6 +237,11 @@ def _build() -> tuple[Detector, ...]:
            "computerpre2k", reobserve=REOBSERVE_OBJECT, src=d_dir),
         # Each account's key version read at collection, against the dates the
         # workspace's credential testing ledger holds (adscan_core.credential_ledger).
+        # Its finding key is RETIRED since 15.2 (its accounts are listed by
+        # recovered_account_passwords; finding_succession.py): no new scan emits
+        # it, and the detector stays so the re-check still grades an item an
+        # older ledger holds, and the password epoch stays read for the
+        # per-object finding history that will use it.
         _d("ldap.known_unrotated_passwords", C_COLLECTION, "password_known_not_rotated",
            reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("ldap.attribute_secrets", C_COLLECTION,
@@ -250,7 +255,8 @@ def _build() -> tuple[Detector, ...]:
            "dnsadminabuse managerodcprp preparerodccredentialcaching gplink gpoimmediatetask",
            reobserve=REOBSERVE_OBJECT, src=d_dir),
         _d("graph.tier0_exposure", C_PATHS,
-           "tier0_access_exposure tier0_highvalue_sprawl mssql_bulk_operations_overprivilege",
+           "tier0_access_exposure tier0_highvalue_sprawl mssql_bulk_operations_overprivilege "
+           "privileged_group_standing_members",
            src=d_dir),
         # -- certificate services ------------------------------------------
         *(
@@ -357,7 +363,7 @@ def _build() -> tuple[Detector, ...]:
         ),
         _d("host.endpoint_protection", C_ANALYSIS, "", "", "endpoint_protection_present",
            reobserve=REOBSERVE_OBJECT, src=SOURCE_HOST_REGISTRY),
-        _d("host.access", C_COLLECTION_HOSTS, "",
+        _d("host.access", C_COLLECTION_HOSTS, "cross_tier_local_admin cross_tier_remote_session",
            "adminto canrdp canpsremote executedcom scheduledtask",
            reobserve=REOBSERVE_CONDITION, src=SOURCE_HOST_SAMR),
         _d("host.sessions", C_COLLECTION_HOSTS, "da_sessions", "hassession",
@@ -367,7 +373,7 @@ def _build() -> tuple[Detector, ...]:
         _d("smb.share_access", C_COLLECTION_HOSTS, "",
            "readshare writeshare fullcontrolshare guestsession writesmbpath",
            reobserve=REOBSERVE_CONDITION, instrumented=True, src=SOURCE_HOST_SHARE_ACL),
-        _d("mssql.access", C_COLLECTION_MSSQL, "",
+        _d("mssql.access", C_COLLECTION_MSSQL, "cross_tier_sql_admin cross_tier_sql_login",
            "sqlaccess sqladmin mssql_impersonate_login mssql_linked_server_lateral",
            "mssql_os_command_execution_restricted",
            reobserve=REOBSERVE_CONDITION, src=SOURCE_HOST_MSSQL),

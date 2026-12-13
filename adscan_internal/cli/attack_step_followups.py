@@ -12,6 +12,8 @@ substeps without mutating the discovered attack path graph.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 import os
 import re
@@ -283,13 +285,13 @@ def execute_guided_followup_actions(
         prompt = f"Do you want to run follow-up '{item.title}' now?"
         default_yes = _followup_default_yes(shell, item)
         if callable(confirmer):
-            should_run = bool(confirmer(prompt, default=default_yes))
+            should_run = bool(_prompt_events.ask_as("attack_step_followups.execute_guided_followup_actions.confirmer", confirmer)(prompt, default=default_yes))
         elif callable(selector):
             should_run = (
-                selector(prompt, ["Yes", "No"], default_idx=0 if default_yes else 1) == 0
+                _prompt_events.ask_as("attack_step_followups.execute_guided_followup_actions.selector", selector)(prompt, ["Yes", "No"], default_idx=0 if default_yes else 1) == 0
             )
         else:
-            should_run = Confirm.ask(prompt, default=default_yes)
+            should_run = _prompt_events.ask_as("attack_step_followups.execute_guided_followup_actions.confirm_ask", Confirm.ask)(prompt, default=default_yes)
         if should_run:
             _execute_followup_action(shell, item)
         else:
@@ -362,13 +364,13 @@ def _select_followup_execution_option(
     )
 
     if callable(selector):
-        selected_idx = selector(
+        selected_idx = _prompt_events.ask_as("attack_step_followups.select_followup_execution_option.select_proceed", selector)(
             f"Select how to proceed with '{title}':",
             select_options,
             default_idx=default_idx,
         )
     else:
-        selected_value = Prompt.ask(
+        selected_value = _prompt_events.ask_as("attack_step_followups.select_followup_execution_option.select_proceed_2", Prompt.ask)(
             f"Select how to proceed with '{title}'",
             choices=[str(i) for i in range(1, len(select_options) + 1)],
             default=str(default_idx + 1),
@@ -571,7 +573,7 @@ def _run_user_share_followup(
                 credential=credential,
             )
             # If readable/writable shares were found, offer the credential-hunt
-            # follow-up (rclone + credsweeper) via the centralised helper.
+            # follow-up (share reader + secret scan) via the centralised helper.
             from adscan_internal.cli.smb import _offer_share_credential_hunt  # noqa: PLC0415
             _offer_share_credential_hunt(
                 shell, domain=domain, username=username, credential=credential, view_set=view_set
@@ -1166,7 +1168,7 @@ def _detect_rodc_krbtgt_account_name(shell: Any, *, domain: str) -> str | None:
     selector = getattr(shell, "_questionary_select", None)
     if callable(selector):
         options = [*candidates, "Enter manually"]
-        selected_idx = selector(
+        selected_idx = _prompt_events.ask_as("attack_step_followups.detect_rodc_krbtgt_account_name", selector)(
             "Select the detected per-RODC krbtgt account",
             options,
             default_idx=0,
@@ -1263,7 +1265,7 @@ def _run_rodc_krbtgt_followup(
             "Per-RODC krbtgt account name not found in workspace data. "
             "Enter it now (e.g. krbtgt_8245) or leave blank to use /patch."
         )
-        raw = Prompt.ask(
+        raw = _prompt_events.ask_as("attack_step_followups.run_rodc_krbtgt_followup", Prompt.ask)(
             "krbtgt account name",
             default="",
         )
@@ -1440,7 +1442,7 @@ def _select_rodc_krbtgt_extractor_tier(shell: Any) -> int:
         ),
     ]
     if is_dev and callable(selector):
-        selected_idx = selector(
+        selected_idx = _prompt_events.ask_as("attack_step_followups.select_rodc_krbtgt_extractor_tier", selector)(
             "Choose the extractor tier for mimikatz upload:",
             options,
             default_idx=0,
@@ -1766,7 +1768,7 @@ def _resolve_rodc_followup_target_user(shell: Any, *, domain: str) -> str | None
     )
     if selected:
         return selected
-    raw_value = Prompt.ask(
+    raw_value = _prompt_events.ask_as("attack_step_followups.resolve_rodc_followup_target_user", Prompt.ask)(
         "Target user for the RODC golden ticket", default=default_user
     )
     candidate = strip_sensitive_markers(raw_value).strip()
@@ -2942,7 +2944,7 @@ def build_followups_for_step(
                 exploit = getattr(shell, "exploit_add_member", None)
                 if not callable(exploit):
                     return
-                changed_username = Prompt.ask(
+                changed_username = _prompt_events.ask_as("attack_step_followups.build_followups_for_step.handle_addmember", Prompt.ask)(
                     f"Enter the user you want to add to group {target_sam_or_label}",
                     default=exec_username,
                 )

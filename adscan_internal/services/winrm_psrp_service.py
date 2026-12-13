@@ -19,7 +19,7 @@ import re
 import subprocess
 import tempfile
 import time
-from typing import Iterable, Any
+from typing import Any, Callable, Iterable
 import zipfile
 
 from adscan_internal import print_info_debug
@@ -77,6 +77,10 @@ class WinRMPSRPOutputLimitError(WinRMPSRPError):
 #: The words a :class:`WinRMPSRPAccessDenied` message starts with. A caller that
 #: only holds the text of a wrapped error matches on it.
 WINRM_ACCESS_DENIED_MARKER = "access denied (HTTP 401)"
+
+
+class WinRMPSRPFileTooLarge(WinRMPSRPError):
+    """A remote file is larger than the caller allowed in memory."""
 
 
 class WinRMPSRPAccessDenied(WinRMPSRPError):
@@ -438,7 +442,6 @@ class WinRMPSRPService:
             _WINRM_CCACHE_CACHE.pop(_cache_key, None)
 
         try:
-            import tempfile
 
             from adscan_internal.services.kerberos_transport import (
                 KerberosConfig,
@@ -467,13 +470,11 @@ class WinRMPSRPService:
             # here; a RuntimeError from get_tgs itself is no longer retried.
             ccache_bytes = run_async_sync(get_tgs(krb_config, spn), timeout=30)
 
-            tmp = tempfile.NamedTemporaryFile(
-                suffix=".ccache", prefix="adscan_winrm_tgt_", delete=False
-            )
-            tmp.write(ccache_bytes)
-            tmp.close()
-            self._tgt_ccache_path = tmp.name
-            _WINRM_CCACHE_CACHE[_cache_key] = (tmp.name, time.monotonic())
+            from adscan_core.workspace_runtime_files import temp_ticket_file  # noqa: PLC0415
+
+            tmp_name = temp_ticket_file(ccache_bytes, prefix="adscan_winrm_tgt_")
+            self._tgt_ccache_path = tmp_name
+            _WINRM_CCACHE_CACHE[_cache_key] = (tmp_name, time.monotonic())
             _secret_kind = "NT hash" if nt_hash else "password"
             print_info_debug(
                 f"[winrm_psrp] {_secret_kind} → TGT+TGS obtained for "
@@ -1717,6 +1718,99 @@ class WinRMPSRPService:
                 ) from fallback_exc
         return save_path
 
+    #: Bytes one PowerShell call returns (Base64 in the command output).
+    _SPAN_CHUNK_BYTES = 192 * 1024
+
+    def _read_file_span(self, remote_path: str, offset: int, count: int) -> tuple[bytes, int]:
+        """Read up to ``count`` bytes at ``offset`` in one PowerShell call; ``(data, file length)``.
+
+        The file is opened for read with every share mode allowed, so a file
+        another process holds open is still read, and only the span asked for
+        crosses the session.
+        """
+        quoted_path = self._escape_ps_single_quoted(remote_path)
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$path='{quoted_path}';"
+            f"$offset={max(0, int(offset))};"
+            "$stream=[System.IO.File]::Open("
+            "$path,"
+            "[System.IO.FileMode]::Open,"
+            "[System.IO.FileAccess]::Read,"
+            "[System.IO.FileShare]::ReadWrite"
+            ");"
+            "try {"
+            " $length=$stream.Length;"
+            f" $count=[int][Math]::Max(0,[Math]::Min({max(0, int(count))},$length-$offset));"
+            " $buffer=New-Object byte[] $count;"
+            " $read=0;"
+            " if($count -gt 0){"
+            "  [void]$stream.Seek($offset,[System.IO.SeekOrigin]::Begin);"
+            "  while($read -lt $count){"
+            "   $n=$stream.Read($buffer,$read,$count-$read);"
+            "   if($n -le 0){break};"
+            "   $read+=$n"
+            "  }"
+            " };"
+            " [PSCustomObject]@{Length=$length;Data=[Convert]::ToBase64String($buffer,0,$read)}"
+            " | ConvertTo-Json -Compress"
+            "} finally {"
+            " $stream.Close()"
+            "}"
+        )
+        result = self.execute_powershell(script, operation_name="winrm_read_file_span")
+        if result.had_errors and not result.stdout.strip():
+            raise WinRMPSRPError(result.stderr or f"remote file read failed at {offset}")
+        try:
+            payload = json.loads(result.stdout.strip())
+            length = int(payload.get("Length") or 0)
+            data = base64.b64decode(str(payload.get("Data") or ""), validate=True)
+        except (json.JSONDecodeError, AttributeError, ValueError, TypeError) as exc:
+            raise WinRMPSRPError(f"remote file read returned an invalid reply at {offset}") from exc
+        return data, length
+
+    def read_file_range(self, remote_path: str, offset: int, length: int) -> bytes:
+        """Up to ``length`` bytes of a remote file at ``offset`` (fewer only at its end)."""
+        chunks: list[bytes] = []
+        position = max(0, int(offset))
+        remaining = max(0, int(length))
+        while remaining > 0:
+            data, file_length = self._read_file_span(
+                remote_path, position, min(remaining, self._SPAN_CHUNK_BYTES)
+            )
+            if not data:
+                break
+            chunks.append(data)
+            position += len(data)
+            remaining -= len(data)
+            if position >= file_length:
+                break
+        return b"".join(chunks)
+
+    def read_file_bytes(self, remote_path: str, *, max_bytes: int) -> bytes:
+        """The whole remote file in memory; :class:`WinRMPSRPFileTooLarge` past ``max_bytes``.
+
+        The first call returns the file's length with its first span, so a small
+        file costs one round trip and a file past ``max_bytes`` is refused after
+        one span, never read.
+        """
+        data, file_length = self._read_file_span(remote_path, 0, self._SPAN_CHUNK_BYTES)
+        if file_length > max(0, int(max_bytes)):
+            raise WinRMPSRPFileTooLarge(
+                f"remote file is {file_length} bytes, above the {max_bytes} bytes read in memory"
+            )
+        chunks = [data]
+        position = len(data)
+        while position < file_length:
+            span, _length = self._read_file_span(
+                remote_path, position, min(self._SPAN_CHUNK_BYTES, file_length - position)
+            )
+            if not span:
+                raise WinRMPSRPError(f"remote file read was empty at {position}")
+            chunks.append(span)
+            position += len(span)
+        return b"".join(chunks)
+
     def _fetch_file_via_powershell_chunks(
         self,
         remote_path: str,
@@ -1730,67 +1824,15 @@ class WinRMPSRPService:
         when the same PSRP session can read the file. This fallback is slower
         but transport-compatible and keeps batched acquisition reliable.
         """
-        quoted_path = self._escape_ps_single_quoted(remote_path)
-        stat_script = (
-            "$ErrorActionPreference='Stop';"
-            f"$path='{quoted_path}';"
-            "if(-not (Test-Path -LiteralPath $path -PathType Leaf)){"
-            ' throw "remote file not found: $path"'
-            "};"
-            "$item=Get-Item -LiteralPath $path -ErrorAction Stop;"
-            "[PSCustomObject]@{Length=$item.Length} | ConvertTo-Json -Compress"
-        )
-        stat = self.execute_powershell(
-            stat_script,
-            operation_name="winrm_fetch_file_stat",
-        )
-        if stat.had_errors and not stat.stdout.strip():
-            raise WinRMPSRPError(stat.stderr or "remote file stat failed")
-        try:
-            file_size = int(json.loads(stat.stdout.strip()).get("Length") or 0)
-        except (json.JSONDecodeError, AttributeError, ValueError) as exc:
-            raise WinRMPSRPError("remote file stat returned invalid JSON") from exc
-
         with open(save_path, "wb") as handle:
             offset = 0
-            while offset < file_size:
-                count = min(chunk_size, file_size - offset)
-                chunk_script = (
-                    "$ErrorActionPreference='Stop';"
-                    f"$path='{quoted_path}';"
-                    f"$offset={offset};"
-                    f"$count={count};"
-                    "$buffer=New-Object byte[] $count;"
-                    "$stream=[System.IO.File]::Open("
-                    "$path,"
-                    "[System.IO.FileMode]::Open,"
-                    "[System.IO.FileAccess]::Read,"
-                    "[System.IO.FileShare]::ReadWrite"
-                    ");"
-                    "try {"
-                    " [void]$stream.Seek($offset,[System.IO.SeekOrigin]::Begin);"
-                    " $read=$stream.Read($buffer,0,$count);"
-                    " [Convert]::ToBase64String($buffer,0,$read)"
-                    "} finally {"
-                    " $stream.Close()"
-                    "}"
-                )
-                chunk = self.execute_powershell(
-                    chunk_script,
-                    operation_name="winrm_fetch_file_chunk",
-                )
-                if chunk.had_errors and not chunk.stdout.strip():
-                    raise WinRMPSRPError(
-                        chunk.stderr or f"remote file chunk read failed at {offset}"
-                    )
-                try:
-                    data = base64.b64decode(chunk.stdout.strip(), validate=True)
-                except Exception as exc:  # noqa: BLE001
-                    raise WinRMPSRPError(
-                        f"remote file chunk returned invalid base64 at {offset}"
-                    ) from exc
-                if not data and count > 0:
-                    raise WinRMPSRPError(f"remote file chunk was empty at {offset}")
+            file_length = None
+            while file_length is None or offset < file_length:
+                data, file_length = self._read_file_span(remote_path, offset, chunk_size)
+                if not data:
+                    if offset < file_length:
+                        raise WinRMPSRPError(f"remote file chunk was empty at {offset}")
+                    break
                 handle.write(data)
                 offset += len(data)
 
@@ -2087,8 +2129,18 @@ if ($ChunkType -eq 1 -or $ChunkType -eq 3) {
         *,
         files: Iterable[tuple[str, str]],
         download_dir: str,
+        member_review: Callable[[zipfile.ZipFile, zipfile.ZipInfo, str], str | None] | None = None,
+        staging_dir: str | None = None,
     ) -> WinRMPSRPBatchFetchResult:
-        """Stage selected remote files into one ZIP, fetch it, and extract locally."""
+        """Stage selected remote files into one ZIP, fetch it, and extract locally.
+
+        With ``member_review(archive, member, save_path)`` (the in-memory review,
+        ``services/remote_content_review``) each member is handed to it instead of
+        being extracted, and it returns the local path of a member it put on disk
+        (``None`` for one reviewed and not kept). ``staging_dir`` is where the
+        fetched archive lives until it is read (the system temporary directory
+        when unset); it is removed in every case.
+        """
         file_list = [
             (remote_path, relative_path)
             for remote_path, relative_path in files
@@ -2145,8 +2197,11 @@ if ($ChunkType -eq 1 -or $ChunkType -eq 3) {
             )
 
         temp_archive_path = ""
+        reviewed_files: list[str] = []
         try:
-            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as handle:
+            if staging_dir:
+                os.makedirs(staging_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False, dir=staging_dir or None) as handle:
                 temp_archive_path = handle.name
             self.fetch_file(archive_path, temp_archive_path)
             _zip_size = os.path.getsize(temp_archive_path) if os.path.exists(temp_archive_path) else 0
@@ -2159,7 +2214,12 @@ if ($ChunkType -eq 1 -or $ChunkType -eq 3) {
                 print_info_debug(
                     f"[batch_fetch] ZIP entries ({len(_zip_entries)}): {_zip_entries[:10]}"
                 )
-                archive_handle.extractall(download_dir)
+                if member_review is None:
+                    archive_handle.extractall(download_dir)
+                else:
+                    reviewed_files = self._review_batch_members(
+                        archive_handle, file_list=file_list, download_dir=download_dir, member_review=member_review
+                    )
         except zipfile.BadZipFile as exc:
             raise WinRMPSRPError(
                 f"WinRM PSRP staged archive for {self.host} is not a valid ZIP file: {exc}"
@@ -2176,6 +2236,16 @@ if ($ChunkType -eq 1 -or $ChunkType -eq 3) {
                 pass
             if temp_archive_path and os.path.exists(temp_archive_path):
                 os.remove(temp_archive_path)
+
+        if member_review is not None:
+            print_info_debug(
+                f"[batch_fetch] reviewed in memory: members={len(file_list)} on_disk={len(reviewed_files)}"
+            )
+            return WinRMPSRPBatchFetchResult(
+                downloaded_files=reviewed_files,
+                staged_file_count=staged_file_count,
+                skipped_files=skipped_files,
+            )
 
         for _remote_path, relative_path in file_list:
             save_path = Path(download_dir) / relative_path
@@ -2201,6 +2271,30 @@ if ($ChunkType -eq 1 -or $ChunkType -eq 3) {
             staged_file_count=staged_file_count,
             skipped_files=skipped_files,
         )
+
+    @staticmethod
+    def _review_batch_members(
+        archive: zipfile.ZipFile,
+        *,
+        file_list: list[tuple[str, str]],
+        download_dir: str,
+        member_review: Callable[[zipfile.ZipFile, zipfile.ZipInfo, str], str | None],
+    ) -> list[str]:
+        """Hand each staged member to the review, in the order the files were asked for."""
+        by_name = {info.filename.replace("\\", "/").strip("/"): info for info in archive.infolist() if not info.is_dir()}
+        on_disk: list[str] = []
+        for _remote_path, relative_path in file_list:
+            key = str(relative_path).replace("\\", "/").strip("/")
+            info = by_name.get(key)
+            if info is None:
+                continue
+            parts = [part for part in key.split("/") if part not in ("", ".", "..")]
+            if not parts:
+                continue
+            local = member_review(archive, info, str(Path(download_dir).joinpath(*parts)))
+            if local is not None:
+                on_disk.append(local)
+        return on_disk
 
     async def async_fetch_files_batched(
         self,

@@ -42,6 +42,7 @@ the LITE/PRO runtime, and the web backend alike.
 
 from __future__ import annotations
 
+from adscan_core.reporting.execution_status import FULLY_EXECUTED_PATH_STATUSES as _FULLY_EXECUTED_PATH_STATUSES
 from collections.abc import Mapping
 from typing import Any
 
@@ -59,7 +60,7 @@ __all__ = [
 #: ``adscan_internal.services.attack_graph_core._FULLY_EXECUTED_PATH_STATUSES``
 #: (kept here as the dependency-light copy so ``adscan_core`` need not import the
 #: engine). A DCSync terminal is only ever appended to a fully-executed path.
-FULLY_EXECUTED_PATH_STATUSES = frozenset({"exploited", "domain_compromised", "success"})
+FULLY_EXECUTED_PATH_STATUSES = _FULLY_EXECUTED_PATH_STATUSES
 
 #: Grant relations onto the domain object that CONFER replication rights (and so
 #: enable the terminal DCSync). Deliberately EXCLUDES ``dcsync``/``getchanges``

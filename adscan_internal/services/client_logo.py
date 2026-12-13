@@ -32,6 +32,8 @@ exposure report and the PRO deliverable kit consume it.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import base64
 import json
 import os
@@ -310,7 +312,7 @@ def offer_legacy_client_logo(
         return False
     adopted = False
     try:
-        if confirm_ask(
+        if _prompt_events.ask_as("client_logo.offer_legacy_client_logo", confirm_ask)(
             "Use the client logo from a previous run for this workspace?", default=False
         ):
             adopted = bool(store_workspace_client_logo(workspace_dir, legacy))

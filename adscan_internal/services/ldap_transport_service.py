@@ -2789,8 +2789,6 @@ async def _premint_kerberos_ccache_for_ldap(
         rewritten (ccache) config by ``dataclasses.replace`` downstream.
       * Clock-skew recovery — ``get_tgt`` calls ``with_clock_skew`` internally.
     """
-    import tempfile as _tempfile
-    from pathlib import Path as _Path
 
     from adscan_internal.services.kerberos_transport import (
         KerberosConfig,
@@ -2864,11 +2862,10 @@ async def _premint_kerberos_ccache_for_ldap(
         return config
 
     # Persist the minted ccache to a private temp file for badldap.
-    fd, tmp_path = _tempfile.mkstemp(suffix=".ccache", prefix="adscan_ldap_tgt_")
+    from adscan_core.workspace_runtime_files import temp_ticket_file  # noqa: PLC0415
+
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(ccache_bytes)
-        _Path(tmp_path).chmod(0o600)
+        tmp_path = temp_ticket_file(ccache_bytes, prefix="adscan_ldap_tgt_")
     except Exception as exc:  # noqa: BLE001
         telemetry.capture_exception(exc)
         print_exception(exception=exc)
@@ -2876,8 +2873,6 @@ async def _premint_kerberos_ccache_for_ldap(
             f"[ldap_transport] failed to persist pre-minted ccache: {exc}; "
             "falling back to the direct kerberos bind path"
         )
-        with contextlib.suppress(Exception):
-            os.unlink(tmp_path)
         return config
 
     import dataclasses as _dc_premint

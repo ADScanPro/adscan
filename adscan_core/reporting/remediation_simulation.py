@@ -214,11 +214,13 @@ def normalize_request(raw: Mapping[str, Any]) -> dict[str, Any]:
     cannot_change = _string_list(raw.get("cannot_change"), field="cannot_change")
     applicable = _string_list(raw.get("applicable_action_ids"), field="applicable_action_ids")
     mitigations = _string_list(raw.get("mitigation_action_ids"), field="mitigation_action_ids")
+    kept_instances = _string_list(raw.get("kept_instance_keys"), field="kept_instance_keys")
     if (
         len(selected) > MAX_SELECTED_ACTIONS
         or len(cannot_change) > MAX_SELECTED_ACTIONS
         or len(applicable) > MAX_SELECTED_ACTIONS
         or len(mitigations) > MAX_SELECTED_ACTIONS
+        or len(kept_instances) > MAX_SELECTED_ACTIONS
     ):
         raise SimulationRequestError(f"at most {MAX_SELECTED_ACTIONS} actions per list")
     accepted = raw.get("accepted_risk") or []
@@ -272,6 +274,12 @@ def normalize_request(raw: Mapping[str, Any]) -> dict[str, Any]:
     # when present (the same digest rule).
     if mitigations:
         normalized["mitigation_action_ids"] = mitigations
+    # The instances the client marked "must stay" inside a change (a delegation
+    # target that has to remain). Their actions already travel in
+    # ``cannot_change``; this records the decision so the plan can echo it.
+    # Echoed only when present (the same digest rule).
+    if kept_instances:
+        normalized["kept_instance_keys"] = kept_instances
     return normalized
 
 

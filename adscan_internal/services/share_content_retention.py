@@ -1,7 +1,7 @@
 """The share review's disk use, bounded and declared when short.
 
 The review of file contents on network shares copies each candidate file to the
-workspace (``.../loot/<host>/<share>/<path>``) and reads it there: CredSweeper,
+workspace (``.../loot/<host>/<share>/<path>``) and reads it there: the secret review,
 the structured-file analyzers, the AI review and the artifact processors all
 work on local files. It used to keep every copy for good, for every artifact
 class and both layouts (the per-run ``deterministic`` folder and the phase
@@ -31,10 +31,10 @@ what the client controls", applied to disk. Three things bound it here.
 * **A bound on the copies one phase may hold at a time**
   (:class:`ShareContentBudget`): the smaller of
   :data:`DEFAULT_MAX_DOWNLOAD_BYTES_PER_PHASE` and a fraction of the free space
-  where the workspace lives. The parallel downloads share it, each one is
-  handed a slice (``rclone --max-transfer`` in ``cautious`` mode, which never
-  starts a file that would cross it), and what a download did not use goes
-  back to the pool. Pruning after each phase is what keeps the next phase
+  where the workspace lives. The parallel downloads share it: the share
+  reader claims each file's size before reading it (``ShareContentBudget.claim``),
+  so no file that would cross the bound is ever started, and what a download
+  did not use goes back to the pool. Pruning after each phase is what keeps the next phase
   within the same bound.
 * **A share read only in part is a declared gap** through the one
   resource-coverage SSOT (:mod:`adscan_core.reporting.resource_coverage`, stage
@@ -101,8 +101,6 @@ FREE_SPACE_FRACTION = 0.5
 #: finding, a recovered secret, a processed artifact) is never capped.
 MAX_RETAINED_REVIEW_BYTES_PER_PHASE = 512 * 1024**2
 
-#: rclone's exit code when ``--max-transfer`` stopped the copy.
-RCLONE_MAX_TRANSFER_EXIT_CODE = 8
 
 #: What the stage and the coverage statement count.
 SHARE_CONTENT_UNIT = "shares"
@@ -282,6 +280,29 @@ class ShareContentBudget:
             self._spent += used
             self._unreserved += max(0, granted - used)
 
+    def claim(self, nbytes: int) -> bool:
+        """Claim one file's bytes before it is read; False when it does not fit.
+
+        The per-file twin of :meth:`reserve`, for a reader that knows each
+        file's size before reading it (the aiosmb share reader): a file is read
+        only once its whole size is held, so the copies in flight never add up
+        to more than the budget, and a file that does not fit is never started.
+        """
+        nbytes = max(0, int(nbytes))
+        with self._lock:
+            if nbytes > self._unreserved:
+                return False
+            self._unreserved -= nbytes
+            return True
+
+    def release(self, claimed: int, *, used: int) -> None:
+        """Settle a claim: ``used`` bytes stay spent, the rest goes back."""
+        claimed = max(0, int(claimed))
+        used = min(claimed, max(0, int(used)))
+        with self._lock:
+            self._spent += used
+            self._unreserved += claimed - used
+
     @property
     def spent(self) -> int:
         """Bytes the settled downloads wrote."""
@@ -295,29 +316,6 @@ class ShareContentBudget:
             return self._unreserved <= 0
 
 
-def rclone_disk_bound_args(granted: int) -> list[str]:
-    """The rclone flags that keep one copy within ``granted`` bytes.
-
-    ``cautious`` never starts a file that would cross the bound. A zero grant is
-    refused: rclone reads ``--max-transfer 0`` as "no limit".
-    """
-    granted = int(granted)
-    if granted <= 0:
-        raise ValueError("a download needs a positive byte grant")
-    return ["--max-transfer", f"{granted}B", "--cutoff-mode", "cautious"]
-
-
-def download_reached_budget(return_code: Any, *, used: int, granted: int) -> bool:
-    """Whether a copy stopped at its slice, leaving files of its share unread."""
-    try:
-        code = int(return_code)
-    except (TypeError, ValueError):
-        code = None
-    if code == RCLONE_MAX_TRANSFER_EXIT_CODE:
-        return True
-    return int(granted) > 0 and int(used) >= int(granted)
-
-
 def partition_within_byte_budget(
     entries: Any,
     *,
@@ -329,8 +327,8 @@ def partition_within_byte_budget(
     The host fetches (Windows Remote Management, database server) copy a known
     list of files, each carrying its remote size, so the budget is applied BEFORE
     the copy by keeping a prefix whose cumulative size fits: nothing is fetched
-    only to be deleted. This is the host twin of ``rclone --max-transfer`` in
-    cautious mode for the share copy.
+    only to be deleted. This is the host twin of the share reader's per-file
+    claim for the share copy.
 
     Args:
         entries: The candidate files, in the order they would be fetched.
@@ -1147,7 +1145,6 @@ __all__ = (
     "FREE_SPACE_FRACTION",
     "MAX_RETAINED_REVIEW_BYTES_PER_PHASE",
     "MSSQL_CONTENT_REVIEW_KIND",
-    "RCLONE_MAX_TRANSFER_EXIT_CODE",
     "REVIEW_ARTIFACT_STATUSES",
     "SHARE_CONTENT_REVIEW_KIND",
     "WINRM_CONTENT_REVIEW_KIND",
@@ -1166,9 +1163,7 @@ __all__ = (
     "bytes_under",
     "collect_referenced_files",
     "content_review_kind_for_transport",
-    "download_reached_budget",
     "partition_within_byte_budget",
-    "rclone_disk_bound_args",
     "record_share_content_outcome",
     "resolve_download_budget_bytes",
     "retain_share_evidence",

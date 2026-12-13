@@ -91,6 +91,7 @@ MESSAGES: dict[str, Message] = {
     "already recovered route\u0004by another route": "por otra vía",
     "already recovered route\u0004by cracking a different hash": "con cracking offline de otro hash",
     "already recovered route\u0004by password spraying": "con password spraying",
+    "already recovered route\u0004because the assessment reset it": "porque la evaluación la restableció",
     "already recovered route\u0004from a value found in the environment":
         "a partir de un valor encontrado en el propio entorno",
     "{names} already had its password recovered {route}, so its {kind} was not attacked": {
@@ -170,9 +171,15 @@ MESSAGES: dict[str, Message] = {
     "policy file) and a sign-in with it succeeded.":
         "La contraseña de la cuenta indicada se encontró en el propio entorno (una descripción, un recurso "
         "compartido o un fichero de directiva) y un inicio de sesión con ella funcionó.",
-    "{n} was recovered another way, described in the attack paths": {
-        "one": "{n} se recuperó por otra vía, descrita en las rutas de ataque",
-        "other": "{n} se recuperaron por otra vía, descrita en las rutas de ataque",
+    "{n} was recovered by an earlier scan of this environment": {
+        "one": "{n} se recuperó en un análisis anterior de este entorno",
+        "other": "{n} se recuperaron en un análisis anterior de este entorno",
+    },
+    "The password of the account listed here was recovered by an earlier scan of this environment.":
+        "La contraseña de la cuenta indicada se recuperó en un análisis anterior de este entorno.",
+    "{n} was obtained another way, stated beside the account in the list below": {
+        "one": "{n} se obtuvo por otro método, indicado junto a la cuenta en la lista siguiente",
+        "other": "{n} se obtuvieron por otros métodos, indicados junto a cada cuenta en la lista siguiente",
     },
     "{names} was recovered offline": {
         "one": "{names} se recuperó con cracking offline",
@@ -239,4 +246,39 @@ MESSAGES: dict[str, Message] = {
         "one": "{n} cuenta fuera de las cuentas habilitadas (deshabilitada o integrada)",
         "other": "{n} cuentas fuera de las cuentas habilitadas (deshabilitadas o integradas)",
     },
+    "Hash captured; no password recovery pass ran against it in this assessment, so nothing is known about the password.": (
+        "Hash capturado; en esta evaluación no se ejecutó ninguna pasada de recuperación de contraseñas contra él, "
+        "por lo que no se sabe nada de la contraseña."
+    ),
+    "Hash captured; no password recovery engine could run on the assessment host, so the password was not tested. This is a limit of the assessment host, not a finding about the environment.": (
+        "Hash capturado; ningún motor de recuperación de contraseñas pudo ejecutarse en el equipo de la evaluación, "
+        "por lo que la contraseña no se probó. Es un límite del equipo de la evaluación, no un hallazgo sobre el entorno."
+    ),
+    "Hash captured; the operator chose not to run password recovery against it in this assessment, so the password was not tested.": (
+        "Hash capturado; el operador decidió no ejecutar la recuperación de contraseñas contra él en esta evaluación, "
+        "por lo que la contraseña no se probó."
+    ),
+    # How a held password was obtained (adscan_core.reporting.recovered_passwords).
+    "cracked offline from a Kerberos service ticket": "crackeada offline a partir de un ticket de servicio Kerberos",
+    "cracked offline from a Kerberos sign-in response without pre-authentication": "crackeada offline a partir de una respuesta Kerberos sin preautenticación",
+    "cracked offline from a captured NTLM network sign-in": "crackeada offline a partir de una autenticación NTLM capturada en la red",
+    "cracked offline from a password hash": "crackeada offline a partir de un hash de contraseña",
+    "guessed by reusing a password found for another account": "adivinada al reutilizar una contraseña encontrada en otra cuenta",
+    "guessed because the password matches the account name": "adivinada porque coincide con el nombre de la cuenta",
+    "guessed because the password is empty": "adivinada porque está vacía",
+    "guessed from the default pre-Windows 2000 computer account password": "adivinada como contraseña por defecto de una cuenta de equipo pre-Windows 2000",
+    "guessed by password spraying": "adivinada mediante password spraying",
+    "found in the account's description attribute in the directory": "encontrada en el atributo de descripción de la cuenta en el directorio",
+    "found in a file on a network share": "encontrada en un archivo de un recurso compartido de red",
+    "found in a file": "encontrada en un archivo",
+    "found in a Group Policy preference file in SYSVOL": "encontrada en un archivo de preferencias de directiva de grupo en SYSVOL",
+    "found in a host's automatic sign-in (autologon) setting": "encontrada en el inicio de sesión automático (autologon) de un equipo",
+    "found in a password manager file": "encontrada en un archivo de un gestor de contraseñas",
+    "found in passwords saved by a web browser": "encontrada entre las contraseñas guardadas en un navegador web",
+    "found in LSA secrets stored on a host": "encontrada en los secretos LSA almacenados en un equipo",
+    "read from the memory of a host": "leída de la memoria de un equipo",
+    "found in DPAPI-protected Windows credentials saved on a host": "encontrada en credenciales de Windows protegidas con DPAPI guardadas en un equipo",
+    "read from a managed password stored in the directory": "leída de una contraseña gestionada almacenada en el directorio",
+    "found stored in the environment": "encontrada almacenada en el entorno",
+    "obtained during the assessment by another method": "obtenida durante la evaluación por otro método",
 }

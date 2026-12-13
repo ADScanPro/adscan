@@ -1579,37 +1579,43 @@ NARRATIVES: dict[str, dict[str, Any]] = {
 VERIFICATIONS: dict[str, dict[str, Any]] = {
     "adcsesc1": {
         "_src": {
-            "verify": "ec15ee488a4c",
-            "exploit": "d89aff5df591",
+            "verify": "ac5835fb6dc1",
+            "exploit": "3f74efd2ff44",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": "Lea la marca de nombre y los usos de clave de {template}. "
-                "CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT junto con Client Authentication "
-                "significa que el solicitante decide qué identidad lleva el certificado."
+                "intro": "Lea la marca de nombre y los usos de clave de {template}."
+                " CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT junto con Client Authentication"
+                " significa que el solicitante decide qué identidad lleva el certificado.",
+                "fixed_when": "La plantilla ya no permite al solicitante indicar el sujeto junto con la"
+                " autenticación de cliente.",
             },
             {
-                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al "
-                "derecho extendido Certificate-Enrollment, de modo que cada entrada Allow "
-                "es una entidad de seguridad que puede solicitar este certificado."
+                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al"
+                " derecho extendido Certificate-Enrollment, de modo que cada entrada"
+                " Allow es una entidad de seguridad que puede solicitar este certificado.",
+                "fixed_when": "Solo las identidades autorizadas tienen permiso de inscripción sobre la"
+                " plantilla.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La plantilla ya no figura como vulnerable.",
             },
         ],
         "exploit": [
             {
-                "intro": "Solicite a {template} un certificado que indique {impersonated_user} "
-                "como firmante. Se incrusta el SID para que lo acepte un controlador de "
-                "dominio que aplique la asignación segura de certificados."
+                "intro": "Solicite a {template} un certificado que indique {impersonated_user}"
+                " como firmante. Se incrusta el SID para que lo acepte un controlador de"
+                " dominio que aplique la asignación segura de certificados.",
+                "fixed_when": "Se rechaza cualquier solicitud que indique otra identidad como sujeto.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
@@ -1644,31 +1650,47 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc11": {
         "_src": {
-            "verify": "bbd4bf389fd0",
-            "exploit": "fe6654b666c0",
+            "verify": "4dee8e3a5eed",
+            "exploit": "05df4ac1edbe",
             "references": "c80cdf90de8f",
+            "gaps": "4855c9cebe64",
         },
         "verify": [
             {
-                "intro": "Confirme que la CA exige el cifrado RPC en las solicitudes de "
-                "inscripción. La marca de interfaz IF_ENFORCEENCRYPTICERTREQUEST debería "
-                "estar activa. Si falta, el punto de conexión ICPR acepta solicitudes "
-                "sin cifrar recibidas por relay."
+                "intro": "Confirme que la CA exige el cifrado RPC en las solicitudes de"
+                " inscripción. La marca de interfaz IF_ENFORCEENCRYPTICERTREQUEST debería"
+                " estar activa. Si falta, el punto de conexión ICPR acepta solicitudes"
+                " sin cifrar recibidas por relay.",
+                "fixed_when": "Las marcas de interfaz de la CA exigen cifrado RPC, así que el punto"
+                " ICPR rechaza las solicitudes sin cifrar.",
             },
             {
-                "intro": "La enumeración de ADCS de solo lectura informa del estado de cifrado de "
-                "ICPR en la CA (no se realiza ningún relay)"
+                "intro": "La enumeración de ADCS de solo lectura informa del estado de cifrado de"
+                " ICPR en la CA (no se realiza ningún relay)",
+                "fixed_when": "La enumeración de ADCS ya no indica que el punto ICPR acepte solicitudes"
+                " sin cifrar.",
             },
         ],
         "exploit": [
             {
-                "intro": "Confirme que el punto de conexión RPC de la CA acepta solicitudes sin "
-                "cifrar (ESC11)"
+                "intro": "Confirme que el punto de conexión RPC de la CA acepta solicitudes sin"
+                " cifrar (ESC11)",
             },
             {
-                "intro": "Haga relay de la autenticación forzada al punto de conexión RPC (ICPR) "
-                "de la CA."
+                "intro": "Haga relay de la autenticación forzada al punto de conexión RPC (ICPR)"
+                " de la CA.",
+                "fixed_when": "Una autenticación retransmitida ya no llega al punto ICPR para obtener"
+                " un certificado.",
             },
+            {
+                "intro": "La marca de interfaz sigue desactivada y el punto ICPR aún acepta"
+                " solicitudes sin cifrar. El bloqueo solo cubre ciertas ubicaciones de"
+                " red, así que la exposición depende de la posición de red.",
+            },
+        ],
+        "gaps": [
+            {"reason": "Un bloqueo de relay en red no se refleja en la configuración de la CA."
+                " Confirme la regla de cortafuegos o segmentación fuera de banda."},
         ],
         "references": [{"title": "Puntos de conexión sin firma (The Hacker Recipes)"}],
     },
@@ -1714,97 +1736,118 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc13": {
         "_src": {
-            "verify": "85ca9d54697c",
-            "exploit": "cfbcc9246eff",
+            "verify": "d794eaab2050",
+            "exploit": "4772574e9c41",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": "Busque los OID de directivas de emisión vinculados a un grupo y "
-                "confirme que {template} hace referencia a uno de ellos. Después "
-                "confirme que el atributo msPKI-Certificate-Policy de {template} incluye "
-                "ese OID."
+                "intro": "Busque los OID de directivas de emisión vinculados a un grupo y confirme"
+                " que {template} hace referencia a uno de ellos. Después confirme que el"
+                " atributo msPKI-Certificate-Policy de {template} incluye ese OID.",
+                "fixed_when": "La plantilla ya no referencia un OID de directiva de emisión enlazado a"
+                " un grupo.",
             },
             {
-                "intro": "Enumeración de ADCS de solo lectura que confirma el vínculo entre OID y "
-                "grupo en {template} (no se solicita ningún certificado)"
+                "intro": "Enumeración de ADCS de solo lectura que confirma el vínculo entre OID y"
+                " grupo en {template} (no se solicita ningún certificado)",
+                "fixed_when": "La plantilla ya no aparece marcada como ESC13.",
             },
         ],
         "exploit": [
             {
-                "intro": "Enumere ADCS y confirme el vínculo entre OID y grupo en la plantilla."
+                "intro": "Enumere ADCS y confirme el vínculo entre OID y grupo en la plantilla.",
             },
             {
-                "intro": "Inscríbase en la plantilla ESC13 y use PKINIT para obtener un TGT que "
-                "lleve el SID del grupo vinculado."
+                "intro": "Inscríbase en la plantilla ESC13 y use PKINIT para obtener un TGT que"
+                " lleve el SID del grupo vinculado.",
+                "fixed_when": "El certificado emitido ya no genera un ticket con el SID del grupo enlazado.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
     },
     "adcsesc14": {
         "_src": {
-            "verify": "4b07785d3c98",
-            "exploit": "6ef5f7653ff0",
+            "verify": "6bbf50ee05d0",
+            "exploit": "588db71cc1bc",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": "Enumere las cuentas que tienen una asignación explícita de certificado "
-                "y compruebe si cada valor tiene una forma débil. Las formas débiles "
-                "(solo firmante, emisor y firmante, correo electrónico) son explotables. "
-                "Solo X509:<SKI> o la extensión de SID son seguras."
+                "intro": "Enumere las cuentas que tienen una asignación explícita de certificado y"
+                " compruebe si cada valor tiene una forma débil. Las formas débiles (solo"
+                " firmante, emisor y firmante, correo electrónico) son explotables. Solo"
+                " X509:<SKI> o la extensión de SID son seguras.",
+                "fixed_when": "Ninguna cuenta tiene un mapeo explícito débil de certificado y solo"
+                " quedan mapeos por SKI o extensión SID.",
             },
             {
-                "intro": "Enumeración de ADCS de solo lectura que muestra la exposición a ESC14 "
-                "sin solicitar ningún certificado."
+                "intro": "Enumeración de ADCS de solo lectura que muestra la exposición a ESC14"
+                " sin solicitar ningún certificado.",
+                "fixed_when": "La enumeración de ADCS ya no detecta la exposición de mapeo débil ESC14.",
+            },
+            {
+                "intro": "Liste quién puede inscribirse en la plantilla afectada. Limitar la"
+                " inscripción a los administradores que la necesitan cierra una vía para"
+                " obtener certificados válidos para el mapeo débil.",
             },
         ],
         "exploit": [
             {
-                "intro": "Enumere ADCS y confirme la plantilla con asignación por SAN y la "
-                "asignación altSecurityIdentities débil."
+                "intro": "Enumere ADCS y confirme la plantilla con asignación por SAN y la"
+                " asignación altSecurityIdentities débil.",
             },
             {
-                "intro": "Cuando la víctima tenga (o se le pueda asignar) una asignación "
-                "altSecurityIdentities débil, inscríbase y autentíquese como ella."
+                "intro": "Cuando la víctima tenga (o se le pueda asignar) una asignación"
+                " altSecurityIdentities débil, inscríbase y autentíquese como ella.",
+                "fixed_when": "Un certificado ya no se asocia con la víctima mediante un mapeo"
+                " explícito débil.",
+            },
+            {
+                "intro": "El mapeo débil sigue activo y cualquier certificado compatible aún"
+                " autentica como la víctima. Restringir la inscripción en esa plantilla"
+                " reduce una vía para conseguirlo, pero no elimina el mapeo.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
     },
     "adcsesc15": {
         "_src": {
-            "verify": "ef886e25d3d5",
-            "exploit": "f14c45446846",
+            "verify": "3d021abca268",
+            "exploit": "e759932a8de1",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": "Confirme que {template} es de la versión de esquema 1 y permite al "
-                "solicitante indicar el firmante. Schema-Version 1 junto con el bit "
-                "ENROLLEE_SUPPLIES_SUBJECT (0x1) es la condición de EKUwu."
+                "intro": "Confirme que {template} es de la versión de esquema 1 y permite al"
+                " solicitante indicar el firmante. Schema-Version 1 junto con el bit"
+                " ENROLLEE_SUPPLIES_SUBJECT (0x1) es la condición de EKUwu.",
+                "fixed_when": "La plantilla ya no tiene esquema versión 1 con el indicador de sujeto"
+                " proporcionado por el solicitante activo.",
             },
             {
-                "intro": "Enumeración de ADCS de solo lectura que confirma que {template} está "
-                "marcada como ESC15 (no se solicita ningún certificado)"
+                "intro": "Enumeración de ADCS de solo lectura que confirma que {template} está"
+                " marcada como ESC15 (no se solicita ningún certificado)",
+                "fixed_when": "La plantilla ya no aparece marcada como ESC15.",
             },
         ],
         "exploit": [
             {
-                "intro": "Enumere ADCS y confirme la plantilla V1 que permite al solicitante "
-                "indicar el firmante."
+                "intro": "Enumere ADCS y confirme la plantilla V1 que permite al solicitante"
+                " indicar el firmante.",
             },
             {
-                "intro": (
-                    "Método A (Schannel / Pass-the-Certificate). Solicite un certificado que inserte "
-                    "la directiva de aplicación Client Authentication y el UPN de la víctima, "
-                    "después establezca con él un enlace LDAPS y tome el control por LDAP (por "
-                    "ejemplo, concediendo DCSync)."
-                )
+                "intro": "Método A (Schannel / Pass-the-Certificate). Solicite un certificado que"
+                " inserte la directiva de aplicación Client Authentication y el UPN de la"
+                " víctima, después establezca con él un enlace LDAPS y tome el control"
+                " por LDAP (por ejemplo, concediendo DCSync).",
             },
             {
-                "intro": "Método B (agente de inscripción en nombre de otro). Solicite un "
-                "certificado de agente de inscripción, úselo para inscribirse en nombre "
-                "de la víctima y después use PKINIT."
+                "intro": "Método B (agente de inscripción en nombre de otro). Solicite un"
+                " certificado de agente de inscripción, úselo para inscribirse en nombre"
+                " de la víctima y después use PKINIT.",
+                "fixed_when": "La inscripción en nombre de terceros con esta plantilla ya no devuelve"
+                " un ticket para la víctima.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
@@ -1876,295 +1919,434 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc2": {
         "_src": {
-            "verify": "3c203d70ff30",
-            "exploit": "7d4217877ce3",
+            "verify": "8619c04dc5a9",
+            "exploit": "cecc313ed2e6",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": "Lea los usos de clave de {template}. El uso Any Purpose (2.5.29.37.0), o "
-                "la ausencia de usos, hace que el certificado sea válido para la "
-                "autenticación de cliente y para solicitar certificados en nombre de "
-                "otros."
+                "intro": "Lea los usos de clave de {template}. El uso Any Purpose (2.5.29.37.0), o"
+                " la ausencia de usos, hace que el certificado sea válido para la"
+                " autenticación de cliente y para solicitar certificados en nombre de"
+                " otros.",
+                "fixed_when": "La plantilla ya no incluye el uso Any Purpose ni un uso vacío. No"
+                " permite autenticar ni solicitar certificados en nombre de terceros.",
             },
             {
-                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al "
-                "derecho extendido Certificate-Enrollment, de modo que cada entrada Allow "
-                "es una entidad de seguridad que puede solicitar este certificado."
+                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al"
+                " derecho extendido Certificate-Enrollment, de modo que cada entrada"
+                " Allow es una entidad de seguridad que puede solicitar este certificado.",
+                "fixed_when": "Solo las identidades autorizadas tienen permiso de inscripción sobre la"
+                " plantilla.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La plantilla ya no figura como vulnerable.",
             },
         ],
         "exploit": [
-            {"intro": "Solicite un certificado a {template}."},
             {
-                "intro": "Úselo como agente de inscripción para solicitar un certificado User en "
-                "nombre de {impersonated_user}."
+                "intro": "Solicite un certificado a {template}.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Úselo como agente de inscripción para solicitar un certificado User en"
+                " nombre de {impersonated_user}.",
+            },
+            {
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
+                "fixed_when": "La autenticación con un certificado de esta plantilla ya no devuelve un"
+                " ticket para otra identidad.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
     },
     "adcsesc3": {
         "_src": {
-            "verify": "69004d70f208",
-            "exploit": "586e8404c76e",
+            "verify": "0732921708ee",
+            "exploit": "422ffe1f1492",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": "Lea los usos de clave de {template}. El uso Certificate Request Agent "
-                "(1.3.6.1.4.1.311.20.2.1) sin aprobación del administrador de "
-                "certificados permite a cualquier solicitante pedir certificados en "
-                "nombre de otros usuarios."
+                "intro": "Lea los usos de clave de {template}. El uso Certificate Request Agent"
+                " (1.3.6.1.4.1.311.20.2.1) sin aprobación del administrador de"
+                " certificados permite a cualquier solicitante pedir certificados en"
+                " nombre de otros usuarios.",
+                "fixed_when": "La plantilla ya no incluye el uso Certificate Request Agent sin"
+                " aprobación de administrador.",
             },
             {
-                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al "
-                "derecho extendido Certificate-Enrollment, de modo que cada entrada Allow "
-                "es una entidad de seguridad que puede solicitar este certificado."
+                "intro": "Enumere quién puede inscribirse en {template}. El GUID corresponde al"
+                " derecho extendido Certificate-Enrollment, de modo que cada entrada"
+                " Allow es una entidad de seguridad que puede solicitar este certificado.",
+                "fixed_when": "Solo las identidades autorizadas tienen permiso de inscripción sobre la"
+                " plantilla.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La plantilla ya no figura como vulnerable.",
             },
         ],
         "exploit": [
-            {"intro": "Solicite a {template} un certificado de agente de inscripción."},
             {
-                "intro": "Úselo para solicitar un certificado User en nombre de "
-                "{impersonated_user}."
+                "intro": "Solicite a {template} un certificado de agente de inscripción.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Úselo para solicitar un certificado User en nombre de {impersonated_user}.",
+            },
+            {
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
+                "fixed_when": "La autenticación con un certificado de esta plantilla ya no devuelve un"
+                " ticket para otra identidad.",
             },
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
     },
     "adcsesc4": {
         "_src": {
-            "verify": "a772ea09fa83",
-            "exploit": "844d04c2ac37",
+            "verify": "dddec2569840",
+            "exploit": "e2b14164505b",
             "references": "896959dc4a0f",
         },
         "verify": [
             {
-                "intro": "Enumere los derechos de escritura sobre {template}. Una entrada de "
-                "control total, escritura, WriteDacl o WriteOwner para una entidad de "
-                "seguridad no administrativa le permite reconfigurar la plantilla hasta "
-                "hacerla explotable."
+                "intro": "Enumere los derechos de escritura sobre {template}. Una entrada de"
+                " control total, escritura, WriteDacl o WriteOwner para una entidad de"
+                " seguridad no administrativa le permite reconfigurar la plantilla hasta"
+                " hacerla explotable.",
+                "fixed_when": "Ninguna identidad no administrativa tiene permisos de escritura,"
+                " WriteDacl ni WriteOwner sobre la plantilla.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La plantilla ya no figura como vulnerable.",
             },
         ],
         "exploit": [
             {
-                "intro": "Reescriba {template} con una configuración vulnerable, guardando antes "
-                "la original en un archivo."
+                "intro": "Reescriba {template} con una configuración vulnerable, guardando antes"
+                " la original en un archivo.",
             },
             {
-                "intro": "Solicite a {template} un certificado que indique {impersonated_user} "
-                "como firmante. Se incrusta el SID para que lo acepte un controlador de "
-                "dominio que aplique la asignación segura de certificados."
+                "intro": "Solicite a {template} un certificado que indique {impersonated_user}"
+                " como firmante. Se incrusta el SID para que lo acepte un controlador de"
+                " dominio que aplique la asignación segura de certificados.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
+                "fixed_when": "La autenticación con un certificado de esta plantilla ya no devuelve un"
+                " ticket para otra identidad.",
             },
-            {"intro": "Restaure la configuración original de la plantilla."},
+            {
+                "intro": "Restaure la configuración original de la plantilla.",
+            },
         ],
         "references": [{"title": "Controles de acceso (The Hacker Recipes)"}],
     },
     "adcsesc5": {
         "_src": {
-            "verify": "6dc0a9c69d5f",
-            "exploit": "83e46fef9563",
+            "verify": "98234acf6192",
+            "exploit": "95d3f087d6ae",
             "references": "896959dc4a0f",
+            "gaps": "3b4f55775494",
         },
         "verify": [
             {
-                "intro": "Enumere los derechos de escritura sobre el objeto NTAuthCertificates. El "
-                "acceso de escritura de una entidad de seguridad no administrativa le "
-                "permite hacer que el dominio confíe en una entidad de certificación que "
-                "controla."
+                "intro": (
+                    "Enumere los derechos de escritura sobre el objeto NTAuthCertificates. El "
+                    "acceso de escritura de una entidad de seguridad no administrativa le permite "
+                    "hacer que el dominio confíe en una entidad de certificación que controla."
+                ),
+                "fixed_when": (
+                    "Se ha eliminado el permiso de escritura no administrativo sobre el objeto "
+                    "NTAuthCertificates."
+                ),
             },
             {
-                "intro": "Enumere las entidades de certificación en las que el dominio confía "
-                "actualmente para el inicio de sesión."
+                "intro": (
+                    "Enumere las entidades de certificación en las que el dominio confía "
+                    "actualmente para el inicio de sesión."
+                ),
+                "fixed_when": (
+                    "El almacén NTAuth solo incluye las autoridades en las que la organización "
+                    "confía de forma deliberada."
+                ),
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": (
+                    "Enumere las plantillas y entidades de certificación vulnerables con la "
+                    "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
+                    "certificado."
+                ),
+                "fixed_when": "La enumeración de ADCS ya no detecta la exposición de escritura ESC5.",
             },
         ],
         "exploit": [
             {
-                "intro": "Publique en el almacén NTAuth una entidad de certificación que "
-                "controle, para que los certificados que firme se acepten para el inicio "
-                "de sesión en el dominio. Retírela después."
+                "intro": (
+                    "Publique en el almacén NTAuth una entidad de certificación que controle, "
+                    "para que los certificados que firme se acepten para el inicio de sesión en "
+                    "el dominio. Retírela después."
+                ),
             },
             {
-                "intro": "Falsifique un certificado para {impersonated_user} firmado por esa "
-                "entidad."
+                "intro": "Falsifique un certificado para {impersonated_user} firmado por esa entidad.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": (
+                    "Autentíquese con el certificado emitido. El controlador de dominio devuelve "
+                    "un ticket para {impersonated_user} y la herramienta recupera su hash NT."
+                ),
+                "fixed_when": (
+                    "El dominio ya no acepta un certificado falsificado por una autoridad no "
+                    "autorizada para iniciar sesión."
+                ),
+            },
+            {
+                "intro": (
+                    "La auditoría registra los cambios de ACL, pero no los bloquea, y endurecer "
+                    "el equipo no revoca el permiso de escritura. Confirme que ese permiso ya no "
+                    "existe."
+                ),
+            },
+            {
+                "intro": (
+                    "Publicada la CA maliciosa en NTAuth, se falsifica un certificado de usuario "
+                    "privilegiado firmado por ella. Al autenticarse con él, endurecer y auditar "
+                    "el equipo por sí solos no eliminan el compromiso persistente."
+                ),
             },
         ],
-        "references": [{"title": "Controles de acceso (The Hacker Recipes)"}],
+        "references": [
+            {
+                "title": "Controles de acceso (The Hacker Recipes)",
+            },
+        ],
+        "gaps": [
+            {
+                "reason": (
+                    "Ninguna consulta al directorio confirma el bastionado del equipo de la "
+                    "CA ni la auditoría. Confirme ambos puntos en el equipo de la CA y en la "
+                    "política de auditoría."
+                ),
+            },
+        ],
     },
     "adcsesc6": {
         "_src": {
-            "verify": "752af378c140",
-            "exploit": "ad840a7c0ece",
+            "verify": "e52fd9fbfe1b",
+            "exploit": "6a6c2c99a9d1",
             "references": "06fad64003a4",
         },
         "verify": [
             {
-                "intro": "Lea las marcas de directiva de {ca_name} en el servidor de la entidad. "
-                "EDITF_ATTRIBUTESUBJECTALTNAME2 permite a cualquier solicitante añadir "
-                "una identidad arbitraria a cualquier certificado que pida."
+                "intro": "Lea las marcas de directiva de {ca_name} en el servidor de la entidad."
+                " EDITF_ATTRIBUTESUBJECTALTNAME2 permite a cualquier solicitante añadir"
+                " una identidad arbitraria a cualquier certificado que pida.",
+                "fixed_when": "Las marcas de política de la CA ya no incluyen"
+                " EDITF_ATTRIBUTESUBJECTALTNAME2, así que el solicitante no puede indicar"
+                " su propio SAN.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La enumeración de ADCS ya no muestra la marca ESC6 en la autoridad.",
+            },
+            {
+                "intro": "Confirme que todos los controladores de dominio exigen el enlace fuerte"
+                " de certificados. En modo Full se rechaza cualquier certificado cuyo SAN"
+                " no coincida con la cuenta.",
             },
         ],
         "exploit": [
             {
-                "intro": "Solicite un certificado a cualquier plantilla de autenticación de "
-                "cliente, añadiendo {impersonated_user} como nombre alternativo del "
-                "firmante."
+                "intro": "Solicite un certificado a cualquier plantilla de autenticación de"
+                " cliente, añadiendo {impersonated_user} como nombre alternativo del"
+                " firmante.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
+                "fixed_when": "Una solicitud con un SAN arbitrario ya no emite un certificado válido"
+                " para autenticarse como otra identidad.",
+            },
+            {
+                "intro": "La marca EDITF sigue activa y la autoridad aún acepta el SAN indicado."
+                " El certificado emitido incluye el SID y puede superar el enlace fuerte,"
+                " así que confirme si esa identidad aún inicia sesión.",
             },
         ],
         "references": [{"title": "Entidad de certificación (The Hacker Recipes)"}],
     },
     "adcsesc7": {
         "_src": {
-            "verify": "c2ecce4d0742",
-            "exploit": "323e5cb1d526",
+            "verify": "f81d409b1b93",
+            "exploit": "e5d5004faec9",
             "references": "06fad64003a4",
+            "gaps": "f9dde09bf459",
         },
         "verify": [
             {
-                "intro": "Lea la configuración de seguridad de {ca_name} en el servidor de la "
-                "entidad. Manage CA o Manage Certificates en manos de una entidad de "
-                "seguridad no administrativa le permite aprobar sus propias solicitudes."
+                "intro": "Lea la configuración de seguridad de {ca_name} en el servidor de la"
+                " entidad. Manage CA o Manage Certificates en manos de una entidad de"
+                " seguridad no administrativa le permite aprobar sus propias solicitudes.",
+                "fixed_when": "La seguridad de la CA ya no concede Manage CA ni Manage Certificates al"
+                " principal no administrativo.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La enumeración de ADCS ya no detecta el permiso de gestión ESC7.",
             },
         ],
         "exploit": [
             {
-                "intro": "Con Manage CA, convierta en responsable de certificados a la entidad de "
-                "seguridad que controla."
-            },
-            {"intro": "Habilite la plantilla SubCA en la entidad."},
-            {
-                "intro": "Solicite un certificado SubCA a nombre de {impersonated_user}. La "
-                "entidad lo deniega y muestra un identificador de solicitud, que aprueba "
-                "el siguiente comando."
+                "intro": "Con Manage CA, convierta en responsable de certificados a la entidad de"
+                " seguridad que controla.",
             },
             {
-                "intro": "Apruebe la solicitud denegada como responsable de certificados y "
-                "después recupere el certificado emitido."
+                "intro": "Habilite la plantilla SubCA en la entidad.",
             },
             {
-                "intro": "Autentíquese con el certificado emitido. El controlador de dominio "
-                "devuelve un ticket para {impersonated_user} y la herramienta recupera "
-                "su hash NT."
+                "intro": "Solicite un certificado SubCA a nombre de {impersonated_user}. La"
+                " entidad lo deniega y muestra un identificador de solicitud, que aprueba"
+                " el siguiente comando.",
             },
+            {
+                "intro": "Apruebe la solicitud denegada como responsable de certificados y después"
+                " recupere el certificado emitido.",
+            },
+            {
+                "intro": "Autentíquese con el certificado emitido. El controlador de dominio"
+                " devuelve un ticket para {impersonated_user} y la herramienta recupera"
+                " su hash NT.",
+                "fixed_when": "La cadena de autoaprobación entre oficial y SubCA ya no emite un"
+                " certificado utilizable, y la separación de roles también la rompe.",
+            },
+            {
+                "intro": "El principal conserva el permiso de gestión y aún puede aprobar"
+                " solicitudes dentro del alcance permitido. Confirme si la CA todavía"
+                " emite el certificado.",
+            },
+        ],
+        "gaps": [
+            {"reason": "Las restricciones de administradores de certificados no se leen desde"
+                " fuera de la CA. Confirme esta restricción en la consola de la CA."},
         ],
         "references": [{"title": "Entidad de certificación (The Hacker Recipes)"}],
     },
     "adcsesc8": {
         "_src": {
-            "verify": "291f3662278a",
-            "exploit": "97997351468d",
+            "verify": "7192cd72bf11",
+            "exploit": "1e4de3186ee3",
             "references": "da3b30f34d31",
+            "gaps": "08b07196bce2",
         },
         "verify": [
             {
-                "intro": "En el servidor de la entidad de certificación, compruebe si la "
-                "inscripción web está instalada y se sirve por HTTP sin cifrar. Ese punto "
-                "de conexión acepta una autenticación NTLM recibida por relay."
+                "intro": "En el servidor de la entidad de certificación, compruebe si la"
+                " inscripción web está instalada y se sirve por HTTP sin cifrar. Ese"
+                " punto de conexión acepta una autenticación recibida por relay, ya sea"
+                " NTLM o, cuando NTLM está deshabilitado, Kerberos.",
+                "fixed_when": "La inscripción web ya no está instalada en el equipo de la CA o ya no se"
+                " sirve por HTTP sin cifrar.",
             },
             {
-                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la "
-                "cuenta del análisis. La consulta es de solo lectura y no solicita ningún "
-                "certificado."
+                "intro": "Enumere las plantillas y entidades de certificación vulnerables con la"
+                " cuenta del análisis. La consulta es de solo lectura y no solicita"
+                " ningún certificado.",
+                "fixed_when": "La enumeración de ADCS ya no detecta un punto de inscripción web"
+                " vulnerable a relay.",
             },
         ],
         "exploit": [
             {
-                "intro": "Espere una autenticación entrante y haga relay de ella al punto de "
-                "conexión de inscripción web de {ca_name}, solicitando un certificado de "
-                "controlador de dominio."
+                "intro": "Espere una autenticación entrante y haga relay de ella al punto de"
+                " conexión de inscripción web de {ca_name}, solicitando un certificado de"
+                " controlador de dominio.",
             },
             {
-                "intro": "Desde otra shell, haga que el controlador de dominio se autentique ante "
-                "su listener."
+                "intro": "Desde otra shell, haga que el controlador de dominio se autentique ante"
+                " su listener.",
             },
             {
-                "intro": "Autentíquese con el certificado obtenido por relay como la cuenta de "
-                "equipo del controlador de dominio."
+                "intro": "Autentíquese con el certificado obtenido por relay como la cuenta de"
+                " equipo del controlador de dominio.",
+                "fixed_when": "Una autenticación retransmitida ya no alcanza la inscripción web para"
+                " obtener un certificado de controlador de dominio.",
             },
+            {
+                "intro": "El punto de inscripción web sigue activo aunque Extended Protection"
+                " rechaza el relay NTLM. Confirme si aún emite certificados sobre el"
+                " enlace protegido.",
+            },
+        ],
+        "gaps": [
+            {"reason": "Ninguna consulta externa fiable confirma Extended Protection for"
+                " Authentication en la inscripción web. Confirme esta opción en IIS en el"
+                " equipo de la CA."},
         ],
         "references": [{"title": "Puntos de conexión sin firma (The Hacker Recipes)"}],
     },
     "adcsesc9": {
         "_src": {
-            "verify": "127ac49075d6",
-            "exploit": "b2d333a96d71",
+            "verify": "bf087d5ce85d",
+            "exploit": "b6e1927282e3",
             "references": "a79c797c00fe",
+            "gaps": "658d8b4a73a1",
         },
         "verify": [
             {
-                "intro": "Confirme que {template} activa CT_FLAG_NO_SECURITY_EXTENSION (0x80000 en "
-                "msPKI-Enrollment-Flag) y concede la autenticación de cliente."
+                "intro": "Confirme que {template} activa CT_FLAG_NO_SECURITY_EXTENSION (0x80000 en"
+                " msPKI-Enrollment-Flag) y concede la autenticación de cliente.",
+                "fixed_when": "La plantilla ya no tiene CT_FLAG_NO_SECURITY_EXTENSION, así que los"
+                " certificados emitidos incluyen la extensión de seguridad SID.",
             },
             {
-                "intro": "Confirme que StrongCertificateBindingEnforcement se aplica en los DC "
-                "(KB5014754)"
+                "intro": "Confirme que StrongCertificateBindingEnforcement se aplica en los DC"
+                " (KB5014754)",
             },
             {
-                "intro": "Enumeración de ADCS de solo lectura que confirma que {template} está "
-                "marcada como ESC9 (no se solicita ningún certificado)"
+                "intro": "Enumeración de ADCS de solo lectura que confirma que {template} está"
+                " marcada como ESC9 (no se solicita ningún certificado)",
+                "fixed_when": "La enumeración de ADCS ya no marca la plantilla como ESC9.",
             },
         ],
         "exploit": [
             {
-                "intro": "Enumere ADCS y confirme la plantilla con NO_SECURITY_EXTENSION."
+                "intro": "Enumere ADCS y confirme la plantilla con NO_SECURITY_EXTENSION.",
             },
             {
-                "intro": "Con control del UPN de una víctima, inscríbase y autentíquese como "
-                "ella."
+                "intro": "Con control del UPN de una víctima, inscríbase y autentíquese como ella.",
+                "fixed_when": "Un certificado de esta plantilla ya no permite autenticarse como otra"
+                " cuenta suplantando su UPN.",
             },
+            {
+                "intro": "La marca sigue en la plantilla y cualquier principal con inscripción y"
+                " escritura de UPN puede abusar de ella. Además, la contención solo"
+                " aguanta con enlace fuerte en modo Full en todos los controladores de"
+                " dominio.",
+            },
+        ],
+        "gaps": [
+            {"reason": "La plantilla mantiene la marca y ninguna consulta sobre ella confirma la"
+                " contención. Confirme que la inscripción está restringida y bloqueada la"
+                " escritura de UPN en la víctima."},
         ],
         "references": [{"title": "Plantillas de certificado (The Hacker Recipes)"}],
     },
@@ -2247,41 +2429,70 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adminto": {
         "_src": {
-            "verify": "e5add2259e33",
-            "exploit": "5b8b2ebac3ce",
+            "verify": "8b9a6ca101ce",
+            "exploit": "3c5a6ecd5681",
             "references": "2557b7e234a8",
+            "gaps": "b9d8593e384f",
         },
         "verify": [
             {
-                "intro": "Enumere el grupo Administrators local de {target} y expanda los grupos de "
-                "dominio anidados para ver quién es administrador en la práctica."
+                "intro": (
+                    "Enumere el grupo Administrators local de {target} y expanda los grupos de "
+                    "dominio anidados para ver quién es administrador en la práctica."
+                ),
+                "fixed_when": (
+                    "El principal entre tiers ya no es miembro del grupo local Administrators del "
+                    "equipo."
+                ),
             },
             {
-                "intro": "Rastree un grupo de dominio anidado en Administrators local mediante "
-                "GPO."
+                "intro": "Rastree un grupo de dominio anidado en Administrators local mediante GPO.",
             },
             {
-                "intro": "Confirme la relación de administración sin volcar nada. El indicador "
-                "'Pwn3d!' solo aparece cuando la cuenta es administrador local."
+                "intro": (
+                    "Confirme la relación de administración sin volcar nada. El indicador "
+                    "'Pwn3d!' solo aparece cuando la cuenta es administrador local."
+                ),
+                "fixed_when": "El principal ya no tiene acceso de administrador local en el equipo.",
             },
         ],
         "exploit": [
             {
                 "intro": (
-                    "Demuestre la administración local ejecutando un comando por WMI, el transporte "
-                    "más discreto (registra el Event 4688)."
-                )
+                    "Demuestre la administración local ejecutando un comando por WMI, el "
+                    "transporte más discreto (registra el Event 4688)."
+                ),
             },
-            {"intro": (
-                "La misma prueba mediante un servicio SCM, que se ejecuta como SYSTEM y es más "
-                "ruidoso (registra el Event 7045)."
-            )},
             {
-                "intro": "Confirme la administración y extraiga secretos desde una comprobación de "
-                "bajo ruido. Un indicador 'Pwn3d!' == administrador local."
+                "intro": (
+                    "La misma prueba mediante un servicio SCM, que se ejecuta como SYSTEM y es "
+                    "más ruidoso (registra el Event 7045)."
+                ),
+            },
+            {
+                "intro": (
+                    "Confirme la administración y extraiga secretos desde una comprobación de "
+                    "bajo ruido. Un indicador 'Pwn3d!' == administrador local."
+                ),
+                "fixed_when": "El principal ya no puede autenticarse como administrador local en el equipo.",
+            },
+            {
+                "intro": (
+                    "Reducir Administrators acota el grupo, pero el principal entre tiers "
+                    "mantiene administración local si sigue dentro. Confirme si aún se autentica "
+                    "como administrador."
+                ),
             },
         ],
         "references": [{"title": "Movimiento lateral (The Hacker Recipes)"}],
+        "gaps": [
+            {
+                "reason": (
+                    "Una sola lectura no confirma esta reducción. Revise local Administrators "
+                    "frente a la lista aprobada y confirme la salida del principal entre tiers."
+                ),
+            },
+        ],
     },
     "allextendedrights": {
         "_src": {
@@ -2643,32 +2854,43 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "dcsync": {
         "_src": {
-            "verify": "c80b07ebd53a",
-            "exploit": "a20751095348",
+            "verify": "4abe9e96d900",
+            "exploit": "23486f990692",
             "references": "cc4eca558d44",
         },
         "verify": [
             {
-                "intro": "Enumere todas las entidades de seguridad que tienen los dos derechos de "
-                "replicación sobre el objeto de dominio (Get-Changes y Get-Changes-All). "
-                "Cualquiera que no sea un controlador de dominio, Domain Admins, Enterprise "
-                "Admins o Administrators puede copiar todos los hashes de contraseña del "
-                "dominio."
+                "intro": "Enumere todas las entidades de seguridad que tienen los dos derechos de"
+                " replicación sobre el objeto de dominio (Get-Changes y Get-Changes-All)."
+                " Cualquiera que no sea un controlador de dominio, Domain Admins,"
+                " Enterprise Admins o Administrators puede copiar todos los hashes de"
+                " contraseña del dominio.",
+                "fixed_when": "Solo los controladores de dominio y las cuentas de replicación"
+                " autorizadas tienen Get-Changes y Get-Changes-All en la raíz del"
+                " dominio.",
             },
             {
-                "intro": "Lea los derechos de replicación sobre el objeto de dominio con la cuenta "
-                "del análisis. La consulta es de solo lectura."
+                "intro": "Lea los derechos de replicación sobre el objeto de dominio con la cuenta"
+                " del análisis. La consulta es de solo lectura.",
+                "fixed_when": "La DACL del dominio ya no muestra los derechos de DCSync en la entidad"
+                " del hallazgo.",
             },
         ],
         "exploit": [
             {
-                "intro": "Replique el secreto de krbtgt como {source} a través del servicio de "
-                "replicación del directorio. La misma solicitud devuelve el hash de "
-                "cualquier cuenta."
+                "intro": "Replique el secreto de krbtgt como {source} a través del servicio de"
+                " replicación del directorio. La misma solicitud devuelve el hash de"
+                " cualquier cuenta.",
             },
             {
-                "intro": "La misma replicación desde un equipo Windows, con una sesión como "
-                "{source}."
+                "intro": "La misma replicación desde un equipo Windows, con una sesión como {source}.",
+                "fixed_when": "La petición de replicación de la entidad queda rechazada y no puede"
+                " volcar ningún hash.",
+            },
+            {
+                "intro": "Rotar krbtgt dos veces y monitorizar no revoca el permiso de"
+                " replicación. La entidad aún puede volcar todos los hashes, así que"
+                " confirme si la replicación funciona.",
             },
         ],
         "references": [{"title": "DCSync (The Hacker Recipes)"}],

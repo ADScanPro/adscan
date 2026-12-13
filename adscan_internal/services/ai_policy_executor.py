@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -63,7 +65,7 @@ class AIPolicyExecutor:
         self._shell = shell
         self._max_file_size_bytes = max_output_file_size_mb * 1024 * 1024
         self._confirm_callback = confirm_callback or (
-            lambda question, default: Confirm.ask(question, default=default)
+            lambda question, default: _prompt_events.ask_as("ai_policy_executor.AIPolicyExecutor.init", Confirm.ask)(question, default=default)
         )
         self._command_descriptions: dict[str, str] = {}
         self._allowed_cli_commands = self._discover_allowed_cli_commands()

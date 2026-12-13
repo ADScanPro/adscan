@@ -21,6 +21,8 @@ is centralized in this module for consistency and maintainability.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
@@ -306,7 +308,7 @@ def _prompt_method_confirm(ranked: list[LsassMethod]) -> LsassMethod | None:
         f"  [{_MUTED}]·[/{_MUTED}]  [{_MUTED}]1-{n}[/{_MUTED}] to pick"
         f"  [{_MUTED}]·[/{_MUTED}]  [{_MUTED}]q[/{_MUTED}] to quit\n"
     )
-    answer = prompt_ask(
+    answer = _prompt_events.ask_as("dumps.prompt_method_confirm", prompt_ask)(
         "  Dump method (Enter to confirm)", default="y", console=_CONSOLE
     ).strip().lower()
     if answer in ("q", "quit", "n", "no", "0"):
@@ -491,7 +493,7 @@ def _confirm_severe_lsass(target_label: str, host: str) -> bool:
     short = (host.split(".")[0] if host else "").strip()
     if not short or short.lower() in {"all", "all hosts"}:
         # Bulk path has its own confirmation panel; fall through to a simple yes.
-        return Confirm.ask(
+        return _prompt_events.ask_as("dumps.confirm_severe_lsass.proceed_lsass_dump", Confirm.ask)(
             f"  [{_LAVA}]Proceed with LSASS dump?[/{_LAVA}]",
             default=False,
             console=_CONSOLE,
@@ -504,7 +506,7 @@ def _confirm_severe_lsass(target_label: str, host: str) -> bool:
     )
     # Explicit safe default: "n" aborts. An empty default rendered as a blank
     # "(auto: )" in non-interactive runs, hiding what the gate resolved to.
-    answer = prompt_ask(
+    answer = _prompt_events.ask_as("dumps.confirm_severe_lsass.confirm_lsass_dump", prompt_ask)(
         f"  Confirm LSASS dump on {short}?", default="n", console=_CONSOLE
     ).strip()
     if not answer:
@@ -2092,7 +2094,7 @@ def _run_optional_domain_account_reuse_validation(
         if _is_hash_credential(shell, str(value["credential"]))
     )
     password_count = total - hash_count
-    if not confirm_operation(
+    if not _prompt_events.ask_as("dumps.run_optional_domain_account_reuse_validation", confirm_operation)(
         operation_name="Domain Reuse Validation",
         description=(
             "Tests whether SAM-derived credentials are also valid for domain users "
@@ -2949,7 +2951,7 @@ def process_dpapi_output(
 
         should_save = True
         if prompt_confirmation:
-            should_save = Confirm.ask(
+            should_save = _prompt_events.ask_as("dumps.process_dpapi_output", Confirm.ask)(
                 f"Is this credential correct? User: {marked_username}, Password: {marked_password}",
                 default=True,
             )
@@ -6090,7 +6092,7 @@ def run_ask_for_dump_host(
         else "target host(s)"
     )
 
-    if confirm_operation(
+    if _prompt_events.ask_as("dumps.run_ask_for_dump_host", confirm_operation)(
         operation_name="Remote Credential Extraction",
         description="Extracts credentials from SAM, LSA Secrets, DPAPI, and LSASS memory dumps",
         context={
@@ -6317,7 +6319,7 @@ def run_ask_for_dump_registries(
     """Prompt user to dump registry hives from Domain Controller."""
     pdc = shell.domains_data.get(domain, {}).get("pdc", "N/A")
 
-    if confirm_operation(
+    if _prompt_events.ask_as("dumps.run_ask_for_dump_registries", confirm_operation)(
         operation_name="Remote Registry Dump",
         description="Extracts Windows Registry hives from the Primary Domain Controller",
         context={
@@ -6386,7 +6388,7 @@ def run_ask_for_dump_all_lsa(
         "lsa",
         target_label=f"All hosts in [bold]{marked_domain}[/bold]",
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("dumps.run_ask_for_dump_all_lsa", Confirm.ask)(
         f"  [{_AMBER}]Proceed with LSA bulk dump across {marked_domain}?[/{_AMBER}]",
         default=False,
     ):
@@ -6421,7 +6423,7 @@ def run_ask_for_dump_all_sam(
         "sam",
         target_label=f"All hosts in [bold]{marked_domain}[/bold]",
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("dumps.run_ask_for_dump_all_sam", Confirm.ask)(
         f"  [{_AMBER}]Proceed with SAM bulk dump across {marked_domain}?[/{_AMBER}]",
         default=False,
     ):
@@ -6456,7 +6458,7 @@ def run_ask_for_dump_all_dpapi(
         "dpapi",
         target_label=f"All hosts in [bold]{marked_domain}[/bold]",
     )
-    if Confirm.ask(
+    if _prompt_events.ask_as("dumps.run_ask_for_dump_all_dpapi", Confirm.ask)(
         f"  [{_AMBER}]Proceed with DPAPI bulk dump across {marked_domain}?[/{_AMBER}]",
         default=False,
     ):
@@ -6508,7 +6510,7 @@ def run_ask_for_post_da_host_dumps(
         expand=False,
     )
 
-    if not Confirm.ask(
+    if not _prompt_events.ask_as("dumps.run_ask_for_post_da_host_dumps", Confirm.ask)(
         "Start the host dump campaign now?",
         default=False
     ):

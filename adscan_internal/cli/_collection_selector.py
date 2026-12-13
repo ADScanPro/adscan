@@ -26,6 +26,8 @@ The default is ALL selected, so CI and the existing flow are unchanged.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -87,7 +89,7 @@ def prompt_collection_selection(
         A :class:`CollectionSelection` with the SMB sub-collection flags.
     """
     try:
-        selected = questionary_checkbox_values(
+        selected = _prompt_events.ask_as("collection_selector.prompt_collection_selection", questionary_checkbox_values)(
             title=(
                 "Domain Collection -- select sub-collections for "
                 f"{mark_sensitive(target_domain, 'domain')}"

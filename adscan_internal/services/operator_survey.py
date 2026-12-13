@@ -50,6 +50,8 @@ business appearing on a deployment that will not send the answer.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 import re
 from pathlib import Path
 from typing import Any
@@ -292,7 +294,7 @@ def _ask_free_text(shell: object | None, *, prompt: str) -> tuple[bool, str]:
     field, so every historic "other" answer looked the same.
     """
     try:
-        answer = prompt_ask(
+        answer = _prompt_events.ask_as("operator_survey.ask_free_text", prompt_ask)(
             prompt,
             default="",
             shell=shell,
@@ -328,7 +330,7 @@ def _ask_choice(
     try:
         _blank_line(shell)
         print_info(f"[dim]{lede}[/dim]")
-        idx = questionary_select_index(
+        idx = _prompt_events.ask_as("operator_survey.ask_choice", questionary_select_index)(
             title=title,
             options=labels,
             default_idx=len(labels) - 1,

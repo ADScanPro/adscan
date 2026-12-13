@@ -72,6 +72,10 @@ from adscan_core.reporting.compromise_verdict import (
     unconfirmed_scope_objects_of,
     unproven_route_causes,
 )
+from adscan_core.severity_model.exploitability import (
+    EFFORT_TO_EXPLOITABILITY as _EFFORT_TO_EXPLOITABILITY,
+    RELATION_EXPLOITABILITY as _RELATION_EXPLOITABILITY,
+)
 from adscan_core.reporting.engagement_scope import (
     BEYOND_SCOPE_KPI_KEY,
     aggregate_beyond_scope_reach,
@@ -171,99 +175,10 @@ _PROOF_WEIGHT: dict[str, float | None] = {
 #: ``_PROVEN_STATUSES``: we did not complete the destructive action).
 _CONFIRMED_DESTRUCTIVE_BASE: float = 0.9
 
-#: EXPLOITABILITY axis — maps the per-technique ``compromise_effort`` (authored in
-#: ``attack_step_catalog``, the SSOT, and read per relation via
-#: ``classify_relation_support``) to ``P(a capable attacker executes this step)``.
-#: Deterministic control edges (GenericAll/DCSync/FCP — ``low``) are set HIGH so a
-#: uniform-easy multi-hop chain decays GENTLY under the per-step product (0.95⁵ ≈
-#: 0.77), reserving the low values for genuinely probabilistic techniques
-#: (Kerberoast/ASREPRoast — ``high`` — need an offline crack). Setting the
-#: deterministic rate high is what keeps the independent-product assumption from
-#: over-penalizing correlated same-technique chains.
-_EFFORT_TO_EXPLOITABILITY: dict[str, float] = {
-    "none": 1.0,  # you already ARE the principal (pure membership terminal)
-    "immediate": 1.0,  # single deterministic control edge to compromise
-    "low": 0.95,  # GenericAll / GenericWrite / DCSync / ForceChangePassword
-    "medium": 0.6,  # needs a condition (coercion target present, config)
-    "high": 0.3,  # Kerberoast / ASREPRoast — offline crack required
-    "other": 0.5,  # unknown technique — neutral prior
-}
+# The exploitability tables moved to the dependency-light SSOT shared with the
+# per-instance severity model; imported under their historical private names so
+# every reference below is unchanged (import at the top of this module).
 
-#: Per-technique exploitability, authored SPECIFICALLY for the exposure score
-#: (the "P(a capable attacker executes this step)" axis), keyed by lower-cased
-#: relation. This is DELIBERATELY DECOUPLED from the catalog ``compromise_effort``:
-#: that field drives attack-path ORDERING (its own priority semantics) and is
-#: under-authored for exploitability (DCSync/Zerologon/ESC1 resolve to ``other``
-#: or do not resolve at all), so overloading it would both mis-score AND perturb
-#: ordering. A relation absent here falls back to the ``compromise_effort``-derived
-#: rate above. VALUES ARE THE EXPOSURE SEMANTICS — review before shipping; the
-#: long-term home is a dedicated ``exploitability`` field on the catalog entry
-#: (see BACKLOG), which this map seeds.
-_RELATION_EXPLOITABILITY: dict[str, float] = {
-    # Deterministic ACL / control edges — near-certain given the ACL is real.
-    "genericall": 0.97,
-    "allextendedrights": 0.95,
-    "forcechangepassword": 0.95,
-    "addself": 0.95,
-    "addmember": 0.97,
-    "addmembers": 0.97,
-    "genericwrite": 0.9,
-    "writedacl": 0.9,
-    "writeowner": 0.9,
-    "owns": 0.9,
-    "writeaccountrestrictions": 0.85,
-    "addkeycredentiallink": 0.85,  # shadow creds — needs a PKINIT-capable KDC
-    "writespn": 0.35,  # targeted Kerberoast — still needs an offline crack
-    # DCSync (replication rights) — deterministic domain-secret extraction.
-    "dcsync": 0.97,
-    "getchanges": 0.9,
-    "getchangesall": 0.95,
-    # CVE domain takeover — confirmed over-the-wire BEFORE the safety block.
-    "zerologon": 1.0,
-    "nopac": 0.95,
-    "printnightmare": 0.85,
-    # Delegation.
-    "allowedtodelegate": 0.8,
-    "allowedtoact": 0.8,
-    # ADCS ESCs (BloodHound relation spellings — verified against live graphs).
-    "adcsesc1": 0.9,
-    "adcsesc2": 0.85,
-    "adcsesc3": 0.85,
-    "adcsesc4": 0.85,
-    "adcsesc5": 0.85,
-    "adcsesc6": 0.85,
-    "adcsesc7": 0.85,
-    "adcsesc8": 0.7,  # relay-dependent
-    "adcsesc9": 0.7,
-    "adcsesc10": 0.7,
-    "adcsesc13": 0.9,
-    # Secret-read edges — deterministic given the right (verified on live graphs).
-    "readlapspassword": 0.95,
-    "synclapspassword": 0.9,
-    "readgmsapassword": 0.95,
-    "dumplsa": 0.85,  # needs a local-admin session first, then deterministic
-    # Crack-dependent — PROBABILISTIC (offline crack required). NOTE the live
-    # relation spellings are `Kerberoasting` / `ASREPRoasting` (the `-ing` form);
-    # both spellings kept so neither falls through to the coarse effort default.
-    "kerberoasting": 0.3,
-    "kerberoast": 0.3,
-    "asreproasting": 0.35,
-    "asreproast": 0.35,
-    "asreproastable": 0.35,
-    # Access / session edges (usually tier0_foothold terminals).
-    "adminto": 0.9,
-    "hassession": 0.7,
-    "canrdp": 0.7,
-    "canpsremote": 0.7,
-    "executedcom": 0.7,
-    "sqladmin": 0.6,
-    "sqlaccess": 0.5,  # DB session, usually no host code-exec
-    # Coercion — needs a reachable relay target.
-    "coerce": 0.75,
-    "coercetorelay": 0.75,
-    "printerbug": 0.75,
-    "petitpotam": 0.75,
-}
 
 # ``_PROVEN_STATUSES`` (statuses that count as PROVEN domain compromise for the
 # Proven Exposure number) is now owned by the lean leaf ``path_state`` and
@@ -570,6 +485,33 @@ def derive_domain_user_reach(
 #: path whose class is outside this set contributes to NO axis (it is neither a
 #: tracked terminal nor an enabler tier here).
 _KPI_COMPROMISE_CLASSES: tuple[str, ...] = (
+    "domain_breaker",
+    "tier0_control",
+    "tier0_foothold",
+    "privileged_escalator",
+    "compromise_enabler",
+)
+
+#: ``exposure_kpis`` keys stating where the per-class account figures come from.
+#: ``object_reach``: each account's Compromise Reach over the graph (layer 1,
+#: ``services/object_reach``) united with the accounts the listed routes name.
+#: Absent on a block computed from the listed routes alone (older scans).
+REACH_BASIS_KEY = "account_reach_basis"
+REACH_BASIS_OBJECT_REACH = "object_reach"
+#: Classes whose account figure layer 1 extends (the Tier 0 classes). A stepping
+#: stone keeps the accounts its listed routes name.
+_LAYER1_ACCOUNT_CLASSES: frozenset[str] = frozenset(
+    {"domain_breaker", "tier0_control", "tier0_foothold", "privileged_escalator"}
+)
+#: Per class: the accounts layer 1 counts that no listed route shows (the
+#: completeness gap a surface declares), capped list plus exact count.
+REACH_COMPLETENESS_KEY = "reach_completeness"
+#: Per reach class, the accounts of the route-start population (person-set
+#: password, not Tier 0) whose BEST reach is that class, plus ``none`` for the
+#: rest of that population: the per-scan figure the history reads
+#: (``assessment_progress.build_reach_series``). Every account counted once.
+REACH_BY_CLASS_KEY = "reach_by_class"
+_REACH_LADDER: tuple[str, ...] = (
     "domain_breaker",
     "tier0_control",
     "tier0_foothold",
@@ -1017,6 +959,7 @@ def compute_exposure_kpis(
     tier2_exposure: Mapping[str, Any] | None = None,
     coverage_mode: str | None = None,
     excluded_relations: Any = None,
+    object_reach_accounts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute the exposure KPI block (path-axis + user-axis blast radius).
 
@@ -1070,6 +1013,16 @@ def compute_exposure_kpis(
             run never reached, so the per-route cause split
             (``ROUTE_CAUSES_KEY``) names a policy exclusion where one stopped a
             route. ``None`` reads the engine's own step notes alone.
+        object_reach_accounts: Each account's Compromise Reach from the graph
+            (``object_reach.account_reach_index``: normalised name ->
+            ``{"tier", "classes"}``). When supplied with the population, the
+            ``any`` bucket of every class counts the population accounts that
+            can reach that class over the graph (layer 1), united with the
+            accounts the listed routes name, so the figure never reads lower
+            than the routes and never depends on how far the route search went.
+            The accounts layer 1 counts that no listed route shows are stamped in
+            ``reach_completeness`` (the completeness gap). The per-status buckets
+            and the validated count stay route-derived (Exposure Validation).
 
     Returns:
         The ``exposure_kpis`` dict persisted verbatim under
@@ -1259,6 +1212,15 @@ def compute_exposure_kpis(
     if unauth_domain_breaker_present and population and user_total > 0:
         saturate_classes.add("domain_breaker")
 
+    reach_by_account: dict[str, Mapping[str, Any]] | None = None
+    if isinstance(object_reach_accounts, Mapping):
+        reach_by_account = {}
+        for raw, entry in object_reach_accounts.items():
+            norm = _normalize_user(raw)
+            if norm and norm not in excluded and isinstance(entry, Mapping):
+                reach_by_account[norm] = entry
+    reach_completeness: dict[str, dict[str, Any]] = {}
+
     user_axis: dict[str, dict[str, Any]] = {}
     for cls in _KPI_COMPROMISE_CLASSES:
         per_status: dict[str, Any] = {}
@@ -1277,6 +1239,53 @@ def compute_exposure_kpis(
         any_accounts_set = any_users[cls]
         any_breakdown = dict(any_tier_breakdown[cls])
         any_account_tier_map: Mapping[str, str] = any_tier_map[cls]
+        if reach_by_account is not None and population:
+            # Layer 1: the accounts that can reach this class over the graph,
+            # united with the accounts the listed routes name.
+            # An account counts in the class that is its BEST reach (a route to
+            # the domain is not also counted as a foothold); a stepping stone has
+            # no account figure of its own beyond the listed routes.
+            # Only the accounts that may START a domain-scope route count (the
+            # start rule: a person-set password, not Tier 0). A Tier 0 account
+            # already holds the domain; its reach stays stamped on the object.
+            reach_set = (
+                {
+                    user
+                    for user in population
+                    if (reach_by_account.get(user) or {}).get("best") == cls
+                    and (reach_by_account.get(user) or {}).get("starts_routes")
+                }
+                if cls in _LAYER1_ACCOUNT_CLASSES
+                else set()
+            )
+            listed_set = set(any_users[cls]) & population
+            reach_completeness[cls] = {
+                "reach_without_listed_route": sorted(reach_set - listed_set)[
+                    :_MAX_AFFECTED_ACCOUNTS
+                ],
+                "reach_without_listed_route_count": len(reach_set - listed_set),
+                # A listed account the graph says cannot reach this class at all
+                # (zero when layer 1 and the search agree, which they must).
+                "listed_without_reach_count": sum(
+                    1
+                    for user in listed_set
+                    if cls not in (reach_by_account.get(user) or {}).get("classes", ())
+                ),
+            }
+            any_accounts_set = reach_set | listed_set
+            any_count = len(any_accounts_set)
+            any_covers_domain = user_total > 0 and any_count >= user_total
+            merged_tiers: dict[str, str] = dict(any_tier_map[cls])
+            for user in any_accounts_set:
+                stamped = (reach_by_account.get(user) or {}).get("tier")
+                if isinstance(stamped, str) and stamped:
+                    merged_tiers[user] = stamped
+            any_account_tier_map = merged_tiers
+            any_breakdown = {"tier0": 0, "tier1": 0, "tier2": 0}
+            for user in any_accounts_set:
+                any_breakdown[
+                    _COARSE_TIER_BUCKET.get(merged_tiers.get(user, "tier2"), "tier2")
+                ] += 1
         if cls in saturate_classes:
             # Maximum-exposure saturation: the affected set IS the full population.
             any_accounts_set = set(population)
@@ -1332,6 +1341,25 @@ def compute_exposure_kpis(
         "path_axis": path_axis,
         "user_axis": user_axis,
     }
+    if reach_by_account is not None and population:
+        # Where the account figures come from, and the completeness gap: the
+        # accounts the graph says can reach a class that no listed route shows.
+        block[REACH_BASIS_KEY] = REACH_BASIS_OBJECT_REACH
+        block[REACH_COMPLETENESS_KEY] = reach_completeness
+        # Over the route-start population only (the accounts a route may start
+        # from); Tier 0 and managed accounts are not "accounts that can reach".
+        by_class = {cls: 0 for cls in _REACH_LADDER}
+        unreached = 0
+        for user in population:
+            entry = reach_by_account.get(user) or {}
+            if not entry.get("starts_routes"):
+                continue
+            best = entry.get("best")
+            if best in by_class:
+                by_class[best] += 1
+            else:
+                unreached += 1
+        block[REACH_BY_CLASS_KEY] = {**by_class, "none": unreached}
     # The proof half of the headline account pair: ordinary (Tier 2) accounts
     # whose route to full domain compromise ADscan executed end to end. Counted
     # by the per-account exposure SSOT (``user_exposure_ranking``: the same
@@ -1733,6 +1761,26 @@ def stamp_exposure_kpis_for_domain(
             if print_exception is not None:
                 print_exception(exception=_cov_exc)
 
+        # Each account's Compromise Reach over the graph (layer 1): the account
+        # figures of every class read it. Best-effort: without it the figures
+        # come from the listed routes alone, as before.
+        _reach_accounts = None
+        try:
+            from adscan_internal.services.attack_graph_service import (  # noqa: PLC0415
+                load_attack_graph as _load_graph_for_reach,
+            )
+            from adscan_internal.services.object_reach import (  # noqa: PLC0415
+                account_reach_index,
+            )
+
+            _reach_graph = _graph if isinstance(_graph, dict) else _load_graph_for_reach(_kpi_shell, domain)
+            if isinstance(_reach_graph, dict) and _reach_graph.get("nodes"):
+                _reach_accounts = account_reach_index(_reach_graph)
+        except Exception as _reach_idx_exc:  # noqa: BLE001
+            if print_exception is not None:
+                print_exception(exception=_reach_idx_exc)
+            _reach_accounts = None
+
         _kpis = compute_exposure_kpis(
             records,
             domain_user_count=_user_count,
@@ -1747,6 +1795,7 @@ def stamp_exposure_kpis_for_domain(
             tier2_exposure=_tier2_exposure,
             coverage_mode=_coverage_mode,
             excluded_relations=_excluded_relations_for(domain_data),
+            object_reach_accounts=_reach_accounts,
         )
         domain_data["exposure_kpis"] = _kpis
         record_exposure_kpis(

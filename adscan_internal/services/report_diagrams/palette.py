@@ -664,6 +664,9 @@ GRAPH_KIND_CATEGORY: dict[str, str] = {
     "container": "directory",
     "ou": "directory",
     "gpo": "directory",
+    # A set of computers a Group Policy grant reaches and no route continues
+    # from ("Computers under <OU> (N)"): drawn as computers.
+    "computerscope": "computer",
 }
 
 

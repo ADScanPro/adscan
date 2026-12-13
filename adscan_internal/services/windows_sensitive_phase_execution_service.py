@@ -108,8 +108,14 @@ class WindowsSensitivePhaseExecutionService:
         content_state_dir: str | None = None,
         deferred_file_count: int = 0,
         disk_budget_bytes: int = 0,
+        content_review: Any = None,
     ) -> WindowsSensitivePhaseExecutionResult:
         """Fetch and analyze one local loot phase.
+
+        With ``content_review`` (``services/remote_content_review``, credential
+        phases) the fetcher reviews each file in memory and writes only what is
+        kept; its findings are the phase's, and the files the disk budget left out
+        while it ran are added to ``deferred_file_count``.
 
         Once a phase is analyzed, the copies it fetched are pruned to the files
         that yielded evidence (the disk twin of the share review): everything a
@@ -128,8 +134,26 @@ class WindowsSensitivePhaseExecutionService:
             f"selected_entries={selected_entries_count}"
         )
         fetch_started_at = time.perf_counter()
-        fetch_result = fetcher()
+        try:
+            fetch_result = fetcher()
+            review_findings = content_review.finish() if content_review is not None else None
+        finally:
+            if content_review is not None:
+                content_review.close()
         fetch_duration_seconds = time.perf_counter() - fetch_started_at
+        if content_review is not None:
+            counts = content_review.counts
+            deferred_file_count = int(deferred_file_count) + counts.budget_gaps + counts.stopped
+            disk_budget_bytes = int(disk_budget_bytes or getattr(content_review.budget, "total", 0) or 0)
+            print_info_debug(
+                f"[execute_phase] in-memory review: transport={transport_label} phase={phase} "
+                f"reviewed_in_memory={counts.reviewed_in_memory} "
+                f"bytes_reviewed_in_memory={counts.bytes_reviewed_in_memory} "
+                f"read_in_ranges={counts.read_in_ranges} bytes_read_in_ranges={counts.bytes_read_in_ranges} "
+                f"kept={counts.kept} copied_classic={counts.copied_classic} "
+                f"unread_budget={counts.unread_budget} kept_not_written={counts.kept_not_written} "
+                f"stopped={counts.stopped} memory_peak={content_review.review.memory.peak}"
+            )
         print_info_debug(
             f"[execute_phase] fetch done: transport={transport_label} phase={phase} "
             f"downloaded={len(list(fetch_result.downloaded_files))} "
@@ -185,6 +209,7 @@ class WindowsSensitivePhaseExecutionService:
                 source_share=source_share,
                 source_artifact=source_artifact,
                 phase_root_abs=phase_root_abs,
+                precomputed_findings=review_findings,
             )
             analysis_duration_seconds = time.perf_counter() - analysis_started_at
             print_info_debug(
@@ -193,17 +218,6 @@ class WindowsSensitivePhaseExecutionService:
                 f"summary={'None' if credential_summary is None else 'ok'} "
                 f"analysis_seconds={analysis_duration_seconds:.2f}"
             )
-            if credential_summary is None:
-                print_warning(
-                    f"CredSweeper is not configured; skipping {transport_label} credential scan."
-                )
-                return WindowsSensitivePhaseExecutionResult(
-                    completed=False,
-                    phase=phase,
-                    loot_dir=loot_dir,
-                    candidate_files=selected_entries_count,
-                    phase_excluded_candidates=phase_excluded_total,
-                )
 
             print_info(
                 f"Deterministic {transport_label} phase summary: "
@@ -211,6 +225,7 @@ class WindowsSensitivePhaseExecutionService:
                 f"candidate_files={selected_entries_count} "
                 f"phase_excluded_candidates={phase_excluded_total} "
                 f"fetched_files={len(downloaded_files)} "
+                f"reviewed_in_memory={content_review.counts.reviewed_in_memory if content_review is not None else 0} "
                 f"fetch_seconds={fetch_duration_seconds:.2f} "
                 f"analysis_seconds={analysis_duration_seconds:.2f} "
                 f"fetch_skipped_access_denied={fetch_skip_summary['access_denied']} "

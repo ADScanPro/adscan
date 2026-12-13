@@ -6,6 +6,7 @@ relationship graph and re-runs attack-path analysis in audit mode.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
 from adscan_core.scan_policy import settings as policy_settings
 
 from datetime import datetime, timezone
@@ -126,7 +127,7 @@ def _prompt_opt_in_privileged_refresh(
     )
 
     proceed = bool(
-        Confirm.ask(
+        _prompt_events.ask_as("post_da.prompt_opt_in_privileged_refresh", Confirm.ask)(
             "Run the optional privileged refresh now?",
             default=True,
         )
@@ -378,7 +379,7 @@ def _post_compromise_replication_approved(
             return True
         confirm = getattr(shell, "_questionary_confirm", None)
         answer = (
-            confirm(
+            _prompt_events.ask_as("post_da.replication_approval", confirm)(
                 POST_COMPROMISE_REPLICATION_PROMPT,
                 default=False,
                 timeout_result=False,

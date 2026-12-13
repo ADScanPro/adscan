@@ -36,6 +36,35 @@ ENV_GPU_DRIVER_LOADED = "ADSCAN_GPU_DRIVER_LOADED"
 #: The userspace driver/NVML version installed on the host, when known.
 ENV_GPU_DRIVER_INSTALLED = "ADSCAN_GPU_DRIVER_INSTALLED"
 
+#: Set by the launcher when the HOST has an NVIDIA GPU that this engine run
+#: did not get, and no degradation code explains it (Docker on the host does
+#: not offer the nvidia runtime, or the probe was inconclusive). Value
+#: ``gpu:<name>`` (the name may be empty). The engine records it as machine
+#: state so the crack-time table can say why numbers measured on the CPU are
+#: slow on a machine that has a GPU. Never set when the run has the GPU.
+ENV_HOST_GPU = "ADSCAN_HOST_GPU"
+
+_HOST_GPU_PREFIX = "gpu:"
+
+
+def format_host_gpu(name: str | None) -> str:
+    """The :data:`ENV_HOST_GPU` value for a host GPU named ``name``."""
+    clean = " ".join(str(name or "").split())
+    return f"{_HOST_GPU_PREFIX}{clean}"
+
+
+def parse_host_gpu(value: str | None) -> str | None:
+    """The GPU name an :data:`ENV_HOST_GPU` value carries.
+
+    ``None`` when the value is absent or malformed (no host GPU is claimed);
+    ``""`` for a host GPU whose name the launcher could not read.
+    """
+    raw = str(value or "").strip()
+    if not raw.lower().startswith(_HOST_GPU_PREFIX):
+        return None
+    return " ".join(raw[len(_HOST_GPU_PREFIX) :].split())
+
+
 #: The host GPU stack answered; a container can be given the GPU.
 GPU_OK = "ok"
 

@@ -1,7 +1,7 @@
 """Centralized loot-cache helpers shared by WinRM, SMB, and MSSQL credential hunts.
 
 All three transports fetch files from remote Windows hosts and run the same
-phase-based analysis (CredSweeper, artifact analysis, etc.).  Refetching
+phase-based analysis (secret review, artifact analysis, etc.).  Refetching
 hundreds or thousands of files when the remote filesystem has not changed is
 expensive and unnecessary.
 
@@ -26,7 +26,7 @@ This service provides a transport-agnostic cache layer:
 #
 # The SMB rclone path already has a superior cache architecture: it is
 # content-addressed (signature built from the phase candidate entry list),
-# caches both raw loot files AND CredSweeper/artifact analysis results, and
+# caches both raw loot files AND secret review/artifact analysis results, and
 # self-invalidates when remote content changes — no TTL or user prompt needed.
 #
 # WinRM and MSSQL use a time-based loot-only cache (this module), which is
@@ -36,7 +36,7 @@ This service provides a transport-agnostic cache layer:
 # The right fix is to extend ``WindowsSensitivePhaseExecutionService.execute_phase``
 # with a ``phase_cache_dir`` parameter that builds the phase signature from
 # ``selected_entries``, persists findings alongside the signature, and restores
-# them without calling the fetcher or re-running CredSweeper when the signature
+# them without calling the fetcher or re-running the secret review when the signature
 # matches.  That makes all three transports (WinRM, MSSQL, SMB rclone_direct)
 # content-addressed, and SMBRclonePhaseCacheService becomes a thin wrapper.
 #
@@ -44,6 +44,8 @@ This service provides a transport-agnostic cache layer:
 """
 
 from __future__ import annotations
+
+from adscan_core import prompt_events as _prompt_events
 
 from adscan_core.scan_policy import settings as policy_settings
 
@@ -234,8 +236,8 @@ def decide_loot_cache_reuse(
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        return bool(confirmer(prompt, default=default_reuse))
-    return Confirm.ask(prompt, default=default_reuse)
+        return bool(_prompt_events.ask_as("windows_loot_cache.decide_loot_cache_reuse.confirmer", confirmer)(prompt, default=default_reuse))
+    return _prompt_events.ask_as("windows_loot_cache.decide_loot_cache_reuse.confirm_ask", Confirm.ask)(prompt, default=default_reuse)
 
 
 def decide_mapping_cache_reuse(
@@ -300,8 +302,8 @@ def decide_mapping_cache_reuse(
     )
     confirmer = getattr(shell, "_questionary_confirm", None)
     if callable(confirmer):
-        return bool(confirmer(prompt, default=default_reuse))
-    return Confirm.ask(prompt, default=default_reuse)
+        return bool(_prompt_events.ask_as("windows_loot_cache.decide_mapping_cache_reuse.confirmer", confirmer)(prompt, default=default_reuse))
+    return _prompt_events.ask_as("windows_loot_cache.decide_mapping_cache_reuse.confirm_ask", Confirm.ask)(prompt, default=default_reuse)
 
 
 _T = None  # forward-compatible slot; TypeVar would require typing import

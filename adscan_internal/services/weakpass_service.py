@@ -10,6 +10,8 @@ the free community/CTF value), every weakpass call MUST pass through
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from adscan_core.scan_policy import settings as policy_settings
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -116,7 +118,7 @@ def _prompt_weakpass_opt_in() -> bool:
     try:
         from adscan_core.rich_output import confirm_ask
 
-        return bool(confirm_ask(prompt, default=False))
+        return bool(_prompt_events.ask_as("weakpass.prompt_weakpass_opt_in", confirm_ask)(prompt, default=False))
     except Exception as exc:  # noqa: BLE001 - any prompt failure -> no egress
         print_info_debug(
             f"weakpass disabled: opt-in prompt unavailable ({type(exc).__name__}); "

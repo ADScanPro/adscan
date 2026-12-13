@@ -102,7 +102,8 @@ class ReviewResult:
     attested: int = 0
     #: "Mark as done" refused because a read-only check exists for the change.
     attest_refused: int = 0
-    #: Changes in a domain the engagement scope now keeps out: never contacted.
+    #: "Check again" only: changes in a domain the engagement scope now keeps
+    #: out, never contacted. A revert is not skipped for scope.
     skipped_out_of_scope: int = 0
 
 
@@ -273,8 +274,9 @@ def _domain_in_scope(shell: Any, domain: str) -> bool:
     """The engagement-scope SSOT for the domain a change acts against.
 
     A change passed the scope seam when it was made; the scope can have narrowed
-    since, so a revert or a check is never sent to a domain it now keeps out. An
-    undeterminable domain is out of scope for any contact.
+    since. A read-only check is never sent to a domain it now keeps out; a revert
+    still is, announced, because undoing ADscan's own change restores the
+    client's state. An undeterminable domain is out of scope for any contact.
     """
     if not domain:
         return False
@@ -356,17 +358,23 @@ def revert_pending_changes(
         for entry in selected:
             by_domain.setdefault(_canonical_domain(shell, _change_domain(entry, shell)), []).append(entry)
 
-        for domain, entries in list(by_domain.items()):
-            if not _domain_in_scope(shell, domain):
-                result.skipped_out_of_scope += len(entries)
-                print_warning(
-                    f"Skipping {len(entries)} leftover change(s) in '{domain or 'an unknown domain'}': "
-                    "the engagement scope keeps that domain out. Nothing was contacted."
-                )
-                del by_domain[domain]
-        reachability: dict[str, bool] = {
-            domain: reachable(shell, domain) for domain in by_domain
-        }
+        # Undoing ADscan's own change is never refused by the engagement
+        # scope: a domain the scope keeps out is still contacted, only to undo
+        # what ADscan made there (each revert is announced and noted on its
+        # change by the shared seam, ``final_revert_pass.revert_one_entry``).
+        # The DC probe runs inside the same narrow allowance.
+        from adscan_internal.services.engagement_scope import (  # noqa: PLC0415
+            own_change_revert_targets,
+            reverting_own_change,
+        )
+
+        reachability: dict[str, bool] = {}
+        for domain in by_domain:
+            if _domain_in_scope(shell, domain):
+                reachability[domain] = reachable(shell, domain)
+                continue
+            with reverting_own_change(*own_change_revert_targets(shell, domain)):
+                reachability[domain] = reachable(shell, domain)
         for domain, entries in by_domain.items():
             if not reachability.get(domain, False):
                 result.skipped_unreachable += len(entries)

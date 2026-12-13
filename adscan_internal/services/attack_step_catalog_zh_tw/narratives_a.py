@@ -1505,46 +1505,37 @@ NARRATIVES: dict[str, dict[str, Any]] = {
 VERIFICATIONS: dict[str, dict[str, Any]] = {
     "adcsesc1": {
         "_src": {
-            "verify": "ec15ee488a4c",
-            "exploit": "d89aff5df591",
+            "verify": "ac5835fb6dc1",
+            "exploit": "3f74efd2ff44",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": (
-                    "讀取 {template} 的名稱旗標與金鑰使用方法。CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT "
-                    "搭配 Client Authentication，表示由要求者選擇憑證所承載的身分。"
-                ),
+                "intro": "讀取 {template} 的名稱旗標與金鑰使用方法。CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT 搭配 Client"
+                " Authentication，表示由要求者選擇憑證所承載的身分。",
+                "fixed_when": "範本不再同時允許要求者提供主體與用戶端驗證。",
             },
             {
-                "intro": (
-                    "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment "
-                    "延伸權限，因此每個 Allow 項目都是能要求此憑證的主體。"
-                ),
+                "intro": "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment 延伸權限，因此每個 Allow"
+                " 項目都是能要求此憑證的主體。",
+                "fixed_when": "只有經授權的主體對範本具有註冊權限。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "該範本不再列為有弱點。",
             },
         ],
         "exploit": [
             {
-                "intro": (
-                    "從 {template} 要求一張以 {impersonated_user} 為主體的憑證。其中內嵌了 "
-                    "SID，因此強制強式憑證對應的網域控制站也會接受。"
-                ),
+                "intro": "從 {template} 要求一張以 {impersonated_user} 為主體的憑證。其中內嵌了"
+                " SID，因此強制強式憑證對應的網域控制站也會接受。",
+                "fixed_when": "以其他主體作為主體的憑證要求會遭到拒絕。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Certificate templates",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Certificate templates"}],
     },
     "adcsesc10": {
         "_src": {
@@ -1580,19 +1571,20 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc11": {
         "_src": {
-            "verify": "bbd4bf389fd0",
-            "exploit": "fe6654b666c0",
+            "verify": "4dee8e3a5eed",
+            "exploit": "05df4ac1edbe",
             "references": "c80cdf90de8f",
+            "gaps": "4855c9cebe64",
         },
         "verify": [
             {
-                "intro": (
-                    "確認 CA 對註冊要求強制 RPC 加密：應設定 IF_ENFORCEENCRYPTICERTREQUEST "
-                    "介面旗標。若沒有此旗標，ICPR 端點會接受被中繼的未加密要求。"
-                ),
+                "intro": "確認 CA 對註冊要求強制 RPC 加密：應設定 IF_ENFORCEENCRYPTICERTREQUEST 介面旗標。若沒有此旗標，ICPR"
+                " 端點會接受被中繼的未加密要求。",
+                "fixed_when": "CA 介面旗標強制 RPC 要求加密，因此 ICPR 端點會拒絕未加密的要求。",
             },
             {
                 "intro": "唯讀的 ADCS 列舉會在 CA 下回報 ICPR 加密狀態 (未執行任何中繼)",
+                "fixed_when": "ADCS 列舉不再回報 ICPR 端點接受未加密的要求。",
             },
         ],
         "exploit": [
@@ -1601,13 +1593,16 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "將遭強制的驗證中繼至 CA RPC (ICPR) 端點。",
+                "fixed_when": "經中繼的驗證不再能連線至 ICPR 端點以取得憑證。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Unsigned Endpoints",
+                "intro": "由於介面旗標仍未設定，ICPR 端點仍接受未加密的要求，因此從任何未遭封鎖的網路位置，中繼攻擊仍然有效。",
             },
         ],
+        "gaps": [
+            {"reason": "網路層的中繼封鎖沒有可讀取的 CA 設定，請透過其他管道確認防火牆或網路分段規則。"},
+        ],
+        "references": [{"title": "The Hacker Recipes: Unsigned Endpoints"}],
     },
     "adcsesc12": {
         "_src": {
@@ -1651,19 +1646,19 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc13": {
         "_src": {
-            "verify": "85ca9d54697c",
-            "exploit": "cfbcc9246eff",
+            "verify": "d794eaab2050",
+            "exploit": "4772574e9c41",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": (
-                    "找出連結至群組的發行原則 OID，然後確認 {template} 參照了其中之一。"
-                    "接著確認 {template} 的 msPKI-Certificate-Policy 參照了該 OID。"
-                ),
+                "intro": "找出連結至群組的發行原則 OID，然後確認 {template} 參照了其中之一。接著確認 {template} 的"
+                " msPKI-Certificate-Policy 參照了該 OID。",
+                "fixed_when": "範本不再參照連結至群組的憑證發行原則 OID。",
             },
             {
                 "intro": "唯讀的 ADCS 列舉；確認 {template} 上的 OID 對群組連結 (未要求任何憑證)",
+                "fixed_when": "該範本不再被標記為 ESC13。",
             },
         ],
         "exploit": [
@@ -1672,29 +1667,29 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "從 ESC13 範本註冊，然後進行 PKINIT 以取得帶有所連結群組 SID 的 TGT。",
+                "fixed_when": "已註冊的憑證不再產生包含所連結群組 SID 的票證。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Certificate Templates",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Certificate Templates"}],
     },
     "adcsesc14": {
         "_src": {
-            "verify": "4b07785d3c98",
-            "exploit": "6ef5f7653ff0",
+            "verify": "6bbf50ee05d0",
+            "exploit": "588db71cc1bc",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": (
-                    "列出帶有明確憑證對應的帳戶，並檢查每個值是否為弱式格式。弱式格式 (只有主體、"
-                    "簽發者加主體、電子郵件) 可被利用；只有 X509:<SKI> 或 SID 延伸是強式的。"
-                ),
+                "intro": "列出帶有明確憑證對應的帳戶，並檢查每個值是否為弱式格式。弱式格式 (只有主體、簽發者加主體、電子郵件) 可被利用；只有 X509:<SKI> 或"
+                " SID 延伸是強式的。",
+                "fixed_when": "沒有帳戶帶有弱式的明確憑證對應，僅保留強式的 Subject Key Identifier 或 SID 擴充對應。",
             },
             {
                 "intro": "唯讀的 ADCS 列舉，在不要求憑證的情況下列出 ESC14 暴露風險。",
+                "fixed_when": "ADCS 列舉不再回報 ESC14 弱式對應暴露風險。",
+            },
+            {
+                "intro": "請檢查誰能註冊來源範本；將註冊限制為合法的系統管理員，可封堵取得符合弱式對應之憑證的一條路徑。",
             },
         ],
         "exploit": [
@@ -1703,29 +1698,29 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "若受害者具有 (或可被賦予) 弱式的 altSecurityIdentities 對應，註冊並以受害者身分驗證。",
+                "fixed_when": "憑證不再能透過弱式的明確對應比對到受害者帳戶。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Certificate Templates",
+                "intro": "弱式對應仍然存在，因此即使來源範本的註冊已受限，任何相符的憑證仍可驗證為受害者。",
             },
         ],
+        "references": [{"title": "The Hacker Recipes: Certificate Templates"}],
     },
     "adcsesc15": {
         "_src": {
-            "verify": "ef886e25d3d5",
-            "exploit": "f14c45446846",
+            "verify": "3d021abca268",
+            "exploit": "e759932a8de1",
             "references": "a79c797c00fe",
         },
         "verify": [
             {
-                "intro": (
-                    "確認 {template} 為結構描述版本 1，且允許註冊者提供主體。Schema-Version "
-                    "1 加上 ENROLLEE_SUPPLIES_SUBJECT 位元 (0x1) 就是 EKUwu 的條件。"
-                ),
+                "intro": "確認 {template} 為結構描述版本 1，且允許註冊者提供主體。Schema-Version 1 加上"
+                " ENROLLEE_SUPPLIES_SUBJECT 位元 (0x1) 就是 EKUwu 的條件。",
+                "fixed_when": "範本不再是結構描述版本 1 且啟用註冊者提供主體旗標。",
             },
             {
                 "intro": "唯讀的 ADCS 列舉；確認 {template} 被標記為 ESC15 (未要求任何憑證)",
+                "fixed_when": "該範本不再被標記為 ESC15。",
             },
         ],
         "exploit": [
@@ -1733,24 +1728,15 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "列舉 ADCS，並確認由註冊者提供主體的 V1 範本。",
             },
             {
-                "intro": (
-                    "方法 A (Schannel / Pass-the-Certificate)。要求一張注入 Client Authentication "
-                    "應用程式原則與受害者 UPN 的憑證，然後以其繫結至 LDAPS，並執行 LDAP "
-                    "接管 (例如授予 DCSync)。"
-                ),
+                "intro": "方法 A (Schannel / Pass-the-Certificate)。要求一張注入 Client Authentication"
+                " 應用程式原則與受害者 UPN 的憑證，然後以其繫結至 LDAPS，並執行 LDAP 接管 (例如授予 DCSync)。",
             },
             {
-                "intro": (
-                    "方法 B (代表他人的註冊代理)。要求註冊代理憑證，用它代表受害者註冊，"
-                    "然後進行 PKINIT。"
-                ),
+                "intro": "方法 B (代表他人的註冊代理)。要求註冊代理憑證，用它代表受害者註冊，然後進行 PKINIT。",
+                "fixed_when": "來自此範本的代理註冊不再產生受害者的票證。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Certificate Templates",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Certificate Templates"}],
     },
     "adcsesc16": {
         "_src": {
@@ -1820,25 +1806,24 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adcsesc2": {
         "_src": {
-            "verify": "3c203d70ff30",
-            "exploit": "7d4217877ce3",
+            "verify": "8619c04dc5a9",
+            "exploit": "cecc313ed2e6",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": (
-                    "讀取 {template} 的金鑰使用方法。Any Purpose 用途 (2.5.29.37.0) 或完全沒有用途，"
-                    "會讓憑證可用於用戶端驗證，也可用於代表他人要求憑證。"
-                ),
+                "intro": "讀取 {template} 的金鑰使用方法。Any Purpose 用途 (2.5.29.37.0)"
+                " 或完全沒有用途，會讓憑證可用於用戶端驗證，也可用於代表他人要求憑證。",
+                "fixed_when": "範本不再允許 Any Purpose 或空白用途，因此無法用於驗證或代表他人提出要求。",
             },
             {
-                "intro": (
-                    "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment "
-                    "延伸權限，因此每個 Allow 項目都是能要求此憑證的主體。"
-                ),
+                "intro": "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment 延伸權限，因此每個 Allow"
+                " 項目都是能要求此憑證的主體。",
+                "fixed_when": "只有經授權的主體對範本具有註冊權限。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "該範本不再列為有弱點。",
             },
         ],
         "exploit": [
@@ -1849,39 +1834,32 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "將它作為註冊代理，代表 {impersonated_user} 要求 User 憑證。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "使用來自此範本的憑證進行驗證，不再傳回其他主體的票證。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Certificate templates",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Certificate templates"}],
     },
     "adcsesc3": {
         "_src": {
-            "verify": "69004d70f208",
-            "exploit": "586e8404c76e",
+            "verify": "0732921708ee",
+            "exploit": "422ffe1f1492",
             "references": "8c5bc5eb7431",
         },
         "verify": [
             {
-                "intro": (
-                    "讀取 {template} 的金鑰使用方法。Certificate Request Agent 用途 (1.3.6.1.4.1.311.20.2.1) "
-                    "若不需管理員核准，任何註冊者都能代表其他使用者要求憑證。"
-                ),
+                "intro": "讀取 {template} 的金鑰使用方法。Certificate Request Agent 用途"
+                " (1.3.6.1.4.1.311.20.2.1) 若不需管理員核准，任何註冊者都能代表其他使用者要求憑證。",
+                "fixed_when": "範本不再包含未經管理員核准的 Certificate Request Agent 用途。",
             },
             {
-                "intro": (
-                    "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment "
-                    "延伸權限，因此每個 Allow 項目都是能要求此憑證的主體。"
-                ),
+                "intro": "列出可以註冊 {template} 的主體。該 GUID 是 Certificate-Enrollment 延伸權限，因此每個 Allow"
+                " 項目都是能要求此憑證的主體。",
+                "fixed_when": "只有經授權的主體對範本具有註冊權限。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "該範本不再列為有弱點。",
             },
         ],
         "exploit": [
@@ -1892,33 +1870,27 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "用它代表 {impersonated_user} 要求 User 憑證。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "使用來自此範本的憑證進行驗證，不再傳回其他主體的票證。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Certificate templates",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Certificate templates"}],
     },
     "adcsesc4": {
         "_src": {
-            "verify": "a772ea09fa83",
-            "exploit": "844d04c2ac37",
+            "verify": "dddec2569840",
+            "exploit": "e2b14164505b",
             "references": "896959dc4a0f",
         },
         "verify": [
             {
-                "intro": (
-                    "列出 {template} 上的寫入權限。非管理主體若具有完全控制、寫入、WriteDacl "
-                    "或 WriteOwner 項目，就能將範本重新設定為可被利用的狀態。"
-                ),
+                "intro": "列出 {template} 上的寫入權限。非管理主體若具有完全控制、寫入、WriteDacl 或 WriteOwner"
+                " 項目，就能將範本重新設定為可被利用的狀態。",
+                "fixed_when": "沒有任何非系統管理員主體對範本具有寫入、WriteDacl 或 WriteOwner 權限。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "該範本不再列為有弱點。",
             },
         ],
         "exploit": [
@@ -1926,62 +1898,56 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "將 {template} 改寫為有弱點的設定，並先將原始設定儲存至檔案。",
             },
             {
-                "intro": (
-                    "從 {template} 要求一張以 {impersonated_user} 為主體的憑證。其中內嵌了 "
-                    "SID，因此強制強式憑證對應的網域控制站也會接受。"
-                ),
+                "intro": "從 {template} 要求一張以 {impersonated_user} 為主體的憑證。其中內嵌了"
+                " SID，因此強制強式憑證對應的網域控制站也會接受。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "使用來自此範本的憑證進行驗證，不再傳回其他主體的票證。",
             },
             {
                 "intro": "還原範本的原始設定。",
             },
         ],
-        "references": [
-            {
-                "title": "The Hacker Recipes: Access controls",
-            },
-        ],
+        "references": [{"title": "The Hacker Recipes: Access controls"}],
     },
     "adcsesc5": {
         "_src": {
-            "verify": "6dc0a9c69d5f",
-            "exploit": "83e46fef9563",
+            "verify": "98234acf6192",
+            "exploit": "95d3f087d6ae",
             "references": "896959dc4a0f",
+            "gaps": "3b4f55775494",
         },
         "verify": [
             {
-                "intro": (
-                    "列出 NTAuthCertificates 物件上的寫入權限。非管理主體若具有寫入權限，"
-                    "就能讓網域信任其所控制的憑證授權單位。"
-                ),
+                "intro": "列出 NTAuthCertificates 物件上的寫入權限。非管理主體若具有寫入權限，就能讓網域信任其所控制的憑證授權單位。",
+                "fixed_when": "已移除非系統管理員對 NTAuthCertificates 物件的寫入權限。",
             },
             {
                 "intro": "列出網域目前信任用於登入的憑證授權單位。",
+                "fixed_when": "NTAuth 存放區僅包含組織刻意信任的憑證授權單位。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "ADCS 列舉不再回報 ESC5 寫入暴露風險。",
             },
         ],
         "exploit": [
             {
-                "intro": (
-                    "將您控制的憑證授權單位發佈至 NTAuth 存放區，使其簽署的憑證被接受用於網域登入。"
-                    "之後再將其移除。"
-                ),
+                "intro": "將您控制的憑證授權單位發佈至 NTAuth 存放區，使其簽署的憑證被接受用於網域登入。之後再將其移除。",
             },
             {
                 "intro": "以該授權單位簽署，為 {impersonated_user} 偽造一張憑證。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "網域登入不再接受由未經授權的憑證授權單位偽造的憑證。",
+            },
+            {
+                "intro": "稽核僅記錄 ACL 變更，而強化主機控管並不會移除未經授權之憑證授權單位的寫入權限。在該寫入權限移除前，攻擊仍然有效。",
+            },
+            {
+                "intro": "以已發佈至 NTAuth 的惡意憑證授權單位簽署，偽造一張特殊權限使用者憑證並以其進行驗證。僅強化主機控管與稽核，並不會消除這項持續性入侵。",
             },
         ],
         "references": [
@@ -1989,22 +1955,30 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "title": "The Hacker Recipes: Access controls",
             },
         ],
+        "gaps": [
+            {
+                "reason": "目錄讀取無法確認 CA 主機已強化控管或已啟用稽核，請直接在 CA 主機與稽核原則中驗證兩者。",
+            },
+        ],
     },
     "adcsesc6": {
         "_src": {
-            "verify": "752af378c140",
-            "exploit": "ad840a7c0ece",
+            "verify": "e52fd9fbfe1b",
+            "exploit": "6a6c2c99a9d1",
             "references": "06fad64003a4",
         },
         "verify": [
             {
-                "intro": (
-                    "在授權單位的伺服器上讀取 {ca_name} 的原則旗標。EDITF_ATTRIBUTESUBJECTALTNAME2 "
-                    "讓任何註冊者都能在其要求的任何憑證中加入任意身分。"
-                ),
+                "intro": "在授權單位的伺服器上讀取 {ca_name} 的原則旗標。EDITF_ATTRIBUTESUBJECTALTNAME2"
+                " 讓任何註冊者都能在其要求的任何憑證中加入任意身分。",
+                "fixed_when": "CA 原則旗標不再包含 EDITF_ATTRIBUTESUBJECTALTNAME2，因此要求者無法指定任意主體別名。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "ADCS 列舉不再回報該憑證授權單位上的 ESC6 旗標。",
+            },
+            {
+                "intro": "請確認每部網域控制站皆以完全強制模式實施強式憑證繫結，使主體別名不符的憑證遭到拒絕。",
             },
         ],
         "exploit": [
@@ -2012,33 +1986,31 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "從任何用戶端驗證範本要求憑證，並將 {impersonated_user} 加入為主體別名。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "指定任意主體別名的要求不再產生可驗證為其他身分的憑證。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Certificate authority",
+                "intro": "該憑證授權單位仍接受所提供的主體別名，並簽發內嵌 SID 而可能符合強式繫結的憑證。請測試網域登入是否仍接受被模擬的身分。",
             },
         ],
+        "references": [{"title": "The Hacker Recipes: Certificate authority"}],
     },
     "adcsesc7": {
         "_src": {
-            "verify": "c2ecce4d0742",
-            "exploit": "323e5cb1d526",
+            "verify": "f81d409b1b93",
+            "exploit": "e5d5004faec9",
             "references": "06fad64003a4",
+            "gaps": "f9dde09bf459",
         },
         "verify": [
             {
-                "intro": (
-                    "在授權單位的伺服器上讀取 {ca_name} 的安全性設定。非管理主體若持有「Manage "
-                    "CA」或「Manage Certificates」，就能核准自己的要求。"
-                ),
+                "intro": "在授權單位的伺服器上讀取 {ca_name} 的安全性設定。非管理主體若持有「Manage CA」或「Manage"
+                " Certificates」，就能核准自己的要求。",
+                "fixed_when": "CA 安全性設定不再將 Manage CA 或 Manage Certificates 授與該非系統管理員主體。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "ADCS 列舉不再回報 ESC7 管理權限。",
             },
         ],
         "exploit": [
@@ -2049,42 +2021,40 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
                 "intro": "在授權單位上啟用 SubCA 範本。",
             },
             {
-                "intro": (
-                    "要求一張指名 {impersonated_user} 的 SubCA 憑證。授權單位會拒絕此要求並印出要求識別碼，"
-                    "下一個命令將核准它。"
-                ),
+                "intro": "要求一張指名 {impersonated_user} 的 SubCA 憑證。授權單位會拒絕此要求並印出要求識別碼，下一個命令將核准它。",
             },
             {
                 "intro": "以憑證管理員身分核准被拒絕的要求，然後取回簽發的憑證。",
             },
             {
-                "intro": (
-                    "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，"
-                    "工具再從中取得其 NT 雜湊。"
-                ),
+                "intro": "以簽發的憑證進行驗證。網域控制站會傳回 {impersonated_user} 的票證，工具再從中取得其 NT 雜湊。",
+                "fixed_when": "憑證管理員與 SubCA 自我核准的鏈結不再簽發可用的憑證，即使角色區隔將這兩個角色分開亦然。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Certificate authority",
+                "intro": "該主體仍具有管理權限，並可在允許的限制範圍內核准要求。若有憑證簽發，攻擊仍然有效。",
             },
         ],
+        "gaps": [
+            {"reason": "Certificate Manager Restrictions 無法從憑證授權單位外部讀取，請直接在 CA 主控台中確認。"},
+        ],
+        "references": [{"title": "The Hacker Recipes: Certificate authority"}],
     },
     "adcsesc8": {
         "_src": {
-            "verify": "291f3662278a",
-            "exploit": "97997351468d",
+            "verify": "7192cd72bf11",
+            "exploit": "1e4de3186ee3",
             "references": "da3b30f34d31",
+            "gaps": "08b07196bce2",
         },
         "verify": [
             {
-                "intro": (
-                    "在憑證授權單位的伺服器上，確認是否已安裝網頁註冊並透過純 HTTP 提供服務。"
-                    "該端點會接受被中繼的 NTLM 驗證。"
-                ),
+                "intro": "在憑證授權單位的伺服器上，確認是否已安裝網頁註冊並透過純 HTTP 提供服務。該端點會接受被中繼的驗證，無論是 NTLM，或在停用 NTLM"
+                " 時使用 Kerberos。",
+                "fixed_when": "CA 主機已移除網頁註冊，或不再透過純 HTTP 提供。",
             },
             {
                 "intro": "以掃描帳戶列出有弱點的範本與授權單位。這是唯讀作業，不會要求任何憑證。",
+                "fixed_when": "ADCS 列舉不再回報可遭中繼的網頁註冊端點。",
             },
         ],
         "exploit": [
@@ -2096,32 +2066,36 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "以中繼取得的憑證，用網域控制站電腦帳戶的身分驗證。",
+                "fixed_when": "經中繼的驗證不再能連線至網頁註冊以取得網域控制站憑證。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Unsigned endpoints",
+                "intro": "驗證擴充保護可阻擋此路徑上的 NTLM 中繼，但網頁註冊端點仍然啟用。請測試是否仍可透過受保護的繫結簽發憑證。",
             },
         ],
+        "gaps": [
+            {"reason": "沒有可靠的外部檢查能確認註冊端點已啟用驗證擴充保護，請在 CA 主機的 IIS 中驗證。"},
+        ],
+        "references": [{"title": "The Hacker Recipes: Unsigned endpoints"}],
     },
     "adcsesc9": {
         "_src": {
-            "verify": "127ac49075d6",
-            "exploit": "b2d333a96d71",
+            "verify": "bf087d5ce85d",
+            "exploit": "b6e1927282e3",
             "references": "a79c797c00fe",
+            "gaps": "658d8b4a73a1",
         },
         "verify": [
             {
-                "intro": (
-                    "確認 {template} 設定了 CT_FLAG_NO_SECURITY_EXTENSION (msPKI-Enrollment-Flag "
-                    "中的 0x80000)，並授予用戶端驗證。"
-                ),
+                "intro": "確認 {template} 設定了 CT_FLAG_NO_SECURITY_EXTENSION (msPKI-Enrollment-Flag"
+                " 中的 0x80000)，並授予用戶端驗證。",
+                "fixed_when": "範本不再設定 CT_FLAG_NO_SECURITY_EXTENSION，因此簽發的憑證帶有 SID 安全性擴充。",
             },
             {
                 "intro": "確認網域控制站已強制 StrongCertificateBindingEnforcement (KB5014754)",
             },
             {
                 "intro": "唯讀的 ADCS 列舉；確認 {template} 被標記為 ESC9 (未要求任何憑證)",
+                "fixed_when": "ADCS 列舉不再將該範本標記為 ESC9。",
             },
         ],
         "exploit": [
@@ -2130,13 +2104,16 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "在控制受害者 UPN 的情況下，註冊並以受害者身分驗證。",
+                "fixed_when": "來自此範本的憑證不再能透過 UPN 偽造驗證為其他帳戶。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: Certificate Templates",
+                "intro": "範本旗標仍然設定。除非每部網域控制站都實施完全強式繫結，否則任何能寫入目標 UPN 並註冊的主體仍可加以濫用。",
             },
         ],
+        "gaps": [
+            {"reason": "旗標仍然設定，因此範本讀取無法確認此圍堵措施，請驗證註冊已受限，且受害者 UPN 的寫入已被鎖定。"},
+        ],
+        "references": [{"title": "The Hacker Recipes: Certificate Templates"}],
     },
     "addkeycredentiallink": {
         "_src": {
@@ -2227,47 +2204,43 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "adminto": {
         "_src": {
-            "verify": "e5add2259e33",
-            "exploit": "5b8b2ebac3ce",
+            "verify": "8b9a6ca101ce",
+            "exploit": "3c5a6ecd5681",
             "references": "2557b7e234a8",
+            "gaps": "b9d8593e384f",
         },
         "verify": [
             {
-                "intro": (
-                    "列出 {target} 上的本機 Administrators 群組，並展開巢狀的網域群組，"
-                    "查看實際上誰是系統管理員。"
-                ),
+                "intro": "列出 {target} 上的本機 Administrators 群組，並展開巢狀的網域群組，查看實際上誰是系統管理員。",
+                "fixed_when": "跨層級主體不再位於該主機的本機 Administrators 群組中。",
             },
             {
                 "intro": "追蹤透過 GPO 巢狀加入本機 Administrators 的網域群組。",
             },
             {
-                "intro": (
-                    "在不傾印任何內容的情況下確認管理關係：只有當帳戶是本機系統管理員時，"
-                    "才會印出「Pwn3d!」標記。"
-                ),
+                "intro": "在不傾印任何內容的情況下確認管理關係：只有當帳戶是本機系統管理員時，才會印出「Pwn3d!」標記。",
+                "fixed_when": "該主體不再具有該主機的本機系統管理員存取權。",
             },
         ],
         "exploit": [
             {
-                "intro": (
-                    "透過 WMI 執行命令以證明具有本機系統管理員權限，這是較安靜的傳輸方式 "
-                    "(會記錄事件 4688)。"
-                ),
+                "intro": "透過 WMI 執行命令以證明具有本機系統管理員權限，這是較安靜的傳輸方式 (會記錄事件 4688)。",
             },
             {
-                "intro": (
-                    "透過 SCM 服務進行相同的證明，它以 SYSTEM 身分執行，動靜較大 (會記錄事件 "
-                    "7045)。"
-                ),
+                "intro": "透過 SCM 服務進行相同的證明，它以 SYSTEM 身分執行，動靜較大 (會記錄事件 7045)。",
             },
             {
                 "intro": "以低雜訊的探測確認系統管理員權限並取得秘密。「Pwn3d!」標記 == 本機系統管理員。",
+                "fixed_when": "該主體不再能以本機系統管理員身分向該主機驗證。",
+            },
+            {
+                "intro": "若跨層級主體仍在群組中，縮減本機 Administrators 並不會移除本機系統管理員存取權。請驗證其是否仍可驗證為系統管理員。",
             },
         ],
-        "references": [
+        "references": [{"title": "The Hacker Recipes: Lateral Movement"}],
+        "gaps": [
             {
-                "title": "The Hacker Recipes: Lateral Movement",
+                "reason": "沒有任何單次讀取能確認本機 Administrators 成員已縮減。請對照核准清單檢視整個群組，並確認跨層級主體已移除。",
             },
         ],
     },
@@ -2651,20 +2624,19 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
     },
     "dcsync": {
         "_src": {
-            "verify": "c80b07ebd53a",
-            "exploit": "a20751095348",
+            "verify": "4abe9e96d900",
+            "exploit": "23486f990692",
             "references": "cc4eca558d44",
         },
         "verify": [
             {
-                "intro": (
-                    "列出在網域物件上持有兩項複寫權限 (Get-Changes 與 Get-Changes-All) "
-                    "的每個主體。網域控制站、Domain Admins、Enterprise Admins 與 Administrators "
-                    "以外的任何主體，都能複製網域中的每一個密碼雜湊。"
-                ),
+                "intro": "列出在網域物件上持有兩項複寫權限 (Get-Changes 與 Get-Changes-All) 的每個主體。網域控制站、Domain"
+                " Admins、Enterprise Admins 與 Administrators 以外的任何主體，都能複製網域中的每一個密碼雜湊。",
+                "fixed_when": "僅有網域控制站與核准的複寫帳戶，在網域根物件上擁有 Get-Changes 與 Get-Changes-All 擴充權限。",
             },
             {
                 "intro": "以掃描帳戶讀取網域物件上的複寫權限。這是唯讀作業。",
+                "fixed_when": "讀取網域 DACL 不再顯示此主體具有 DCSync 權限。",
             },
         ],
         "exploit": [
@@ -2673,13 +2645,13 @@ VERIFICATIONS: dict[str, dict[str, Any]] = {
             },
             {
                 "intro": "從以 {source} 身分執行的 Windows 主機進行相同的複寫。",
+                "fixed_when": "來自此主體的目錄複寫要求會遭到拒絕，因此無法傾印帳戶雜湊。",
             },
-        ],
-        "references": [
             {
-                "title": "The Hacker Recipes: DCSync",
+                "intro": "輪替 krbtgt 兩次並加以監控，並不會移除複寫權限，因此此主體仍可傾印所有密碼雜湊。請確認複寫要求是否仍會成功。",
             },
         ],
+        "references": [{"title": "The Hacker Recipes: DCSync"}],
     },
     "dfscoerce": {
         "_src": {

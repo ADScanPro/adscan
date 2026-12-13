@@ -16,6 +16,8 @@ to the existing methods on the interactive shell.
 
 from __future__ import annotations
 
+from adscan_core import prompt_events as _prompt_events
+
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Mapping, Tuple
 import functools
@@ -447,7 +449,7 @@ def _offer_machine_account_dump_fallback(
     prompt = "Proceed with SMB SAM/LSA/DPAPI dumps via machine delegation?"
     if getattr(shell, "auto", False):
         print_info_debug("[dcsync] Auto mode: proceeding with SMB fallback.")
-    elif not Confirm.ask(prompt, default=False):
+    elif not _prompt_events.ask_as("secretsdump.offer_machine_account_dump_fallback", Confirm.ask)(prompt, default=False):
         return
 
     print_info_debug("[dcsync] Falling back to SMB dumps with machine delegation.")
@@ -1586,8 +1588,8 @@ def execute_dcsync_native(
     # Priority:
     #   1. Explicit ccache in password field
     #   2. Workspace ccache already on disk for this user (NT hash or password)
-    #   3. Freshly obtained TGT (plaintext password → kerbad get_tgt)
-    #   4. NT hash with NTLM (last resort, only if kerbad fails)
+    #   3. TGT minted via ensure_user_ccache (password or NT hash)
+    #   4. Password / NT hash with NTLM (last resort, only if the mint fails)
     _workspace_ccache: str | None = None
     _tickets: dict = (domain_data.get("kerberos_tickets") or {})
     for _ukey, _upath in _tickets.items():
@@ -1602,41 +1604,38 @@ def execute_dcsync_native(
                 )
             break
 
-    # For plaintext passwords: obtain a TGT now and use it as the explicit
-    # ccache so the DCERPC auth layer never touches KRB5CCNAME.
-    if not is_hash and not is_ccache and not _workspace_ccache:
-        import tempfile
-        try:
-            from adscan_internal.services.kerberos_transport import (
-                KerberosConfig, get_tgt,
-            )
-            _tgt_ccache = tempfile.mktemp(suffix=".ccache", prefix="adscan_dcsync_")
-            _kr_cfg = KerberosConfig(
-                domain=effective_auth_domain,
-                kdc_ip=auth_kdc_ip,
-                username=username,
-                password=password,
-                ccache_path=_tgt_ccache,
-            )
-            # Use the async-bridge SSOT: asyncio.get_event_loop() raises
-            # "There is no current event loop" on Python 3.12 when no loop is
-            # bound to this thread (the MainThread here), which silently degraded
-            # the DCSync to NTLM plaintext. run_async_sync handles both the
-            # loop-present and loop-absent cases robustly.
-            from adscan_internal.services.async_bridge import run_async_sync
+    # For a password or NT hash: mint a TGT for THIS principal through the
+    # ``ensure_user_ccache`` SSOT and bind with it as the explicit ccache, so the
+    # DCERPC auth layer never touches KRB5CCNAME and a domain that refuses NTLM
+    # still replicates. The SSOT writes the canonical per-user ticket in the
+    # workspace (owner-only, sealed on the appliance). Only when no TGT can be
+    # minted does the bind keep the secret for NTLM.
+    if not is_ccache and not _workspace_ccache:
+        from adscan_internal.services.kerberos_ticket_service import (
+            ensure_user_ccache,
+        )
 
-            run_async_sync(get_tgt(_kr_cfg))
-            if os.path.exists(_tgt_ccache):
-                _workspace_ccache = _tgt_ccache
-                print_info_debug(
-                    f"dcsync-native: obtained fresh TGT for "
-                    f"{mark_sensitive(username, 'user')} → using explicit ccache"
-                )
-        except Exception as _tgt_exc:  # noqa: BLE001
+        _mint_errors: list = []
+        _minted = ensure_user_ccache(
+            shell,
+            user=username,
+            domain=effective_auth_domain,
+            credential=password,
+            dc_ip=auth_kdc_ip,
+            error_out=_mint_errors,
+        )
+        if _minted:
+            _workspace_ccache = _minted
             print_info_debug(
-                f"dcsync-native: TGT acquisition failed for "
-                f"{mark_sensitive(username, 'user')} ({type(_tgt_exc).__name__}: {_tgt_exc}); "
-                "falling back to NTLM plaintext — KRB5CCNAME contamination risk"
+                f"dcsync-native: minted TGT for "
+                f"{mark_sensitive(username, 'user')} → using explicit ccache"
+            )
+        else:
+            print_info_debug(
+                f"dcsync-native: TGT mint failed for "
+                f"{mark_sensitive(username, 'user')} "
+                f"({'; '.join(str(e) for e in _mint_errors) or 'no reason given'}); "
+                "falling back to NTLM with the supplied secret"
             )
 
     _krb5ccname_at_dcsync = os.environ.get("KRB5CCNAME", "<unset>")
@@ -1649,17 +1648,38 @@ def execute_dcsync_native(
 
     _explicit_ccache = password if is_ccache else None
     _use_ccache = _select_dcsync_ccache(_explicit_ccache, _workspace_ccache)
+
+    # Keep the supplied secret in the config ALONGSIDE the minted ccache. The
+    # bind stays Kerberos-first (``use_kerberos`` + ``ccache_path`` win slot 1 in
+    # ``_build_smb_url`` — the password is inert for the Kerberos auth and never
+    # reaches KRB5CCNAME). What the secret backs is the NTLM fallback that
+    # ``smb_machine_with_fallback`` runs when the Kerberos DRSUAPI bind fails on an
+    # infrastructure/soft Kerberos error (SPN/FQDN unresolved, principal unknown,
+    # AP-REQ refused, ticket expired) — exactly the failures NTLM can still carry
+    # with the same credential. The fallback is posture-gated (never fires when
+    # NTLM is known disabled, via ``posture_snapshot`` below → ``ntlm_fallback_allowed``),
+    # runs once, and goes through the sign-in seam so the lockout guard sees it.
+    # Only an explicit ``.ccache`` input (ticket-only) has no secret to fall back
+    # to. Without this, a Kerberos-only bind failure would make DCSync fail where
+    # the pre-Kerberos NTLM path used to succeed.
+    _ntlm_password = None if (is_hash or is_ccache) else (password or None)
+    _ntlm_nt_hash = password if is_hash else None
+
+    from adscan_internal.services.domain_posture import get_posture  # noqa: PLC0415
+
+    _posture = get_posture(getattr(shell, "domains_data", {}) or {}, domain=domain)
+
     smb_config = SMBConfig(
         target_ip=pdc_ip,
         target_hostname=pdc_hostname,
         domain=domain,
         auth_domain=effective_auth_domain,
         username=username,
-        # Pass plaintext only when no ccache available (NTLM last resort).
-        password=None if (is_hash or is_ccache or _workspace_ccache) else password,
-        nt_hash=password if (is_hash and not _workspace_ccache) else None,
+        password=_ntlm_password,
+        nt_hash=_ntlm_nt_hash,
         ccache_path=_use_ccache,
         use_kerberos=bool(_use_ccache),
+        posture_snapshot=_posture,
         # kdc_ip = the AUTH realm's KDC (AS stage); target_kdc_ip = the TARGET
         # realm's KDC (the referral, = the replication DC). When the realms
         # coincide (single-domain) both are pdc_ip and the bind is unchanged.

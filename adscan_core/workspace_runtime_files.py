@@ -47,6 +47,7 @@ import hashlib
 import os
 import shutil
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,8 +73,11 @@ __all__ = [
     "release_all",
     "reseal",
     "secret_runtime_path",
+    "domain_ticket_file_path",
     "ticket_dir_path",
+    "temp_ticket_file",
     "ticket_file_path",
+    "write_ticket_file",
 ]
 
 #: A memory-backed directory handed to the engine for these files (the launcher
@@ -653,12 +657,22 @@ def discard(workspace_dir: str | os.PathLike[str]) -> None:
             _teardown(runtime)
 
 
+def _kept_across_scans(relative: str) -> bool:
+    """Whether a secret file belongs to the workspace rather than to one scan.
+
+    The password recovery vault (``recovery_vault``, a root secret directory)
+    is kept across scans like its metadata store: a scan's clear never empties
+    it. "Remove secrets" does (``adscan_core.workspace_secret_purge``).
+    """
+    return relative.split("/", 1)[0] in sf.ROOT_SECRET_DIR_NAMES
+
+
 def empty_secret_files(workspace_dir: str | os.PathLike[str]) -> frozenset[str]:
-    """Remove every ticket and password-recovery file of the workspace, keeping its links.
+    """Remove every ticket and password-recovery working file of the workspace, keeping its links.
 
     The workspace clear (``PentestShell.do_clear_all``) calls this before it
     deletes the scan snapshot: the memory files this process holds and their
-    sealed copies go, the secret-directory links stay pointing into memory, so
+    sealed copies go (except the password recovery vault, kept across scans), the secret-directory links stay pointing into memory, so
     the run that follows writes where it always does. Returns the top-level
     workspace entries the caller must leave in place (the links and the
     ``sealed`` directory); empty when sealing does not apply here, so the
@@ -670,17 +684,20 @@ def empty_secret_files(workspace_dir: str | os.PathLike[str]) -> frozenset[str]:
     with _LOCK:
         runtime = _ACTIVE.get(_workspace_key(root))
         if runtime is not None and runtime.owner_pid == os.getpid():
-            for _rel, path in list(_iter_files(runtime.files)):
+            for rel, path in list(_iter_files(runtime.files)):
+                if _kept_across_scans(rel):
+                    continue
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
-            runtime.signatures.clear()
-            runtime.pending.clear()
+                runtime.signatures.pop(rel, None)
+                runtime.pending.pop(rel, None)
             runtime.relocations.clear()
             _ensure_dirs(runtime)
         for relative in list(sf.iter_sealed_files(root)):
-            _drop_sealed(root, relative)
+            if not _kept_across_scans(relative):
+                _drop_sealed(root, relative)
     keep = {
         relative
         for relative in sf.secret_dirs(root)
@@ -783,6 +800,95 @@ def ticket_dir_path(directory: str | os.PathLike[str]) -> str:
     probe = os.path.join(text, "ticket.ccache")
     moved = ticket_file_path(probe)
     return text if moved == probe else os.path.dirname(moved)
+
+
+#: Where a domain's minted ticket files live, under the domain's ``kerberos``
+#: secret directory (the layout ``kerberos_ticket_service`` and the ticket
+#: enumerator already use).
+DOMAIN_TICKETS_SUBDIR = ("kerberos", "tickets")
+
+
+def _safe_ticket_file_name(name: str) -> str:
+    text = str(name or "").strip().replace("/", "_").replace("\\", "_")
+    if not text or text in {".", ".."}:
+        raise ValueError("a ticket file needs a name")
+    return text
+
+
+def domain_ticket_file_path(
+    workspace_dir: str | os.PathLike[str], domain: str, file_name: str
+) -> str:
+    """Where a ticket file minted for ``domain`` is written: its ``kerberos/tickets`` directory.
+
+    The one place a writer that names its own ticket file (an S4U service
+    ticket, a captured TGT) puts it. Never the workspace root: a file there is
+    outside every secret directory, so on a CLI or PRO workspace it sits beside
+    the reports, and only the relocation of :func:`ticket_file_path` keeps it
+    off the appliance's disk. The parent directory exists on return.
+    """
+    domain_name = str(domain or "").strip()
+    parts: list[str] = [str(workspace_dir)]
+    if domain_name:
+        parts += [sf.DOMAINS_DIRNAME, _safe_ticket_file_name(domain_name)]
+    parts += [*DOMAIN_TICKETS_SUBDIR, _safe_ticket_file_name(file_name)]
+    path = ticket_file_path(os.path.join(*parts))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def write_ticket_file(path: str | os.PathLike[str], data: bytes) -> str:
+    """Write ticket bytes to ``path``, readable by this user only (0600), and return the path.
+
+    A ticket cache is a credential. The file is created 0600 and an existing
+    file is narrowed to 0600 before it is rewritten, so no other account on the
+    host reads it whatever the umask. The mode is a no-op where the OS has no
+    POSIX permissions.
+    """
+    target = str(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+    return target
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(bytes(data))
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def temp_ticket_file(
+    data: bytes,
+    *,
+    prefix: str,
+    suffix: str = ".ccache",
+    directory: str | os.PathLike[str] | None = None,
+) -> str:
+    """Write ticket bytes to a new uniquely named file (0600) and return its path.
+
+    For a writer that needs a fresh name rather than a chosen one: a TGT handed
+    to a library for one call, or a per-service ticket of a minted family. With
+    ``directory`` the file is created where :func:`ticket_dir_path` says (in
+    memory on the appliance); without it, in the system temporary directory,
+    which the caller cleans up.
+    """
+    target_dir = ticket_dir_path(directory) if directory is not None else None
+    if target_dir is not None:
+        Path(target_dir).mkdir(parents=True, exist_ok=True)
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=target_dir)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+    return path
 
 
 def _map_strings(value: Any, mapper: Any) -> Any:

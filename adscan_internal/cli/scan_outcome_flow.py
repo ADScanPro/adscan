@@ -262,6 +262,34 @@ def _persist_no_extracted_review_candidates(
     return report_path
 
 
+def _print_reviewed_nothing_kept(
+    *,
+    analyzed_count: int,
+    reviewed_in_memory: int,
+    phase_label: str | None,
+    location: str,
+) -> None:
+    """State an empty in-memory review: what was reviewed, that nothing was found or kept."""
+    title = f"{phase_label} Review Summary" if str(phase_label or "").strip() else "Review Summary"
+    print_panel(
+        "\n".join(
+            (
+                f"Analyzed: {analyzed_count} (reviewed in memory: {reviewed_in_memory})",
+                "Credentials found: 0",
+                "Kept on disk: 0 (a file is kept only when it holds evidence)",
+                f"Location: {location}",
+            )
+        ),
+        title=f"[bold]{title}[/bold]",
+        border_style=BRAND_COLORS["info"],
+        padding=(0, 1),
+    )
+    print_info(
+        f"Analyzed files with no extracted credentials: count={analyzed_count} "
+        f"reviewed_in_memory={reviewed_in_memory} kept_on_disk=0"
+    )
+
+
 def render_no_extracted_findings_preview(
     *,
     loot_dir: str,
@@ -273,8 +301,15 @@ def render_no_extracted_findings_preview(
     report_root_abs: str | None = None,
     scope_label: str | None = None,
     preview_limit: int = 5,
+    reviewed_in_memory: int | None = None,
 ) -> list[str]:
     """Render one reusable premium review summary when extraction found nothing.
+
+    ``reviewed_in_memory`` is set when the share review read files in memory
+    and kept on disk only those holding evidence (``share_stream_review``): the
+    summary then states how many were reviewed and how many were kept, and an
+    empty result still reads as "reviewed N, nothing found" even when no copy
+    is left to preview.
 
     Returns:
         The local paths of the candidates this summary recommends a manual look
@@ -293,6 +328,13 @@ def render_no_extracted_findings_preview(
         candidate_paths=candidate_paths,
     )
     if not candidates:
+        if reviewed_in_memory is not None:
+            _print_reviewed_nothing_kept(
+                analyzed_count=int(analyzed_count or 0),
+                reviewed_in_memory=int(reviewed_in_memory),
+                phase_label=phase_label,
+                location=loot_rel or scope_label or "-",
+            )
         return []
     ordered_candidates = _sort_no_extracted_review_candidates(candidates)
     message_prefix = {
@@ -359,8 +401,12 @@ def render_no_extracted_findings_preview(
         if str(phase_label or "").strip()
         else "Review Summary"
     )
-    summary_lines = [
-        f"Analyzed: {analyzed_count}",
+    summary_lines = [f"Analyzed: {analyzed_count}"]
+    if reviewed_in_memory is not None:
+        summary_lines.append(
+            f"Reviewed in memory, not kept: {int(reviewed_in_memory)} · Kept on disk: {len(ordered_candidates)}"
+        )
+    summary_lines += [
         f"Manual review recommended: {manual_review_recommended}",
         f"Common file types: {file_type_summary}",
         f"Location: {loot_rel or scope_label or '-'}",
@@ -381,7 +427,7 @@ def render_no_extracted_findings_preview(
         # preview so absolute candidate paths like ``/opt/adscan/workspaces/...``
         # are not parsed as a Rich closing tag (``[/opt/...]``), which raised a
         # MarkupError and aborted the command. Same pattern as
-        # credsweeper_service / spidering_service.
+        # spidering_service.
         f"preview=\\[{rich_escape(marked_preview)}] "
         f"{location_fragment} "
         f"review_report={mark_sensitive(report_rel, 'path')}"

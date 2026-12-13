@@ -58,6 +58,7 @@ MESSAGES: dict[str, Message] = {
     "already recovered route\u0004by another route": "經由另一條路徑",
     "already recovered route\u0004by cracking a different hash": "經由破解另一個雜湊",
     "already recovered route\u0004by password spraying": "經由密碼噴灑",
+    "already recovered route\u0004because the assessment reset it": "因評估過程重設了該密碼而",
     "already recovered route\u0004from a value found in the environment": "經由環境中找到的值",
     "{names} already had its password recovered {route}, so its {kind} was not attacked": {
         "other": "{names} 的密碼已{route}還原，因此未攻擊其{kind}"
@@ -112,8 +113,10 @@ MESSAGES: dict[str, Message] = {
         "other": "{n} 組在環境中找到 (描述欄位、共用資料夾或原則檔案)，並經登入證實"
     },
     "The password of the account listed here was found in the environment (a description, a share or a policy file) and a sign-in with it succeeded.": "此處所列帳戶的密碼在環境中找到 (描述欄位、共用資料夾或原則檔案)，且以其登入成功。",
-    "{n} was recovered another way, described in the attack paths": {
-        "other": "{n} 組以其他方式還原，詳見攻擊路徑"
+    "{n} was recovered by an earlier scan of this environment": {"other": "{n} 組由先前對此環境的掃描還原"},
+    "The password of the account listed here was recovered by an earlier scan of this environment.": "此處所列帳戶的密碼已由先前對此環境的掃描還原。",
+    "{n} was obtained another way, stated beside the account in the list below": {
+        "other": "{n} 組以其他方式取得，方式標示於下方清單中各帳戶旁"
     },
     "{names} was recovered offline": {"other": "{names} 已以離線方式還原"},
     "{n} was recovered offline (from {passes})": {
@@ -147,4 +150,30 @@ MESSAGES: dict[str, Message] = {
     "{n} account outside the enabled accounts (disabled or built-in)": {
         "other": "{n} 個不屬於已啟用帳戶的帳戶 (已停用或內建)"
     },
+    "Hash captured; no password recovery pass ran against it in this assessment, so nothing is known about the password.": "已擷取雜湊；此次評估未對其執行任何密碼還原輪次，因此對該密碼仍一無所知。",
+    "Hash captured; no password recovery engine could run on the assessment host, so the password was not tested. This is a limit of the assessment host, not a finding about the environment.": "已擷取雜湊；評估主機上沒有任何密碼還原引擎能夠執行，因此未測試該密碼。這是評估主機的限制，並非對環境的發現。",
+    "Hash captured; the operator chose not to run password recovery against it in this assessment, so the password was not tested.": "已擷取雜湊；操作人員選擇在此次評估中不對其執行密碼還原，因此未測試該密碼。",
+    # How a held password was obtained (adscan_core.reporting.recovered_passwords).
+    "cracked offline from a Kerberos service ticket": "從 Kerberos 服務票證離線破解而得",
+    "cracked offline from a Kerberos sign-in response without pre-authentication": "從未經預先驗證的 Kerberos 登入回應離線破解而得",
+    "cracked offline from a captured NTLM network sign-in": "從擷取到的 NTLM 網路登入離線破解而得",
+    "cracked offline from a password hash": "從密碼雜湊離線破解而得",
+    "guessed by reusing a password found for another account": "重複使用為另一個帳戶找到的密碼而猜中",
+    "guessed because the password matches the account name": "因密碼與帳戶名稱相同而猜中",
+    "guessed because the password is empty": "因密碼為空白而猜中",
+    "guessed from the default pre-Windows 2000 computer account password": "以 Windows 2000 之前版本電腦帳戶的預設密碼猜中",
+    "guessed by password spraying": "透過密碼噴灑猜中",
+    "found in the account's description attribute in the directory": "在目錄中該帳戶的描述屬性裡找到",
+    "found in a file on a network share": "在網路共用資料夾的檔案中找到",
+    "found in a file": "在檔案中找到",
+    "found in a Group Policy preference file in SYSVOL": "在 SYSVOL 的群組原則喜好設定檔案中找到",
+    "found in a host's automatic sign-in (autologon) setting": "在主機的自動登入 (autologon) 設定中找到",
+    "found in a password manager file": "在密碼管理員檔案中找到",
+    "found in passwords saved by a web browser": "在網頁瀏覽器儲存的密碼中找到",
+    "found in LSA secrets stored on a host": "在主機上儲存的 LSA 機密中找到",
+    "read from the memory of a host": "從主機的記憶體中讀取",
+    "found in DPAPI-protected Windows credentials saved on a host": "在主機上儲存、受 DPAPI 保護的 Windows 認證中找到",
+    "read from a managed password stored in the directory": "從目錄中儲存的受管理密碼讀取",
+    "found stored in the environment": "在環境中找到其儲存內容",
+    "obtained during the assessment by another method": "於評估期間以其他方式取得",
 }

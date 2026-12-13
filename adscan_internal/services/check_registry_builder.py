@@ -41,6 +41,7 @@ from adscan_internal.services.acl_technique_model import (
     TECHNIQUE_DECLARATIONS,
     TechniqueDeclaration,
 )
+from adscan_core.engagement.finding_succession import is_retired_finding
 from adscan_internal.services.attack_relation_labels import format_relation_label
 from adscan_internal.services.attack_step_catalog import (
     ATTACK_STEP_CATALOG,
@@ -670,6 +671,11 @@ def _probe_records() -> list[dict[str, Any]]:
 def _finding_records(technique_ids: set[str]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for key, meta in VULN_CATALOG_META.items():
+        if is_retired_finding(key):
+            # A retired finding keeps its catalog entry so an older workspace
+            # still renders, but it is no longer a check a policy can select:
+            # its successors carry the selection (finding_succession.py).
+            continue
         evidence = tuple(FINDING_EVIDENCE.get(key, ()))
         requires_any = (
             list(evidence)

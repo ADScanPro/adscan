@@ -172,8 +172,20 @@ def _build_finding_specs() -> dict[str, ObservationSpec]:
     # Other graph-derived exposure: collected, then derived on the graph.
     put(
         "dcsync excessive_cross_tier_rights tier0_access_exposure "
-        "tier0_highvalue_sprawl mssql_bulk_operations_overprivilege gpo_latent_control",
+        "tier0_highvalue_sprawl mssql_bulk_operations_overprivilege gpo_latent_control "
+        "privileged_group_standing_members",
         _auto(_GRAPH, Vantage.AUTH, "object"),
+    )
+    # Cross-tier access findings: observed by the same sweeps as their steps
+    # (host access over SAMR, the MSSQL sweep), so their absence closes them
+    # only when that sweep ran.
+    put(
+        "cross_tier_local_admin cross_tier_remote_session",
+        _auto((C_COLLECTION, C_COLLECTION_HOSTS), Vantage.AUTH, "host"),
+    )
+    put(
+        "cross_tier_sql_admin cross_tier_sql_login",
+        _auto((C_COLLECTION, C_COLLECTION_HOSTS, C_COLLECTION_MSSQL), Vantage.AUTH, "host"),
     )
     # Domain-wide controls that only an authenticated read can observe. These are
     # exactly the former AUTH_GATED_CONTROL_KEYS of the web ingestion.
