@@ -149,6 +149,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PYTHONUTF8: "1"
         run: |
           set -euo pipefail
           python3 - "$VERSION" > changelog_section.md <<'PY'
