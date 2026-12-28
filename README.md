@@ -29,7 +29,7 @@ On Windows there is nothing to install. Download the Windows zip or `adscan.exe`
 
 [![asciicast](https://asciinema.org/a/734180.svg)](https://asciinema.org/a/734180?autoplay=1)
 
-_A real run with no cuts. ADscan takes **HTB Forest** from zero access to Domain Admin in about 3 minutes, unattended._
+_A real run with no cuts. ADscan takes **HTB Forest** from zero access to Domain Admin in about 3 minutes._
 
 ---
 
@@ -127,9 +127,11 @@ ADscan covers <!-- adscan:figure technique_count -->109<!-- /adscan:figure --> A
 - AS-REP Roasting and Kerberoasting
 - Password spraying
 - Native graph collection and attack-path analysis
+- Multi-domain trust enumeration, within your scan scope
 - Credential harvesting (SAM, LSA, DCSync)
-- ADCS detection and template enumeration
+- ADCS detection and template enumeration, plus AD CS execution of <!-- adscan:figure adcs_esc_executed -->ESC1–ESC9, ESC11, ESC13–ESC15<!-- /adscan:figure --> from attack paths, within the scan policy. You confirm each attack-path step. (<!-- adscan:figure adcs_esc_detected_only -->ESC10, ESC12, ESC16–ESC17<!-- /adscan:figure --> detected and mapped.)
 - GPP passwords and CVE enumeration
+- Exposure report in HTML and PDF, with a posture score, findings mapped to MITRE ATT&CK and attack paths showing each step's status
 - Export to TXT/JSON
 - Workspace and evidence management
 
@@ -139,12 +141,8 @@ ADscan covers <!-- adscan:figure technique_count -->109<!-- /adscan:figure --> A
 ### PRO
 
 **What takes days manually, automated:**
-- Algorithmic attack graph generation
 - Unattended execution of attack chains from an unauthenticated foothold to Domain Admin with adscan ci. It runs the steps your scan policy enables.
-- AD CS execution of <!-- adscan:figure adcs_esc_executed -->ESC1–ESC9, ESC11, ESC13–ESC15<!-- /adscan:figure --> within the scan policy. (<!-- adscan:figure adcs_esc_detected_only -->ESC10, ESC12, ESC16–ESC17<!-- /adscan:figure --> detected and mapped.)
-- MITRE-mapped PDF reports
-- Multi-domain trust spidering
-- Advanced privilege escalation chains
+- Client deliverable kit in PDF: security assessment report, hardening playbook and control coverage report with compliance mapping
 - Priority enterprise support
 
 [Full comparison](https://adscanpro.com/go/gh-compare) | [Free first PRO assessment for firms](https://adscanpro.com/go/gh-pro-table)
@@ -157,7 +155,7 @@ ADscan covers <!-- adscan:figure technique_count -->109<!-- /adscan:figure --> A
 
 ## Common Pentest Workflows
 
-- **CTF and lab auto-pwn:** reproduce HTB Forest, Active, and Cicada attack chains from the docs.
+- **CTF and lab practice:** reproduce HTB Forest, Active, and Cicada attack chains from the docs.
 - **Unauthenticated AD recon:** discover domains, DNS, SMB exposure, null sessions, users, and roastable accounts.
 - **Authenticated enumeration:** collect LDAP, SMB, Kerberos, ADCS, attack-graph data, and credential exposure.
 - **Privilege escalation:** execute Kerberoasting, AS-REP Roasting, DCSync, GPP password, ADCS, and local credential workflows.
@@ -188,7 +186,7 @@ Collects LDAP data, builds the attack graph, and identifies Kerberoasting target
 
 More walkthroughs:
 
-- [HTB Forest auto-pwn](https://adscanpro.com/go/gh-lab-forest)
+- [HTB Forest walkthrough](https://adscanpro.com/go/gh-lab-forest)
 - [HTB Active walkthrough](https://adscanpro.com/go/gh-lab-active)
 - [HTB Cicada walkthrough](https://adscanpro.com/go/gh-lab-cicada)
 
@@ -202,10 +200,10 @@ More walkthroughs:
 
 The pages above come from the PRO client reports for a sample lab engagement. Across those reports, executives and sysadmins get a posture score, attack-path analysis and per-framework compliance mapping. Both can act on them.
 
-ADscan Community gives you enumeration, attack paths, and findings in the terminal. **ADscan PRO** turns them into three client-ready PDFs in 90 seconds:
+ADscan Community writes an exposure report in HTML and PDF with your findings, their MITRE ATT&CK mapping and your attack paths. **ADscan PRO** adds the client deliverable kit, with compliance mapping and step-by-step remediation:
 
 - **Security Assessment Report:** the risk narrative, attack chains, and posture score a CISO and board can act on
-- **AD Hardening Playbook:** a 30-day remediation roadmap with effort and ownership per item
+- **AD Hardening Playbook:** a runbook for each finding, with the affected objects, the commands and how to confirm the fix
 - **AD Control Coverage Report:** your findings mapped to <!-- adscan:figure framework_list -->ENS, NIS2, ISO 27001, DORA, PCI DSS and CIS Benchmark<!-- /adscan:figure --> for the auditor
 
 Your first PRO assessment is free for a consultancy with a dated client engagement. [Request it here](https://adscanpro.com/go/gh-pro-report)
